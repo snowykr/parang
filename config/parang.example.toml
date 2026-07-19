@@ -1,0 +1,33 @@
+# Copy this file to a protected local path. GitHub USER credentials are read from
+# PARANG_GITHUB_USER_TOKEN, not this bootstrap policy file.
+# Notifications are disabled by default: omit the [notifications] table.
+# Repository entries are first-run bootstrap defaults; durable CLI lifecycle state
+# wins after seeding.
+# The runtime processes queued pull requests automatically after exact-head CI passes.
+# Auto and review_only are runtime policies; polling cadence is an operational worker setting.
+#
+[providers.github]
+apiUrl = "https://api.github.com"
+
+# Add one [[repositories]] table for every repository Parang should poll.
+# externalId is the GitHub webhook repository.full_name, exactly owner/name (not the numeric repository id).
+[[repositories]]
+id = "example-owner-example-repository"
+provider = "github"
+externalId = "example-owner/example-repository"
+owner = "example-owner"
+name = "example-repository"
+defaultBranch = "main"
+enabled = true
+mergeMode = "auto"
+
+# Disabled repositories remain configured but are not polled.
+[[repositories]]
+id = "example-owner-review-only"
+provider = "github"
+externalId = "example-owner/review-only"
+owner = "example-owner"
+name = "review-only"
+defaultBranch = "main"
+enabled = false
+mergeMode = "review_only"

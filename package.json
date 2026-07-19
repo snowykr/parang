@@ -1,0 +1,21 @@
+{
+  "name": "parang",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cli": "./src/cli/main.ts"
+  },
+  "bin": {
+    "parang": "./src/cli/bin.ts"
+  },
+  "scripts": {
+    "check": "bunx tsc --noEmit",
+    "test": "bun test",
+    "cli": "bun run src/cli/bin.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}
