@@ -21,6 +21,8 @@ export interface DaemonRuntime {
   readonly reviewPollIntervalMs?: number;
   /** Read-only observation of uncertain external merge mutations. */
   readonly reconcileAmbiguousMerge?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<void>;
+  /** Replays an uncertain review publication from its durable completed result. */
+  readonly reconcileAmbiguousPublication?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string, verdict: Verdict) => Promise<void>;
 }
 
 export function interpretGitHubPullRequestEvent(repositories: readonly RepositoryConfig[], webhook: VerifiedGitHubWebhook, expectedHost?: string): CiObservation | undefined {
@@ -66,12 +68,17 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
     reconciling = true;
     try {
       reconcileExpiredLeases({ repositories });
-      if (runtime.reconcileAmbiguousMerge) {
-        for (const action of repositories.listAmbiguousActionReservations()) {
-          if (stopped) break;
-          if (action.actionKey !== "merge") continue;
-          const repository = repositories.getEnabledRepository(action.repositoryId);
-          if (repository) await runtime.reconcileAmbiguousMerge(policyRepository(repository), action.pullRequestNumber, action.headSha);
+      for (const action of repositories.listAmbiguousActionReservations()) {
+        if (stopped) break;
+        const repository = repositories.getEnabledRepository(action.repositoryId);
+        if (!repository) continue;
+        if (action.actionKey === "merge" && runtime.reconcileAmbiguousMerge) {
+          await runtime.reconcileAmbiguousMerge(policyRepository(repository), action.pullRequestNumber, action.headSha);
+          continue;
+        }
+        const verdict = publicationVerdict(action.actionKey);
+        if (verdict && runtime.reconcileAmbiguousPublication) {
+          await runtime.reconcileAmbiguousPublication(policyRepository(repository), action.pullRequestNumber, action.headSha, verdict);
         }
       }
     } catch (error) { diagnose("reconciliation", error); } finally { reconciling = false; }
@@ -130,6 +137,12 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
     clearInterval(reviewTimer);
     await Promise.all([...inFlight]);
   };
+}
+
+function publicationVerdict(actionKey: string): Verdict | undefined {
+  if (!actionKey.startsWith("publish:")) return undefined;
+  const verdict = actionKey.slice("publish:".length);
+  return verdict === "OWNER_CONFIRMATION_REQUIRED" || verdict === "REQUEST_CHANGES" || verdict === "MERGE_READY" ? verdict : undefined;
 }
 export async function dispatchDaemonWebhook(
   repositories: Repositories,

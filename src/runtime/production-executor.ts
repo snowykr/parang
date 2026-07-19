@@ -217,6 +217,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             evidenceDigest,
             bundleRootDigest: sealed.bundle.rootDigest,
             transcriptDigests: Object.fromEntries([...readerSessions.entries()].map(([session, tools]) => [session, tools.map((tool) => tool.transcriptDigest())])),
+            publicationBody: body,
             coverageSatisfied,
             p4ReadExactHeadCi,
             publication: publication.kind,

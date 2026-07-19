@@ -11,6 +11,7 @@ import { StructuredLogger } from "../observability/logger.js";
 import { reconcileMerge } from "../workers/reconciler.js";
 import { bunCommandRunner, githubHost, passed, required, storedReviewConfigId } from "./production-command.js";
 import { internalProductionReviewExecutor } from "./production-executor.js";
+import { publishReview } from "../workers/publication.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 export { persistEvidence } from "./production-evidence.js";
 export { internalProductionReviewExecutor } from "./production-executor.js";
@@ -43,7 +44,28 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     async reconcileAmbiguousMerge(repository, pullRequestNumber, headSha): Promise<void> {
       await reconcileMerge({ repositories: options.repositories, repositoryId: repository.id, pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, observe: async (pr) => { const observed = await gateway.getPullRequest(pr); return { state: observed.state === "MERGED" ? "MERGED" : observed.state === "OPEN" ? "OPEN" : observed.state === "CLOSED" ? "CLOSED" : "UNKNOWN", headSha }; } });
     },
+    async reconcileAmbiguousPublication(repository, pullRequestNumber, headSha, verdict): Promise<void> {
+      const body = publicationBody(options.repositories.getCompletedReviewDetail(repository.id, pullRequestNumber, headSha));
+      await publishReview(verdict, {
+        repositories: options.repositories,
+        repositoryId: repository.id,
+        gateway,
+        isCurrent: async () => {
+          const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+          return observed.state === "OPEN" && observed.headRefOid.toLowerCase() === headSha.toLowerCase();
+        },
+        pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha },
+        body,
+      });
+    },
     executeReview: async (job) => internalProductionReviewExecutor.execute(job, context),
     diagnose: ({ component, error }) => new StructuredLogger().error("production daemon worker failed", { component, error }),
   };
+}
+
+function publicationBody(detail: JsonValue | undefined): string {
+  if (detail === undefined || detail === null || Array.isArray(detail) || typeof detail !== "object") throw new Error("Completed review has no durable publication detail");
+  const body = (detail as Readonly<Record<string, JsonValue>>).publicationBody;
+  if (typeof body !== "string" || body.length === 0) throw new Error("Completed review has no durable publication body");
+  return body;
 }

@@ -36,6 +36,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       headSha: row.head_sha,
     }));
   }
+  getCompletedReviewDetail(repositoryId: string, pullRequestNumber: number, headSha: string): JsonValue | undefined {
+    const row = this.database.sqlite.query<{ detail_json: string }, [string, number, string]>(
+      "SELECT runs.detail_json FROM review_runs AS runs JOIN review_jobs AS jobs ON jobs.id = runs.job_id WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND jobs.head_sha = ? AND runs.state = 'COMPLETED' AND runs.detail_json IS NOT NULL ORDER BY runs.attempt DESC LIMIT 1",
+    ).get(repositoryId, pullRequestNumber, headSha);
+    return row === null || row === undefined ? undefined : JSON.parse(row.detail_json) as JsonValue;
+  }
   enqueueReviewForPassedHead(repositoryId: string, pullRequestNumber: number, headSha: string, identity: ReviewIdentity = legacyIdentity, snapshotId?: string): ReviewJob | null {
     return this.database.transaction(() => {
       if (!this.getEnabledRepository(repositoryId)) return null;

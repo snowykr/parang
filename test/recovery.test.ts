@@ -122,7 +122,22 @@ test("CI polling retains failed and cancelled exact-head observations until they
     database.close();
   }
 });
-test("lifecycle reconciles merge reservations after unrelated ambiguous actions", async () => {
+test("completed review detail retains the publication body for reconciliation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("review job was not claimed");
+    repositories.completeReviewJob(job.id, job.claimToken, "MERGE_READY", { publicationBody: "durable review" });
+
+    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({ publicationBody: "durable review" });
+  } finally {
+    database.close();
+  }
+});
+test("lifecycle routes ambiguous publication and merge reservations to their reconcilers", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -139,13 +154,16 @@ test("lifecycle reconciles merge reservations after unrelated ambiguous actions"
       reconcileAmbiguousMerge: async (_repository, pullRequestNumber, headSha) => {
         reconciled.push(`${pullRequestNumber}:${headSha}`);
       },
+      reconcileAmbiguousPublication: async (_repository, pullRequestNumber, headSha, verdict) => {
+        reconciled.push(`${verdict}:${pullRequestNumber}:${headSha}`);
+      },
       reconciliationIntervalMs: 1_000,
       reviewPollIntervalMs: 1_000,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     await stop();
 
-    expect(reconciled).toEqual([`7:${head}`]);
+    expect(reconciled.sort()).toEqual([`7:${head}`, `MERGE_READY:7:${head}`].sort());
   } finally {
     database.close();
   }
