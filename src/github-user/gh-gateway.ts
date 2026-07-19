@@ -1,0 +1,96 @@
+import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef } from "./types.js";
+import { object, parseJson, string } from "./gh-gateway-json.js";
+import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviews } from "./gh-gateway-pr.js";
+import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
+
+export interface GitHubUserIdentity { readonly login: string; }
+export interface PullRequestData {
+  readonly number: number;
+  readonly headRefOid: string;
+  readonly baseRefOid: string;
+  readonly baseRefName?: string;
+  readonly title?: string;
+  readonly body?: string;
+  readonly state: string;
+  readonly isDraft: boolean;
+  readonly mergeable: string;
+}
+export interface PullRequestCheck { readonly name: string; readonly state: string; readonly bucket: string; readonly link: string | null; readonly workflow: string | null; }
+export interface PullRequestReview { readonly state: string; readonly commitId: string; readonly login: string; }
+export interface RepositoryPreflight {
+  readonly login: string;
+  readonly defaultBranch: string;
+  readonly mergeMethods: readonly ("SQUASH" | "MERGE" | "REBASE")[];
+  readonly requiredChecks: readonly string[];
+}
+export interface GitHubWebhook { readonly id: number; readonly active: boolean; readonly url: string; readonly events: readonly string[]; }
+export interface GhGateway {
+  verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity>;
+  getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
+  getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
+  getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
+  getPullRequestCommitMessages?(pr: PullRequestRef): Promise<readonly string[]>;
+  preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string }>, expectedLogin?: string): Promise<RepositoryPreflight>;
+  createPullRequestWebhook?(repository: Readonly<{ owner: string; name: string }>, url: string, secret: string): Promise<GitHubWebhook>;
+  removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
+  getExactHeadObservations?(pr: PullRequestRef, headSha: string): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
+  run(args: readonly string[]): Promise<CommandResult>;
+}
+
+/** Drops CI/App-provided authentication so every invocation uses only this user token. */
+export function githubUserEnvironment(credential: GitHubUserCredential, ambient: Readonly<Record<string, string | undefined>> = process.env): Record<string, string | undefined> {
+  if (credential.kind !== "github_user" || credential.token.length === 0) throw new TypeError("A non-empty GitHub USER credential is required");
+  const host = canonicalGitHubHost(credential.host);
+  const environment: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(ambient)) if (!key.startsWith("GH_") && !key.startsWith("GITHUB_")) environment[key] = value;
+  if (host === "github.com" || host === "ghe.com") environment.GH_TOKEN = credential.token;
+  else environment.GH_ENTERPRISE_TOKEN = credential.token;
+  if (host !== "github.com") environment.GH_HOST = host;
+  return environment;
+}
+
+export function canonicalGitHubHost(configuredHost?: string): string {
+  if (configuredHost === undefined || configuredHost.length === 0) return "github.com";
+  const value = configuredHost.includes("://") ? new URL(configuredHost) : new URL(`https://${configuredHost}`);
+  if (value.protocol !== "https:" || value.username.length !== 0 || value.password.length !== 0 || value.pathname !== "/" || value.search.length !== 0 || value.hash.length !== 0 || value.hostname.length === 0) throw new TypeError("GitHub host must be an HTTPS hostname without credentials or a path");
+  const host = value.host.toLowerCase();
+  return host === "api.github.com" ? "github.com" : host;
+}
+
+export function createGhGateway(credential: GitHubUserCredential, runner: CommandRunner, ambient: Readonly<Record<string, string | undefined>> = process.env): GhGateway {
+  const env = githubUserEnvironment(credential, ambient);
+  const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
+    const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });
+    if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr);
+    return result;
+  };
+  const gateway: GhGateway = {
+    run,
+    async verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity> {
+      const login = string(object(parseJson((await run(["api", "user", "--method", "GET"])).stdout)).login, "login");
+      if (expectedLogin !== undefined && login.toLowerCase() !== expectedLogin.toLowerCase()) throw new Error("Configured GitHub USER credential belongs to a different login");
+      return { login };
+    },
+    getPullRequest: (pr) => getPullRequest(run, pr),
+    getPullRequestChecks: (pr) => getPullRequestChecks(run, pr),
+    getPullRequestReviews: (pr) => getPullRequestReviews(run, pr),
+    getPullRequestCommitMessages: (pr) => getPullRequestCommitMessages(run, pr),
+    preflightRepository: (repository, expectedLogin) => preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
+    createPullRequestWebhook: (repository, url, secret) => createPullRequestWebhook(run, runner, env, repository, url, secret),
+    async removePullRequestWebhooks(repository, hookId): Promise<void> {
+      if (!Number.isSafeInteger(hookId) || hookId < 1) throw new TypeError("GitHub webhook ID must be a positive safe integer");
+      await run(["api", `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks/${hookId}`, "--method", "DELETE"]);
+    },
+  };
+  gateway.getExactHeadObservations = async (pr, headSha) => {
+    assertPullRequestRef(pr);
+    assertHeadSha(headSha);
+    const before = await gateway.getPullRequest(pr);
+    if (before.headRefOid.toLowerCase() !== headSha.toLowerCase()) throw new Error("Pull request head does not match the requested exact SHA");
+    const checks = await gateway.getPullRequestChecks(pr);
+    const after = await gateway.getPullRequest(pr);
+    if (after.headRefOid.toLowerCase() !== headSha.toLowerCase()) throw new Error("Pull request head changed while observing CI");
+    return Object.freeze({ pullRequest: after, checks: Object.freeze([...checks]) });
+  };
+  return gateway;
+}

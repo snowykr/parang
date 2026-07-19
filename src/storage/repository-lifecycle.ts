@@ -1,0 +1,122 @@
+import { randomUUID } from "node:crypto";
+import { ParangDatabase } from "./database.js";
+import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
+import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
+const bool = (value: boolean | undefined): number => value === false ? 0 : 1;
+export class RepositoryLifecycle {
+  constructor(protected readonly database: ParangDatabase) {}
+
+  upsertRepository(input: RepositoryInput): void {
+    const timestamp = now();
+    this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
+      default_branch = excluded.default_branch, enabled = excluded.enabled, merge_mode = excluded.merge_mode,
+      review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = excluded.webhook_url, webhook_id = excluded.webhook_id,
+      updated_at = excluded.updated_at`)
+      .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
+        input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+  }
+  /** Seeds TOML policy without overriding lifecycle changes already durable in SQLite. */
+  seedRepository(input: RepositoryInput): void {
+    const timestamp = now();
+    this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider, external_id) DO NOTHING`)
+      .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
+        input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+  }
+  listRepositories(): readonly RepositoryInput[] {
+    const rows = this.database.sqlite.query<{
+      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number;
+      merge_mode: "auto" | "review_only"; review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null;
+    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id FROM repositories ORDER BY id").all();
+    return rows.map((row) => ({
+      id: row.id, provider: row.provider, externalId: row.external_id, owner: row.owner, name: row.name,
+      defaultBranch: row.default_branch, enabled: row.enabled === 1, mergeMode: row.merge_mode,
+      ...(row.review_config_id === null ? {} : { reviewConfigId: row.review_config_id }),
+      ...(row.github_host === null ? {} : { githubHost: row.github_host }),
+      ...(row.webhook_url === null ? {} : { webhookUrl: row.webhook_url }),
+      ...(row.webhook_id === null ? {} : { webhookId: row.webhook_id }),
+    }));
+  }
+  listEnabledRepositories(): readonly RepositoryInput[] {
+    return this.listRepositories().filter((repository) => repository.enabled);
+  }
+  getEnabledRepository(id: string): RepositoryInput | undefined {
+    return this.listEnabledRepositories().find((repository) => repository.id === id);
+  }
+  getEnabledRepositoryByExternalId(provider: Provider, externalId: string): RepositoryInput | undefined {
+    return this.listEnabledRepositories().find((repository) => repository.provider === provider && repository.externalId === externalId);
+  }
+
+  repositoryStatus(id?: string): readonly { readonly id: string; readonly enabled: boolean; readonly pendingCi: number; readonly queuedReviews: number }[] {
+    const rows = this.database.sqlite.query<{
+      id: string; enabled: number; pending_ci: number; queued_reviews: number;
+    }, [string | null, string | null]>(`SELECT repositories.id, repositories.enabled,
+      (SELECT COUNT(*) FROM ci_snapshots AS pending WHERE pending.repository_id = repositories.id AND pending.status = 'PENDING' AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid)) AS pending_ci,
+      (SELECT COUNT(*) FROM review_jobs WHERE repository_id = repositories.id AND state IN ('QUEUED', 'RUNNING')) AS queued_reviews
+      FROM repositories WHERE (? IS NULL OR repositories.id = ?) ORDER BY repositories.id`).all(id ?? null, id ?? null);
+    return rows.map((row) => ({ id: row.id, enabled: row.enabled === 1, pendingCi: row.pending_ci, queuedReviews: row.queued_reviews }));
+  }
+
+  removeRepository(id: string): boolean {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const disabled = this.database.sqlite.query("UPDATE repositories SET enabled = 0, updated_at = ? WHERE id = ? AND enabled = 1").run(timestamp, id);
+      if (disabled.changes !== 1) return false;
+      this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'Repository disabled' WHERE repository_id = ? AND state = 'QUEUED'")
+        .run(timestamp, id);
+      return true;
+    });
+  }
+
+  /** Records a delivery body and rejects identifier reuse with another body. */
+  recordWebhookDelivery(provider: Provider, deliveryId: string, payloadHash: string): boolean {
+    return this.database.transaction(() => {
+      const existing = this.database.sqlite.query<{ payload_hash: string }, [string]>("SELECT payload_hash FROM webhook_deliveries WHERE delivery_id = ?").get(deliveryId);
+      if (existing) {
+        if (existing.payload_hash !== payloadHash) throw new DeliverySecurityError(deliveryId);
+        return false;
+      }
+      this.database.sqlite.query("INSERT INTO webhook_deliveries (delivery_id, provider, payload_hash, received_at, state) VALUES (?, ?, ?, ?, 'RECORDED')")
+        .run(deliveryId, provider, payloadHash, now());
+      return true;
+    });
+  }
+  /** Claims an unprocessed, matching delivery. An expired claim is recoverable after a crash. */
+  claimWebhookDelivery(provider: Provider, deliveryId: string, payloadHash: string, leaseMs = DEFAULT_LEASE_MS): string | null {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const claimToken = randomUUID();
+      const existing = this.database.sqlite.query<{ payload_hash: string; state: string; claim_expires_at: string | null }, [string]>(
+        "SELECT payload_hash, state, claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?",
+      ).get(deliveryId);
+      if (!existing) {
+        this.database.sqlite.query("INSERT INTO webhook_deliveries (delivery_id, provider, payload_hash, received_at, state) VALUES (?, ?, ?, ?, 'RECORDED')")
+          .run(deliveryId, provider, payloadHash, timestamp);
+      } else {
+        if (existing.payload_hash !== payloadHash) throw new DeliverySecurityError(deliveryId);
+        if (existing.state === "PROCESSED" || (existing.state === "CLAIMED" && existing.claim_expires_at !== null && existing.claim_expires_at > timestamp)) return null;
+      }
+      const result = this.database.sqlite.query("UPDATE webhook_deliveries SET state = 'CLAIMED', claimed_at = ?, claim_expires_at = ?, claim_token = ? WHERE delivery_id = ? AND state != 'PROCESSED'")
+        .run(timestamp, leaseExpiry(leaseMs), claimToken, deliveryId);
+      return result.changes === 1 ? claimToken : null;
+    });
+  }
+  releaseWebhookDeliveryClaim(deliveryId: string, claimToken: string): void {
+    const result = this.database.sqlite.query("UPDATE webhook_deliveries SET state = 'RECORDED', claimed_at = NULL, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?")
+      .run(deliveryId, claimToken);
+    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} claim is no longer current`);
+  }
+  heartbeatWebhookDeliveryClaim(deliveryId: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): void {
+    const result = this.database.sqlite.query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?")
+      .run(leaseExpiry(leaseMs), deliveryId, claimToken);
+    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
+  }
+  markWebhookProcessed(deliveryId: string, claimToken: string): void {
+    const result = this.database.sqlite.query("UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?")
+      .run(now(), deliveryId, claimToken);
+    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot transition to PROCESSED`);
+  }
+}

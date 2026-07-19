@@ -1,0 +1,49 @@
+import { assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef } from "./types.js";
+import { boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
+import type { PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-gateway.js";
+
+type Run = (args: readonly string[]) => Promise<CommandResult>;
+
+export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<PullRequestData> {
+  assertPullRequestRef(pr);
+  const result = await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "number,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable"]);
+  const value = object(parseJson(result.stdout));
+  return { number: number(value.number, "number"), headRefOid: string(value.headRefOid, "headRefOid"), baseRefOid: string(value.baseRefOid, "baseRefOid"), baseRefName: string(value.baseRefName, "baseRefName"), title: string(value.title, "title"), body: string(value.body, "body"), state: string(value.state, "state"), isDraft: boolean(value.isDraft, "isDraft"), mergeable: string(value.mergeable, "mergeable") };
+}
+
+export async function getPullRequestCommitMessages(run: Run, pr: PullRequestRef): Promise<readonly string[]> {
+  assertPullRequestRef(pr);
+  const slug = repositorySlug(pr);
+  const pull = object(parseJson((await run(["api", `repos/${slug}/pulls/${pr.number}`, "--method", "GET"])).stdout));
+  if (number(pull.commits, "commits") > 250) throw new Error("Pull request commit history exceeds GitHub's 250-commit API limit");
+  const values = slurpedPaginatedArray((await run(["api", `repos/${slug}/pulls/${pr.number}/commits?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh pull request commits JSON must be a slurped array");
+  return values.map((entry) => string(object(object(entry).commit).message, "commit.message"));
+}
+
+export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promise<readonly PullRequestReview[]> {
+  assertPullRequestRef(pr);
+  const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh pull request reviews JSON must be a slurped array");
+  const effective = new Map<string, PullRequestReview & { readonly id: number }>();
+  for (const entry of values) {
+    const review = object(entry);
+    const current = { id: number(review.id, "id"), state: string(review.state, "state"), commitId: string(review.commit_id, "commit_id"), login: string(object(review.user).login, "user.login") };
+    const previous = effective.get(current.login.toLowerCase());
+    if (previous === undefined || current.id > previous.id) effective.set(current.login.toLowerCase(), current);
+  }
+  return [...effective.values()].map(({ id: _id, ...review }) => review);
+}
+
+export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promise<readonly PullRequestCheck[]> {
+  assertPullRequestRef(pr);
+  const result = await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--json", "name,state,bucket,link,workflow"]);
+  const values = parseJson(result.stdout);
+  if (!Array.isArray(values)) throw new Error("gh checks JSON must be an array");
+  return values.map((entry) => {
+    const check = object(entry);
+    const link = check.link;
+    const workflow = check.workflow;
+    if (link !== null && typeof link !== "string") throw new Error("gh JSON field link must be a string or null");
+    if (workflow !== null && typeof workflow !== "string") throw new Error("gh JSON field workflow must be a string or null");
+    return { name: string(check.name, "name"), state: string(check.state, "state"), bucket: string(check.bucket, "bucket"), link, workflow };
+  });
+}

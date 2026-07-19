@@ -1,0 +1,91 @@
+export type MetricType = "counter" | "gauge";
+export type MetricLabels = Readonly<Record<string, string | number | boolean>>;
+
+interface MetricDefinition {
+  readonly name: string;
+  readonly help: string;
+  readonly type: MetricType;
+}
+
+interface Sample {
+  readonly labels: MetricLabels;
+  value: number;
+}
+
+const metricName = /^[a-zA-Z_:][a-zA-Z0-9_:]*$/;
+const labelName = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+function assertMetricName(name: string): void {
+  if (!metricName.test(name)) throw new TypeError(`Invalid Prometheus metric name: ${name}`);
+}
+
+function labelsKey(labels: MetricLabels): string {
+  return Object.entries(labels).sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, value]) => `${key}=${String(value)}`).join("\u0000");
+}
+
+function renderLabels(labels: MetricLabels): string {
+  const entries = Object.entries(labels).sort(([left], [right]) => left.localeCompare(right));
+  if (entries.length === 0) return "";
+  return `{${entries.map(([key, value]) => {
+    if (!labelName.test(key)) throw new TypeError(`Invalid Prometheus label name: ${key}`);
+    return `${key}="${String(value).replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/"/g, "\\\"")}"`;
+  }).join(",")}}`;
+}
+
+/** An in-memory, dependency-free registry that emits Prometheus' text exposition format. */
+export class PrometheusMetrics {
+  private readonly definitions = new Map<string, MetricDefinition>();
+  private readonly samples = new Map<string, Map<string, Sample>>();
+
+  counter(name: string, help: string, labels: MetricLabels = {}): void {
+    this.register(name, help, "counter");
+    this.add(name, 1, labels);
+  }
+
+  increment(name: string, amount = 1, labels: MetricLabels = {}): void {
+    if (!Number.isFinite(amount) || amount < 0) throw new TypeError("Counter increments must be finite and non-negative");
+    const definition = this.definitions.get(name);
+    if (definition?.type !== "counter") throw new TypeError(`Metric ${name} is not a registered counter`);
+    this.add(name, amount, labels);
+  }
+
+  gauge(name: string, help: string, value: number, labels: MetricLabels = {}): void {
+    this.register(name, help, "gauge");
+    if (!Number.isFinite(value)) throw new TypeError("Gauge values must be finite");
+    this.sample(name, labels).value = value;
+  }
+
+  render(): string {
+    return [...this.definitions.values()].sort((left, right) => left.name.localeCompare(right.name)).flatMap((definition) => {
+      const lines = [`# HELP ${definition.name} ${definition.help.replace(/\\/g, "\\\\").replace(/\n/g, "\\n")}`, `# TYPE ${definition.name} ${definition.type}`];
+      const samples = this.samples.get(definition.name);
+      if (samples) for (const sample of [...samples.values()].sort((left, right) => labelsKey(left.labels).localeCompare(labelsKey(right.labels)))) lines.push(`${definition.name}${renderLabels(sample.labels)} ${sample.value}`);
+      return lines;
+    }).join("\n") + (this.definitions.size === 0 ? "" : "\n");
+  }
+
+  private register(name: string, help: string, type: MetricType): void {
+    assertMetricName(name);
+    if (help.length === 0) throw new TypeError("Prometheus metric help must not be empty");
+    const existing = this.definitions.get(name);
+    if (existing && (existing.help !== help || existing.type !== type)) throw new TypeError(`Metric ${name} was registered with a different definition`);
+    if (!existing) this.definitions.set(name, { name, help, type });
+  }
+
+  private add(name: string, amount: number, labels: MetricLabels): void {
+    const sample = this.sample(name, labels);
+    sample.value += amount;
+  }
+
+  private sample(name: string, labels: MetricLabels): Sample {
+    const samples = this.samples.get(name) ?? new Map<string, Sample>();
+    this.samples.set(name, samples);
+    const key = labelsKey(labels);
+    const existing = samples.get(key);
+    if (existing) return existing;
+    const sample = { labels: { ...labels }, value: 0 };
+    samples.set(key, sample);
+    return sample;
+  }
+}

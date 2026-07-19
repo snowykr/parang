@@ -1,0 +1,127 @@
+import { randomUUID } from "node:crypto";
+import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
+import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
+import { RepositoryLifecycle } from "./repository-lifecycle.js";
+import type { CiStatus, JobState, PendingCiObservation, ReviewIdentity, ReviewJob, Verdict } from "./repository-types.js";
+const legacyIdentity: ReviewIdentity = { baseSha: "", reviewConfigId: "legacy" };
+type JobRow = { id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; requested_at: string };
+const mapJob = (row: JobRow): ReviewJob => ({ id: row.id, repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, baseSha: row.base_sha, reviewConfigId: row.review_config_id, state: row.state, requestedAt: row.requested_at });
+
+export class RepositoryWork extends RepositoryLifecycle {
+  recordCiSnapshot(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string): string {
+    const id = randomUUID();
+    this.database.sqlite.query("INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, repositoryId, pullRequestNumber, headSha, status, now(), sourceUrl ?? null);
+    return id;
+  }
+  recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity: ReviewIdentity = legacyIdentity): ReviewJob | null {
+    return this.database.transaction(() => {
+      const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl);
+      return status === "PASSED"
+        ? this.enqueueReviewForPassedHead(repositoryId, pullRequestNumber, headSha, identity, snapshotId)
+        : null;
+    });
+  }
+
+  /** Queues exactly one job only when the latest CI observation belongs to this exact head and passed. */
+  listPendingCiObservations(): readonly PendingCiObservation[] {
+    const rows = this.database.sqlite.query<{
+      repository_id: string;
+      pull_request_number: number;
+      head_sha: string;
+    }, []>("SELECT pending.repository_id, pending.pull_request_number, pending.head_sha FROM ci_snapshots AS pending WHERE pending.status = 'PENDING' AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid) ORDER BY pending.rowid").all();
+    return rows.map((row) => ({
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+    }));
+  }
+  enqueueReviewForPassedHead(repositoryId: string, pullRequestNumber: number, headSha: string, identity: ReviewIdentity = legacyIdentity, snapshotId?: string): ReviewJob | null {
+    return this.database.transaction(() => {
+      if (!this.getEnabledRepository(repositoryId)) return null;
+      const current = this.database.sqlite.query<{ id: string; head_sha: string; status: CiStatus }, [string, number]>(
+        "SELECT id, head_sha, status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      ).get(repositoryId, pullRequestNumber);
+      if (!current || current.head_sha !== headSha || current.status !== "PASSED") return null;
+      const existing = this.database.sqlite.query<JobRow, [string, number, string, string, string]>(
+        "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
+      ).get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
+      if (existing) return mapJob(existing);
+      this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'Superseded by a newer review identity' WHERE repository_id = ? AND pull_request_number = ? AND state = 'QUEUED' AND (head_sha != ? OR base_sha != ? OR review_config_id != ?)")
+        .run(now(), repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
+      const job: ReviewJob = { id: randomUUID(), repositoryId, pullRequestNumber, headSha, baseSha: identity.baseSha, reviewConfigId: identity.reviewConfigId, state: "QUEUED", requestedAt: now() };
+      this.database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(job.id, job.repositoryId, job.pullRequestNumber, job.headSha, job.baseSha, job.reviewConfigId, snapshotId ?? current.id, job.state, job.requestedAt);
+      return job;
+    });
+  }
+
+  claimNextReviewJob(leaseMs = DEFAULT_LEASE_MS): ReviewJob | null {
+    return this.database.transaction(() => {
+      const job = this.database.sqlite.query<JobRow, []>("SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id, review_jobs.state, review_jobs.requested_at FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id WHERE review_jobs.state = 'QUEUED' AND repositories.enabled = 1 ORDER BY review_jobs.requested_at, review_jobs.id LIMIT 1").get();
+      if (!job) return null;
+      const startedAt = now();
+      const claimToken = randomUUID();
+      const result = this.database.sqlite.query("UPDATE review_jobs SET state = 'RUNNING', started_at = ?, heartbeat_at = ?, lease_expires_at = ?, claim_token = ? WHERE id = ? AND state = 'QUEUED'")
+        .run(startedAt, startedAt, leaseExpiry(leaseMs), claimToken, job.id);
+      if (result.changes !== 1) return null;
+      this.database.sqlite.query("INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES (?, ?, ?, 'RUNNING', ?)")
+        .run(claimToken, job.id, this.nextAttempt(job.id), startedAt);
+      return { ...mapJob(job), state: "RUNNING", claimToken };
+    });
+  }
+  heartbeatReviewJob(jobId: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): void {
+    const timestamp = now();
+    const result = this.database.sqlite.query("UPDATE review_jobs SET heartbeat_at = ?, lease_expires_at = ? WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?")
+      .run(timestamp, leaseExpiry(leaseMs), jobId, claimToken, timestamp);
+    if (result.changes !== 1) throw new Error(`Review job ${jobId} cannot be heartbeated`);
+  }
+
+
+  getRunningReviewAttempt(jobId: string, claimToken: string): Readonly<{ runId: string; attempt: number }> | undefined {
+    const row = this.database.sqlite.query<{ id: string; attempt: number }, [string, string]>(
+      "SELECT id, attempt FROM review_runs WHERE id = ? AND job_id = ? AND state = 'RUNNING'",
+    ).get(claimToken, jobId);
+    return row === null || row === undefined ? undefined : { runId: row.id, attempt: row.attempt };
+  }
+  hasLiveReviewClaim(jobId: string, claimToken: string): boolean {
+    return this.database.sqlite.query<{ id: string }, [string, string, string]>(
+      "SELECT id FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?",
+    ).get(jobId, claimToken, now()) !== null;
+  }
+
+
+  recordReviewEvidence(runId: string): void {
+    const result = this.database.sqlite.query("UPDATE review_runs SET evidence_persisted_at = ? WHERE id = ? AND state = 'RUNNING' AND evidence_persisted_at IS NULL")
+      .run(now(), runId);
+    if (result.changes === 1) return;
+    const existing = this.database.sqlite.query<{ evidence_persisted_at: string | null; state: string }, [string]>(
+      "SELECT evidence_persisted_at, state FROM review_runs WHERE id = ?",
+    ).get(runId);
+    if (existing?.state !== "RUNNING" || existing.evidence_persisted_at === null) throw new Error(`Review run ${runId} cannot record immutable evidence`);
+  }
+  completeReviewJob(jobId: string, claimToken: string, verdict: Verdict, detail: JsonValue): void {
+    this.finishReviewJob(jobId, claimToken, "COMPLETED", verdict, canonicalizeJson(detail), null);
+  }
+
+  failReviewJob(jobId: string, claimToken: string, error: string): void {
+    this.finishReviewJob(jobId, claimToken, "FAILED", null, null, error);
+  }
+
+  protected finishReviewJob(jobId: string, claimToken: string, state: "COMPLETED" | "FAILED", verdict: Verdict | null, detailJson: string | null, error: string | null): void {
+    this.database.transaction(() => {
+      const timestamp = now();
+      const updated = this.database.sqlite.query("UPDATE review_jobs SET state = ?, finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?")
+        .run(state, timestamp, error, jobId, claimToken, timestamp);
+      if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot transition to ${state}`);
+      const run = this.database.sqlite.query<{ id: string }, [string, string]>("SELECT id FROM review_runs WHERE id = ? AND job_id = ? AND state = 'RUNNING'").get(claimToken, jobId);
+      if (!run) throw new Error(`Review job ${jobId} has no running attempt`);
+      this.database.sqlite.query("UPDATE review_runs SET state = ?, finished_at = ?, verdict = ?, detail_json = ?, error = ? WHERE id = ?")
+        .run(state, timestamp, verdict, detailJson, error, run.id);
+    });
+  }
+  protected nextAttempt(jobId: string): number {
+    const row = this.database.sqlite.query<{ next_attempt: number }, [string]>("SELECT COALESCE(MAX(attempt), 0) + 1 AS next_attempt FROM review_runs WHERE job_id = ?").get(jobId);
+    return row?.next_attempt ?? 1;
+  }
+}
