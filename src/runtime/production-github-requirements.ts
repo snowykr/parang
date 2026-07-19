@@ -25,15 +25,23 @@ function records(values: unknown[], source: string): Record<string, unknown>[] {
     return value as Record<string, unknown>;
   });
 }
-function codeOwnersPattern(pattern: string): RegExp | undefined { if (pattern.length === 0 || /[!\\[\]]/.test(pattern) || pattern.includes("\\") || !pattern.startsWith("/")) return undefined;
-  let source = "^";
-  for (let index = 1; index < pattern.length; index += 1) { const character = pattern[index]!;
-    if (character === "*") { if (pattern[index + 1] === "*") { source += ".*";
+function codeOwnersPattern(pattern: string): RegExp | undefined {
+  if (pattern.length === 0 || /[!\\[\]]/.test(pattern) || pattern.includes("\\")) return undefined;
+  const anchored = pattern.startsWith("/");
+  const normalized = anchored ? pattern.slice(1) : pattern;
+  if (normalized.length === 0) return undefined;
+  let source = anchored ? "^" : "(?:^|.*/)";
+  for (let index = 0; index < normalized.length; index += 1) {
+    const character = normalized[index]!;
+    if (character === "*") {
+      if (normalized[index + 1] === "*") {
+        source += ".*";
         index += 1;
       } else source += "[^/]*";
-    } else source += character.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
+    } else if (character === "?") source += "[^/]";
+    else source += character.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
   }
-  return new RegExp(`${source}${pattern.endsWith("/") ? ".*" : "$"}`);
+  return new RegExp(`${source}${normalized.endsWith("/") ? ".*" : "$"}`);
 }
 function parseCodeOwners(text: string): Readonly<{ readonly pattern: RegExp; readonly owners: readonly string[] }>[] | undefined { const entries: { pattern: RegExp; owners: readonly string[] }[] = [];
   for (const rawLine of text.split(/\r?\n/)) { const line = rawLine.trim();

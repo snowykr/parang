@@ -32,7 +32,10 @@ function parseChangedPaths(output: string): ChangedPath[] {
       else throw new TypeError("Cannot enumerate review manifest: invalid rename");
     } else {
       const path = values[index++]!;
-      if (path && (code === "A" || code === "D" || code === "M")) changed.push({ status: code, oldPath: code === "A" ? null : path, newPath: code === "D" ? null : path });
+      if (path && (code === "A" || code === "D" || code === "M" || code === "T")) {
+        const manifestCode = code === "T" ? "M" : code;
+        changed.push({ status: manifestCode, oldPath: manifestCode === "A" ? null : path, newPath: manifestCode === "D" ? null : path });
+      }
       else throw new TypeError(`Cannot enumerate review manifest: unsupported status ${status}`);
     }
   }

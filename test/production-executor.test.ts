@@ -19,6 +19,12 @@ test("automatic merge selects an enabled repository merge method", async () => {
   expect(result.mergeArgs).toContain("--merge");
   expect(result.mergeArgs).not.toContain("--squash");
 });
+test("type-changed paths are reviewed as modified base and head blobs", async () => {
+  const result = await executeProduction("auto", undefined, { manifest: "T\0reviewed.ts\0" });
+
+  expect(result.result.verdict).toBe("MERGE_READY");
+  expect(result.merges).toBe(1);
+});
 test("real rules-array requirements fail closed for missing checks and empty requirements", async () => {
   const rules = [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }];
   const missingRulesCheck = await executeProduction("auto", undefined, { contexts: ["CI"], rules });
@@ -77,6 +83,12 @@ test("missing code-owner approval, last-push approval, and unresolved conversati
     codeOwners: "/reviewed.ts @reviewer\n",
   });
   expect(codeOwnerApproval.result.verdict).toBe("MERGE_READY");
+  const unanchoredCodeOwner = await executeProduction("auto", undefined, {
+    rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }],
+    reviews: [{ id: 1, state: "APPROVED", commit_id: headSha, user: { login: "reviewer" } }],
+    codeOwners: "*.ts @reviewer\n",
+  });
+  expect(unanchoredCodeOwner.result.verdict).toBe("MERGE_READY");
   const approvedPaths = Array.from({ length: 301 }, (_, index) => `A\0approved/${index}.ts\0`).join("");
   const completeApproved = await executeProduction("auto", undefined, {
     rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }],
