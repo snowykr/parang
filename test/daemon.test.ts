@@ -37,6 +37,36 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     database.close();
   }
 });
+test("stale pull request webhooks preserve the current head's pending CI observation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const currentHead = "c".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 7, currentHead, "PENDING");
+    const webhook = {
+      deliveryId: "stale-delivery",
+      event: "pull_request",
+      payload: {
+        repository: { id: repository.externalId, full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
+      },
+    };
+
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "MERGE_READY", detail: {} }),
+    }, webhook);
+
+    expect(repositories.listPendingCiObservations()).toEqual([{
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: currentHead,
+    }]);
+  } finally {
+    database.close();
+  }
+});
 test("pull-request webhook identifies a configured repository by GitHub full_name", () => {
   const config: ParangConfig = { providers: {}, repositories: [{ ...repository, externalId: "acme/widget" }] };
 

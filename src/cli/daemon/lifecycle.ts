@@ -14,7 +14,7 @@ export interface DaemonDiagnostic {
 }
 
 export interface DaemonRuntime {
-  readonly refreshCi: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<CiObservation>;
+  readonly refreshCi: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<CiObservation | undefined>;
   readonly executeReview: (job: ReviewJob) => Promise<{ readonly verdict: Verdict; readonly detail: JsonValue }>;
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
@@ -85,6 +85,7 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
         const repository = repositories.getEnabledRepository(pending.repositoryId);
         if (!repository) continue;
         const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
+        if (!observation) continue;
         if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
           throw new Error("CI refresh did not return the pending pull request's exact head");
         }
@@ -146,11 +147,13 @@ export async function dispatchDaemonWebhook(
       const repository = repositories.getEnabledRepository(pending.repositoryId);
       if (!repository || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) throw new Error(`Webhook references unknown repository ${pending.repositoryId}`);
       const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
-      if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
-        throw new Error("CI refresh did not return the webhook pull request's exact head");
+      if (observation) {
+        if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
+          throw new Error("CI refresh did not return the webhook pull request's exact head");
+        }
+        const job = processCiObservation(repositories, observation);
+        repositories.appendAudit(observation.repositoryId, "ci.refreshed", `${observation.pullRequestNumber}:${observation.headSha}`, { status: observation.status, queuedJobId: job?.id ?? null });
       }
-      const job = processCiObservation(repositories, observation);
-      repositories.appendAudit(observation.repositoryId, "ci.refreshed", `${observation.pullRequestNumber}:${observation.headSha}`, { status: observation.status, queuedJobId: job?.id ?? null });
     }
     repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
   } catch (error) {

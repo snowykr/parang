@@ -33,10 +33,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   await gateway.verifyUser(credential.login);
   const context: ProductionReviewContext = { config: options.config, repositories: options.repositories, gateway, credential, adapters: createHttpAdapters(), credentials, runner, workspaceRoot: required(environment, "PARANG_WORKSPACE_ROOT"), evidenceRoot: required(environment, "PARANG_EVIDENCE_ROOT") };
   return {
-    async refreshCi(repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation> {
+    async refreshCi(repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> {
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
-      if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
+      if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       return { repositoryId: repository.id, pullRequestNumber, headSha, status: passed(checks) ? "PASSED" : checks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" : "PENDING", baseSha: pr.baseRefOid, reviewConfigId: storedReviewConfigId(repository) };
     },
