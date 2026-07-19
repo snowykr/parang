@@ -17,7 +17,7 @@ import { publicationConfirmsVerdict, publishReview } from "../workers/publicatio
 import { mergeReview } from "../workers/merge.js";
 import { githubRequirementsSatisfied } from "./production-github-requirements.js";
 import { observeBranchProtectionEvidence } from "./production-branch-evidence.js";
-import { materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
+import { EvidenceMaterializationError, materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
 import { passed, storedReviewConfigId } from "./production-command.js";
 import type { ProductionReviewExecutor } from "./production.js";
@@ -131,16 +131,22 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           },
         });
         const reviewInput: ReviewInputV1 = parseReviewInputV1({ ...reviewInputBase, inputDigest: reviewInputDigest(reviewInputBase) });
-        const sealed = await materializeExactHeadBundle(workspace.path, context.runner, reviewInput, {
-          repository: repository.externalId,
-          pullRequestNumber: job.pullRequestNumber,
-          headSha: job.headSha,
-          baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
-          requestedAt: job.requestedAt,
-        }, {
-          checks: observed.checks,
-          protection: { headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, baseRefName: prData.baseRefName ?? repository.defaultBranch, reviewConfigId, state: prData.state, isDraft: prData.isDraft, mergeable: prData.mergeable, evaluated: await observeBranchProtectionEvidence(context.gateway, repository.owner, repository.name, repository.defaultBranch, prData) },
-        });
+        let sealed: Awaited<ReturnType<typeof materializeExactHeadBundle>>;
+        try {
+          sealed = await materializeExactHeadBundle(workspace.path, context.runner, reviewInput, {
+            repository: repository.externalId,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha: job.headSha,
+            baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
+            requestedAt: job.requestedAt,
+          }, {
+            checks: observed.checks,
+            protection: { headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, baseRefName: prData.baseRefName ?? repository.defaultBranch, reviewConfigId, state: prData.state, isDraft: prData.isDraft, mergeable: prData.mergeable, evaluated: await observeBranchProtectionEvidence(context.gateway, repository.owner, repository.name, repository.defaultBranch, prData) },
+          });
+        } catch (error) {
+          if (error instanceof EvidenceMaterializationError) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "EVIDENCE_MATERIALIZATION_FAILED", headSha: job.headSha }) };
+          throw error;
+        }
         sealedChangedPaths = sealed.changedPaths;
         const { sessions: readerSessions, toolForRoute } = createReviewSessions(sealed, reviewInput);
         const bundle = { inputDigest: reviewInput.inputDigest, rootDigest: sealed.bundle.rootDigest, repository: repository.externalId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid } as JsonValue;

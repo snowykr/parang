@@ -7,10 +7,10 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import type { ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
+import type { ProviderAdapter, ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
 import { adapters, adaptersReadingSourceForEveryRoute, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
 
-async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number }> {
+async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
@@ -20,6 +20,7 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
   const workspaceRoot = await mkdtemp(`${tmpdir()}/${workspacePrefix}-`);
   const commands: string[] = [];
   let mergeCommands = 0;
+  let publications = 0;
   const runner: CommandRunner = async (command) => {
     commands.push(command.args.join(" "));
     if (command.command === "gh") mergeCommands += 1;
@@ -27,7 +28,7 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
     if (command.args[0] === "rev-parse") {
       return { exitCode: 0, stdout: `${command.args.at(-1)?.startsWith(baseSha) ? baseSha : headSha}\n`, stderr: "" };
     }
-    if (command.args[0] === "show") return { exitCode: 0, stdout: "export const sealed = true;\n", stderr: "" };
+    if (command.args[0] === "show") return oversizedHead ? { exitCode: 0, stdout: "", stdoutBytes: new Uint8Array(8_388_609), stderr: "" } : { exitCode: 0, stdout: "export const sealed = true;\n", stderr: "" };
     if (command.args[0] === "diff" && command.args.includes("--name-status")) return { exitCode: 0, stdout: "M\0reviewed.ts\0", stderr: "" };
     if (command.args[0] === "diff") return { exitCode: 0, stdout: "diff --git a/reviewed.ts b/reviewed.ts\n", stderr: "" };
     return { exitCode: 0, stdout: "", stderr: "" };
@@ -36,14 +37,17 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
     verifyUser: async () => ({ login: "owner" }),
     getPullRequest: async () => ({ number: 7, headRefOid: headSha, baseRefOid: baseSha, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", title: "Review target", body: "" }),
     getPullRequestChecks: async () => [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
-    run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
+    run: async (args) => {
+      if (args.includes("comment") || args.includes("POST")) publications += 1;
+      return { exitCode: 0, stdout: "[]", stderr: "" };
+    },
   };
   try {
     const result = await internalProductionReviewExecutor.execute(claimedJob, {
       config, repositories, gateway, credential: { kind: "github_user", token: "test" }, adapters: adaptersForTest,
       credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" }, openrouter_api: { value: "test" } }, runner, workspaceRoot,
     });
-    return { result, commands, mergeCommands };
+    return { result, commands, mergeCommands, publications };
   } finally {
     database.close();
   }
@@ -105,5 +109,27 @@ test("coverage from a failed provider attempt cannot satisfy the accepted conver
   const execution = await executeCoverageTest(adaptersWithFailedAttemptCoverage(), "parang-failed-attempt-coverage");
   expect(execution.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
   expect(execution.result.detail).toMatchObject({ state: "EXHAUSTED", attempts: 1 });
+  expect(execution.mergeCommands).toBe(0);
+});
+test("an oversized changed head blob requires owner confirmation before provider, publication, or merge effects", async () => {
+  let providerRoutes = 0;
+  const baseAdapters = adapters([]);
+  const countInvocations = (adapter: ProviderAdapter): ProviderAdapter => ({
+    ...adapter,
+    invoke: async (request, credential) => {
+      providerRoutes += 1;
+      return adapter.invoke(request, credential);
+    },
+  });
+  const noProviderRoutes: ProviderAdapterMap = {
+    codex_oauth: countInvocations(baseAdapters.codex_oauth),
+    kimi_code_oauth: countInvocations(baseAdapters.kimi_code_oauth),
+    opencode_go_api: countInvocations(baseAdapters.opencode_go_api),
+    openrouter_api: countInvocations(baseAdapters.openrouter_api),
+  };
+  const execution = await executeCoverageTest(noProviderRoutes, "parang-oversized-head", true);
+  expect(execution.result).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "EVIDENCE_MATERIALIZATION_FAILED", headSha } });
+  expect(providerRoutes).toBe(0);
+  expect(execution.publications).toBe(0);
   expect(execution.mergeCommands).toBe(0);
 });

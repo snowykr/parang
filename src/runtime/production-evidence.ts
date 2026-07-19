@@ -8,6 +8,7 @@ import type { CommandRunner } from "../github-user/types.js";
 import type { ProviderTool } from "../providers/types.js";
 import { REVIEW_POLICY_VERSION, DEFAULT_PROVIDER_ROUTES_V1 } from "../../contracts/review-policy-v1/policy.js";
 type ChangedPath = ChangedPathManifestEntryV1;
+export class EvidenceMaterializationError extends Error { constructor(message: string) { super(message); this.name = "EvidenceMaterializationError"; } }
 
 function lineCount(bytes: Uint8Array): number {
   return Buffer.from(bytes).toString("utf8").split("\n").length;
@@ -52,7 +53,9 @@ export async function materializeExactHeadBundle(workspacePath: string, runner: 
   const pathLines = new Map<string, number>();
   const addBlob = async (sha: string, path: string, side: "base" | "head"): Promise<void> => {
     const bytes = await gitBlob(workspacePath, runner, sha, path);
-    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > 8_388_608) return;
+    if (bytes === undefined) throw new EvidenceMaterializationError(`Cannot materialize ${side} blob for ${path}`);
+    if (bytes.byteLength === 0) throw new EvidenceMaterializationError(`Cannot seal empty ${side} blob for ${path}`);
+    if (bytes.byteLength > 8_388_608) throw new EvidenceMaterializationError(`Cannot seal oversized ${side} blob for ${path}`);
     contents.push({ kind: "blob", bytes });
     pathDigests.set(`${side}:${path}`, createHash("sha256").update(bytes).digest("hex"));
     pathLines.set(`${side}:${path}`, lineCount(bytes));
