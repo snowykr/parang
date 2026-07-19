@@ -113,6 +113,24 @@ export class RepositoryWork extends RepositoryLifecycle {
   failReviewJob(jobId: string, claimToken: string, error: string): void {
     this.finishReviewJob(jobId, claimToken, "FAILED", null, null, error);
   }
+  /** Requeues a failed execution while attempts remain; otherwise records terminal failure. */
+  retryReviewJob(jobId: string, claimToken: string, error: string, maxAttempts = 3): boolean {
+    const attempt = this.getRunningReviewAttempt(jobId, claimToken);
+    if (!attempt) throw new Error(`Review job ${jobId} has no running attempt`);
+    if (attempt.attempt >= maxAttempts) {
+      this.failReviewJob(jobId, claimToken, error);
+      return false;
+    }
+    this.database.transaction(() => {
+      const timestamp = now();
+      const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?")
+        .run(error, jobId, claimToken, timestamp);
+      if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot be retried`);
+      this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'")
+        .run(timestamp, error, claimToken, jobId);
+    });
+    return true;
+  }
 
   protected finishReviewJob(jobId: string, claimToken: string, state: "COMPLETED" | "FAILED", verdict: Verdict | null, detailJson: string | null, error: string | null): void {
     this.database.transaction(() => {

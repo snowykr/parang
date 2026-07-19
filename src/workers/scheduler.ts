@@ -26,7 +26,7 @@ export async function runOneReview(
     const result = await execute(job);
     repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
   } catch (error) {
-    repositories.failReviewJob(job.id, job.claimToken, error instanceof Error ? error.message : String(error));
+    repositories.retryReviewJob(job.id, job.claimToken, error instanceof Error ? error.message : String(error));
     throw error;
   }
   return true;

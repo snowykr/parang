@@ -156,6 +156,25 @@ test("a stale-head terminal verdict completes its durable job without a retry", 
     database.close();
   }
 });
+test("transient review failures retry twice before becoming terminal", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
+    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })!;
+    const fail = async () => { throw new Error("transient provider failure"); };
+
+    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
+    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
+    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("FAILED");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
 test("CI observations retain the exact-head source artifact before scheduling", () => {
   const database = new ParangDatabase(":memory:");
   try {
