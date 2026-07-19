@@ -5,14 +5,21 @@ import { RepositoryWork } from "./repository-work.js";
 import type { ActionReservation, AmbiguousActionReservation, OutboxMessage, StartupReconciliation } from "./repository-types.js";
 
 export class Repositories extends RepositoryWork {
-  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, leaseMs = DEFAULT_LEASE_MS): ActionReservation | null {
+  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS): ActionReservation | null {
     return this.database.transaction(() => {
       const timestamp = now();
       const claimToken = randomUUID();
-      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL WHERE action_reservations.state = 'RELEASED'")
-        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken);
+      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json WHERE action_reservations.state = 'RELEASED'")
+        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail));
       return result.changes === 1 ? { claimToken } : null;
     });
+  }
+
+  actionReservationDetail(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): JsonValue | undefined {
+    const row = this.database.sqlite.query<{ detail_json: string | null }, [string, number, string, string]>(
+      "SELECT detail_json FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?",
+    ).get(repositoryId, pullRequestNumber, headSha, actionKey);
+    return row?.detail_json ? JSON.parse(row.detail_json) as JsonValue : undefined;
   }
 
   heartbeatActionReservation(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): void {

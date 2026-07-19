@@ -18,17 +18,22 @@ test("webhooks require a valid raw-body HMAC before parsing", () => {
 });
 
 test("pending pull request checks are parsed from gh exit code 8 output", async () => {
-  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 8,
-    stdout: JSON.stringify([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]),
-    stderr: "",
-  }));
+  let request: CommandRequest | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    request = input;
+    return {
+      exitCode: 8,
+      stdout: JSON.stringify([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]),
+      stderr: "",
+    };
+  });
 
   await expect(gateway.getPullRequestChecks!({
     owner: "acme",
     repo: "widget",
     number: 42,
   })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]);
+  expect(request?.args).toContain("--required");
 });
 test("webhook creation sends its secret only in the JSON stdin body", async () => {
   const secret = "webhook-secret";

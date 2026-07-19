@@ -1,4 +1,4 @@
-import type { JsonValue } from "../contracts/canonical.js";
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
@@ -12,6 +12,8 @@ import { reconcileMerge } from "../workers/reconciler.js";
 import { bunCommandRunner, githubHost, passed, required, storedReviewConfigId } from "./production-command.js";
 import { internalProductionReviewExecutor } from "./production-executor.js";
 import { publishReview } from "../workers/publication.js";
+import { renderCiFailureReview } from "../review/renderer.js";
+import { dismissRequestChanges, findPublishedVerdict } from "../github-user/publisher.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 export { persistEvidence } from "./production-evidence.js";
 export { internalProductionReviewExecutor } from "./production-executor.js";
@@ -33,19 +35,91 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const gateway = createGhGateway(credential, runner, environment);
   await gateway.verifyUser(credential.login);
   const context: ProductionReviewContext = { config: options.config, repositories: options.repositories, gateway, credential, adapters: createHttpAdapters(), credentials, runner, workspaceRoot: required(environment, "PARANG_WORKSPACE_ROOT"), evidenceRoot: required(environment, "PARANG_EVIDENCE_ROOT") };
+  const refreshCi = async (repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> => {
+    if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+    const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
+    const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    if (observed.state !== "OPEN" || observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
+    return {
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha,
+      status: passed(checks) ? "PASSED" : checks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" : "PENDING",
+      baseSha: observed.baseRefOid,
+      reviewConfigId: storedReviewConfigId(repository),
+      failedChecks: checks.filter((check) => check.bucket === "fail" || check.bucket === "FAIL").map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
+    };
+  };
+  const publishCiFailure = async (observation: CiObservation): Promise<void> => {
+    const repository = options.repositories.getEnabledRepository(observation.repositoryId);
+    if (!repository || observation.baseSha === undefined) return;
+    const failedChecks = observation.failedChecks ?? [];
+    const body = renderCiFailureReview({
+      reviewedHeadSha: observation.headSha,
+      baseSha: observation.baseSha,
+      failedChecks,
+      evidenceDigest: sha256Hex(canonicalizeJson(failedChecks as unknown as JsonValue)),
+      marker: `ci-failure:${observation.headSha}`,
+    });
+    await publishReview("REQUEST_CHANGES", {
+      repositories: options.repositories,
+      repositoryId: repository.id,
+      gateway,
+      isCurrent: async () => {
+        const before = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
+        if (before.state !== "OPEN" || before.headRefOid.toLowerCase() !== observation.headSha.toLowerCase()) return false;
+        const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
+        const after = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
+        return after.state === "OPEN" && after.headRefOid.toLowerCase() === observation.headSha.toLowerCase()
+          && checks.some((check) => check.bucket === "fail" || check.bucket === "FAIL");
+      },
+      pr: { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber, headSha: observation.headSha },
+      body,
+      actionKey: "publish-ci:REQUEST_CHANGES",
+    });
+  };
+  const clearCiFailure = async (observation: CiObservation): Promise<void> => {
+    const repository = options.repositories.getEnabledRepository(observation.repositoryId);
+    if (!repository) return;
+    const actionKey = "publish-ci:REQUEST_CHANGES";
+    const detail = options.repositories.actionReservationDetail(repository.id, observation.pullRequestNumber, observation.headSha, actionKey);
+    if (detail === undefined) return;
+    await dismissRequestChanges(gateway, {
+      owner: repository.owner,
+      repo: repository.name,
+      number: observation.pullRequestNumber,
+      headSha: observation.headSha,
+    }, actionBody(detail));
+  };
   return {
-    async refreshCi(repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> {
-      if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
-      const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
-      if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
-      const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
-      return { repositoryId: repository.id, pullRequestNumber, headSha, status: passed(checks) ? "PASSED" : checks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" : "PENDING", baseSha: pr.baseRefOid, reviewConfigId: storedReviewConfigId(repository) };
-    },
+    refreshCi,
+    publishCiFailure,
+    clearCiFailure,
     async reconcileAmbiguousMerge(repository, pullRequestNumber, headSha): Promise<void> {
       await reconcileMerge({ repositories: options.repositories, repositoryId: repository.id, pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, observe: async (pr) => { const observed = await gateway.getPullRequest(pr); return { state: observed.state === "MERGED" ? "MERGED" : observed.state === "OPEN" ? "OPEN" : observed.state === "CLOSED" ? "CLOSED" : "UNKNOWN", headSha }; } });
     },
-    async reconcileAmbiguousPublication(repository, pullRequestNumber, headSha, verdict): Promise<void> {
-      const body = publicationBody(options.repositories.getCompletedReviewDetail(repository.id, pullRequestNumber, headSha));
+    async reconcileAmbiguousPublication(repository, pullRequestNumber, headSha, verdict, actionKey): Promise<void> {
+      if (actionKey === "publish-ci:REQUEST_CHANGES") {
+        const body = actionBody(options.repositories.actionReservationDetail(repository.id, pullRequestNumber, headSha, actionKey));
+        const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha };
+        const existing = await findPublishedVerdict(gateway, "REQUEST_CHANGES", pr, body);
+        if (existing) {
+          options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
+          const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body });
+          if (!recovered) throw new Error("CI publication reservation cannot be recovered");
+          options.repositories.completeActionReservation(repository.id, pullRequestNumber, headSha, actionKey, recovered.claimToken);
+          return;
+        }
+        const observation = await refreshCi(repository, pullRequestNumber, headSha);
+        if (observation?.status === "FAILED") await publishCiFailure(observation);
+        else options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
+        return;
+      }
+      const actionDetail = options.repositories.actionReservationDetail(repository.id, pullRequestNumber, headSha, actionKey);
+      const completedDetail = options.repositories.getCompletedReviewDetail(repository.id, pullRequestNumber, headSha);
+      const body = actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail);
       await publishReview(verdict, {
         repositories: options.repositories,
         repositoryId: repository.id,
@@ -63,6 +137,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   };
 }
 
+function actionBody(detail: JsonValue | undefined): string {
+  if (detail === undefined || detail === null || Array.isArray(detail) || typeof detail !== "object") throw new Error("Publication reservation has no durable body");
+  const body = (detail as Readonly<Record<string, JsonValue>>).body;
+  if (typeof body !== "string" || body.length === 0) throw new Error("Publication reservation has no durable body");
+  return body;
+}
 function publicationBody(detail: JsonValue | undefined): string {
   if (detail === undefined || detail === null || Array.isArray(detail) || typeof detail !== "object") throw new Error("Completed review has no durable publication detail");
   const body = (detail as Readonly<Record<string, JsonValue>>).publicationBody;

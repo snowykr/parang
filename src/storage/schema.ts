@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -241,10 +241,6 @@ CREATE UNIQUE INDEX audit_log_reconciliation_key ON audit_log(reconciliation_key
 ALTER TABLE repositories ADD COLUMN webhook_id INTEGER CHECK (webhook_id IS NULL OR webhook_id > 0);
 `,
   },
-  {
-    version: 10,
-    sql: `
-ALTER TABLE action_reservations ADD COLUMN claim_token TEXT;
-`,
-  },
+  { version: 10, sql: "ALTER TABLE action_reservations ADD COLUMN claim_token TEXT;" },
+  { version: 11, sql: "ALTER TABLE action_reservations ADD COLUMN detail_json TEXT;" },
 ];

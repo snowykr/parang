@@ -22,7 +22,11 @@ export interface DaemonRuntime {
   /** Read-only observation of uncertain external merge mutations. */
   readonly reconcileAmbiguousMerge?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<void>;
   /** Replays an uncertain review publication from its durable completed result. */
-  readonly reconcileAmbiguousPublication?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string, verdict: Verdict) => Promise<void>;
+  readonly reconcileAmbiguousPublication?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string, verdict: Verdict, actionKey: string) => Promise<void>;
+  /** Publishes a CI failure without invoking a code-review job. */
+  readonly publishCiFailure?: (observation: CiObservation) => Promise<void>;
+  /** Dismisses a prior exact-head CI failure review before normal code review starts. */
+  readonly clearCiFailure?: (observation: CiObservation) => Promise<void>;
 }
 
 export function interpretGitHubPullRequestEvent(repositories: readonly RepositoryConfig[], webhook: VerifiedGitHubWebhook, expectedHost?: string): CiObservation | undefined {
@@ -78,7 +82,7 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
         }
         const verdict = publicationVerdict(action.actionKey);
         if (verdict && runtime.reconcileAmbiguousPublication) {
-          await runtime.reconcileAmbiguousPublication(policyRepository(repository), action.pullRequestNumber, action.headSha, verdict);
+          await runtime.reconcileAmbiguousPublication(policyRepository(repository), action.pullRequestNumber, action.headSha, verdict, action.actionKey);
         }
       }
     } catch (error) { diagnose("reconciliation", error); } finally { reconciling = false; }
@@ -96,7 +100,9 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
         if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
           throw new Error("CI refresh did not return the pending pull request's exact head");
         }
+        if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
         processCiObservation(repositories, observation);
+        if (observation.status === "FAILED") await runtime.publishCiFailure?.(observation);
       }
     } catch (error) {
       diagnose("reconciliation", error);
@@ -140,8 +146,9 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
 }
 
 function publicationVerdict(actionKey: string): Verdict | undefined {
-  if (!actionKey.startsWith("publish:")) return undefined;
-  const verdict = actionKey.slice("publish:".length);
+  const separator = actionKey.indexOf(":");
+  if (separator < 0 || (!actionKey.startsWith("publish:") && !actionKey.startsWith("publish-ci:"))) return undefined;
+  const verdict = actionKey.slice(separator + 1);
   return verdict === "OWNER_CONFIRMATION_REQUIRED" || verdict === "REQUEST_CHANGES" || verdict === "MERGE_READY" ? verdict : undefined;
 }
 export async function dispatchDaemonWebhook(
@@ -164,7 +171,9 @@ export async function dispatchDaemonWebhook(
         if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
           throw new Error("CI refresh did not return the webhook pull request's exact head");
         }
+        if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
         const job = processCiObservation(repositories, observation);
+        if (observation.status === "FAILED") await runtime.publishCiFailure?.(observation);
         repositories.appendAudit(observation.repositoryId, "ci.refreshed", `${observation.pullRequestNumber}:${observation.headSha}`, { status: observation.status, queuedJobId: job?.id ?? null });
       }
     }

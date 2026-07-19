@@ -22,11 +22,28 @@ function publicationMarker(body: string): PublicationMarker {
   return matches[0] as PublicationMarker;
 }
 
-function containsMarker(value: unknown, marker: PublicationMarker): boolean {
-  if (Array.isArray(value)) return value.some((item) => containsMarker(item, marker));
+function matchingPublication(value: unknown, marker: PublicationMarker, login: string, verdict: Verdict, headSha?: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => matchingPublication(item, marker, login, verdict, headSha));
   if (value === null || typeof value !== "object") return false;
-  const body = (value as Record<string, unknown>).body;
-  return typeof body === "string" && body.includes(marker);
+  const record = value as Record<string, unknown>;
+  const user = record.user;
+  if (typeof record.body !== "string" || !record.body.includes(marker) || user === null || typeof user !== "object" || Array.isArray(user)) return false;
+  if (String((user as Record<string, unknown>).login).toLowerCase() !== login.toLowerCase()) return false;
+  if (verdict !== "REQUEST_CHANGES") return true;
+  return record.state === "CHANGES_REQUESTED" && typeof record.commit_id === "string"
+    && headSha !== undefined && record.commit_id.toLowerCase() === headSha.toLowerCase();
+}
+function matchingReviewId(value: unknown, marker: PublicationMarker, login: string, headSha: string): number | undefined {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const id = matchingReviewId(item, marker, login, headSha);
+      if (id !== undefined) return id;
+    }
+    return undefined;
+  }
+  if (!matchingPublication(value, marker, login, "REQUEST_CHANGES", headSha) || value === null || typeof value !== "object") return undefined;
+  const id = (value as Record<string, unknown>).id;
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
 /** Checks GitHub for a prior mutation bearing this review's deterministic marker. */
@@ -44,8 +61,24 @@ export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict,
   } catch {
     throw new Error("GitHub publication reconciliation returned invalid JSON");
   }
-  if (!containsMarker(records, marker)) return null;
+  const login = (await gateway.verifyUser()).login;
+  const headSha = "headSha" in pr && typeof pr.headSha === "string" ? pr.headSha : undefined;
+  if (!matchingPublication(records, marker, login, verdict, headSha)) return null;
   return { verdict, body: rendered, publication: verdict === "REQUEST_CHANGES" ? "formal_review" : "comment" };
+}
+/** Dismisses Parang's exact-head CI failure review after required CI recovers. */
+export async function dismissRequestChanges(gateway: GhGateway, pr: HeadPullRequestRef, body: string): Promise<boolean> {
+  assertPullRequestRef(pr);
+  assertHeadSha(pr.headSha);
+  const rendered = renderParangBody(body);
+  const marker = publicationMarker(rendered);
+  const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
+  const records = JSON.parse((await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"])).stdout) as unknown;
+  const login = (await gateway.verifyUser()).login;
+  const reviewId = matchingReviewId(records, marker, login, pr.headSha);
+  if (reviewId === undefined) return false;
+  await gateway.run(["api", `${endpoint}/${reviewId}/dismissals`, "--method", "PUT", "--raw-field", "message=Required CI recovered; continuing with code review."]);
+  return true;
 }
 
 async function publishComment(gateway: GhGateway, pr: PullRequestRef, body: string): Promise<void> {

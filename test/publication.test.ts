@@ -3,6 +3,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { publishReview } from "../src/workers/publication.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { dismissRequestChanges } from "../src/github-user/publisher.js";
 
 const headSha = "a".repeat(40);
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
@@ -24,7 +25,7 @@ test("ambiguous publication remains reserved for marker reconciliation and is no
     expect(outcome.kind).toBe("ambiguous");
     expect(repositories.listAmbiguousActionReservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: pr.number, headSha, actionKey: "publish:MERGE_READY" }]);
 
-    const reconciled = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([{ body }]), stderr: "" }));
+    const reconciled = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([{ body, user: { login: "owner" } }]), stderr: "" }));
     const retry = await publishReview("MERGE_READY", { repositories, repositoryId: repository.id, gateway: reconciled, isCurrent: async () => true, pr, body });
     expect(retry).toMatchObject({ kind: "reconciled" });
     expect(publishes).toBe(1);
@@ -32,6 +33,76 @@ test("ambiguous publication remains reserved for marker reconciliation and is no
   } finally {
     database.close();
   }
+});
+test("ambiguous CI-failure publication reconciles under its distinct reservation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "CI failed\n<!-- parang:ci-failure:test -->";
+    const actionKey = "publish-ci:REQUEST_CHANGES";
+    const failed = gateway(async () => { throw new Error("transport lost"); });
+
+    const outcome = await publishReview("REQUEST_CHANGES", {
+      repositories, repositoryId: repository.id, gateway: failed, isCurrent: async () => true, pr, body, actionKey,
+    });
+    expect(outcome.kind).toBe("ambiguous");
+    expect(repositories.listAmbiguousActionReservations()).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: pr.number, headSha, actionKey },
+    ]);
+
+    const reconciled = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([{ body, user: { login: "owner" }, state: "CHANGES_REQUESTED", commit_id: headSha }]), stderr: "" }));
+    await expect(publishReview("REQUEST_CHANGES", {
+      repositories, repositoryId: repository.id, gateway: reconciled, isCurrent: async () => true, pr, body, actionKey,
+    })).resolves.toMatchObject({ kind: "reconciled" });
+    expect(repositories.listAmbiguousActionReservations()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("marker reconciliation rejects spoofed author, state, and commit", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "Review body\n<!-- parang:secure:test -->";
+    const records = [
+      { body, user: { login: "attacker" }, state: "CHANGES_REQUESTED", commit_id: headSha },
+      { body, user: { login: "owner" }, state: "APPROVED", commit_id: headSha },
+      { body, user: { login: "owner" }, state: "CHANGES_REQUESTED", commit_id: "b".repeat(40) },
+    ];
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("GET")) return { exitCode: 0, stdout: JSON.stringify([records]), stderr: "" };
+      posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
+
+    await expect(publishReview("REQUEST_CHANGES", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body,
+    })).resolves.toMatchObject({ kind: "published" });
+    expect(posts).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+test("recovered CI dismisses only the authenticated exact-head request-changes review", async () => {
+  const body = "CI failed\n<!-- parang:ci-failure:dismiss -->";
+  const requests: string[][] = [];
+  const api = gateway(async (args) => {
+    requests.push([...args]);
+    if (args.includes("GET")) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([[{ id: 42, body, user: { login: "owner" }, state: "CHANGES_REQUESTED", commit_id: headSha }]]),
+        stderr: "",
+      };
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+
+  await expect(dismissRequestChanges(api, pr, body)).resolves.toBeTrue();
+  expect(requests.some((args) => args.includes("repos/acme/widget/pulls/7/reviews/42/dismissals") && args.includes("PUT"))).toBeTrue();
 });
 test("an active duplicate publication reservation is never treated as confirmation", async () => {
   const database = new ParangDatabase(":memory:");
@@ -51,6 +122,36 @@ test("an active duplicate publication reservation is never treated as confirmati
     });
     expect(outcome).toEqual({ kind: "duplicate" });
     expect(mutations).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+test("CI failure and later code-review request changes use distinct durable publications", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const posted: string[] = [];
+    const api = gateway(async (args) => {
+      if (args.includes("GET")) return { exitCode: 0, stdout: "[[]]", stderr: "" };
+      const body = args.find((value) => value.startsWith("body="));
+      if (body) posted.push(body);
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
+
+    const ci = await publishReview("REQUEST_CHANGES", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
+      body: "CI failed\n<!-- parang:ci-failure:test -->",
+      actionKey: "publish-ci:REQUEST_CHANGES",
+    });
+    const code = await publishReview("REQUEST_CHANGES", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
+      body: "Code review failed\n<!-- parang:code-review:test -->",
+    });
+
+    expect(ci.kind).toBe("published");
+    expect(code.kind).toBe("published");
+    expect(posted).toHaveLength(2);
   } finally {
     database.close();
   }

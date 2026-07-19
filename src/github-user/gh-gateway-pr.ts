@@ -38,7 +38,7 @@ export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promis
   assertPullRequestRef(pr);
   let output: string;
   try {
-    output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--json", "name,state,bucket,link,workflow"])).stdout;
+    output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--required", "--json", "name,state,bucket,link,workflow"])).stdout;
   } catch (error) {
     if (!(error instanceof GhApiError) || error.exitCode !== 8) throw error;
     output = error.stdout;

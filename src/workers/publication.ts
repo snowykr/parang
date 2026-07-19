@@ -24,26 +24,28 @@ export interface PublicationDependencies {
   readonly isCurrent: () => Promise<boolean>;
   readonly pr: HeadPullRequestRef;
   readonly body: string;
+  /** Overrides verdict-scoped deduplication for a distinct publication generation. */
+  readonly actionKey?: string;
 }
 
 /** Reserves one durable action; uncertain mutations are retained for marker reconciliation. */
 export async function publishReview(verdict: Verdict, dependencies: PublicationDependencies): Promise<PublicationOutcome> {
   if (!await dependencies.isCurrent()) return { kind: "stale" };
   const { repositories, repositoryId, pr } = dependencies;
-  const actionKey = `publish:${verdict}`;
-  let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey);
+  const actionKey = dependencies.actionKey ?? `publish:${verdict}`;
+  let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
   if (reservation === null) {
     const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body);
     if (existing) {
       if (repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) {
-        const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey);
+        const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
         if (recovered === null) throw new Error(`Action reservation ${actionKey} cannot be recovered`);
         repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, recovered.claimToken);
       }
       return { kind: "reconciled", publication: existing };
     }
     if (!repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) return { kind: "duplicate" };
-    reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey);
+    reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
     if (reservation === null) return { kind: "duplicate" };
   }
   const claimToken = reservation.claimToken;

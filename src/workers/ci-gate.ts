@@ -1,5 +1,11 @@
 import type { CiStatus, Repositories, ReviewIdentity, ReviewJob } from "../storage/repositories.js";
 
+export interface CiCheckFailure {
+  readonly name: string;
+  readonly state: string;
+  readonly bucket: string;
+  readonly link?: string;
+}
 export interface CiObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -8,6 +14,7 @@ export interface CiObservation {
   readonly sourceUrl?: string;
   readonly baseSha?: string;
   readonly reviewConfigId?: string;
+  readonly failedChecks?: readonly CiCheckFailure[];
 }
 
 /** Persists CI first, then atomically queues a review only for a passed current head. */

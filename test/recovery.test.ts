@@ -154,8 +154,8 @@ test("lifecycle routes ambiguous publication and merge reservations to their rec
       reconcileAmbiguousMerge: async (_repository, pullRequestNumber, headSha) => {
         reconciled.push(`${pullRequestNumber}:${headSha}`);
       },
-      reconcileAmbiguousPublication: async (_repository, pullRequestNumber, headSha, verdict) => {
-        reconciled.push(`${verdict}:${pullRequestNumber}:${headSha}`);
+      reconcileAmbiguousPublication: async (_repository, pullRequestNumber, headSha, verdict, actionKey) => {
+        reconciled.push(`${actionKey}:${verdict}:${pullRequestNumber}:${headSha}`);
       },
       reconciliationIntervalMs: 1_000,
       reviewPollIntervalMs: 1_000,
@@ -163,7 +163,7 @@ test("lifecycle routes ambiguous publication and merge reservations to their rec
     await new Promise((resolve) => setTimeout(resolve, 20));
     await stop();
 
-    expect(reconciled.sort()).toEqual([`7:${head}`, `MERGE_READY:7:${head}`].sort());
+    expect(reconciled.sort()).toEqual([`7:${head}`, `publish:MERGE_READY:MERGE_READY:7:${head}`].sort());
   } finally {
     database.close();
   }
