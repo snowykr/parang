@@ -5,7 +5,7 @@ import { parseUuid, type RouteOutputMetadata, type Verdict } from "../contracts/
 import type { ProviderTool, RouteAttemptOutcome } from "../providers/types.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
-import type { HeadPullRequestRef } from "../github-user/types.js";
+import type { HeadPullRequestRef, MergeMethod } from "../github-user/types.js";
 import { aggregateReview } from "../review/aggregator.js";
 import { renderReview } from "../review/renderer.js";
 import { composePromptV1 } from "../../contracts/review-policy-v1/prompts.js";
@@ -23,6 +23,7 @@ import { passed, storedReviewConfigId } from "./production-command.js";
 import type { ProductionReviewExecutor } from "./production.js";
 class StaleHeadError extends Error { constructor(message: string) { super(message); this.name = "StaleHeadError"; } }
 function isStaleHeadError(error: unknown): error is StaleHeadError { return error instanceof StaleHeadError || (error instanceof Error && /pull request head (does not match|changed while observing)/i.test(error.message)); }
+function firstMergeMethod(methods: readonly MergeMethod[]): MergeMethod { const method = methods[0]; if (!method) throw new Error("GitHub repository has no enabled merge method"); return method; }
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }
 function bounded(value: string, maximum: number): string { return value.slice(0, maximum); }
 /** The closed production executor derives every verdict from the frozen route policy. */
@@ -202,9 +203,13 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           marker: `${job.id}:${job.headSha}`,
         });
         const publication = await publishReview(publishableVerdict, { repositories: context.repositories, repositoryId: repository.id, gateway: context.gateway, isCurrent: publishableVerdict === "MERGE_READY" ? mergeReadyCurrent : current, pr, body });
-        const merge = publishableVerdict !== "MERGE_READY" || !publicationConfirmsVerdict(publication)
+        const shouldMerge = publishableVerdict === "MERGE_READY" && publicationConfirmsVerdict(publication);
+        const mergeMethod = shouldMerge && repository.mergeMode === "auto" && context.gateway.preflightRepository
+          ? firstMergeMethod((await context.gateway.preflightRepository(repository, context.credential.login)).mergeMethods)
+          : "SQUASH";
+        const merge = !shouldMerge
           ? undefined
-          : await mergeReview({ repositories: context.repositories, repositoryId: repository.id, credential: context.credential, runner: context.runner, pr, method: "SQUASH", reviewOnly: repository.mergeMode === "review_only", canMergeCurrentHead, publication });
+          : await mergeReview({ repositories: context.repositories, repositoryId: repository.id, credential: context.credential, runner: context.runner, pr, method: mergeMethod, reviewOnly: repository.mergeMode === "review_only", canMergeCurrentHead, publication });
         return {
           verdict: publishableVerdict,
           detail: detail({

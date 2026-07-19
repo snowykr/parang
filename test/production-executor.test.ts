@@ -12,6 +12,13 @@ test("production composition auto-merges only an open, mergeable exact-head revi
   expect(reviewOnly.result).toMatchObject({ verdict: "MERGE_READY", detail: { coverageSatisfied: true, merge: "review_only" } });
   expect(reviewOnly.merges).toBe(0);
 });
+test("automatic merge selects an enabled repository merge method", async () => {
+  const result = await executeProduction("auto", undefined, { mergeMethods: ["MERGE"] });
+
+  expect(result.merges).toBe(1);
+  expect(result.mergeArgs).toContain("--merge");
+  expect(result.mergeArgs).not.toContain("--squash");
+});
 test("real rules-array requirements fail closed for missing checks and empty requirements", async () => {
   const rules = [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }];
   const missingRulesCheck = await executeProduction("auto", undefined, { contexts: ["CI"], rules });

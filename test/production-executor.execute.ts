@@ -19,9 +19,10 @@ type Guard = {
   readonly codeOwners?: string;
   readonly manifest?: string;
   readonly mergeQueue?: unknown;
+  readonly mergeMethods?: readonly ("SQUASH" | "MERGE" | "REBASE")[];
 };
 
-export async function executeProduction(mergeMode: "auto" | "review_only", pullRequest: Pick<Awaited<ReturnType<GhGateway["getPullRequest"]>>, "state" | "isDraft" | "mergeable" | "baseRefOid"> = { state: "OPEN", isDraft: false, mergeable: "MERGEABLE", baseRefOid: baseSha }, guard: Guard = {}): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly merges: number; readonly publishedBodies: readonly string[] }> {
+export async function executeProduction(mergeMode: "auto" | "review_only", pullRequest: Pick<Awaited<ReturnType<GhGateway["getPullRequest"]>>, "state" | "isDraft" | "mergeable" | "baseRefOid"> = { state: "OPEN", isDraft: false, mergeable: "MERGEABLE", baseRefOid: baseSha }, guard: Guard = {}): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly merges: number; readonly mergeArgs: readonly string[]; readonly publishedBodies: readonly string[] }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ ...config.repositories[0]!, mergeMode });
@@ -32,8 +33,13 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
     .run(job.claimToken!, job.id, "2026-01-01T00:00:00.000Z");
   let merges = 0;
   const publishedBodies: string[] = [];
+  let mergeArgs: readonly string[] = [];
   const runner: CommandRunner = async (command) => {
-    if (command.command === "gh") { merges += 1; return { exitCode: 0, stdout: "merged", stderr: "" }; }
+    if (command.command === "gh") {
+      merges += 1;
+      mergeArgs = command.args;
+      return { exitCode: 0, stdout: "merged", stderr: "" };
+    }
     if (command.args[0] === "init") await populateCheckout(command.cwd ?? workspaceRoot);
     if (command.args[0] === "rev-parse") {
       return { exitCode: 0, stdout: `${command.args.at(-1)?.startsWith(baseSha) ? baseSha : headSha}\n`, stderr: "" };
@@ -49,6 +55,12 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
       gateway: {
         verifyUser: async () => ({ login: "owner" }),
         getPullRequest: async () => ({ number: 7, headRefOid: headSha, title: "Review target", body: "", ...pullRequest }),
+        preflightRepository: async () => ({
+          login: "owner",
+          defaultBranch: "main",
+          mergeMethods: guard.mergeMethods ?? ["SQUASH"],
+          requiredChecks: ["CI"],
+        }),
         getPullRequestChecks: async () => guard.checks ?? [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
         run: async (args) => {
           if (args[0] === "pr" && args[1] === "comment") publishedBodies.push(args.at(-1) ?? "");
@@ -67,7 +79,7 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
       credential: { kind: "github_user", token: "test" }, adapters: adaptersWithCompleteCoverage(),
       credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" } }, runner, workspaceRoot,
     });
-    return { result, merges, publishedBodies };
+    return { result, merges, mergeArgs, publishedBodies };
   } finally {
     database.close();
   }
