@@ -16,6 +16,7 @@ import { runSynthesis } from "../workers/synthesis.js";
 import { publicationConfirmsVerdict, publishReview } from "../workers/publication.js";
 import { mergeReview } from "../workers/merge.js";
 import { githubRequirementsSatisfied } from "./production-github-requirements.js";
+import { observeBranchProtectionEvidence } from "./production-branch-evidence.js";
 import { materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
 import { passed, storedReviewConfigId } from "./production-command.js";
@@ -65,16 +66,6 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         if (isStaleHeadError(error)) return false;
         throw error;
       }
-    };
-    const branchProtectionEvidence = async (pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>): Promise<JsonValue> => {
-      const baseRefName = pr.baseRefName ?? repository.defaultBranch;
-      const encodedBaseRefName = encodeURIComponent(baseRefName);
-      const [classic, rulesets] = await Promise.all([context.gateway.run(["api", `repos/${repository.owner}/${repository.name}/branches/${encodedBaseRefName}/protection`, "--method", "GET"]), context.gateway.run(["api", `repos/${repository.owner}/${repository.name}/rules/branches/${encodedBaseRefName}?per_page=100`, "--method", "GET", "--paginate", "--slurp"])]);
-      if (rulesets.exitCode !== 0) throw new Error(`Cannot observe branch rulesets: ${rulesets.stderr}`);
-      if (classic.exitCode !== 0 && !/\b404\b|not found/i.test(classic.stderr)) {
-        throw new Error(`Cannot observe branch protection: ${classic.stderr}`);
-      }
-      return { baseRefName, classic: classic.exitCode === 0 ? JSON.parse(classic.stdout) : null, rulesets: JSON.parse(rulesets.stdout) } as JsonValue;
     };
     let sealedChangedPaths: readonly ChangedPathManifestEntryV1[] | undefined;
     const mergeReadyCurrent = async (): Promise<boolean> => {
@@ -147,7 +138,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           requestedAt: job.requestedAt,
         }, {
           checks: observed.checks,
-          protection: { headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, baseRefName: prData.baseRefName ?? repository.defaultBranch, reviewConfigId, state: prData.state, isDraft: prData.isDraft, mergeable: prData.mergeable, evaluated: await branchProtectionEvidence(prData) },
+          protection: { headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, baseRefName: prData.baseRefName ?? repository.defaultBranch, reviewConfigId, state: prData.state, isDraft: prData.isDraft, mergeable: prData.mergeable, evaluated: await observeBranchProtectionEvidence(context.gateway, repository.owner, repository.name, repository.defaultBranch, prData) },
         });
         sealedChangedPaths = sealed.changedPaths;
         const { sessions: readerSessions, toolForRoute } = createReviewSessions(sealed, reviewInput);
