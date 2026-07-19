@@ -5,7 +5,11 @@ import type { GitHubUserIdentity, GitHubWebhook, RepositoryPreflight } from "./g
 type Run = (args: readonly string[]) => Promise<CommandResult>;
 
 export class GhApiError extends Error {
-  constructor(readonly exitCode: number | null, readonly stderr: string) {
+  constructor(
+    readonly exitCode: number | null,
+    readonly stderr: string,
+    readonly stdout = "",
+  ) {
     super(`gh failed (${exitCode === null ? "unknown" : exitCode}): ${stderr}`);
   }
 }

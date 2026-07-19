@@ -1,6 +1,7 @@
 import { assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef } from "./types.js";
 import { boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type { PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-gateway.js";
+import { GhApiError } from "./gh-gateway-repository.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
 
@@ -35,8 +36,14 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
 
 export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promise<readonly PullRequestCheck[]> {
   assertPullRequestRef(pr);
-  const result = await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--json", "name,state,bucket,link,workflow"]);
-  const values = parseJson(result.stdout);
+  let output: string;
+  try {
+    output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--json", "name,state,bucket,link,workflow"])).stdout;
+  } catch (error) {
+    if (!(error instanceof GhApiError) || error.exitCode !== 8) throw error;
+    output = error.stdout;
+  }
+  const values = parseJson(output);
   if (!Array.isArray(values)) throw new Error("gh checks JSON must be an array");
   return values.map((entry) => {
     const check = object(entry);

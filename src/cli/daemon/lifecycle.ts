@@ -68,7 +68,8 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
       reconcileExpiredLeases({ repositories });
       if (runtime.reconcileAmbiguousMerge) {
         for (const action of repositories.listAmbiguousActionReservations()) {
-          if (stopped || action.actionKey !== "merge") break;
+          if (stopped) break;
+          if (action.actionKey !== "merge") continue;
           const repository = repositories.getEnabledRepository(action.repositoryId);
           if (repository) await runtime.reconcileAmbiguousMerge(policyRepository(repository), action.pullRequestNumber, action.headSha);
         }

@@ -79,6 +79,34 @@ test("lifecycle performs startup recovery once and only reclaims expired leases 
     database.close();
   }
 });
+test("lifecycle reconciles merge reservations after unrelated ambiguous actions", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    for (const actionKey of ["publish:MERGE_READY", "merge"]) {
+      const reservation = repositories.reserveAction(repository.id, 7, head, actionKey);
+      if (reservation === null) throw new Error(`failed to reserve ${actionKey}`);
+      repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
+    }
+    const reconciled: string[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "PENDING" }),
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} }),
+      reconcileAmbiguousMerge: async (_repository, pullRequestNumber, headSha) => {
+        reconciled.push(`${pullRequestNumber}:${headSha}`);
+      },
+      reconciliationIntervalMs: 1_000,
+      reviewPollIntervalMs: 1_000,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await stop();
+
+    expect(reconciled).toEqual([`7:${head}`]);
+  } finally {
+    database.close();
+  }
+});
 test("ambiguous and throwing exact-head merge attempts remain durable across restart reconciliation", async () => {
   const database = new ParangDatabase(":memory:");
   try {

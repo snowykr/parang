@@ -44,7 +44,7 @@ export function githubApiHost(value: string): string {
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.pathname !== "/" || url.search !== "" || url.hash !== "") {
     format("github.apiUrl", "must be an HTTPS origin");
   }
-  return url.host;
+  return url.host === "api.github.com" ? "github.com" : url.host;
 }
 function parseProvider(value: unknown, path: string): ProviderConfig {
   if (!isRecord(value)) format(path, "must be an object");

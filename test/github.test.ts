@@ -16,6 +16,20 @@ test("webhooks require a valid raw-body HMAC before parsing", () => {
     "x-github-event": "pull_request", "x-github-delivery": "delivery-1", "x-hub-signature-256": "sha256=bad",
   }, "test-secret")).toThrow("Invalid GitHub webhook signature");
 });
+
+test("pending pull request checks are parsed from gh exit code 8 output", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 8,
+    stdout: JSON.stringify([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]),
+    stderr: "",
+  }));
+
+  await expect(gateway.getPullRequestChecks!({
+    owner: "acme",
+    repo: "widget",
+    number: 42,
+  })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]);
+});
 test("webhook creation sends its secret only in the JSON stdin body", async () => {
   const secret = "webhook-secret";
   let request: CommandRequest | undefined;

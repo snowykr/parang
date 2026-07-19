@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { ConfigError, loadConfigText, parseConfig } from "../src/config/load.js";
+import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
 
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({
@@ -18,6 +18,11 @@ test("configuration accepts GitHub as the only provider", () => {
 
   expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });
   expect(config.repositories[0]?.mergeMode).toBe("auto");
+});
+
+test("GitHub API URLs resolve to the corresponding web host", () => {
+  expect(githubApiHost("https://api.github.com")).toBe("github.com");
+  expect(githubApiHost("https://github.example.com")).toBe("github.example.com");
 });
 
 test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {

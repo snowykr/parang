@@ -61,7 +61,7 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
   const env = githubUserEnvironment(credential, ambient);
   const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });
-    if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr);
+    if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr, result.stdout);
     return result;
   };
   const gateway: GhGateway = {
