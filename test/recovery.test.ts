@@ -3,6 +3,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
 import { startDaemonLifecycle, type DaemonRuntime } from "../src/cli/main.js";
+import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
 import { mergeReview } from "../src/workers/merge.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
@@ -43,6 +44,26 @@ test("startup recovers active leases while periodic recovery only reclaims expir
     expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "MERGE_READY", {})).toThrow();
     expect(repositories.claimNextReviewJob()?.id).toBe(activeJob.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+test("fresh enabled TOML repositories are provisioned through the lifecycle API", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const config = { providers: {}, repositories: [{ ...repository, enabled: true, mergeMode: "auto" as const }] };
+    repositories.seedRepository(repository);
+    const provisioned: string[] = [];
+
+    await provisionSeededRepositories(config, repositories, {
+      add: async (candidate) => { provisioned.push(candidate.id); },
+      remove: () => false,
+      list: () => [],
+      status: () => ({}),
+    });
+
+    expect(provisioned).toEqual([repository.id]);
   } finally {
     database.close();
   }

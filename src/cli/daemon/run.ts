@@ -7,7 +7,7 @@ import { createProductionRuntime } from "../../runtime/production.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
-import { configuredGitHubHost } from "../repository-api.js";
+import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, policyRepository, type RepositoryCliApi } from "../repository-api.js";
 import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime } from "./lifecycle.js";
 
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
@@ -21,6 +21,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const repositories = new Repositories(database);
     const daemonRuntime = runtime ?? await createProductionRuntime({ config, repositories });
     seedRepositoryPolicies(config, repositories);
+    await provisionSeededRepositories(config, repositories, createProductionRepositoryCliApiFromEnvironment(config, repositories));
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const stopCleanup = startCleanupWorker({
       workspaceRoot: requiredEnvironment("PARANG_WORKSPACE_ROOT"),
@@ -60,6 +61,14 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       reviewConfigId: sha256Hex(canonicalizeJson({ repository, providers: config.providers } as unknown as JsonValue)),
       ...(githubHost === undefined ? {} : { githubHost }),
     });
+  }
+}
+
+export async function provisionSeededRepositories(config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi): Promise<void> {
+  const configured = new Set(config.repositories.map((repository) => repository.id));
+  for (const repository of repositories.listRepositories()) {
+    if (!configured.has(repository.id) || !repository.enabled || repository.webhookId !== undefined) continue;
+    await lifecycle.add(policyRepository(repository));
   }
 }
 
