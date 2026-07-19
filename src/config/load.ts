@@ -1,0 +1,214 @@
+import type { ConfigProvider, NotificationConfig, ParangConfig, ProviderConfig, RepositoryConfig } from "./types.js";
+
+const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
+const SECRET_KEYS = new Set(["token", "discordWebhookUrl", "telegramBotToken"]);
+
+type UnknownRecord = Record<string, unknown>;
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function format(path: string, message: string): never {
+  throw new ConfigError(`${path}: ${message}`);
+}
+
+function isConfigProvider(value: string): value is ConfigProvider {
+  return PROVIDERS.has(value);
+}
+const stringAt = (record: UnknownRecord, key: string, path: string): string => {
+  const value = record[key];
+  if (typeof value !== "string" || value.length === 0) format(`${path}.${key}`, "must be a non-empty string");
+  return value;
+};
+const optionalStringAt = (record: UnknownRecord, key: string, path: string): string | undefined => {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length === 0) format(`${path}.${key}`, "must be a non-empty string");
+  return value;
+};
+const noUnknownKeys = (record: UnknownRecord, allowed: readonly string[], path: string): void => {
+  for (const key of Object.keys(record)) if (!allowed.includes(key)) format(`${path}.${key}`, "is not supported");
+};
+
+export function githubApiHost(value: string): string {
+  let url: URL;
+  try { url = new URL(value); } catch { format("github.apiUrl", "must be an absolute HTTPS origin"); }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.pathname !== "/" || url.search !== "" || url.hash !== "") {
+    format("github.apiUrl", "must be an HTTPS origin");
+  }
+  return url.host;
+}
+function parseProvider(value: unknown, path: string): ProviderConfig {
+  if (!isRecord(value)) format(path, "must be an object");
+  noUnknownKeys(value, ["apiUrl"], path);
+  const apiUrl = optionalStringAt(value, "apiUrl", path);
+  if (apiUrl !== undefined) githubApiHost(apiUrl);
+  return apiUrl === undefined ? {} : { apiUrl };
+}
+
+export function parseRepository(value: unknown, index = 0): RepositoryConfig {
+  const path = `repositories[${index}]`;
+  if (!isRecord(value)) format(path, "must be an object");
+  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "mergeMode"], path);
+  const provider = stringAt(value, "provider", path);
+  if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
+  const enabled = value.enabled;
+  if (typeof enabled !== "boolean") format(`${path}.enabled`, "must be a boolean; defaults are not applied");
+  const mergeMode = value.mergeMode;
+  if (mergeMode !== undefined && mergeMode !== "auto" && mergeMode !== "review_only") format(`${path}.mergeMode`, 'must be "auto" or "review_only"');
+  const owner = stringAt(value, "owner", path);
+  const name = stringAt(value, "name", path);
+  const externalId = stringAt(value, "externalId", path);
+  if (externalId !== `${owner}/${name}`) format(`${path}.externalId`, "must equal the GitHub repository full_name owner/name");
+  return {
+    id: stringAt(value, "id", path),
+    provider,
+    externalId,
+    owner,
+    name,
+    defaultBranch: stringAt(value, "defaultBranch", path),
+    enabled,
+    mergeMode: mergeMode ?? "auto",
+  };
+}
+
+function parseNotifications(value: unknown): NotificationConfig {
+  if (!isRecord(value)) format("notifications", "must be an object");
+  noUnknownKeys(value, ["discordWebhookUrl", "telegramBotToken", "telegramChatId"], "notifications");
+  const discordWebhookUrl = optionalStringAt(value, "discordWebhookUrl", "notifications");
+  const telegramBotToken = optionalStringAt(value, "telegramBotToken", "notifications");
+  const telegramChatId = optionalStringAt(value, "telegramChatId", "notifications");
+  if ((telegramBotToken === undefined) !== (telegramChatId === undefined)) format("notifications", "telegramBotToken and telegramChatId must be supplied together");
+  if (discordWebhookUrl === undefined && telegramBotToken === undefined) format("notifications", "must configure at least one notification target");
+  if (telegramBotToken !== undefined && telegramChatId !== undefined) {
+    return {
+      ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
+      telegramBotToken,
+      telegramChatId,
+    };
+  }
+  if (discordWebhookUrl === undefined) format("notifications", "must configure at least one notification target");
+  return { discordWebhookUrl };
+}
+
+export function parseConfig(value: unknown): ParangConfig {
+  if (!isRecord(value)) format("config", "must be an object");
+  noUnknownKeys(value, ["providers", "repositories", "notifications"], "config");
+  if (!isRecord(value.providers)) format("providers", "must be an object");
+  const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
+  for (const [name, provider] of Object.entries(value.providers)) {
+    if (!isConfigProvider(name)) format(`providers.${name}`, "is not supported");
+    providers[name] = parseProvider(provider, `providers.${name}`);
+  }
+  if (!Array.isArray(value.repositories)) format("repositories", "must be an array");
+  const repositories = value.repositories.map(parseRepository);
+  const ids = new Set<string>();
+  const identities = new Set<string>();
+  for (const repository of repositories) {
+    if (ids.has(repository.id)) format("repositories", `contains duplicate id ${repository.id}`);
+    ids.add(repository.id);
+    const identity = `${repository.provider}:${repository.externalId}`;
+    if (identities.has(identity)) format("repositories", `contains duplicate provider/externalId ${identity}`);
+    identities.add(identity);
+    if (!providers[repository.provider]) format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
+  }
+  const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
+  return notifications === undefined ? { providers, repositories } : { providers, repositories, notifications };
+}
+
+/** Parses strict JSON or a deliberately small TOML subset (tables and scalar assignments). */
+export function loadConfigText(text: string): ParangConfig {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) throw new ConfigError("config is empty");
+  try { return parseConfig(JSON.parse(trimmed)); } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return parseConfig(parseToml(trimmed));
+}
+
+export async function loadConfigFile(path: string): Promise<ParangConfig> {
+  let text: string;
+  try { text = await Bun.file(path).text(); } catch (error) { throw new ConfigError(`cannot read config ${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  return loadConfigText(text);
+}
+
+function parseToml(text: string): UnknownRecord {
+  const root: UnknownRecord = {};
+  let current = root;
+  for (const [offset, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const arrayTable = /^\[\[([A-Za-z0-9_.-]+)]]$/.exec(line);
+    const table = /^\[([A-Za-z0-9_.-]+)]$/.exec(line);
+    if (arrayTable) {
+      const parts = arrayTable[1]!.split(".");
+      const key = parts.pop()!;
+      current = resolveTomlTable(root, parts, offset + 1);
+      const existing = current[key];
+      let entries: unknown[];
+      if (existing === undefined) {
+        entries = [];
+        current[key] = entries;
+      } else {
+        if (!Array.isArray(existing)) format(`line ${offset + 1}`, "array table conflicts with a non-array");
+        entries = existing;
+      }
+      const item: UnknownRecord = {};
+      entries.push(item);
+      current = item;
+      continue;
+    }
+    if (table) {
+      current = resolveTomlTable(root, table[1]!.split("."), offset + 1);
+      continue;
+    }
+    const assignment = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
+    if (!assignment) format(`line ${offset + 1}`, "must be a table or scalar assignment");
+    const key = assignment[1]!;
+    if (key in current) format(`line ${offset + 1}`, `duplicates ${key}`);
+    current[key] = parseTomlScalar(assignment[2]!, offset + 1);
+  }
+  return root;
+}
+
+function resolveTomlTable(root: UnknownRecord, parts: readonly string[], line: number): UnknownRecord {
+  let current = root;
+  for (const part of parts) {
+    const existing = current[part];
+    if (existing === undefined) {
+      const table: UnknownRecord = {};
+      current[part] = table;
+      current = table;
+    } else {
+      if (!isRecord(existing)) format(`line ${line}`, "table conflicts with a scalar or array");
+      current = existing;
+    }
+  }
+  return current;
+}
+
+function parseTomlScalar(value: string, line: number): string | boolean {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === "string") return parsed;
+    } catch { /* converted to a ConfigError below */ }
+  }
+  format(`line ${line}`, "must be a quoted string or boolean");
+}
+
+export function redactConfig(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactConfig);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, SECRET_KEYS.has(key) ? "[REDACTED]" : redactConfig(item)]));
+}
