@@ -4,13 +4,9 @@ import {
   type VerifiedGitHubWebhook,
 } from "../github-user/webhooks.js";
 
-export interface WebhookDispatch {
-  (webhook: VerifiedGitHubWebhook): Promise<void>;
-}
+export type WebhookDispatch = (webhook: VerifiedGitHubWebhook) => Promise<void>
 
-export interface WebhookVerifier {
-  (rawBody: Uint8Array, headers: GitHubWebhookHeaders, secret: string): VerifiedGitHubWebhook;
-}
+export type WebhookVerifier = (rawBody: Uint8Array, headers: GitHubWebhookHeaders, secret: string) => VerifiedGitHubWebhook
 
 export interface WebhookHandlerOptions {
   readonly secret: string;

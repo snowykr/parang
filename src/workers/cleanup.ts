@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { cleanupWorkspace } from "../workspace/cleanup.js";
@@ -22,7 +23,7 @@ function rootedDirectory(path: string, label: string): string {
 }
 
 async function removeStaleChildren(root: string, cutoff: number): Promise<number> {
-  let entries;
+  let entries: Dirent[];
   try {
     entries = await readdir(root, { withFileTypes: true });
   } catch (error) {

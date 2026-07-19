@@ -11,7 +11,7 @@ import {
   type Uuid,
 } from "../contracts/schemas.js";
 
-export { type ChallengeDisposition as ChallengeDispositionV1, type ChallengerOneOutput as ChallengeResultV1, type PrimaryPerspectiveOutput as PerspectiveResultV1, type Priority, type ReviewFinding as FindingV1 };
+export type { ChallengeDisposition as ChallengeDispositionV1, ChallengerOneOutput as ChallengeResultV1, PrimaryPerspectiveOutput as PerspectiveResultV1, Priority, ReviewFinding as FindingV1 };
 export type SynthesisMapV1 = Readonly<{ findingId: string; status: "accepted" | "rejected" | "duplicate"; canonicalId: string | null; priority: Priority | null; confidence: number | null; evidenceIds: readonly string[]; rawProvenance: readonly string[] }>;
 export interface AggregationResult { readonly verdict: Verdict; readonly findings: readonly ReviewFinding[]; readonly maps: readonly SynthesisMapV1[]; readonly limitations: readonly string[]; readonly unresolved: readonly string[]; }
 

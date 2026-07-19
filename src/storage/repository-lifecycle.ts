@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ParangDatabase } from "./database.js";
+import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
 const bool = (value: boolean | undefined): number => value === false ? 0 : 1;

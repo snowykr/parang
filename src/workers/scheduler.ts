@@ -1,5 +1,5 @@
 import type { OutboxMessage, ReviewJob } from "../storage/repositories.js";
-import { Repositories } from "../storage/repositories.js";
+import type { Repositories } from "../storage/repositories.js";
 
 export interface ScheduledWork {
   readonly review: ReviewJob | null;

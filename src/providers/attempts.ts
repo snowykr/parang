@@ -1,16 +1,16 @@
-import {
-  type AttemptOptions,
-  type AttemptRecord,
-  type Clock,
-  type ProviderAdapter,
-  type ProviderAdapterMap,
-  type ProviderCredential,
-  type ProviderCredentials,
-  type ProviderFailure,
-  type ProviderRequest,
-  type ProviderResponse,
-  type RouteAttemptOutcome,
-  type RouteConfig,
+import type {
+  AttemptOptions,
+  AttemptRecord,
+  Clock,
+  ProviderAdapter,
+  ProviderAdapterMap,
+  ProviderCredential,
+  ProviderCredentials,
+  ProviderFailure,
+  ProviderRequest,
+  ProviderResponse,
+  RouteAttemptOutcome,
+  RouteConfig,
 } from "./types.js";
 
 export const DEFAULT_TIMEOUT_MS = 120_000;

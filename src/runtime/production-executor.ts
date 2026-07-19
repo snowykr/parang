@@ -19,7 +19,7 @@ import { githubRequirementsSatisfied } from "./production-github-requirements.js
 import { materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
 import { passed, storedReviewConfigId } from "./production-command.js";
-import type { ProductionReviewContext, ProductionReviewExecutor } from "./production.js";
+import type { ProductionReviewExecutor } from "./production.js";
 class StaleHeadError extends Error { constructor(message: string) { super(message); this.name = "StaleHeadError"; } }
 function isStaleHeadError(error: unknown): error is StaleHeadError { return error instanceof StaleHeadError || (error instanceof Error && /pull request head (does not match|changed while observing)/i.test(error.message)); }
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }

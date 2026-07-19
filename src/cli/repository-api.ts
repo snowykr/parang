@@ -1,7 +1,7 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { ConfigError, githubApiHost } from "../config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
-import { Repositories, type RepositoryInput } from "../storage/repositories.js";
+import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { bunCommandRunner } from "../runtime/production.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";

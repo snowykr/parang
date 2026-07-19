@@ -2,7 +2,7 @@ import { sha256Hex, type JsonValue } from "../../contracts/canonical.js";
 import type { ParangConfig, RepositoryConfig } from "../../config/types.js";
 import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { StructuredLogger } from "../../observability/logger.js";
-import { Repositories, type ReviewJob, type Verdict } from "../../storage/repositories.js";
+import type { Repositories, ReviewJob, Verdict } from "../../storage/repositories.js";
 import { processCiObservation, type CiObservation } from "../../workers/ci-gate.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
 import { runOneReview } from "../../workers/scheduler.js";
