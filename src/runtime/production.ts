@@ -85,13 +85,18 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (!repository) return;
     const actionKey = "publish-ci:REQUEST_CHANGES";
     const detail = options.repositories.actionReservationDetail(repository.id, observation.pullRequestNumber, observation.headSha, actionKey);
+    if (options.repositories.isActionConfirmedAbsent(repository.id, observation.pullRequestNumber, observation.headSha, actionKey)) return;
     if (detail === undefined) return;
-    await dismissRequestChanges(gateway, {
+    const dismissal = await dismissRequestChanges(gateway, {
       owner: repository.owner,
       repo: repository.name,
       number: observation.pullRequestNumber,
       headSha: observation.headSha,
     }, actionBody(detail));
+    if (dismissal === "not_found") throw new Error("CI failure review cannot be dismissed because its authenticated exact-head marker was not found");
+    if (!options.repositories.rearmActionReservation(repository.id, observation.pullRequestNumber, observation.headSha, actionKey)) {
+      throw new Error("CI failure publication reservation cannot be re-armed");
+    }
   };
   return {
     refreshCi,
@@ -114,7 +119,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         }
         const observation = await refreshCi(repository, pullRequestNumber, headSha);
         if (observation?.status === "FAILED") await publishCiFailure(observation);
-        else options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
+        else options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
         return;
       }
       const actionDetail = options.repositories.actionReservationDetail(repository.id, pullRequestNumber, headSha, actionKey);

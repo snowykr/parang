@@ -19,6 +19,8 @@ export interface DaemonRuntime {
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
   readonly reviewPollIntervalMs?: number;
+  /** Overrides the periodic review claim heartbeat interval for daemon embedding and tests. */
+  readonly reviewHeartbeatIntervalMs?: number;
   /** Read-only observation of uncertain external merge mutations. */
   readonly reconcileAmbiguousMerge?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<void>;
   /** Replays an uncertain review publication from its durable completed result. */
@@ -114,8 +116,20 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
     try {
       while (!stopped && await runOneReview(repositories, async (job) => {
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
-        repositories.heartbeatReviewJob(job.id, job.claimToken);
-        const heartbeat = setInterval(() => repositories.heartbeatReviewJob(job.id, job.claimToken!), 10_000);
+        if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
+          throw new Error(`Review job ${job.id} could not start with a live claim`);
+        }
+        const heartbeat = setInterval(() => {
+          try {
+            const outcome = repositories.heartbeatReviewJob(job.id, job.claimToken!);
+            if (outcome === "renewed") return;
+            clearInterval(heartbeat);
+            if (outcome === "expired") diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
+          } catch (error) {
+            clearInterval(heartbeat);
+            diagnose("review-worker", error);
+          }
+        }, runtime.reviewHeartbeatIntervalMs ?? 10_000);
         try {
           return await runtime.executeReview(job);
         } finally {

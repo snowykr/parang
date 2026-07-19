@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent } from "../src/cli/main.js";
+import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, startDaemonLifecycle } from "../src/cli/main.js";
 import { createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -225,6 +225,139 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
 
     expect(refreshes).toBe(0);
     expect(freshDaemon.listEnabledRepositories()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("daemon heartbeat stops benignly when CI revokes a held review claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    expect(queued).not.toBeNull();
+
+    let heartbeatCalls = 0;
+    const heartbeatReviewJob = repositories.heartbeatReviewJob.bind(repositories);
+    repositories.heartbeatReviewJob = (jobId, claimToken, leaseMs) => {
+      heartbeatCalls += 1;
+      return heartbeatReviewJob(jobId, claimToken, leaseMs);
+    };
+    let beginExecution!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    let releaseExecution!: () => void;
+    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const diagnostics: unknown[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        beginExecution();
+        await execution;
+        return { verdict: "MERGE_READY", detail: {} };
+      },
+      diagnose: (diagnostic) => diagnostics.push(diagnostic),
+      reviewHeartbeatIntervalMs: 1,
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await executionStarted;
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED");
+    for (let attempt = 0; attempt < 20 && heartbeatCalls < 2; attempt += 1) await Bun.sleep(2);
+
+    expect(heartbeatCalls).toBeGreaterThanOrEqual(2);
+    const callsAfterRevocation = heartbeatCalls;
+    await Bun.sleep(5);
+    expect(heartbeatCalls).toBe(callsAfterRevocation);
+    expect(diagnostics).toEqual([]);
+    releaseExecution();
+    await stop();
+
+    expect(database.sqlite.query<{ state: string; finished_at: string | null }, [string]>(
+      "SELECT state, finished_at FROM review_jobs WHERE id = ?",
+    ).get(queued!.id)).toMatchObject({ state: "CANCELLED" });
+  } finally {
+    database.close();
+  }
+});
+test("daemon diagnoses an expired heartbeat lease without leaking from its timer", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    expect(queued).not.toBeNull();
+
+    let beginExecution!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    let releaseExecution!: () => void;
+    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const diagnostics: unknown[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        beginExecution();
+        await execution;
+        return { verdict: "MERGE_READY", detail: {} };
+      },
+      diagnose: (diagnostic) => diagnostics.push(diagnostic),
+      reviewHeartbeatIntervalMs: 1,
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await executionStarted;
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", queued!.id);
+    for (let attempt = 0; attempt < 20 && diagnostics.length === 0; attempt += 1) await Bun.sleep(2);
+
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({ component: "review-worker", error: expect.objectContaining({ message: `Review job ${queued!.id} lease expired` }) });
+    releaseExecution();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("daemon diagnoses a live-claim heartbeat failure without throwing from its timer", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+
+    let heartbeatCalls = 0;
+    const heartbeatReviewJob = repositories.heartbeatReviewJob.bind(repositories);
+    repositories.heartbeatReviewJob = (jobId, claimToken, leaseMs) => {
+      heartbeatCalls += 1;
+      if (heartbeatCalls > 1) throw new Error("heartbeat storage failure");
+      return heartbeatReviewJob(jobId, claimToken, leaseMs);
+    };
+    let beginExecution!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    let releaseExecution!: () => void;
+    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const diagnostics: unknown[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        beginExecution();
+        await execution;
+        return { verdict: "MERGE_READY", detail: {} };
+      },
+      diagnose: (diagnostic) => diagnostics.push(diagnostic),
+      reviewHeartbeatIntervalMs: 1,
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await executionStarted;
+    for (let attempt = 0; attempt < 20 && diagnostics.length === 0; attempt += 1) await Bun.sleep(2);
+
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({ component: "review-worker", error: expect.objectContaining({ message: "heartbeat storage failure" }) });
+    releaseExecution();
+    await stop();
   } finally {
     database.close();
   }

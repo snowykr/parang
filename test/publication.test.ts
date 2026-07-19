@@ -101,8 +101,22 @@ test("recovered CI dismisses only the authenticated exact-head request-changes r
     return { exitCode: 0, stdout: "{}", stderr: "" };
   });
 
-  await expect(dismissRequestChanges(api, pr, body)).resolves.toBeTrue();
+  await expect(dismissRequestChanges(api, pr, body)).resolves.toBe("dismissed");
   expect(requests.some((args) => args.includes("repos/acme/widget/pulls/7/reviews/42/dismissals") && args.includes("PUT"))).toBeTrue();
+});
+test("CI dismissal reports already-dismissed and rejects unauthenticated or wrong-head markers", async () => {
+  const body = "CI failed\n<!-- parang:ci-failure:dismiss-outcomes -->";
+  const outcome = async (records: unknown): Promise<string> => dismissRequestChanges(gateway(async (args) => {
+    if (args.includes("GET")) return { exitCode: 0, stdout: JSON.stringify(records), stderr: "" };
+    throw new Error("a non-active review must not be dismissed");
+  }), pr, body);
+
+  await expect(outcome([{ id: 42, body, user: { login: "owner" }, state: "DISMISSED", commit_id: headSha }])).resolves.toBe("already_dismissed");
+  await expect(outcome([
+    { id: 43, body, user: { login: "attacker" }, state: "CHANGES_REQUESTED", commit_id: headSha },
+    { id: 44, body, user: { login: "owner" }, state: "CHANGES_REQUESTED", commit_id: "b".repeat(40) },
+    { id: 45, body, user: { login: "owner" }, state: "APPROVED", commit_id: headSha },
+  ])).resolves.toBe("not_found");
 });
 test("an active duplicate publication reservation is never treated as confirmation", async () => {
   const database = new ParangDatabase(":memory:");
@@ -152,6 +166,33 @@ test("CI failure and later code-review request changes use distinct durable publ
     expect(ci.kind).toBe("published");
     expect(code.kind).toBe("published");
     expect(posted).toHaveLength(2);
+  } finally {
+    database.close();
+  }
+});
+test("completed CI publication reservations re-arm once dismissal is durable", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const actionKey = "publish-ci:REQUEST_CHANGES";
+    const completed = repositories.reserveAction(repository.id, pr.number, headSha, actionKey);
+    if (!completed) throw new Error("reservation must be created");
+    repositories.completeActionReservation(repository.id, pr.number, headSha, actionKey, completed.claimToken);
+
+    expect(repositories.rearmActionReservation(repository.id, pr.number, headSha, actionKey)).toBeTrue();
+    expect(repositories.rearmActionReservation(repository.id, pr.number, headSha, actionKey)).toBeTrue();
+    expect(repositories.reserveAction(repository.id, pr.number, headSha, actionKey)).not.toBeNull();
+
+    const reservedKey = "publish-ci:reserved";
+    expect(repositories.reserveAction(repository.id, pr.number, headSha, reservedKey)).not.toBeNull();
+    expect(repositories.rearmActionReservation(repository.id, pr.number, headSha, reservedKey)).toBeFalse();
+    const ambiguousKey = "publish-ci:ambiguous";
+    const ambiguous = repositories.reserveAction(repository.id, pr.number, headSha, ambiguousKey);
+    if (!ambiguous) throw new Error("reservation must be created");
+    repositories.markActionAmbiguous(repository.id, pr.number, headSha, ambiguousKey, ambiguous.claimToken);
+    expect(repositories.rearmActionReservation(repository.id, pr.number, headSha, ambiguousKey)).toBeFalse();
+    expect(repositories.rearmActionReservation(repository.id, pr.number, headSha, "publish-ci:missing")).toBeFalse();
   } finally {
     database.close();
   }

@@ -47,6 +47,28 @@ export class Repositories extends RepositoryWork {
     return this.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED', heartbeat_at = NULL, lease_expires_at = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND state = 'AMBIGUOUS'")
       .run(repositoryId, pullRequestNumber, headSha, actionKey).changes === 1;
   }
+  /** Records that ambiguous reconciliation proved this action made no external mutation. */
+  confirmAmbiguousActionAbsent(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): boolean {
+    return this.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND state = 'AMBIGUOUS'")
+      .run(canonicalizeJson({ outcome: "CONFIRMED_ABSENT" }), repositoryId, pullRequestNumber, headSha, actionKey).changes === 1;
+  }
+  isActionConfirmedAbsent(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): boolean {
+    const detail = this.actionReservationDetail(repositoryId, pullRequestNumber, headSha, actionKey);
+    return detail !== null && !Array.isArray(detail) && typeof detail === "object"
+      && (detail as Readonly<Record<string, JsonValue>>).outcome === "CONFIRMED_ABSENT";
+  }
+  /** Re-arms a completed action after its external mutation has been safely reversed. */
+  rearmActionReservation(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): boolean {
+    return this.database.transaction(() => {
+      const released = this.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND state = 'COMPLETED'")
+        .run(repositoryId, pullRequestNumber, headSha, actionKey).changes === 1;
+      if (released) return true;
+      const row = this.database.sqlite.query<{ state: string }, [string, number, string, string]>(
+        "SELECT state FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?",
+      ).get(repositoryId, pullRequestNumber, headSha, actionKey);
+      return row?.state === "RELEASED";
+    });
+  }
 
   markActionAmbiguous(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, claimToken: string): void {
     const timestamp = now();

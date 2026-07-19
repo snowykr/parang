@@ -4,19 +4,20 @@ import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { renderCiFailureReview } from "../src/review/renderer.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto" as const, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 
-test("FAILED CI publishes once without code review and PASSED later queues review", async () => {
+test("a repeated same-head CI failure republishes only after PASSED dismissal and re-arm", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const published: unknown[] = [];
     let cleared = 0;
-    const statuses: Array<"FAILED" | "PASSED"> = ["FAILED", "FAILED", "PASSED"];
+    const statuses: Array<"FAILED" | "PASSED"> = ["FAILED", "FAILED", "PASSED", "FAILED"];
     const runtime = {
       refreshCi: async () => ({
         repositoryId: repository.id,
@@ -35,7 +36,10 @@ test("FAILED CI publishes once without code review and PASSED later queues revie
         published.push(observation.failedChecks);
         repositories.completeActionReservation(observation.repositoryId, observation.pullRequestNumber, observation.headSha, actionKey, reservation.claimToken);
       },
-      clearCiFailure: async () => { cleared += 1; },
+      clearCiFailure: async (observation: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }) => {
+        cleared += 1;
+        expect(repositories.rearmActionReservation(observation.repositoryId, observation.pullRequestNumber, observation.headSha, "publish-ci:REQUEST_CHANGES")).toBeTrue();
+      },
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
 
@@ -45,8 +49,44 @@ test("FAILED CI publishes once without code review and PASSED later queues revie
     expect(repositories.claimNextReviewJob()).toBeNull();
 
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed"));
-    expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?").get(repository.id)?.state).toBe("QUEUED");
     expect(cleared).toBe(1);
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("failed-3"));
+    expect(published).toEqual([
+      [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
+      [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
+    ]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed-again"));
+    expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
+  } finally {
+    database.close();
+  }
+});
+test("FAILED revokes queued and running same-head work, and a later PASSED generation runs", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("review job was not claimed");
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+
+    let executions = 0;
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeFalse();
+    expect(await runOneReview(repositories, async () => {
+      executions += 1;
+      return { verdict: "MERGE_READY", detail: {} };
+    })).toBeFalse();
+    expect(executions).toBe(0);
+
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    expect(await runOneReview(repositories, async () => {
+      executions += 1;
+      return { verdict: "MERGE_READY", detail: {} };
+    })).toBeTrue();
+    expect(executions).toBe(1);
   } finally {
     database.close();
   }

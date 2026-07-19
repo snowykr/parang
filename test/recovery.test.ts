@@ -40,7 +40,7 @@ test("startup recovers active leases while periodic recovery only reclaims expir
     database.sqlite.query("UPDATE outbox SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeOutbox.id);
 
     expect(reconcileExpiredLeases({ repositories, at })).toEqual({ recoveredReviewJobs: 1, recoveredOutboxMessages: 1, ambiguousActions: 0 });
-    expect(() => repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toThrow();
+    expect(repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toBe("revoked");
     expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "MERGE_READY", {})).toThrow();
     expect(repositories.claimNextReviewJob()?.id).toBe(activeJob.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -118,6 +118,25 @@ test("CI polling retains failed and cancelled exact-head observations until they
     expect(repositories.listPendingCiObservations()).toEqual([
       { repositoryId: repository.id, pullRequestNumber: 8, headSha: cancelledHead },
     ]);
+  } finally {
+    database.close();
+  }
+});
+test("ambiguous CI publication proven absent remains durably distinct across PASSED replay", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const actionKey = "publish-ci:REQUEST_CHANGES";
+    const reservation = repositories.reserveAction(repository.id, 7, head, actionKey, { body: "CI failure marker" });
+    if (!reservation) throw new Error("reservation was not acquired");
+    repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
+
+    expect(repositories.confirmAmbiguousActionAbsent(repository.id, 7, head, actionKey)).toBeTrue();
+    expect(repositories.isActionConfirmedAbsent(repository.id, 7, head, actionKey)).toBeTrue();
+    expect(repositories.actionReservationDetail(repository.id, 7, head, actionKey)).toEqual({ outcome: "CONFIRMED_ABSENT" });
+    expect(reconcileStartup({ repositories, at })).toEqual({ recoveredReviewJobs: 0, recoveredOutboxMessages: 0, ambiguousActions: 0 });
+    expect(repositories.isActionConfirmedAbsent(repository.id, 7, head, actionKey)).toBeTrue();
   } finally {
     database.close();
   }

@@ -18,14 +18,16 @@ export async function runOneReview(
   const job = repositories.claimNextReviewJob();
   if (!job) return false;
   if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+  if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
   if (!repositories.getEnabledRepository(job.repositoryId)) {
     repositories.failReviewJob(job.id, job.claimToken, "Repository disabled");
     return true;
   }
   try {
     const result = await execute(job);
-    repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
+    if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
   } catch (error) {
+    if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     repositories.retryReviewJob(job.id, job.claimToken, error instanceof Error ? error.message : String(error));
     throw error;
   }

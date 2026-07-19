@@ -14,6 +14,8 @@ export interface PublishedVerdict {
   readonly body: string;
   readonly publication: "formal_review" | "comment";
 }
+export type RequestChangesDismissal = "dismissed" | "already_dismissed" | "not_found";
+
 export type PublicationMarker = `<!-- parang:${string} -->`;
 
 function publicationMarker(body: string): PublicationMarker {
@@ -33,17 +35,24 @@ function matchingPublication(value: unknown, marker: PublicationMarker, login: s
   return record.state === "CHANGES_REQUESTED" && typeof record.commit_id === "string"
     && headSha !== undefined && record.commit_id.toLowerCase() === headSha.toLowerCase();
 }
-function matchingReviewId(value: unknown, marker: PublicationMarker, login: string, headSha: string): number | undefined {
+function matchingRequestChangesReview(value: unknown, marker: PublicationMarker, login: string, headSha: string): { readonly id: number; readonly state: "CHANGES_REQUESTED" | "DISMISSED" } | undefined {
   if (Array.isArray(value)) {
+    let dismissed: { readonly id: number; readonly state: "CHANGES_REQUESTED" | "DISMISSED" } | undefined;
     for (const item of value) {
-      const id = matchingReviewId(item, marker, login, headSha);
-      if (id !== undefined) return id;
+      const review = matchingRequestChangesReview(item, marker, login, headSha);
+      if (review?.state === "CHANGES_REQUESTED") return review;
+      dismissed ??= review;
     }
-    return undefined;
+    return dismissed;
   }
-  if (!matchingPublication(value, marker, login, "REQUEST_CHANGES", headSha) || value === null || typeof value !== "object") return undefined;
-  const id = (value as Record<string, unknown>).id;
-  return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? id : undefined;
+  if (value === null || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const user = record.user;
+  if (typeof record.body !== "string" || !record.body.includes(marker) || user === null || typeof user !== "object" || Array.isArray(user)) return undefined;
+  if (String((user as Record<string, unknown>).login).toLowerCase() !== login.toLowerCase() || typeof record.commit_id !== "string" || record.commit_id.toLowerCase() !== headSha.toLowerCase()) return undefined;
+  const id = record.id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return undefined;
+  return record.state === "CHANGES_REQUESTED" || record.state === "DISMISSED" ? { id, state: record.state } : undefined;
 }
 
 /** Checks GitHub for a prior mutation bearing this review's deterministic marker. */
@@ -67,7 +76,7 @@ export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict,
   return { verdict, body: rendered, publication: verdict === "REQUEST_CHANGES" ? "formal_review" : "comment" };
 }
 /** Dismisses Parang's exact-head CI failure review after required CI recovers. */
-export async function dismissRequestChanges(gateway: GhGateway, pr: HeadPullRequestRef, body: string): Promise<boolean> {
+export async function dismissRequestChanges(gateway: GhGateway, pr: HeadPullRequestRef, body: string): Promise<RequestChangesDismissal> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   const rendered = renderParangBody(body);
@@ -75,10 +84,11 @@ export async function dismissRequestChanges(gateway: GhGateway, pr: HeadPullRequ
   const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
   const records = JSON.parse((await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"])).stdout) as unknown;
   const login = (await gateway.verifyUser()).login;
-  const reviewId = matchingReviewId(records, marker, login, pr.headSha);
-  if (reviewId === undefined) return false;
-  await gateway.run(["api", `${endpoint}/${reviewId}/dismissals`, "--method", "PUT", "--raw-field", "message=Required CI recovered; continuing with code review."]);
-  return true;
+  const review = matchingRequestChangesReview(records, marker, login, pr.headSha);
+  if (review === undefined) return "not_found";
+  if (review.state === "DISMISSED") return "already_dismissed";
+  await gateway.run(["api", `${endpoint}/${review.id}/dismissals`, "--method", "PUT", "--raw-field", "message=Required CI recovered; continuing with code review."]);
+  return "dismissed";
 }
 
 async function publishComment(gateway: GhGateway, pr: PullRequestRef, body: string): Promise<void> {
