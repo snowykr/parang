@@ -1,0 +1,121 @@
+import type { BundleToolRequestV1 } from "../review/bundle-tool.js";
+import {
+  DEFAULT_PROVIDER_ROUTE_IDS_V1,
+  PROVIDERS,
+  type Provider,
+  type Reasoning,
+  type RouteId as PolicyRouteId,
+} from "../../contracts/review-policy-v1/policy.js";
+
+export { DEFAULT_PROVIDER_ROUTE_IDS_V1 as ROUTE_IDS, PROVIDERS as PROVIDER_IDS };
+
+export type ProviderId = Provider;
+export type RouteId = PolicyRouteId;
+export type ReasoningEffort = Reasoning;
+
+export interface ProviderTarget {
+  readonly providerId: ProviderId;
+  readonly model: string;
+  readonly reasoning: ReasoningEffort;
+}
+
+export interface RouteConfig {
+  readonly routeId: RouteId;
+  readonly primary: ProviderTarget;
+  readonly fallbacks: readonly ProviderTarget[];
+}
+
+/** Opaque to logs and result payloads; only adapter implementations may read it. */
+export interface ProviderCredential {
+  readonly value: string;
+}
+
+export type ProviderCredentials = Partial<Record<ProviderId, ProviderCredential>>;
+
+export interface ProviderToolTranscript {
+  readonly calls: readonly Readonly<{ readonly op?: "list" | "read" | "search"; readonly status: "ok" | "error"; readonly resultEntryIds: readonly string[]; readonly rawBytes: number }>[];
+}
+
+export interface ProviderTool {
+  readonly name: "parang_bundle_read";
+  call(request: BundleToolRequestV1): object;
+  transcript(): ProviderToolTranscript;
+  transcriptDigest(): string;
+}
+
+export interface ProviderRequest {
+  readonly routeId: RouteId;
+  readonly model: string;
+  readonly reasoning: ReasoningEffort;
+  readonly prompt: string;
+  readonly signal: AbortSignal;
+  readonly maxOutputBytes: number;
+  /** A route-local sealed evidence reader. It is never serialized into prompts. */
+  readonly tool?: ProviderTool;
+}
+
+export type ProviderSuccess = {
+  readonly kind: "success";
+  readonly output: string;
+};
+
+export type ProviderFailureKind = "transient" | "timeout" | "schema" | "auth" | "permanent" | "cancelled";
+
+export type ProviderFailure = {
+  readonly kind: ProviderFailureKind;
+  readonly status?: number;
+  readonly retryAfterMs?: number;
+};
+
+export type ProviderResponse = ProviderSuccess | ProviderFailure;
+export class ProviderOutputValidationError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ProviderOutputValidationError";
+  }
+}
+
+export type OutputValidator<T> = (output: string) => T;
+
+export interface ProviderAdapter {
+  readonly providerId: ProviderId;
+  invoke(request: ProviderRequest, credential: ProviderCredential): Promise<ProviderResponse>;
+}
+
+export type ProviderAdapterMap = {
+  readonly [providerId in ProviderId]: ProviderAdapter;
+};
+
+export interface Clock {
+  now(): number;
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export interface AttemptOptions<T = string> {
+  /** Creates an isolated sealed evidence reader for each provider conversation. */
+  readonly toolFactory?: () => ProviderTool;
+  /**
+   * Validates a provider's successful raw output before it can be accepted.
+   * A thrown error rejects the output as schema-invalid.
+   */
+  readonly outputValidator?: OutputValidator<T>;
+  readonly timeoutMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly signal?: AbortSignal;
+  /** Returns false once the reviewed head/config is no longer current. */
+  readonly isCurrent: () => boolean | Promise<boolean>;
+  readonly clock?: Clock;
+}
+
+export type AttemptRecord = {
+  readonly providerId: ProviderId;
+  readonly model: string;
+  readonly retry: 0 | 1;
+  readonly outcome: Exclude<ProviderFailureKind, "cancelled">;
+};
+
+export type RouteAttemptOutcome<T = string> =
+  | { readonly kind: "success"; readonly output: T; readonly providerId: ProviderId; readonly model: string; readonly attempts: readonly AttemptRecord[]; readonly acceptedTool?: ProviderTool }
+  | { readonly kind: "cancelled"; readonly attempts: readonly AttemptRecord[] }
+  | { readonly kind: "exhausted"; readonly attempts: readonly AttemptRecord[] };

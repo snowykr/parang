@@ -1,0 +1,115 @@
+import type { BundleToolRequestV1 } from "../review/bundle-tool.js";
+import {
+  chatBody,
+  classifyStatus,
+  codexBody,
+  codexToolRound,
+  isAbort,
+  readBounded,
+  textFromChat,
+  textFromCodex,
+  toolCallsFromChat,
+  toolRequest,
+  type ProviderToolCall,
+} from "./http-adapter-protocol.js";
+import type { ProviderAdapter, ProviderCredential, ProviderRequest, ProviderResponse } from "./types.js";
+
+export interface HttpAdapterOptions {
+  readonly fetch?: typeof fetch;
+  readonly endpoints?: Partial<Record<ProviderAdapter["providerId"], string>>;
+}
+
+const defaultEndpoints = {
+  codex_oauth: "https://chatgpt.com/backend-api/codex/responses",
+  kimi_code_oauth: "https://api.kimi.com/coding/v1/chat/completions",
+  opencode_go_api: "https://api.opencode.ai/v1/chat/completions",
+  openrouter_api: "https://openrouter.ai/api/v1/chat/completions",
+} as const;
+export const MAX_TOOL_CALLS_PER_CONVERSATION = 32;
+export const MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION = 64 * 1024;
+
+function makeAdapter(
+  providerId: ProviderAdapter["providerId"],
+  endpoint: string,
+  fetchImplementation: typeof fetch,
+): ProviderAdapter {
+  return {
+    providerId,
+    async invoke(request: ProviderRequest, credential: ProviderCredential): Promise<ProviderResponse> {
+      try {
+        const messages: object[] = [{ role: "user", content: request.prompt }];
+        let codexInput: object[] = [{ role: "user", content: request.prompt }];
+        let toolCalls = 0;
+        let toolRequestBytes = 0;
+        const executeToolCalls = (calls: readonly ProviderToolCall[]): { id: string; request: BundleToolRequestV1; output: string }[] | undefined => {
+          if (request.tool === undefined || toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION) return undefined;
+          const validated = calls.map((call) => {
+            const parsed = toolRequest(call.arguments);
+            return parsed === undefined ? undefined : { id: call.id, request: parsed };
+          });
+          if (validated.some((call) => call === undefined)) return undefined;
+          const callsWithRequest = validated as { id: string; request: BundleToolRequestV1 }[];
+          const bytes = callsWithRequest.reduce((total, call) => total + new TextEncoder().encode(JSON.stringify(call.request)).byteLength, 0);
+          if (toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) return undefined;
+          toolCalls += callsWithRequest.length;
+          toolRequestBytes += bytes;
+          return callsWithRequest.map((call) => ({ ...call, output: JSON.stringify(request.tool!.call(call.request)) }));
+        };
+        for (let round = 0; round <= MAX_TOOL_CALLS_PER_CONVERSATION; round++) {
+          const body = providerId === "codex_oauth" ? codexBody(request, codexInput) : chatBody(request, messages);
+          const response = await fetchImplementation(endpoint, {
+            method: "POST",
+            headers: { authorization: `Bearer ${credential.value}`, "content-type": "application/json" },
+            body,
+            signal: request.signal,
+          });
+          if (!response.ok) return classifyStatus(response);
+          const raw = await readBounded(response, request.maxOutputBytes);
+          if (raw === undefined) return { kind: "schema" };
+          let parsed: unknown;
+          try { parsed = JSON.parse(raw); } catch { return { kind: "schema" }; }
+          if (providerId === "codex_oauth") {
+            const roundResult = codexToolRound(parsed);
+            if (roundResult === undefined) return { kind: "schema" };
+            if (roundResult.calls.length === 0) {
+              const output = textFromCodex(parsed);
+              return output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes ? { kind: "schema" } : { kind: "success", output };
+            }
+            const calls = executeToolCalls(roundResult.calls);
+            if (calls === undefined) return { kind: "schema" };
+            codexInput = [
+              ...codexInput,
+              ...roundResult.input,
+              ...calls.map((call) => ({ type: "function_call_output", call_id: call.id, output: call.output })),
+            ];
+            continue;
+          }
+          const calls = toolCallsFromChat(parsed);
+          if (calls === undefined) return { kind: "schema" };
+          if (calls.length === 0) {
+            const output = textFromChat(parsed);
+            return output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes ? { kind: "schema" } : { kind: "success", output };
+          }
+          const toolResults = executeToolCalls(calls);
+          if (toolResults === undefined) return { kind: "schema" };
+          messages.push({ role: "assistant", tool_calls: toolResults.map((call) => ({ id: call.id, type: "function", function: { name: request.tool!.name, arguments: JSON.stringify(call.request) } })) });
+          for (const call of toolResults) messages.push({ role: "tool", tool_call_id: call.id, content: call.output });
+        }
+        return { kind: "schema" };
+      } catch (error) {
+        return isAbort(error) ? { kind: "cancelled" } : { kind: "transient" };
+      }
+    },
+  };
+}
+
+export function createHttpAdapters(options: HttpAdapterOptions = {}) {
+  const fetchImplementation = options.fetch ?? globalThis.fetch;
+  const endpoint = (providerId: ProviderAdapter["providerId"]) => options.endpoints?.[providerId] ?? defaultEndpoints[providerId];
+  return {
+    codex_oauth: makeAdapter("codex_oauth", endpoint("codex_oauth"), fetchImplementation),
+    kimi_code_oauth: makeAdapter("kimi_code_oauth", endpoint("kimi_code_oauth"), fetchImplementation),
+    opencode_go_api: makeAdapter("opencode_go_api", endpoint("opencode_go_api"), fetchImplementation),
+    openrouter_api: makeAdapter("openrouter_api", endpoint("openrouter_api"), fetchImplementation),
+  } as const;
+}

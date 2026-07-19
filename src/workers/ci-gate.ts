@@ -1,0 +1,26 @@
+import type { CiStatus, Repositories, ReviewIdentity, ReviewJob } from "../storage/repositories.js";
+
+export interface CiObservation {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly status: CiStatus;
+  readonly sourceUrl?: string;
+  readonly baseSha?: string;
+  readonly reviewConfigId?: string;
+}
+
+/** Persists CI first, then atomically queues a review only for a passed current head. */
+export function processCiObservation(repositories: Repositories, observation: CiObservation): ReviewJob | null {
+  const identity: ReviewIdentity | undefined = observation.baseSha === undefined || observation.reviewConfigId === undefined
+    ? undefined
+    : { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId };
+  return repositories.recordCiAndEnqueue(
+    observation.repositoryId,
+    observation.pullRequestNumber,
+    observation.headSha,
+    observation.status,
+    observation.sourceUrl,
+    identity,
+  );
+}

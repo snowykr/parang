@@ -1,0 +1,244 @@
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import { parseReviewInputBaseV1, parseReviewInputV1, reviewInputDigest, type ReviewInputV1 } from "../contracts/review-input.js";
+import type { ChangedPathManifestEntryV1 } from "../contracts/bundle.js";
+import { parseUuid, type RouteOutputMetadata, type Verdict } from "../contracts/schemas.js";
+import type { ProviderTool, RouteAttemptOutcome } from "../providers/types.js";
+import type { RepositoryConfig } from "../config/types.js";
+import type { GhGateway } from "../github-user/gh-gateway.js";
+import type { HeadPullRequestRef } from "../github-user/types.js";
+import { aggregateReview } from "../review/aggregator.js";
+import { renderReview } from "../review/renderer.js";
+import { composePromptV1 } from "../../contracts/review-policy-v1/prompts.js";
+import { REVIEW_POLICY_VERSION } from "../../contracts/review-policy-v1/policy.js";
+import { dispatchReviewWorkspace } from "../workspace/clone.js";
+import { runReview } from "../workers/review.js";
+import { runSynthesis } from "../workers/synthesis.js";
+import { publicationConfirmsVerdict, publishReview } from "../workers/publication.js";
+import { mergeReview } from "../workers/merge.js";
+import { githubRequirementsSatisfied } from "./production-github-requirements.js";
+import { materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
+import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
+import { passed, storedReviewConfigId } from "./production-command.js";
+import type { ProductionReviewContext, ProductionReviewExecutor } from "./production.js";
+class StaleHeadError extends Error { constructor(message: string) { super(message); this.name = "StaleHeadError"; } }
+function isStaleHeadError(error: unknown): error is StaleHeadError { return error instanceof StaleHeadError || (error instanceof Error && /pull request head (does not match|changed while observing)/i.test(error.message)); }
+function detail(value: Record<string, JsonValue>): JsonValue { return value; }
+function bounded(value: string, maximum: number): string { return value.slice(0, maximum); }
+/** The closed production executor derives every verdict from the frozen route policy. */
+export const internalProductionReviewExecutor: ProductionReviewExecutor = {
+  async execute(job, context) {
+    const storedRepository = context.repositories.getEnabledRepository(job.repositoryId);
+    const repository: RepositoryConfig | undefined = storedRepository === undefined ? undefined : { ...storedRepository, enabled: true, mergeMode: storedRepository.mergeMode ?? "auto" };
+    if (!repository || repository.provider !== "github") throw new TypeError(`Production review references an unavailable GitHub repository: ${job.repositoryId}`);
+    const prRef = { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber };
+    const observeExactHead = async (): Promise<Readonly<{ pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>; checks: JsonValue }>> => {
+      if (context.gateway.getExactHeadObservations !== undefined) {
+        const observed = await context.gateway.getExactHeadObservations(prRef, job.headSha);
+        return { pr: observed.pullRequest, checks: JSON.parse(JSON.stringify(observed.checks)) as JsonValue };
+      }
+      const before = await context.gateway.getPullRequest(prRef);
+      if (before.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) throw new StaleHeadError("Pull request head does not match the requested exact SHA");
+      const checks = await context.gateway.getPullRequestChecks(prRef);
+      const after = await context.gateway.getPullRequest(prRef);
+      if (after.headRefOid.toLowerCase() !== job.headSha.toLowerCase()) throw new StaleHeadError("Pull request head changed while observing CI");
+      return { pr: after, checks: JSON.parse(JSON.stringify(checks)) as JsonValue };
+    };
+    const reviewConfigId = storedReviewConfigId(repository);
+    const expectedBaseSha = job.baseSha === undefined || job.baseSha.length === 0 ? undefined : job.baseSha;
+    const identityCurrent = (pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>): boolean =>
+      pr.state === "OPEN" && !pr.isDraft
+      && (expectedBaseSha === undefined || pr.baseRefOid.toLowerCase() === expectedBaseSha.toLowerCase())
+      && (job.reviewConfigId === undefined || job.reviewConfigId === "legacy" || job.reviewConfigId === reviewConfigId);
+    const repositoryCurrent = (): boolean => {
+      const currentRepository = context.repositories.getEnabledRepository(job.repositoryId);
+      return job.claimToken !== undefined
+        && context.repositories.hasLiveReviewClaim(job.id, job.claimToken)
+        && currentRepository !== undefined
+        && currentRepository.reviewConfigId === reviewConfigId;
+    };
+    const current = async (): Promise<boolean> => {
+      if (!repositoryCurrent()) return false;
+      try {
+        const observed = await observeExactHead();
+        return repositoryCurrent() && identityCurrent(observed.pr) && passed(JSON.parse(JSON.stringify(observed.checks)) as readonly { readonly bucket: string }[]);
+      } catch (error) {
+        if (isStaleHeadError(error)) return false;
+        throw error;
+      }
+    };
+    const branchProtectionEvidence = async (pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>): Promise<JsonValue> => {
+      const baseRefName = pr.baseRefName ?? repository.defaultBranch;
+      const encodedBaseRefName = encodeURIComponent(baseRefName);
+      const [classic, rulesets] = await Promise.all([context.gateway.run(["api", `repos/${repository.owner}/${repository.name}/branches/${encodedBaseRefName}/protection`, "--method", "GET"]), context.gateway.run(["api", `repos/${repository.owner}/${repository.name}/rules/branches/${encodedBaseRefName}?per_page=100`, "--method", "GET", "--paginate", "--slurp"])]);
+      if (rulesets.exitCode !== 0) throw new Error(`Cannot observe branch rulesets: ${rulesets.stderr}`);
+      if (classic.exitCode !== 0 && !/\b404\b|not found/i.test(classic.stderr)) {
+        throw new Error(`Cannot observe branch protection: ${classic.stderr}`);
+      }
+      return { baseRefName, classic: classic.exitCode === 0 ? JSON.parse(classic.stdout) : null, rulesets: JSON.parse(rulesets.stdout) } as JsonValue;
+    };
+    let sealedChangedPaths: readonly ChangedPathManifestEntryV1[] | undefined;
+    const mergeReadyCurrent = async (): Promise<boolean> => {
+      try {
+        const observed = await observeExactHead();
+        if (!repositoryCurrent() || !identityCurrent(observed.pr) || observed.pr.mergeable !== "MERGEABLE" || !passed(observed.checks as readonly { readonly bucket: string }[])) return false;
+        if (sealedChangedPaths === undefined) return false;
+        const login = context.credential.login ?? (await context.gateway.verifyUser()).login;
+        const requirementsSatisfied = await githubRequirementsSatisfied(
+          context.gateway,
+          repository,
+          observed.pr,
+          observed.checks as readonly { readonly name: string; readonly bucket: string }[],
+          login,
+          sealedChangedPaths,
+        );
+        if (!requirementsSatisfied) return false;
+        return repositoryCurrent() && identityCurrent((await observeExactHead()).pr) && repositoryCurrent();
+      } catch (error) {
+        if (isStaleHeadError(error)) return false;
+        return false;
+      }
+    };
+    const canMergeCurrentHead = mergeReadyCurrent;
+    let initial: Awaited<ReturnType<typeof observeExactHead>>;
+    try {
+      initial = await observeExactHead();
+    } catch (error) {
+      if (isStaleHeadError(error)) {
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: detail({ state: "STALE_HEAD", headSha: job.headSha }) };
+      }
+      throw error;
+    }
+    if (!repositoryCurrent() || !identityCurrent(initial.pr) || !passed(JSON.parse(JSON.stringify(initial.checks)) as readonly { readonly bucket: string }[])) return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: detail({ state: initial.pr.isDraft ? "DRAFT" : "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
+
+    return dispatchReviewWorkspace({
+      ciGate: { requirePassedExactHead: async () => current() },
+      clone: { repository: { owner: repository.owner, repo: repository.name }, headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, workspaceRoot: context.workspaceRoot },
+      dispatch: async (workspace) => {
+        const observed = await observeExactHead();
+        const prData = observed.pr;
+        if (!repositoryCurrent() || !identityCurrent(prData)) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: prData.isDraft ? "DRAFT" : "STALE_BASE", headSha: job.headSha }) };
+        const commitMessages = context.gateway.getPullRequestCommitMessages === undefined
+          ? []
+          : await context.gateway.getPullRequestCommitMessages(prRef);
+        const postIntent = await observeExactHead();
+        if (!repositoryCurrent() || !identityCurrent(postIntent.pr)) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "STALE_INTENT", headSha: job.headSha }) };
+        const reviewInputBase = parseReviewInputBaseV1({
+          schemaVersion: 1,
+          repository: { owner: repository.owner, name: repository.name },
+          pullRequestNumber: job.pullRequestNumber,
+          headSha: job.headSha,
+          baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
+          requestedAt: job.requestedAt,
+          perspectives: ["P1", "P2", "P3", "P4", "P5"],
+          reviewPolicyId: sha256Hex(REVIEW_POLICY_VERSION),
+          reviewConfigId,
+          untrustedPullRequestText: {
+            title: bounded(postIntent.pr.title ?? "(untitled)", 1024),
+            body: bounded(postIntent.pr.body ?? "", 100000),
+            commitMessages: commitMessages.map((message) => bounded(message, 10000)),
+          },
+        });
+        const reviewInput: ReviewInputV1 = parseReviewInputV1({ ...reviewInputBase, inputDigest: reviewInputDigest(reviewInputBase) });
+        const sealed = await materializeExactHeadBundle(workspace.path, context.runner, reviewInput, {
+          repository: repository.externalId,
+          pullRequestNumber: job.pullRequestNumber,
+          headSha: job.headSha,
+          baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
+          requestedAt: job.requestedAt,
+        }, {
+          checks: observed.checks,
+          protection: { headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, baseRefName: prData.baseRefName ?? repository.defaultBranch, reviewConfigId, state: prData.state, isDraft: prData.isDraft, mergeable: prData.mergeable, evaluated: await branchProtectionEvidence(prData) },
+        });
+        sealedChangedPaths = sealed.changedPaths;
+        const { sessions: readerSessions, toolForRoute } = createReviewSessions(sealed, reviewInput);
+        const bundle = { inputDigest: reviewInput.inputDigest, rootDigest: sealed.bundle.rootDigest, repository: repository.externalId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid } as JsonValue;
+        const expectedOutput: RouteOutputMetadata = { runId: parseUuid(job.id), inputDigest: reviewInput.inputDigest, headSha: reviewInput.headSha, baseSha: reviewInput.baseSha };
+        const prompt = (route: "P1" | "P2" | "P3" | "P4" | "P5" | "Challenger1" | "Challenger2" | "Synthesizer", extra: unknown): string => composePromptV1({ route, canonicalRouteInput: canonicalizeJson(JSON.parse(JSON.stringify({ ...expectedOutput, bundle, extra })) as JsonValue) });
+        const primary = await runReview({ adapters: context.adapters, credentials: context.credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute });
+        if (primary.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: primary.kind.toUpperCase(), attempts: primary.attempts.length }) };
+        const synthesis = await runSynthesis({
+          adapters: context.adapters,
+          credentials: context.credentials,
+          isCurrent: current,
+          expectedOutput,
+          primary: primary.results,
+          challengerOnePrompt: async (results) => prompt("Challenger1", { primary: [...results.values()] }),
+          challengerTwoPrompts: async (challenge) => challenge.missedFindings.map((finding) => ({ candidateId: finding.id, prompt: prompt("Challenger2", { finding }) })),
+          synthesizerPrompt: async (first, second) => prompt("Synthesizer", { first, second }),
+          toolForRoute,
+        });
+        if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), attempts: synthesis.attempts.length }) };
+        const acceptedTool = (outcome: RouteAttemptOutcome<unknown> | undefined, route: string): ProviderTool => {
+          if (outcome?.kind !== "success" || outcome.acceptedTool === undefined) throw new TypeError(`Accepted ${route} conversation has no evidence transcript`);
+          return outcome.acceptedTool;
+        };
+        for (const result of primary.results.values()) {
+          const tool = acceptedTool(primary.attempts[Number(result.perspectiveId.slice(1)) - 1], result.perspectiveId);
+          for (const finding of result.findings) validateFindingEvidence(finding, sealed, tool);
+        }
+        const challengerOneTool = acceptedTool(synthesis.attempts[0], "Challenger1");
+        for (const finding of synthesis.challengerOne.missedFindings) validateFindingEvidence(finding, sealed, challengerOneTool);
+        for (const disposition of synthesis.challengerOne.results) validateDispositionEvidence(disposition, sealed, "Challenger1", challengerOneTool);
+        for (const [index, challenge] of synthesis.challengerTwo.entries()) {
+          validateDispositionEvidence(challenge.result, sealed, "Challenger2", acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`));
+        }
+        const retainedResults = { primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as unknown as JsonValue;
+        if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+        const evidenceAttempt = context.repositories.getRunningReviewAttempt(job.id, job.claimToken) ?? { runId: job.claimToken, attempt: 0 };
+        await persistEvidence(context.evidenceRoot, evidenceAttempt, sealed, reviewInput, retainedResults);
+        if (context.evidenceRoot !== undefined) context.repositories.recordReviewEvidence(evidenceAttempt.runId);
+        const evidenceDigest = sha256Hex(canonicalizeJson({ bundle, primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as JsonValue));
+        const aggregate = aggregateReview([...primary.results.values()], synthesis.challengerOne, new Map(synthesis.challengerTwo.map((challenge) => [challenge.result.candidateId, challenge.result])));
+        const activePrimaryRoutes = ["P1", "P2", "P3", "P4", "P5"] as const;
+        const routeCoverageSatisfied = activePrimaryRoutes.every((route, index) => hasMeaningfulCoverage(acceptedTool(primary.attempts[index], route)))
+          && hasMeaningfulCoverage(acceptedTool(synthesis.attempts[0], "Challenger1"))
+          && synthesis.challengerTwo.every((challenge, index) => hasMeaningfulCoverage(acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`)));
+        const p4ReadExactHeadCi = hasReadEvidence(acceptedTool(primary.attempts[3], "P4"), sealed.ciEntryId);
+        const coverageSatisfied = routeCoverageSatisfied && p4ReadExactHeadCi;
+        const verdict: Verdict = coverageSatisfied ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
+        const pr: HeadPullRequestRef = { ...prRef, headSha: job.headSha };
+        const publishableVerdict: Verdict = verdict === "MERGE_READY" && !await mergeReadyCurrent() ? "OWNER_CONFIRMATION_REQUIRED" : verdict;
+        const body = renderReview({
+          verdict: publishableVerdict,
+          reviewedHeadSha: job.headSha,
+          baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
+          ci: "PASSED",
+          summary: synthesis.value.summary,
+          findings: aggregate.findings,
+          perspectives: [...primary.results.values()].map((result) => ({ id: result.perspectiveId, completion: result.completion, ...(result.limitations[0] === undefined ? {} : { limitation: result.limitations[0] }) })),
+          limitations: [...aggregate.limitations, ...synthesis.value.limitations],
+          evidenceDigest,
+          marker: `${job.id}:${job.headSha}`,
+        });
+        const publication = await publishReview(publishableVerdict, { repositories: context.repositories, repositoryId: repository.id, gateway: context.gateway, isCurrent: publishableVerdict === "MERGE_READY" ? mergeReadyCurrent : current, pr, body });
+        const merge = publishableVerdict !== "MERGE_READY" || !publicationConfirmsVerdict(publication)
+          ? undefined
+          : await mergeReview({ repositories: context.repositories, repositoryId: repository.id, credential: context.credential, runner: context.runner, pr, method: "SQUASH", reviewOnly: repository.mergeMode === "review_only", canMergeCurrentHead, publication });
+        return {
+          verdict: publishableVerdict,
+          detail: detail({
+            state: "COMPLETED",
+            evidenceDigest,
+            bundleRootDigest: sealed.bundle.rootDigest,
+            transcriptDigests: Object.fromEntries([...readerSessions.entries()].map(([session, tools]) => [session, tools.map((tool) => tool.transcriptDigest())])),
+            coverageSatisfied,
+            p4ReadExactHeadCi,
+            publication: publication.kind,
+            ...(merge === undefined ? {} : { merge: merge.kind }),
+          }),
+        };
+      },
+    }, {
+      githubUserCredential: context.credential,
+      git: async (command) => {
+        const result = await context.runner({
+          command: command.command,
+          args: command.args,
+          env: command.env ?? process.env,
+          ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
+        });
+        return { ...result, exitCode: result.exitCode ?? 1 };
+      },
+    });
+  },
+};
