@@ -79,6 +79,28 @@ test("lifecycle performs startup recovery once and only reclaims expired leases 
     database.close();
   }
 });
+test("CI polling retains failed and cancelled exact-head observations until they pass", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
+    const cancelledHead = "c".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 8, cancelledHead, "CANCELLED");
+
+    expect(repositories.listPendingCiObservations()).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
+      { repositoryId: repository.id, pullRequestNumber: 8, headSha: cancelledHead },
+    ]);
+
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    expect(repositories.listPendingCiObservations()).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: 8, headSha: cancelledHead },
+    ]);
+  } finally {
+    database.close();
+  }
+});
 test("lifecycle reconciles merge reservations after unrelated ambiguous actions", async () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -23,13 +23,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  /** Queues exactly one job only when the latest CI observation belongs to this exact head and passed. */
+  /** Returns each PR's latest non-passed exact-head observation for periodic CI refresh. */
   listPendingCiObservations(): readonly PendingCiObservation[] {
     const rows = this.database.sqlite.query<{
       repository_id: string;
       pull_request_number: number;
       head_sha: string;
-    }, []>("SELECT pending.repository_id, pending.pull_request_number, pending.head_sha FROM ci_snapshots AS pending WHERE pending.status = 'PENDING' AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid) ORDER BY pending.rowid").all();
+    }, []>("SELECT pending.repository_id, pending.pull_request_number, pending.head_sha FROM ci_snapshots AS pending WHERE pending.status != 'PASSED' AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid) ORDER BY pending.rowid").all();
     return rows.map((row) => ({
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
