@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readlink, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { cloneExactHead, dispatchReviewWorkspace } from "../src/workspace/clone.js";
@@ -147,6 +147,21 @@ test("read-only lock and cleanup remove a locked workspace without spawning shel
     await expect(stat(workspace)).rejects.toHaveProperty("code", "ENOENT");
   } finally {
     await chmod(root, 0o755);
+    await cleanupWorkspace(root);
+  }
+});
+test("read-only locking leaves tracked symbolic links intact and untraversed", async () => {
+  const root = await temporaryRoot();
+  const workspace = join(root, "symlinked");
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, "target.txt"), "review me");
+  await symlink("target.txt", join(workspace, "tracked-link"));
+  try {
+    await lockWorkspaceReadOnly(workspace, async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+
+    expect(await readlink(join(workspace, "tracked-link"))).toBe("target.txt");
+    expect((await stat(join(workspace, "target.txt"))).mode & 0o222).toBe(0);
+  } finally {
     await cleanupWorkspace(root);
   }
 });

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
+import { githubHost } from "../src/runtime/production-command.js";
 
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({
@@ -23,6 +24,11 @@ test("configuration accepts GitHub as the only provider", () => {
 test("GitHub API URLs resolve to the corresponding web host", () => {
   expect(githubApiHost("https://api.github.com")).toBe("github.com");
   expect(githubApiHost("https://github.example.com")).toBe("github.example.com");
+});
+
+test("production cloning normalizes the public GitHub API host", () => {
+  expect(githubHost("https://api.github.com")).toBe("github.com");
+  expect(githubHost("https://github.example.com")).toBe("github.example.com");
 });
 
 test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {

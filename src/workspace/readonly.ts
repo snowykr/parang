@@ -49,7 +49,7 @@ export async function runGitOrThrow(
 
 async function makeReadonly(path: string): Promise<void> {
   const metadata = await lstat(path);
-  if (metadata.isSymbolicLink()) throw new Error("Workspace contains a symbolic link and cannot be locked safely");
+  if (metadata.isSymbolicLink()) return;
   if (!metadata.isDirectory()) {
     await chmod(path, 0o444);
     return;
@@ -58,7 +58,7 @@ async function makeReadonly(path: string): Promise<void> {
   await Promise.all(entries.map(async (entry) => {
     const child = join(path, entry.name);
     const childMetadata = await lstat(child);
-    if (childMetadata.isSymbolicLink()) throw new Error("Workspace contains a symbolic link and cannot be locked safely");
+    if (childMetadata.isSymbolicLink()) return;
     await makeReadonly(child);
   }));
   await chmod(path, 0o555);

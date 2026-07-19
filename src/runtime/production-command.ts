@@ -24,5 +24,5 @@ export function githubHost(apiUrl: string | undefined): string | undefined {
   let url: URL;
   try { url = new URL(apiUrl); } catch { throw new TypeError("github.apiUrl must be an absolute URL"); }
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.pathname !== "/" || url.search !== "" || url.hash !== "") throw new TypeError("github.apiUrl must be an HTTPS origin");
-  return url.host;
+  return url.host === "api.github.com" ? "github.com" : url.host;
 }
