@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test";
+
+import { ConfigError, loadConfigText, parseConfig } from "../src/config/load.js";
+
+test("configuration accepts GitHub as the only provider", () => {
+  const config = parseConfig({
+    providers: { github: { apiUrl: "https://api.github.com" } },
+    repositories: [{
+      id: "acme/widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    }],
+  });
+
+  expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });
+  expect(config.repositories[0]?.mergeMode).toBe("auto");
+});
+
+test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {
+  expect(() => parseConfig({
+    providers: { gitlab: { apiUrl: "https://gitlab.com" } },
+    repositories: [],
+  })).toThrow(new ConfigError("providers.gitlab: is not supported"));
+
+  expect(() => loadConfigText(`
+[providers.gitlab]
+apiUrl = "https://gitlab.com"
+`)).toThrow(new ConfigError("providers.gitlab: is not supported"));
+
+  expect(() => parseConfig({
+    providers: { github: {} },
+    repositories: [{
+      id: "acme/widget",
+      provider: "gitlab",
+      externalId: "1",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    }],
+  })).toThrow(new ConfigError("repositories[0].provider: must be a supported provider"));
+});
+test("configuration preserves GitHub owner/name as the repository full_name identity", () => {
+  const config = parseConfig({
+    providers: { github: {} },
+    repositories: [{
+      id: "acme/widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    }],
+  });
+
+  expect(config.repositories[0]?.externalId).toBe("acme/widget");
+});
+test("configuration accepts a per-repository review-only merge mode", () => {
+  const config = parseConfig({
+    providers: { github: {} },
+    repositories: [{
+      id: "acme/widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      mergeMode: "review_only",
+    }],
+  });
+
+  expect(config.repositories[0]?.mergeMode).toBe("review_only");
+  expect(() => parseConfig({
+    providers: { github: {} },
+    repositories: [{
+      id: "acme/widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      mergeMode: "manual",
+    }],
+  })).toThrow(new ConfigError('repositories[0].mergeMode: must be "auto" or "review_only"'));
+});

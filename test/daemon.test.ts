@@ -1,0 +1,201 @@
+import { expect, test } from "bun:test";
+import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent } from "../src/cli/main.js";
+import { createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import type { ParangConfig } from "../src/config/types.js";
+
+const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto" as const, reviewConfigId: "c".repeat(64) };
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+
+test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const refreshCalls: unknown[] = [];
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, reviewConfigId: "d".repeat(64) }] };
+    const runtime = {
+      refreshCi: async (...args: unknown[]) => {
+        refreshCalls.push(args);
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+    };
+    const webhook = { deliveryId: "delivery-1", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
+
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+
+    expect(refreshCalls).toHaveLength(1);
+    expect(refreshCalls[0]).toMatchObject([{ id: repository.id, reviewConfigId: repository.reviewConfigId }, 7, headSha]);
+    const job = repositories.claimNextReviewJob();
+    expect(job).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+test("pull-request webhook identifies a configured repository by GitHub full_name", () => {
+  const config: ParangConfig = { providers: {}, repositories: [{ ...repository, externalId: "acme/widget" }] };
+
+  expect(interpretGitHubPullRequestEvent(config.repositories, {
+    deliveryId: "delivery-full-name",
+    event: "pull_request",
+    payload: { repository: { id: 987, full_name: "acme/widget" }, pull_request: { number: 7, head: { sha: headSha } } },
+  })).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
+});
+test("webhook dispatch honors production repository add and removal lifecycle", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const calls: string[] = [];
+    const runtime = {
+      refreshCi: async () => {
+        calls.push("refresh");
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+    };
+    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("added"));
+    expect(repositories.removeRepository(repository.id)).toBeTrue();
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("removed"));
+
+    expect(calls).toEqual(["refresh"]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("a failed webhook delivery remains eligible for an identical retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let attempts = 0;
+    const config: ParangConfig = { providers: {}, repositories: [repository] };
+    const runtime = {
+      refreshCi: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("transient provider failure");
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      diagnose: () => {},
+    };
+    const webhook = { deliveryId: "delivery-retry", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
+
+    await expect(dispatchDaemonWebhook(repositories, config, runtime, webhook)).rejects.toThrow("transient provider failure");
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+
+    expect(attempts).toBe(2);
+  } finally {
+    database.close();
+  }
+});
+
+test("PENDING webhook observation schedules no review until a PASSED observation for the same head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const config: ParangConfig = { providers: {}, repositories: [repository] };
+    const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
+    const runtime = {
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED" }),
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+    };
+    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
+
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-pending"));
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-passed"));
+    expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
+  } finally {
+    database.close();
+  }
+});
+test("production runtime requires no external executor environment and uses the internal stale-head terminal path", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const config: ParangConfig = { providers: { github: {} }, repositories: [repository] };
+    const environment = {
+      PARANG_GITHUB_USER_TOKEN: "user-token",
+      PARANG_CODEX_OAUTH_TOKEN: "codex",
+      PARANG_KIMI_CODE_OAUTH_TOKEN: "kimi",
+      PARANG_OPENCODE_GO_API_TOKEN: "opencode",
+      PARANG_OPENROUTER_API_TOKEN: "openrouter",
+      PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
+      PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
+    };
+    const runtime = await createProductionRuntime({
+      config,
+      repositories,
+      environment,
+      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
+    });
+
+    expect(runtime.executeReview).toBeDefined();
+    await expect(createProductionRuntime({
+      config,
+      repositories,
+      environment: { ...environment, PARANG_GITHUB_USER_TOKEN: "" },
+    })).rejects.toThrow("PARANG_GITHUB_USER_TOKEN must be set");
+
+    const stale = await internalProductionReviewExecutor.execute(
+      { id: "job", repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: "d".repeat(64), state: "QUEUED", requestedAt: "2026-01-01T00:00:00.000Z" },
+      {
+        config,
+        repositories,
+        credential: { kind: "github_user", token: "user-token" },
+        runner: async () => { throw new Error("must not auto-merge a stale head"); },
+        workspaceRoot: "/tmp/parang-production-test",
+        credentials: {},
+        adapters: {
+          codex_oauth: { providerId: "codex_oauth", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
+          kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
+          opencode_go_api: { providerId: "opencode_go_api", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
+          openrouter_api: { providerId: "openrouter_api", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
+        },
+        gateway: {
+          verifyUser: async () => ({ login: "owner" }),
+          getPullRequest: async () => ({ number: 7, headRefOid: "b".repeat(40), baseRefOid: "c".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+          getPullRequestChecks: async () => [],
+          run: async () => { throw new Error("must not publish a stale head"); },
+        },
+      },
+    );
+    expect(stale).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "STALE_HEAD", headSha } });
+  } finally {
+    database.close();
+  }
+});
+test("a fresh daemon instance does not resurrect a repository removed from SQLite by stale TOML", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const seeded = new Repositories(database);
+    seeded.upsertRepository(repository);
+    expect(seeded.removeRepository(repository.id)).toBeTrue();
+
+    const freshDaemon = new Repositories(database);
+    let refreshes = 0;
+    await dispatchDaemonWebhook(freshDaemon, { providers: {}, repositories: [repository] }, {
+      refreshCi: async () => {
+        refreshes += 1;
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY", detail: {} }),
+    }, { deliveryId: "stale-toml", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
+
+    expect(refreshes).toBe(0);
+    expect(freshDaemon.listEnabledRepositories()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});

@@ -1,0 +1,114 @@
+import { expect, test } from "bun:test";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
+import { startDaemonLifecycle, type DaemonRuntime } from "../src/cli/main.js";
+import { mergeReview } from "../src/workers/merge.js";
+
+const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
+const head = "a".repeat(40);
+const at = "2026-01-01T00:00:00.000Z";
+
+test("startup recovers active leases while periodic recovery only reclaims expired and NULL legacy rows", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED")!;
+    repositories.claimNextReviewJob();
+    const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
+    repositories.claimNextOutboxMessage();
+    const action = repositories.reserveAction(repository.id, 7, head, "publish:MERGE_READY");
+    expect(action).not.toBeNull();
+    if (action === null) throw new Error("action reservation was not acquired");
+    database.sqlite.query("UPDATE action_reservations SET lease_expires_at = ? WHERE repository_id = ? AND action_key = ?")
+      .run("2025-12-31T23:59:59.999Z", repository.id, "publish:MERGE_READY");
+    expect(() => repositories.heartbeatActionReservation(repository.id, 7, head, "publish:MERGE_READY", action.claimToken)).toThrow();
+    expect(() => repositories.releaseActionReservation(repository.id, 7, head, "publish:MERGE_READY", action.claimToken)).toThrow();
+
+    expect(reconcileStartup({ repositories, at })).toEqual({ recoveredReviewJobs: 1, recoveredOutboxMessages: 1, ambiguousActions: 1 });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state).toBe("PENDING");
+    expect(repositories.listAmbiguousActionReservations()).toHaveLength(1);
+
+    const activeJob = repositories.claimNextReviewJob()!;
+    const activeOutbox = repositories.claimNextOutboxMessage()!;
+    expect(reconcileExpiredLeases({ repositories, at })).toEqual({ recoveredReviewJobs: 0, recoveredOutboxMessages: 0, ambiguousActions: 0 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeJob.id);
+    database.sqlite.query("UPDATE outbox SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeOutbox.id);
+
+    expect(reconcileExpiredLeases({ repositories, at })).toEqual({ recoveredReviewJobs: 1, recoveredOutboxMessages: 1, ambiguousActions: 0 });
+    expect(() => repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toThrow();
+    expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "MERGE_READY", {})).toThrow();
+    expect(repositories.claimNextReviewJob()?.id).toBe(activeJob.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+test("lifecycle performs startup recovery once and only reclaims expired leases on its periodic pass", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    repositories.claimNextReviewJob();
+    let executeStarted = false;
+    let releaseExecution!: () => void;
+    const executionHeld = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const runtime: DaemonRuntime = {
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "PENDING" }),
+      executeReview: async () => {
+        executeStarted = true;
+        await executionHeld;
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} };
+      },
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 1_000,
+    };
+
+    const stop = startDaemonLifecycle(repositories, runtime);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    stop();
+    expect(executeStarted).toBeTrue();
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("RUNNING");
+    releaseExecution();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    database.close();
+  }
+});
+test("ambiguous and throwing exact-head merge attempts remain durable across restart reconciliation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pr = { owner: "acme", repo: "widget", number: 7, headSha: head };
+    const dependencies = {
+      repositories, repositoryId: repository.id, credential: { kind: "github_user" as const, token: "token" },
+      pr, method: "SQUASH" as const, reviewOnly: false, canMergeCurrentHead: async () => true,
+    };
+    await expect(mergeReview({ ...dependencies, runner: async () => ({ exitCode: null, stdout: "", stderr: "transport lost" }) })).resolves.toMatchObject({ kind: "ambiguous" });
+    expect(reconcileStartup({ repositories, at })).toMatchObject({ ambiguousActions: 0 });
+    expect(repositories.listAmbiguousActionReservations()).toHaveLength(1);
+
+    const secondHead = "b".repeat(40);
+    await expect(mergeReview({
+      ...dependencies,
+      pr: { ...pr, headSha: secondHead },
+      runner: async () => { throw new Error("process terminated after merge submission"); },
+    })).rejects.toThrow("process terminated");
+    expect(reconcileStartup({ repositories, at })).toMatchObject({ ambiguousActions: 0 });
+    expect(repositories.listAmbiguousActionReservations()).toHaveLength(2);
+  } finally {
+    database.close();
+  }
+});
+test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
+  const environment = await Bun.file("systemd/parang.env.example").text();
+  expect(environment).toContain("PARANG_DATABASE_PATH=");
+  expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
+  expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
+  expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
+});

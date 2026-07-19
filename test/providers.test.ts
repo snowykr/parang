@@ -1,0 +1,194 @@
+import { expect, test } from "bun:test";
+
+import { DEFAULT_PROVIDER_ROUTE_IDS_V1, DEFAULT_PROVIDER_ROUTES_V1 } from "../contracts/review-policy-v1/policy.js";
+import { attemptRoute } from "../src/providers/attempts.js";
+import { ROUTES, routeFor } from "../src/providers/routes.js";
+import { createHttpAdapters } from "../src/providers/http-adapters.js";
+import type { ProviderAdapterMap, ProviderRequest, ProviderResponse, RouteConfig } from "../src/providers/types.js";
+
+const route: RouteConfig = {
+  routeId: "P1",
+  primary: { providerId: "codex_oauth", model: "primary", reasoning: "high" },
+  fallbacks: [{ providerId: "kimi_code_oauth", model: "fallback", reasoning: "medium" }],
+};
+
+function adapters(responses: Record<string, ProviderResponse[]>, calls?: string[]): ProviderAdapterMap {
+  const adapter = (providerId: keyof ProviderAdapterMap) => ({
+    providerId,
+    invoke: async (request: ProviderRequest) => {
+      calls?.push(providerId);
+      expect(request.routeId).toBe("P1");
+      expect(request.signal.aborted).toBeFalse();
+      const response = responses[providerId]?.shift();
+      if (!response) throw new Error(`Unexpected ${providerId} invocation`);
+      return response;
+    },
+  });
+  return {
+    codex_oauth: adapter("codex_oauth"),
+    kimi_code_oauth: adapter("kimi_code_oauth"),
+    opencode_go_api: adapter("opencode_go_api"),
+    openrouter_api: adapter("openrouter_api"),
+  };
+}
+
+const credentials = { codex_oauth: { value: "one" }, kimi_code_oauth: { value: "two" } };
+test("HTTP provider completes a sealed bundle tool-call round trip through injected fetch", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const toolCalls: unknown[] = [];
+  const adapters = createHttpAdapters({
+    endpoints: { kimi_code_oauth: "https://tool-server.invalid/v1/chat" },
+    fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(body);
+      if (requests.length === 1) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { tool_calls: [{ id: "call-1", type: "function", function: { name: "parang_bundle_read", arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":0,\"op\":\"list\",\"args\":{\"cursor\":null,\"limit\":1}}" } }] } }],
+        }));
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: "sealed result" } }] }));
+    }) as unknown as typeof fetch,
+  });
+
+  const response = await adapters.kimi_code_oauth.invoke({
+    routeId: "P1",
+    model: "fake",
+    reasoning: "high",
+    prompt: "sealed prompt",
+    signal: new AbortController().signal,
+    maxOutputBytes: 1_024,
+    tool: {
+      name: "parang_bundle_read",
+      call(request) { toolCalls.push(request); return { status: "ok", entries: [] }; },
+      transcriptDigest: () => "d".repeat(64),
+      transcript: () => ({ calls: [] }),
+    },
+  }, { value: "credential" });
+
+  expect(response).toEqual({ kind: "success", output: "sealed result" });
+  expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } }]);
+  expect(requests).toHaveLength(2);
+  expect(JSON.stringify(requests[0])).toContain("parang_bundle_read");
+  expect(JSON.stringify(requests[1])).toContain("call-1");
+});
+test("Codex Responses provider completes a sealed bundle function-call round trip through injected fetch", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const toolCalls: unknown[] = [];
+  const adapters = createHttpAdapters({
+    endpoints: { codex_oauth: "https://tool-server.invalid/v1/responses" },
+    fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(body);
+      if (requests.length === 1) {
+        return new Response(JSON.stringify({
+          output: [{
+            type: "function_call",
+            name: "parang_bundle_read",
+            call_id: "call-1",
+            arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":0,\"op\":\"list\",\"args\":{\"cursor\":null,\"limit\":1}}",
+          }],
+        }));
+      }
+      return new Response(JSON.stringify({
+        output: [{ type: "message", content: [{ type: "output_text", text: "sealed Codex result" }] }],
+      }));
+    }) as unknown as typeof fetch,
+  });
+
+  const response = await adapters.codex_oauth.invoke({
+    routeId: "P1",
+    model: "fake",
+    reasoning: "high",
+    prompt: "sealed prompt",
+    signal: new AbortController().signal,
+    maxOutputBytes: 1_024,
+    tool: {
+      name: "parang_bundle_read",
+      call(request) { toolCalls.push(request); return { status: "ok", entries: [] }; },
+      transcriptDigest: () => "d".repeat(64),
+      transcript: () => ({ calls: [] }),
+    },
+  }, { value: "credential" });
+
+  expect(response).toEqual({ kind: "success", output: "sealed Codex result" });
+  expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } }]);
+  expect(requests).toHaveLength(2);
+  expect(requests[0]?.tools).toEqual([expect.objectContaining({ type: "function", name: "parang_bundle_read" })]);
+  expect(requests[1]?.input).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "function_call", call_id: "call-1" }),
+    expect.objectContaining({ type: "function_call_output", call_id: "call-1", output: JSON.stringify({ status: "ok", entries: [] }) }),
+  ]));
+});
+
+test("runtime routes preserve policy target order and per-target reasoning", () => {
+  expect(ROUTES.map((routeConfig) => routeConfig.routeId)).toEqual([...DEFAULT_PROVIDER_ROUTE_IDS_V1]);
+  for (const routeId of DEFAULT_PROVIDER_ROUTE_IDS_V1) {
+    const runtime = routeFor(routeId);
+    const policy = DEFAULT_PROVIDER_ROUTES_V1[routeId];
+    expect(runtime.primary).toEqual({ providerId: policy.primary.provider, model: policy.primary.model, reasoning: policy.primary.reasoning });
+    expect(runtime.fallbacks).toEqual(policy.fallbacks.map((target) => ({ providerId: target.provider, model: target.model, reasoning: target.reasoning })));
+  }
+});
+
+test("provider retries a transient primary result before using a successful fallback", async () => {
+  const outcome = await attemptRoute(route, adapters({
+    codex_oauth: [{ kind: "transient" }, { kind: "permanent" }],
+    kimi_code_oauth: [{ kind: "success", output: "review" }],
+  }), credentials, "prompt", { isCurrent: () => true });
+
+  expect(outcome).toEqual({
+    kind: "success", output: "review", providerId: "kimi_code_oauth", model: "fallback",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "transient" },
+      { providerId: "codex_oauth", model: "primary", retry: 1, outcome: "permanent" },
+    ],
+  });
+});
+test("schema-invalid output advances directly to a fallback without retrying the same target", async () => {
+  const calls: string[] = [];
+  const outcome = await attemptRoute(route, adapters({
+    codex_oauth: [{ kind: "success", output: "invalid" }],
+    kimi_code_oauth: [{ kind: "success", output: "valid" }],
+  }, calls), credentials, "prompt", {
+    isCurrent: () => true,
+    outputValidator: (output) => {
+      if (output !== "valid") throw new TypeError("invalid output");
+      return { parsed: output };
+    },
+  });
+
+  expect(outcome).toEqual({
+    kind: "success", output: { parsed: "valid" }, providerId: "kimi_code_oauth", model: "fallback",
+    attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }],
+  });
+  expect(calls).toEqual(["codex_oauth", "kimi_code_oauth"]);
+});
+
+test("provider exhausts all configured retries and fallbacks without inventing success", async () => {
+  const outcome = await attemptRoute(route, adapters({
+    codex_oauth: [{ kind: "timeout" }, { kind: "timeout" }],
+    kimi_code_oauth: [{ kind: "auth" }],
+  }), credentials, "prompt", { isCurrent: () => true });
+
+  expect(outcome).toEqual({
+    kind: "exhausted",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "timeout" },
+      { providerId: "codex_oauth", model: "primary", retry: 1, outcome: "timeout" },
+      { providerId: "kimi_code_oauth", model: "fallback", retry: 0, outcome: "auth" },
+    ],
+  });
+});
+test("missing provider credentials are recorded without invoking a provider", async () => {
+  const calls: string[] = [];
+  const injected = adapters({
+    codex_oauth: [{ kind: "success", output: "unexpected" }],
+    kimi_code_oauth: [{ kind: "success", output: "review" }],
+  }, calls);
+
+  await expect(attemptRoute(route, injected, { kimi_code_oauth: { value: "injected" } }, "prompt", { isCurrent: () => true })).resolves.toEqual({
+    kind: "success", output: "review", providerId: "kimi_code_oauth", model: "fallback",
+    attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "auth" }],
+  });
+  expect(calls).toEqual(["kimi_code_oauth"]);
+});
