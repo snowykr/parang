@@ -41,6 +41,8 @@ export interface CommandRequest {
 export interface CommandResult {
   readonly exitCode: number | null;
   readonly stdout: string;
+  /** Exact process stdout bytes when the runner can preserve them. */
+  readonly stdoutBytes?: Uint8Array;
   readonly stderr: string;
 }
 

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
-import { githubHost } from "../src/runtime/production-command.js";
+import { bunCommandRunner, githubHost } from "../src/runtime/production-command.js";
 
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({
@@ -31,6 +31,16 @@ test("production cloning normalizes the public GitHub API host", () => {
   expect(githubHost("https://github.example.com")).toBe("github.example.com");
 });
 
+test("production command runner preserves non-UTF-8 stdout bytes", async () => {
+  const result = await bunCommandRunner({
+    command: "bun",
+    args: ["-e", "process.stdout.write(Buffer.from([255, 0, 97]))"],
+    env: process.env,
+  });
+
+  expect(result.exitCode).toBe(0);
+  expect([...result.stdoutBytes ?? []]).toEqual([255, 0, 97]);
+});
 test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {
   expect(() => parseConfig({
     providers: { gitlab: { apiUrl: "https://gitlab.com" } },

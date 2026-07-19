@@ -5,8 +5,9 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   const stdin = request.stdin === undefined ? undefined : typeof request.stdin === "string" ? new TextEncoder().encode(request.stdin) : request.stdin;
   if (stdin !== undefined && stdin.byteLength > MAX_COMMAND_STDIN_BYTES) throw new RangeError(`Command stdin exceeds ${MAX_COMMAND_STDIN_BYTES} bytes`);
   const child = Bun.spawn([request.command, ...request.args], { env: request.env, ...(request.cwd === undefined ? {} : { cwd: request.cwd }), stdin: stdin ?? "ignore", stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  return { exitCode, stdout, stderr };
+  const [stdoutBuffer, stderr, exitCode] = await Promise.all([new Response(child.stdout).arrayBuffer(), new Response(child.stderr).text(), child.exited]);
+  const stdoutBytes = new Uint8Array(stdoutBuffer);
+  return { exitCode, stdout: new TextDecoder().decode(stdoutBytes), stdoutBytes, stderr };
 }
 export function passed(checks: readonly { readonly bucket: string }[]): boolean { return checks.length > 0 && checks.every(isPassed); }
 export function isPassed(check: { readonly bucket: string }): boolean { return check.bucket === "pass" || check.bucket === "PASS"; }

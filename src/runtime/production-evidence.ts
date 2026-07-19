@@ -16,7 +16,7 @@ function lineCount(bytes: Uint8Array): number {
 async function gitBlob(workspacePath: string, runner: CommandRunner, sha: string, path: string): Promise<Uint8Array | undefined> {
   const result = await runner({ command: "git", args: ["show", `${sha}:${path}`], env: process.env, cwd: workspacePath });
   if (result.exitCode !== 0) return undefined;
-  return new TextEncoder().encode(result.stdout);
+  return result.stdoutBytes ?? new TextEncoder().encode(result.stdout);
 }
 
 function parseChangedPaths(output: string): ChangedPath[] {
