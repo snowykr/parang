@@ -85,10 +85,10 @@ test("passed current head reviews primary perspectives serially with each route'
   expect([...outcome.results.keys()]).toEqual(["P1", "P2", "P3", "P4", "P5"]);
   expect(calls).toEqual([
     "build:P1", "P1:codex_oauth:high:prompt-P1",
-    "build:P2", "P2:kimi_code_oauth:high:prompt-P2",
-    "build:P3", "P3:codex_oauth:high:prompt-P3",
-    "build:P4", "P4:opencode_go_api:medium:prompt-P4",
-    "build:P5", "P5:kimi_code_oauth:medium:prompt-P5",
+    "build:P2", "P2:codex_oauth:high:prompt-P2",
+    "build:P3", "P3:codex_oauth:xhigh:prompt-P3",
+    "build:P4", "P4:codex_oauth:low:prompt-P4",
+    "build:P5", "P5:codex_oauth:low:prompt-P5",
   ]);
 });
 

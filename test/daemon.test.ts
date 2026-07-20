@@ -27,12 +27,20 @@ test("production provider credentials attach a trimmed Codex account ID only to 
     PARANG_CODEX_ACCOUNT_ID: "account-id",
   })).toEqual({ kimi_code_oauth: { value: "kimi-token" } });
 });
-test("Codex policy targets use the supported gpt-5.5 model", () => {
-  for (const route of Object.values(DEFAULT_PROVIDER_ROUTES_V1)) {
-    for (const target of [route.primary, ...route.fallbacks]) {
-      if (target.provider === "codex_oauth") expect(target.model).toBe("gpt-5.5");
-    }
-  }
+test("Codex policy assigns the 5.6 model family by review role", () => {
+  expect(Object.fromEntries(Object.entries(DEFAULT_PROVIDER_ROUTES_V1).map(([route, config]) => [
+    route,
+    { model: config.primary.model, reasoning: config.primary.reasoning },
+  ]))).toEqual({
+    P1: { model: "gpt-5.6-luna", reasoning: "high" },
+    P2: { model: "gpt-5.6-terra", reasoning: "high" },
+    P3: { model: "gpt-5.6-terra", reasoning: "xhigh" },
+    P4: { model: "gpt-5.6-luna", reasoning: "low" },
+    P5: { model: "gpt-5.6-terra", reasoning: "low" },
+    Challenger1: { model: "gpt-5.6-terra", reasoning: "xhigh" },
+    Challenger2: { model: "gpt-5.6-terra", reasoning: "xhigh" },
+    Synthesizer: { model: "gpt-5.6-sol", reasoning: "low" },
+  });
 });
 
 test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {

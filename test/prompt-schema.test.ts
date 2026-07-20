@@ -58,7 +58,7 @@ test("every route prompt explicitly maps its route to the required output kind",
     Synthesizer: "synthesizer",
   };
 
-  expect(REVIEW_POLICY_VERSION).toBe("review-policy-v5");
+  expect(REVIEW_POLICY_VERSION).toBe("review-policy-v6");
   for (const [route, kind] of Object.entries(expectedKinds) as [RouteId, string][]) {
     expect(ROUTE_KIND_LINES[route]).toBe(`TRUSTED ROUTE KIND: ${route} uses kind "${kind}".`);
     expect(composePromptV1({ route, canonicalRouteInput: "{}" })).toContain(ROUTE_KIND_LINES[route]);
