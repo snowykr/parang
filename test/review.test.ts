@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { aggregateReview, type ChallengeResultV1, type PerspectiveResultV1 } from "../src/review/aggregator.js";
+import { aggregateReview, aggregateReviewSafely, type ChallengeResultV1, type PerspectiveResultV1 } from "../src/review/aggregator.js";
 import { parseReviewModelOutputJson } from "../src/contracts/schemas.js";
 import { PARANG_FOOTER, renderReview } from "../src/review/renderer.js";
 
@@ -38,6 +38,16 @@ function perspectives(findings: unknown[]): PerspectiveResultV1[] {
 test("blocker confidence below the threshold requires owner confirmation", () => {
   const result = aggregateReview(perspectives([finding()]), challenge([disposition()]));
   expect(result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
+});
+test("safe aggregation downgrades invalid model graphs without publishing their findings", () => {
+  const result = aggregateReviewSafely(
+    perspectives([finding()]),
+    challenge([disposition(findingId, { evidenceIds: [] })]),
+  );
+  expect(result).toMatchObject({
+    valid: false,
+    result: { verdict: "OWNER_CONFIRMATION_REQUIRED", findings: [] },
+  });
 });
 
 test("malformed duplicate challenge graphs cannot derive a verdict", () => {

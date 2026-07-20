@@ -6,7 +6,7 @@ import type { ProviderTool, RouteAttemptOutcome } from "../providers/types.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
 import type { HeadPullRequestRef, MergeMethod } from "../github-user/types.js";
-import { aggregateReview } from "../review/aggregator.js";
+import { aggregateReviewSafely } from "../review/aggregator.js";
 import { renderReview } from "../review/renderer.js";
 import { composePromptV1 } from "../../contracts/review-policy-v1/prompts.js";
 import { REVIEW_POLICY_VERSION } from "../../contracts/review-policy-v1/policy.js";
@@ -165,10 +165,9 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         });
         if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), routeId: synthesis.kind === "exhausted" ? synthesis.routeId : null, attempts: synthesis.attempts.length, routeAttempts: synthesis.attempts.at(-1)?.attempts ?? [] }) };
         const acceptedTool = (outcome: RouteAttemptOutcome<unknown> | undefined, route: string): ProviderTool => {
-          if (outcome?.kind !== "success" || outcome.acceptedTool === undefined) throw new TypeError(`Accepted ${route} conversation has no evidence transcript`);
-          return outcome.acceptedTool;
+          if (outcome?.kind !== "success" || outcome.acceptedTool === undefined) throw new TypeError(`Accepted ${route} conversation has no evidence transcript`); return outcome.acceptedTool;
         };
-        const evidenceValid = modelEvidenceIsValid(() => {
+        let evidenceValid = modelEvidenceIsValid(() => {
           for (const result of primary.results.values()) {
             const tool = acceptedTool(primary.attempts[Number(result.perspectiveId.slice(1)) - 1], result.perspectiveId);
             for (const finding of result.findings) validateFindingEvidence(finding, sealed, tool);
@@ -186,7 +185,8 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         await persistEvidence(context.evidenceRoot, evidenceAttempt, sealed, reviewInput, retainedResults);
         if (context.evidenceRoot !== undefined) context.repositories.recordReviewEvidence(evidenceAttempt.runId);
         const evidenceDigest = sha256Hex(canonicalizeJson({ bundle, primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as JsonValue));
-        const aggregate = aggregateReview([...primary.results.values()], synthesis.challengerOne, new Map(synthesis.challengerTwo.map((challenge) => [challenge.result.candidateId, challenge.result])));
+        const { result: aggregate, valid: aggregateValid } = aggregateReviewSafely([...primary.results.values()], synthesis.challengerOne, new Map(synthesis.challengerTwo.map((challenge) => [challenge.result.candidateId, challenge.result])));
+        evidenceValid &&= aggregateValid;
         const activePrimaryRoutes = ["P1", "P2", "P3", "P4", "P5"] as const;
         const routeCoverageSatisfied = activePrimaryRoutes.every((route, index) => hasMeaningfulCoverage(acceptedTool(primary.attempts[index], route)))
           && hasMeaningfulCoverage(acceptedTool(synthesis.attempts[0], "Challenger1"))

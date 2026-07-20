@@ -14,6 +14,7 @@ import {
 export type { ChallengeDisposition as ChallengeDispositionV1, ChallengerOneOutput as ChallengeResultV1, PrimaryPerspectiveOutput as PerspectiveResultV1, Priority, ReviewFinding as FindingV1 };
 export type SynthesisMapV1 = Readonly<{ findingId: string; status: "accepted" | "rejected" | "duplicate"; canonicalId: string | null; priority: Priority | null; confidence: number | null; evidenceIds: readonly string[]; rawProvenance: readonly string[] }>;
 export interface AggregationResult { readonly verdict: Verdict; readonly findings: readonly ReviewFinding[]; readonly maps: readonly SynthesisMapV1[]; readonly limitations: readonly string[]; readonly unresolved: readonly string[]; }
+export interface SafeAggregationResult { readonly valid: boolean; readonly result: AggregationResult; }
 
 const priorityRank: Readonly<Record<Priority, number>> = { P0: 0, P1: 1, P2: 2, P3: 3 };
 function confidence(value: number, name: string): void { if (!Number.isFinite(value) || value < 0 || value > 1) throw new TypeError(`${name} confidence must be finite and between 0 and 1`); }
@@ -114,4 +115,21 @@ export function aggregateReview(primary: readonly PrimaryPerspectiveOutput[], fi
   for (const perspective of parsedPrimary) if (perspective.completion === "INCONCLUSIVE" && perspective.limitations.length === 0) unresolved.push(`${perspective.perspectiveId} is inconclusive without a limitation`);
   const verdict = deriveVerdictV1({ invalidOrIncomplete: parsedPrimary.some((item) => item.completion !== "COMPLETE"), unresolved: unresolved.length > 0, humanPolicyChoice: false, canonicalFindings: [...accepted.values()] });
   return Object.freeze({ verdict, findings: Object.freeze([...accepted.values()]), maps: Object.freeze(maps), limitations: Object.freeze(limitations), unresolved: Object.freeze(unresolved) });
+}
+export function aggregateReviewSafely(primary: readonly PrimaryPerspectiveOutput[], firstChallenge: ChallengerOneOutput, secondChallenges: ReadonlyMap<Uuid, ChallengeDisposition> = new Map()): SafeAggregationResult {
+  try {
+    return { valid: true, result: aggregateReview(primary, firstChallenge, secondChallenges) };
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return {
+      valid: false,
+      result: {
+        verdict: "OWNER_CONFIRMATION_REQUIRED",
+        findings: [],
+        maps: [],
+        limitations: ["Model aggregation validation failed; owner confirmation is required."],
+        unresolved: ["model aggregation validation failed"],
+      },
+    };
+  }
 }
