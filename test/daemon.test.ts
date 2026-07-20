@@ -248,6 +248,62 @@ test("daemon startup backfills discovered open pull requests exactly once", asyn
     database.close();
   }
 });
+test("daemon periodically discovers newly enabled repositories without duplicating exact heads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const addedRepository = { ...repository, id: "repo-2", externalId: "456", name: "new-widget" };
+    const disabledRepository = { ...repository, id: "repo-3", externalId: "789", name: "disabled-widget", enabled: false };
+    let startupDiscovered!: () => void;
+    let addedRefreshed!: () => void;
+    const startupDiscovery = new Promise<void>((resolve) => { startupDiscovered = resolve; });
+    const addedRefresh = new Promise<void>((resolve) => { addedRefreshed = resolve; });
+    const discoveredRepositoryIds: string[] = [];
+    let addedRefreshes = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async (configured) => {
+        discoveredRepositoryIds.push(configured.id);
+        if (configured.id === repository.id) {
+          startupDiscovered();
+          return [];
+        }
+        return configured.id === addedRepository.id
+          ? [{ repositoryId: configured.id, pullRequestNumber: 8, headSha, status: "PENDING" as const }]
+          : [];
+      },
+      refreshCi: async (configured, pullRequestNumber, observedHeadSha) => {
+        if (configured.id !== addedRepository.id) return undefined;
+        addedRefreshes += 1;
+        if (addedRefreshes > 1) return undefined;
+        addedRefreshed();
+        return { repositoryId: configured.id, pullRequestNumber, headSha: observedHeadSha, status: "PASSED" as const };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 60_000,
+    });
+    await startupDiscovery;
+    repositories.upsertRepository(addedRepository);
+    repositories.upsertRepository(disabledRepository);
+    await addedRefresh;
+    await Bun.sleep(20);
+
+    expect(discoveredRepositoryIds).toContain(addedRepository.id);
+    expect(discoveredRepositoryIds).not.toContain(disabledRepository.id);
+    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: addedRepository.id, pullRequestNumber: 8, headSha }]);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+
+    await stop();
+    const discoveriesAtStop = discoveredRepositoryIds.length;
+    const refreshesAtStop = addedRefreshes;
+    await Bun.sleep(10);
+    expect(discoveredRepositoryIds).toHaveLength(discoveriesAtStop);
+    expect(addedRefreshes).toBe(refreshesAtStop);
+  } finally {
+    database.close();
+  }
+});
 test("tracked closed exact head is cancelled before checks and removed from polling", async () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -9,8 +9,7 @@ import { runOneReview } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
-  readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup";
-  readonly error: unknown;
+  readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup"; readonly error: unknown;
 }
 export interface DaemonRuntime {
   readonly refreshCi: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<CiObservation | undefined>;
@@ -22,7 +21,7 @@ export interface DaemonRuntime {
   readonly reviewHeartbeatIntervalMs?: number;
   readonly webhookClaimLeaseMs?: number;
   readonly webhookHeartbeatIntervalMs?: number;
-  /** Authenticated startup backfill of currently open GitHub pull requests. */
+  /** Authenticated startup and periodic discovery of currently open GitHub pull requests. */
   readonly discoverOpenPullRequests?: (repository: RepositoryConfig) => Promise<readonly CiObservation[]>;
   /** Read-only observation of uncertain external merge mutations. */
   readonly reconcileAmbiguousMerge?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<void>;
@@ -68,7 +67,7 @@ function webhookPullRequest(repositories: readonly RepositoryConfig[], webhook: 
 }
 export function startDaemonLifecycle(repositories: Repositories, runtime: DaemonRuntime): () => Promise<void> {
   let stopped = false;
-  let reconciling = false;
+  let reconciling = false; let periodicReconciliation = false;
   let reviewing = false;
   let refreshingCi = false;
   let discovering = false;
@@ -77,10 +76,7 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
     else new StructuredLogger().error("daemon worker failed", { component, error });
   };
   const inFlight = new Set<Promise<void>>();
-  const track = (work: Promise<void>): void => {
-    inFlight.add(work);
-    void work.finally(() => inFlight.delete(work));
-  };
+  const track = (work: Promise<void>): void => { inFlight.add(work); void work.finally(() => inFlight.delete(work)); };
   const reconcile = async (): Promise<void> => {
     if (stopped || reconciling) return;
     reconciling = true;
@@ -152,6 +148,11 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
       diagnose("reconciliation", error);
     } finally { refreshingCi = false; }
   };
+  const reconcilePeriodically = async (): Promise<void> => {
+    if (stopped || periodicReconciliation) return;
+    periodicReconciliation = true;
+    try { await reconcile(); await refreshPendingCi(); await discoverOpenPullRequests(); } finally { periodicReconciliation = false; }
+  };
   const review = async (): Promise<void> => {
     if (stopped || reviewing) return;
     reviewing = true;
@@ -192,8 +193,7 @@ export function startDaemonLifecycle(repositories: Repositories, runtime: Daemon
     await review();
   })());
   const reconciliationTimer = setInterval(() => {
-    track(reconcile());
-    track(refreshPendingCi());
+    track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const reviewTimer = setInterval(() => { track(review()); }, runtime.reviewPollIntervalMs ?? 1_000);
   return async () => {
