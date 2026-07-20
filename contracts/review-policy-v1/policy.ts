@@ -1,4 +1,4 @@
-export const REVIEW_POLICY_VERSION = "review-policy-v3" as const;
+export const REVIEW_POLICY_VERSION = "review-policy-v4" as const;
 export const CONFIRMED_CONFIDENCE = 0.8 as const;
 export const PARANG_FOOTER = "[repo owner's parang agent 🔹]" as const;
 

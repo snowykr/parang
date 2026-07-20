@@ -12,8 +12,18 @@ export const ROUTE_BODIES: Readonly<Record<RouteId, string>> = Object.freeze({
   Challenger2: "TASK: Independently emit exactly one disposition for each supplied missed finding. PAYLOAD: {\"result\":ChallengeDisposition}.",
   Synthesizer: "TASK: Map supplied primary/challenge records only; preserve provenance, flatten duplicates, record conflicts. Proposed outcome is advisory. PAYLOAD: {\"summary\":string,\"limitations\":[string]}.",
 });
+export const ROUTE_KIND_LINES: Readonly<Record<RouteId, string>> = Object.freeze({
+  P1: "TRUSTED ROUTE KIND: P1 uses kind \"primary\".",
+  P2: "TRUSTED ROUTE KIND: P2 uses kind \"primary\".",
+  P3: "TRUSTED ROUTE KIND: P3 uses kind \"primary\".",
+  P4: "TRUSTED ROUTE KIND: P4 uses kind \"primary\".",
+  P5: "TRUSTED ROUTE KIND: P5 uses kind \"primary\".",
+  Challenger1: "TRUSTED ROUTE KIND: Challenger1 uses kind \"challenger1\".",
+  Challenger2: "TRUSTED ROUTE KIND: Challenger2 uses kind \"challenger2\".",
+  Synthesizer: "TRUSTED ROUTE KIND: Synthesizer uses kind \"synthesizer\".",
+});
 
-export const COMMON_SUFFIX = "Return exactly one JSON object and nothing else: {\"schemaVersion\":1,\"runId\":\"<copy input runId>\",\"inputDigest\":\"<copy input inputDigest>\",\"headSha\":\"<copy input headSha>\",\"baseSha\":\"<copy input baseSha>\",\"kind\":\"primary\"|\"challenger1\"|\"challenger2\"|\"synthesizer\",\"payload\":<the route PAYLOAD above>}. Use the kind for this route. All fields are required; no unknown fields. Evidence IDs are validated as in-bundle foreign keys by the runtime. Confidence must be finite in [0,1]; finding IDs must be globally unique. COMPLETE may contain zero findings. INCONCLUSIVE requires evidence-bearing limitations." as const;
+export const COMMON_SUFFIX = "Return exactly one JSON object and nothing else: {\"schemaVersion\":1,\"runId\":\"<copy input runId>\",\"inputDigest\":\"<copy input inputDigest>\",\"headSha\":\"<copy input headSha>\",\"baseSha\":\"<copy input baseSha>\",\"kind\":\"primary\"|\"challenger1\"|\"challenger2\"|\"synthesizer\",\"payload\":<the route PAYLOAD above>}. All fields are required; no unknown fields. Evidence IDs are validated as in-bundle foreign keys by the runtime. Confidence must be finite in [0,1]; finding IDs must be globally unique. COMPLETE may contain zero findings. INCONCLUSIVE requires evidence-bearing limitations." as const;
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -47,5 +57,5 @@ export interface PromptInputV1 {
 export function composePromptV1(input: PromptInputV1): string {
   const encoded = base64EncodeUtf8(input.canonicalRouteInput);
   const byteLength = new TextEncoder().encode(input.canonicalRouteInput).byteLength;
-  return `${COMMON_PREFIX}\n${ROUTE_BODIES[input.route]}\n${COMMON_SUFFIX}\nUNTRUSTED_INPUT_BASE64_LENGTH=${byteLength}\n${encoded}\n`;
+  return `${COMMON_PREFIX}\n${ROUTE_BODIES[input.route]}\n${ROUTE_KIND_LINES[input.route]}\n${COMMON_SUFFIX}\nUNTRUSTED_INPUT_BASE64_LENGTH=${byteLength}\n${encoded}\n`;
 }
