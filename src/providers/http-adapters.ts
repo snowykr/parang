@@ -4,6 +4,7 @@ import {
   classifyStatus,
   codexBody,
   codexResponseFromSse,
+  codexSseFailureCode,
   codexToolRound,
   isAbort,
   readBounded,
@@ -118,7 +119,12 @@ function makeAdapter(
           const parsed = providerId === "codex_oauth" ? codexResponseFromSse(raw) : (() => {
             try { return JSON.parse(raw) as unknown; } catch { return undefined; }
           })();
-          if (parsed === undefined) return { kind: "schema", diagnosticCode: "response_protocol_invalid" };
+          if (parsed === undefined) {
+            return {
+              kind: "schema",
+              diagnosticCode: providerId === "codex_oauth" ? codexSseFailureCode(raw) : "response_protocol_invalid",
+            };
+          }
           if (providerId === "codex_oauth") {
             const roundResult = codexToolRound(parsed);
             if (roundResult === undefined) return { kind: "schema", diagnosticCode: "tool_round_invalid" };
