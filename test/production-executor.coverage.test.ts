@@ -141,9 +141,75 @@ function adaptersWithInvalidEvidence(): ProviderAdapterMap {
     openrouter_api: invalid(complete.openrouter_api),
   };
 }
+function adaptersWithConfirmedRequestChange(): ProviderAdapterMap {
+  const findingId = "44444444-4444-4444-8444-444444444444";
+  const base = adaptersReadingSourceForEveryRoute();
+  const adapter = (providerId: keyof ProviderAdapterMap): ProviderAdapter => ({
+    ...base[providerId],
+    invoke: async (request, credential) => {
+      const response = await base[providerId].invoke(request, credential);
+      if (response.kind !== "success" || (request.routeId !== "P2" && request.routeId !== "Challenger1")) return response;
+      const listed = request.tool?.call({ tool: "parang_bundle_read", callIndex: 2, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string; size: number }[] } | undefined;
+      const sources = listed?.entries.filter((entry) => entry.kind === "blob") ?? [];
+      if (sources.length === 0) throw new Error("Missing sealed source reads");
+      for (const [index, source] of sources.entries()) {
+        request.tool?.call({ tool: "parang_bundle_read", callIndex: index + 3, op: "read", args: { entryId: source.entryId, offset: 0, length: source.size } });
+      }
+      const sourceIds = sources.map((source) => source.entryId);
+      const output = JSON.parse(response.output) as { payload: Record<string, unknown> };
+      output.payload = request.routeId === "P2"
+        ? {
+          perspectiveId: "P2",
+          completion: "COMPLETE",
+          findings: [{
+            id: findingId,
+            claim: "Systemd service hardening is incomplete.",
+            description: "The service lacks the required hardening setting.",
+            path: "reviewed.ts",
+            range: { start: 1, end: 1 },
+            evidence: ["The sealed source contains the affected service configuration."],
+            impact: "The service can run with unnecessary privileges.",
+            requiredFix: "Add the required systemd hardening setting.",
+            priority: "P1",
+            confidence: 1,
+            evidenceIds: sourceIds,
+          }],
+          limitations: [],
+        }
+        : {
+          results: [{
+            candidateId: findingId,
+            disposition: "CONFIRM",
+            confidence: 1,
+            duplicateOf: null,
+            oldPriority: null,
+            newPriority: null,
+            rationale: "The sealed source confirms the finding.",
+            evidenceIds: sourceIds,
+          }],
+          missedFindings: [],
+        };
+      return { kind: "success", output: JSON.stringify(output) };
+    },
+  });
+  return {
+    codex_oauth: adapter("codex_oauth"),
+    kimi_code_oauth: adapter("kimi_code_oauth"),
+    opencode_go_api: adapter("opencode_go_api"),
+    openrouter_api: adapter("openrouter_api"),
+  };
+}
 
+test("valid confirmed request changes publish despite incomplete coverage and never merge", async () => {
+  const execution = await executeCoverageTest(adaptersWithConfirmedRequestChange(), "parang-confirmed-request-change");
+  const body = (execution.result.detail as { readonly publicationBody: string }).publicationBody;
+  expect(execution.result).toMatchObject({ verdict: "REQUEST_CHANGES", detail: { coverageSatisfied: false } });
+  expect(execution.mergeCommands).toBe(0);
+  expect(body).toContain("Systemd service hardening is incomplete.");
+  expect(body).not.toContain("Automated review output was not safe to publish.");
+});
 
-test("a current executor materializes a readable sealed path index but requires tool coverage and never merges", async () => {
+test("valid no-finding evidence with incomplete coverage publishes only the server-authored owner confirmation", async () => {
   const indexReads: string[] = [];
   const execution = await executeCoverageTest(adapters(indexReads), "parang-executor");
   expect(execution.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");

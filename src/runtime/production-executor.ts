@@ -195,7 +195,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           ...activePrimaryRoutes.map((route, index) => acceptedTool(primary.attempts[index], route)),
           ...synthesis.attempts.map((attempt, index) => acceptedTool(attempt, index === 0 ? "Challenger1" : `Challenger2:${index}`)),
         ]);
-        const modelOutputPublishable = coverageSatisfied && evidenceValid;
+        const modelOutputPublishable = evidenceValid && (aggregate.verdict === "REQUEST_CHANGES" || coverageSatisfied);
         const verdict: Verdict = modelOutputPublishable ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
         const pr: HeadPullRequestRef = { ...prRef, headSha: job.headSha };
         const publishableVerdict: Verdict = verdict === "MERGE_READY" && !await mergeReadyCurrent() ? "OWNER_CONFIRMATION_REQUIRED" : verdict;
