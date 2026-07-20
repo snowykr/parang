@@ -83,10 +83,19 @@ function makeAdapter(
         let codexInput: object[] = [{ role: "user", content: request.prompt }];
         let toolCalls = 0;
         let toolRequestBytes = 0;
+        const parseProviderToolRequest = (call: ProviderToolCall, index: number): BundleToolRequestV1 | undefined => {
+          if (typeof call.arguments !== "object" || call.arguments === null || Array.isArray(call.arguments)) return undefined;
+          const source = call.arguments as Record<string, unknown>;
+          return toolRequest({
+            ...source,
+            tool: source.tool ?? request.tool?.name,
+            callIndex: source.callIndex ?? toolCalls + index,
+          });
+        };
         const executeToolCalls = (calls: readonly ProviderToolCall[]): { id: string; request: BundleToolRequestV1; output: string }[] | undefined => {
           if (request.tool === undefined || toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION) return undefined;
-          const validated = calls.map((call) => {
-            const parsed = toolRequest(call.arguments);
+          const validated = calls.map((call, index) => {
+            const parsed = parseProviderToolRequest(call, index);
             return parsed === undefined ? undefined : { id: call.id, request: parsed };
           });
           if (validated.some((call) => call === undefined)) return undefined;
@@ -106,10 +115,8 @@ function makeAdapter(
               output: JSON.stringify({ ok: false, error: { code: "evidence_budget_exhausted", message: "Finalize using evidence already read." } }),
             }));
           }
-          toolCalls += calls.length;
-          toolRequestBytes += bytes;
-          return calls.map((call) => {
-            const parsed = toolRequest(call.arguments);
+          const results = calls.map((call, index) => {
+            const parsed = parseProviderToolRequest(call, index);
             return {
               id: call.id,
               output: parsed === undefined
@@ -117,6 +124,9 @@ function makeAdapter(
                 : JSON.stringify(request.tool!.call(parsed)),
             };
           });
+          toolCalls += calls.length;
+          toolRequestBytes += bytes;
+          return results;
         };
         for (let round = 0; round <= MAX_TOOL_CALLS_PER_CONVERSATION + 1; round++) {
           const body = providerId === "codex_oauth" ? codexBody(request, codexInput) : chatBody(request, messages);

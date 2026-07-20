@@ -5,14 +5,12 @@ export function toolDeclaration(request: ProviderRequest): object | undefined {
   return {
     type: "function",
     name: request.tool.name,
-    description: "Read sealed review evidence. Match args to op exactly: list uses cursor and limit; read uses entryId, offset, and length; search uses query and maxResults.",
+    description: "Read sealed review evidence. Use op=list with cursor/limit, op=read with entryId/offset/length, or op=search with query/maxResults.",
     parameters: {
       type: "object",
       additionalProperties: false,
-      required: ["tool", "callIndex", "op", "args"],
+      required: ["op", "args"],
       properties: {
-        tool: { const: request.tool.name },
-        callIndex: { type: "integer", minimum: 0 },
         op: { enum: ["list", "read", "search"] },
         args: {
           type: "object",

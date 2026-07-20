@@ -141,16 +141,16 @@ export function toolRequest(value: unknown): BundleToolRequestV1 | undefined {
   if (!isObject(value) || !hasOnlyKeys(value, ["tool", "callIndex", "op", "args"])
     || value.tool !== "parang_bundle_read" || !isSafeInteger(value.callIndex) || value.callIndex < 0 || !isObject(value.args)) return undefined;
   const { callIndex, op, args } = value;
-  if (op === "list" && hasOnlyKeys(args, ["cursor", "limit"])
+  if (op === "list" && hasOnlyKeys(args, ["cursor", "limit"], ["entryId", "offset", "length", "query", "maxResults"])
     && (typeof args.cursor === "string" || args.cursor === null) && isSafeInteger(args.limit) && args.limit >= 1 && args.limit <= 100) {
     return { tool: "parang_bundle_read", callIndex, op, args: { cursor: args.cursor, limit: args.limit } };
   }
-  if (op === "read" && hasOnlyKeys(args, ["entryId", "offset", "length"])
+  if (op === "read" && hasOnlyKeys(args, ["entryId", "offset", "length"], ["cursor", "limit", "query", "maxResults"])
     && typeof args.entryId === "string" && isSafeInteger(args.offset) && args.offset >= 0
     && isSafeInteger(args.length) && args.length >= 1 && args.length <= 8192) {
     return { tool: "parang_bundle_read", callIndex, op, args: { entryId: args.entryId, offset: args.offset, length: args.length } };
   }
-  if (op === "search" && hasOnlyKeys(args, ["query", "maxResults"])
+  if (op === "search" && hasOnlyKeys(args, ["query", "maxResults"], ["cursor", "limit", "entryId", "offset", "length"])
     && typeof args.query === "string" && new TextEncoder().encode(args.query).byteLength <= 512
     && isSafeInteger(args.maxResults) && args.maxResults >= 1 && args.maxResults <= 20) {
     return { tool: "parang_bundle_read", callIndex, op, args: { query: args.query, maxResults: args.maxResults } };
@@ -245,6 +245,6 @@ function isSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value);
 }
 
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).every((key) => keys.includes(key));
+function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[], nullableExtras: readonly string[] = []): boolean {
+  return Object.entries(value).every(([key, item]) => keys.includes(key) || (nullableExtras.includes(key) && item === null));
 }
