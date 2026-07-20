@@ -208,13 +208,24 @@ export function codexResponseFromSse(raw: string): unknown | undefined {
   }
   return completed ? { output } : undefined;
 }
-export function codexSseFailureCode(raw: string): "response_incomplete" | "response_failed" | "response_protocol_invalid" {
+export function codexSseFailureCode(raw: string): "response_incomplete" | "response_failed" | "response_context_limit" | "response_server_failure" | "response_invalid_request" | "response_protocol_invalid" {
   for (const line of raw.replace(/\r\n/g, "\n").split("\n")) {
     if (!line.startsWith("data:")) continue;
     try {
-      const value = JSON.parse(line.slice(5).trimStart()) as { type?: unknown };
+      const value = JSON.parse(line.slice(5).trimStart()) as {
+        type?: unknown;
+        error?: { code?: unknown; type?: unknown };
+        response?: { error?: { code?: unknown; type?: unknown } };
+      };
       if (value.type === "response.incomplete") return "response_incomplete";
-      if (value.type === "error" || value.type === "response.error" || value.type === "response.failed") return "response_failed";
+      if (value.type === "error" || value.type === "response.error" || value.type === "response.failed") {
+        const error = value.error ?? value.response?.error;
+        const code = `${String(error?.code ?? "")}:${String(error?.type ?? "")}`.toLowerCase();
+        if (code.includes("context") || code.includes("token")) return "response_context_limit";
+        if (code.includes("server") || code.includes("internal")) return "response_server_failure";
+        if (code.includes("invalid") || code.includes("request")) return "response_invalid_request";
+        return "response_failed";
+      }
     } catch {
       return "response_protocol_invalid";
     }

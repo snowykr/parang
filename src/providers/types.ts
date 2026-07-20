@@ -72,7 +72,10 @@ export type ProviderDiagnosticCode =
   | "tool_execution_invalid"
   | "conversation_round_limit"
   | "response_incomplete"
-  | "response_failed";
+  | "response_failed"
+  | "response_context_limit"
+  | "response_server_failure"
+  | "response_invalid_request";
 
 export type ProviderFailure = {
   readonly kind: ProviderFailureKind;
