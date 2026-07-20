@@ -78,7 +78,7 @@ test("production command runner completes SIGKILL escalation after its leader ex
     })).rejects.toMatchObject({ kind: "timeout" });
     descendantPid = Number(await readFile(pidFile, "utf8"));
     const status = await readFile(`/proc/${descendantPid}/stat`, "utf8").catch(() => "");
-    expect(status === "" || status.split(" ")[2]).toBe("Z");
+    expect(["", "Z"]).toContain(status === "" ? "" : (status.split(" ")[2] ?? ""));
   } finally {
     if (descendantPid !== undefined) {
       try { process.kill(descendantPid, "SIGKILL"); } catch {}

@@ -71,10 +71,13 @@ export function chatBody(request: ProviderRequest, messages: readonly object[] =
 
 export function codexBody(request: ProviderRequest, input: string | readonly object[] = request.prompt): string {
   const tool = toolDeclaration(request);
+  const normalizedInput = typeof input === "string"
+    ? [{ role: "user", content: [{ type: "input_text", text: input }] }]
+    : input;
   return JSON.stringify({
     model: request.model,
     reasoning: { effort: request.reasoning },
-    input,
+    input: normalizedInput,
     store: false,
     stream: true,
     text: {

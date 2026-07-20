@@ -41,10 +41,12 @@ function adapters(responses: Record<string, ProviderResponse[]>, calls?: string[
 const credentials = { codex_oauth: { value: "one" }, kimi_code_oauth: { value: "two" } };
 test("Codex declaration exposes API-compatible closed bundle arguments", () => {
   const body = JSON.parse(codexBody({
-    routeId: "P1", model: "fake", reasoning: "high", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024,
+    routeId: "P1", model: "gpt-5.6-terra", reasoning: "xhigh", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024,
     tool: { name: "parang_bundle_read", call: () => ({}), transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) },
-  })) as { tools: Array<{ strict?: boolean; parameters: { oneOf?: unknown; anyOf?: unknown; properties: { args: { additionalProperties: boolean; properties: Record<string, unknown> } } } }> };
+  })) as { input: unknown; reasoning: unknown; tools: Array<{ strict?: boolean; parameters: { oneOf?: unknown; anyOf?: unknown; properties: { args: { additionalProperties: boolean; properties: Record<string, unknown> } } } }> };
   const declaration = body.tools[0];
+  expect(body.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "p" }] }]);
+  expect(body.reasoning).toEqual({ effort: "xhigh" });
   expect(declaration?.strict).toBeUndefined();
   expect(declaration?.parameters.oneOf).toBeUndefined();
   expect(declaration?.parameters.anyOf).toBeUndefined();
