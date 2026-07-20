@@ -142,17 +142,17 @@ export function toolRequest(value: unknown): BundleToolRequestV1 | undefined {
     || value.tool !== "parang_bundle_read" || !isSafeInteger(value.callIndex) || value.callIndex < 0 || !isObject(value.args)) return undefined;
   const { callIndex, op, args } = value;
   if (op === "list" && hasOnlyKeys(args, ["cursor", "limit"])
-    && (typeof args.cursor === "string" || args.cursor === null) && isSafeInteger(args.limit) && args.limit >= 1) {
+    && (typeof args.cursor === "string" || args.cursor === null) && isSafeInteger(args.limit) && args.limit >= 1 && args.limit <= 100) {
     return { tool: "parang_bundle_read", callIndex, op, args: { cursor: args.cursor, limit: args.limit } };
   }
   if (op === "read" && hasOnlyKeys(args, ["entryId", "offset", "length"])
     && typeof args.entryId === "string" && isSafeInteger(args.offset) && args.offset >= 0
-    && isSafeInteger(args.length) && args.length >= 1) {
+    && isSafeInteger(args.length) && args.length >= 1 && args.length <= 8192) {
     return { tool: "parang_bundle_read", callIndex, op, args: { entryId: args.entryId, offset: args.offset, length: args.length } };
   }
   if (op === "search" && hasOnlyKeys(args, ["query", "maxResults"])
     && typeof args.query === "string" && new TextEncoder().encode(args.query).byteLength <= 512
-    && isSafeInteger(args.maxResults) && args.maxResults >= 1) {
+    && isSafeInteger(args.maxResults) && args.maxResults >= 1 && args.maxResults <= 20) {
     return { tool: "parang_bundle_read", callIndex, op, args: { query: args.query, maxResults: args.maxResults } };
   }
   return undefined;

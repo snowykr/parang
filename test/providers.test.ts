@@ -106,6 +106,9 @@ test("Codex-generated bundle calls validate only their matching closed argument 
   ]);
   expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: {} })).toBeUndefined();
   expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1, extra: true } })).toBeUndefined();
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 101 } })).toBeUndefined();
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 8193 } })).toBeUndefined();
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "search", args: { query: "term", maxResults: 21 } })).toBeUndefined();
 });
 test("HTTP provider completes a sealed bundle tool-call round trip through injected fetch", async () => {
   const requests: Array<Record<string, unknown>> = [];
