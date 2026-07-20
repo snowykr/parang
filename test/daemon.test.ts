@@ -158,9 +158,6 @@ test("production runtime requires no external executor environment and uses the 
     const environment = {
       PARANG_GITHUB_USER_TOKEN: "user-token",
       PARANG_CODEX_OAUTH_TOKEN: "codex",
-      PARANG_KIMI_CODE_OAUTH_TOKEN: "kimi",
-      PARANG_OPENCODE_GO_API_TOKEN: "opencode",
-      PARANG_OPENROUTER_API_TOKEN: "openrouter",
       PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
       PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
     };
@@ -177,6 +174,34 @@ test("production runtime requires no external executor environment and uses the 
       repositories,
       environment: { ...environment, PARANG_GITHUB_USER_TOKEN: "" },
     })).rejects.toThrow("PARANG_GITHUB_USER_TOKEN must be set");
+    await expect(createProductionRuntime({
+      config,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "user-token",
+        PARANG_CODEX_OAUTH_TOKEN: " \t",
+        PARANG_KIMI_CODE_OAUTH_TOKEN: "\n",
+        PARANG_OPENCODE_GO_API_TOKEN: "  ",
+        PARANG_OPENROUTER_API_TOKEN: "\r\n",
+        PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
+        PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
+      },
+      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
+    })).rejects.toThrow("At least one provider credential must be set");
+    await expect(createProductionRuntime({
+      config,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "user-token",
+        PARANG_CODEX_OAUTH_TOKEN: " \t",
+        PARANG_KIMI_CODE_OAUTH_TOKEN: "\n",
+        PARANG_OPENCODE_GO_API_TOKEN: "opencode",
+        PARANG_OPENROUTER_API_TOKEN: "\r\n",
+        PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
+        PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
+      },
+      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
+    })).resolves.toMatchObject({ executeReview: expect.any(Function) });
 
     const stale = await internalProductionReviewExecutor.execute(
       { id: "job", repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: "d".repeat(64), state: "QUEUED", requestedAt: "2026-01-01T00:00:00.000Z" },

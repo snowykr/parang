@@ -1,4 +1,4 @@
-export const REVIEW_POLICY_VERSION = "review-policy-v1" as const;
+export const REVIEW_POLICY_VERSION = "review-policy-v2" as const;
 export const CONFIRMED_CONFIDENCE = 0.8 as const;
 export const PARANG_FOOTER = "[repo owner's parang agent 🔹]" as const;
 
@@ -51,14 +51,14 @@ const frozenRoute = (primary: ProviderTargetV1, ...fallbacks: readonly ProviderT
   Object.freeze({ primary: Object.freeze(primary), fallbacks: Object.freeze(fallbacks.map((fallback) => Object.freeze(fallback))) });
 
 export const DEFAULT_PROVIDER_ROUTES_V1: Readonly<Record<RouteId, RouteContractV1>> = Object.freeze({
-  P1: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "openrouter_api", model: "anthropic/claude-sonnet-4", reasoning: "high" }),
-  P2: frozenRoute({ provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
-  P3: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }),
-  P4: frozenRoute({ provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }, { provider: "codex_oauth", model: "gpt-5", reasoning: "medium" }),
-  P5: frozenRoute({ provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "openrouter_api", model: "anthropic/claude-sonnet-4", reasoning: "medium" }),
-  Challenger1: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }),
-  Challenger2: frozenRoute({ provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }),
-  Synthesizer: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "medium" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "medium" }),
+  P1: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "openrouter_api", model: "anthropic/claude-sonnet-4", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
+  P2: frozenRoute({ provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }, { provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }),
+  P3: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
+  P4: frozenRoute({ provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }, { provider: "codex_oauth", model: "gpt-5", reasoning: "medium" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "medium" }),
+  P5: frozenRoute({ provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "openrouter_api", model: "anthropic/claude-sonnet-4", reasoning: "medium" }, { provider: "codex_oauth", model: "gpt-5", reasoning: "medium" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
+  Challenger1: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }),
+  Challenger2: frozenRoute({ provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }, { provider: "codex_oauth", model: "gpt-5", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }),
+  Synthesizer: frozenRoute({ provider: "codex_oauth", model: "gpt-5", reasoning: "medium" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "medium" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
 });
 
 export type Completion = "COMPLETE" | "INCONCLUSIVE";

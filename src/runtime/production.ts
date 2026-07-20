@@ -25,12 +25,22 @@ export interface ProductionReviewContext {
 }
 export interface ProductionRuntimeOptions { readonly config: ParangConfig; readonly repositories: Repositories; readonly runner?: CommandRunner; readonly environment?: Readonly<Record<string, string | undefined>>; }
 const providerEnvironment: Readonly<Record<keyof ProviderCredentials, string>> = { codex_oauth: "PARANG_CODEX_OAUTH_TOKEN", kimi_code_oauth: "PARANG_KIMI_CODE_OAUTH_TOKEN", opencode_go_api: "PARANG_OPENCODE_GO_API_TOKEN", openrouter_api: "PARANG_OPENROUTER_API_TOKEN" };
+function configuredProviderCredentials(environment: Readonly<Record<string, string | undefined>>): ProviderCredentials {
+  const credentials: ProviderCredentials = {};
+  for (const [provider, name] of Object.entries(providerEnvironment) as [keyof ProviderCredentials, string][]) {
+    const value = environment[name]?.trim();
+    if (value !== undefined && value !== "") credentials[provider] = { value };
+  }
+  if (Object.keys(credentials).length === 0) throw new Error("At least one provider credential must be set");
+  return credentials;
+}
+
 /** Creates the only daemon runtime permitted in production: authenticated GitHub and frozen internal review routes are mandatory. */
 export async function createProductionRuntime(options: ProductionRuntimeOptions): Promise<DaemonRuntime> {
   const environment = options.environment ?? process.env;
   const host = githubHost(options.config.providers.github?.apiUrl);
   const credential: GitHubUserCredential = { kind: "github_user", token: required(environment, "PARANG_GITHUB_USER_TOKEN"), ...(environment.PARANG_GITHUB_USER_LOGIN === undefined ? {} : { login: environment.PARANG_GITHUB_USER_LOGIN }), ...(host === undefined ? {} : { host }) };
-  const credentials = Object.fromEntries(Object.entries(providerEnvironment).map(([provider, name]) => [provider, { value: required(environment, name) }])) as ProviderCredentials;
+  const credentials = configuredProviderCredentials(environment);
   const runner = options.runner ?? bunCommandRunner;
   const gateway = createGhGateway(credential, runner, environment);
   await gateway.verifyUser(credential.login);

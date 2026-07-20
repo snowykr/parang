@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { DEFAULT_PROVIDER_ROUTE_IDS_V1, DEFAULT_PROVIDER_ROUTES_V1 } from "../contracts/review-policy-v1/policy.js";
+import { DEFAULT_PROVIDER_ROUTE_IDS_V1, DEFAULT_PROVIDER_ROUTES_V1, PROVIDERS } from "../contracts/review-policy-v1/policy.js";
 import { attemptRoute } from "../src/providers/attempts.js";
 import { ROUTES, routeFor } from "../src/providers/routes.js";
 import { createHttpAdapters } from "../src/providers/http-adapters.js";
@@ -128,6 +128,34 @@ test("runtime routes preserve policy target order and per-target reasoning", () 
     expect(runtime.primary).toEqual({ providerId: policy.primary.provider, model: policy.primary.model, reasoning: policy.primary.reasoning });
     expect(runtime.fallbacks).toEqual(policy.fallbacks.map((target) => ({ providerId: target.provider, model: target.model, reasoning: target.reasoning })));
   }
+});
+test("every policy route selects each available provider with its own model and reasoning", async () => {
+  const calls: Array<{ providerId: string; routeId: string; model: string; reasoning: string }> = [];
+  const adapter = (providerId: keyof ProviderAdapterMap) => ({
+    providerId,
+    invoke: async (request: ProviderRequest): Promise<ProviderResponse> => {
+      calls.push({ providerId, routeId: request.routeId, model: request.model, reasoning: request.reasoning });
+      return { kind: "success", output: "review" };
+    },
+  });
+  const availableAdapters = {
+    codex_oauth: adapter("codex_oauth"),
+    kimi_code_oauth: adapter("kimi_code_oauth"),
+    opencode_go_api: adapter("opencode_go_api"),
+    openrouter_api: adapter("openrouter_api"),
+  };
+  const expectedCalls: Array<{ providerId: string; routeId: string; model: string; reasoning: string }> = [];
+  for (const providerId of PROVIDERS) {
+    for (const routeId of DEFAULT_PROVIDER_ROUTE_IDS_V1) {
+      const route = routeFor(routeId);
+      const target = [route.primary, ...route.fallbacks].find((candidate) => candidate.providerId === providerId);
+      if (target === undefined) throw new Error(`Missing ${providerId} route target for ${routeId}`);
+      const outcome = await attemptRoute(route, availableAdapters, { [providerId]: { value: providerId } }, "prompt", { isCurrent: () => true });
+      expect(outcome).toMatchObject({ kind: "success", providerId, model: target.model });
+      expectedCalls.push({ providerId, routeId, model: target.model, reasoning: target.reasoning });
+    }
+  }
+  expect(calls).toEqual(expectedCalls);
 });
 
 test("provider retries a transient primary result before using a successful fallback", async () => {
