@@ -9,9 +9,10 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ProviderAdapter, ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
 import { adapters, adaptersReadingSourceForEveryRoute, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
+import { CommandExecutionError } from "../src/runtime/production-command.js";
 import { createReviewWideBudget } from "../src/workers/review.js";
 
-async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number }> {
+async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly providerInvocations: number }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
@@ -22,9 +23,24 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
   const commands: string[] = [];
   let mergeCommands = 0;
   let publications = 0;
+  let providerInvocations = 0;
+  const countInvocations = (adapter: ProviderAdapter): ProviderAdapter => ({
+    ...adapter,
+    invoke: async (request, credential) => {
+      providerInvocations += 1;
+      return adapter.invoke(request, credential);
+    },
+  });
+  const countedAdapters: ProviderAdapterMap = {
+    codex_oauth: countInvocations(adaptersForTest.codex_oauth),
+    kimi_code_oauth: countInvocations(adaptersForTest.kimi_code_oauth),
+    opencode_go_api: countInvocations(adaptersForTest.opencode_go_api),
+    openrouter_api: countInvocations(adaptersForTest.openrouter_api),
+  };
   const runner: CommandRunner = async (command) => {
     commands.push(command.args.join(" "));
     if (command.command === "gh") mergeCommands += 1;
+    if (command.args[0] === "init" && cloneFailure !== undefined) throw cloneFailure;
     if (command.args[0] === "init") await populateCheckout(command.cwd ?? workspaceRoot);
     if (command.args[0] === "rev-parse") {
       return { exitCode: 0, stdout: `${command.args.at(-1)?.startsWith(baseSha) ? baseSha : headSha}\n`, stderr: "" };
@@ -45,10 +61,10 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
   };
   try {
     const result = await internalProductionReviewExecutor.execute(claimedJob, {
-      config, repositories, gateway, credential: { kind: "github_user", token: "test" }, adapters: adaptersForTest,
+      config, repositories, gateway, credential: { kind: "github_user", token: "test" }, adapters: countedAdapters,
       credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" }, openrouter_api: { value: "test" } }, runner, workspaceRoot,
     });
-    return { result, commands, mergeCommands, publications };
+    return { result, commands, mergeCommands, publications, providerInvocations };
   } finally {
     database.close();
   }
@@ -157,4 +173,16 @@ test("an oversized changed head blob requires owner confirmation before provider
   expect(providerRoutes).toBe(0);
   expect(execution.publications).toBe(0);
   expect(execution.mergeCommands).toBe(0);
+});
+test("clone command resource exhaustion requires owner confirmation before provider, publication, or merge effects", async () => {
+  for (const kind of ["timeout", "stdout_overflow", "stderr_overflow"] as const) {
+    const execution = await executeCoverageTest(adapters([]), `parang-clone-${kind}`, false, new CommandExecutionError(kind));
+    expect(execution.result).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "COMMAND_RESOURCE_EXHAUSTED", headSha } });
+    expect(execution.providerInvocations).toBe(0);
+    expect(execution.publications).toBe(0);
+    expect(execution.mergeCommands).toBe(0);
+  }
+});
+test("ordinary clone failures remain thrown and never become owner confirmation", async () => {
+  await expect(executeCoverageTest(adapters([]), "parang-clone-failure", false, new Error("clone failed"))).rejects.toThrow("clone failed");
 });

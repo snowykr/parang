@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
 import { bunCommandRunner, githubHost } from "../src/runtime/production-command.js";
 
@@ -41,11 +43,48 @@ test("production command runner preserves non-UTF-8 stdout bytes", async () => {
   expect(result.exitCode).toBe(0);
   expect([...result.stdoutBytes ?? []]).toEqual([255, 0, 97]);
 });
-test("production command runner kills timeout and output-overflow processes", async () => {
+test("production command runner hard-kills a SIGTERM-ignoring process group", async () => {
+  const started = performance.now();
+  await expect(bunCommandRunner({
+    command: "bun",
+    args: ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1_000)"],
+    env: process.env,
+    timeoutMs: 20,
+  })).rejects.toMatchObject({ kind: "timeout" });
+  expect(performance.now() - started).toBeLessThan(1_000);
+});
+test("production command runner kills output-overflow processes", async () => {
   const request = (args: readonly string[], limits: Record<string, number>) => bunCommandRunner({ command: "bun", args, env: process.env, ...limits });
-  await expect(request(["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 20 })).rejects.toMatchObject({ kind: "timeout" });
   await expect(request(["-e", "process.stdout.write('x'.repeat(32))"], { maxStdoutBytes: 16 })).rejects.toMatchObject({ kind: "stdout_overflow" });
   await expect(request(["-e", "process.stderr.write('x'.repeat(32))"], { maxStderrBytes: 16 })).rejects.toMatchObject({ kind: "stderr_overflow" });
+});
+test("production command runner cancels locked continuous streams without hanging", async () => {
+  const request = (script: string, options: Record<string, number>) => bunCommandRunner({ command: "bun", args: ["-e", script], env: process.env, ...options });
+  const started = performance.now();
+  await expect(request("process.stdout.write('x'); setInterval(() => process.stdout.write('x'), 1)", { timeoutMs: 20 })).rejects.toMatchObject({ kind: "timeout" });
+  await expect(request("setInterval(() => process.stderr.write('x'.repeat(32)), 1)", { maxStderrBytes: 16 })).rejects.toMatchObject({ kind: "stderr_overflow" });
+  expect(performance.now() - started).toBeLessThan(1_000);
+});
+test("production command runner completes SIGKILL escalation after its leader exits", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-command-"));
+  const pidFile = join(directory, "descendant.pid");
+  let descendantPid: number | undefined;
+  try {
+    await expect(bunCommandRunner({
+      command: "bun",
+      args: ["-e", "const child = Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1_000)\"]); await Bun.write(process.env.PID_FILE!, String(child.pid)); setInterval(() => {}, 1_000)"],
+      env: { ...process.env, PID_FILE: pidFile },
+      timeoutMs: 100,
+    })).rejects.toMatchObject({ kind: "timeout" });
+    descendantPid = Number(await readFile(pidFile, "utf8"));
+    const status = await readFile(`/proc/${descendantPid}/stat`, "utf8").catch(() => "");
+    expect(status === "" || status.split(" ")[2]).toBe("Z");
+  } finally {
+    if (descendantPid !== undefined) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {
   expect(() => parseConfig({

@@ -3,6 +3,7 @@ import type { CommandRequest, CommandResult } from "../github-user/types.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
+export const COMMAND_TERMINATION_GRACE_MS = 250;
 export type CommandExecutionFailure = "timeout" | "stdout_overflow" | "stderr_overflow";
 export class CommandExecutionError extends Error {
   constructor(readonly kind: CommandExecutionFailure) {
@@ -25,29 +26,78 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     if (timeout === Infinity) throw new TypeError("Invalid command timeout");
     throw new CommandExecutionError("timeout");
   }
-  const child = Bun.spawn([request.command, ...request.args], { env: request.env, ...(request.cwd === undefined ? {} : { cwd: request.cwd }), stdin: stdin ?? "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([request.command, ...request.args], {
+    env: request.env,
+    ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+    stdin: stdin ?? "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(process.platform === "win32" ? {} : { detached: true }),
+  });
+  const stdout = child.stdout.getReader();
+  const stderr = child.stderr.getReader();
   let failure: CommandExecutionFailure | undefined;
-  const stop = (kind: CommandExecutionFailure): void => { if (failure === undefined) { failure = kind; child.kill(); } };
-  const collect = async (stream: ReadableStream<Uint8Array>, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let termination: Promise<void> | undefined;
+  const signal = (value: "SIGTERM" | "SIGKILL"): void => {
+    try {
+      if (process.platform !== "win32") process.kill(-child.pid, value);
+      else child.kill(value);
+    } catch {
+      try { child.kill(value); } catch {}
+    }
+  };
+  const cancelStreams = (): void => {
+    void stdout.cancel().catch(() => undefined);
+    void stderr.cancel().catch(() => undefined);
+  };
+  const stop = (kind: CommandExecutionFailure): void => {
+    if (failure !== undefined) return;
+    failure = kind;
+    cancelStreams();
+    signal("SIGTERM");
+    termination = new Promise((resolve) => {
+      killTimer = setTimeout(() => {
+        signal("SIGKILL");
+        resolve();
+      }, COMMAND_TERMINATION_GRACE_MS);
+    });
+  };
+  const collect = async (reader: ReadableStreamDefaultReader<Uint8Array>, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
     const chunks: Uint8Array[] = [];
     let size = 0;
-    for await (const chunk of stream) {
-      size += chunk.byteLength;
-      if (size > limit) { stop(kind); continue; }
-      chunks.push(chunk);
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limit) {
+          stop(kind);
+          break;
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      if (failure === undefined) throw error;
+    } finally {
+      reader.releaseLock();
     }
-    const bytes = new Uint8Array(size > limit ? 0 : size);
+    const bytes = new Uint8Array(failure === undefined ? size : 0);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
     return bytes;
   };
   const timer = setTimeout(() => stop("timeout"), timeout);
   try {
-    const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([collect(child.stdout, stdoutLimit, "stdout_overflow"), collect(child.stderr, stderrLimit, "stderr_overflow"), child.exited]);
-    if (failure !== undefined) throw new CommandExecutionError(failure);
+    const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([collect(stdout, stdoutLimit, "stdout_overflow"), collect(stderr, stderrLimit, "stderr_overflow"), child.exited]);
+    if (failure !== undefined) {
+      await termination;
+      throw new CommandExecutionError(failure);
+    }
     return { exitCode, stdout: new TextDecoder().decode(stdoutBytes), stdoutBytes, stderr: new TextDecoder().decode(stderrBytes) };
   } finally {
     clearTimeout(timer);
+    if (killTimer !== undefined) clearTimeout(killTimer);
   }
 }
 export function passed(checks: readonly { readonly bucket: string }[]): boolean { return checks.length > 0 && checks.every(isPassed); }

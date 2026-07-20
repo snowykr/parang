@@ -19,10 +19,11 @@ import { githubRequirementsSatisfied } from "./production-github-requirements.js
 import { observeBranchProtectionEvidence } from "./production-branch-evidence.js";
 import { EvidenceMaterializationError, materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
-import { passed, storedReviewConfigId } from "./production-command.js";
+import { CommandExecutionError, passed, storedReviewConfigId } from "./production-command.js";
 import type { ProductionReviewExecutor } from "./production.js";
 class StaleHeadError extends Error { constructor(message: string) { super(message); this.name = "StaleHeadError"; } }
 function isStaleHeadError(error: unknown): error is StaleHeadError { return error instanceof StaleHeadError || (error instanceof Error && /pull request head (does not match|changed while observing)/i.test(error.message)); }
+function isCommandResourceExhaustion(error: unknown): boolean { return error instanceof CommandExecutionError || (error instanceof Error && /^(Command timed out|Command (stdout|stderr) exceeded output limit)$/.test(error.message)); }
 function firstMergeMethod(methods: readonly MergeMethod[]): MergeMethod { const method = methods[0]; if (!method) throw new Error("GitHub repository has no enabled merge method"); return method; }
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }
 function bounded(value: string, maximum: number): string { return value.slice(0, maximum); }
@@ -101,38 +102,34 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
       throw error;
     }
     if (!repositoryCurrent() || !identityCurrent(initial.pr) || !passed(JSON.parse(JSON.stringify(initial.checks)) as readonly { readonly bucket: string }[])) return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: detail({ state: initial.pr.isDraft ? "DRAFT" : "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
-    return dispatchReviewWorkspace({
+    let workspaceDispatched = false, materializationResourceExhausted = false;
+    try {
+    return await dispatchReviewWorkspace({
       ciGate: { requirePassedExactHead: async () => current() },
       clone: { repository: { owner: repository.owner, repo: repository.name }, headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, workspaceRoot: context.workspaceRoot },
       dispatch: async (workspace) => {
+        workspaceDispatched = true;
         const observed = await observeExactHead();
         const prData = observed.pr;
         if (!repositoryCurrent() || !identityCurrent(prData)) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: prData.isDraft ? "DRAFT" : "STALE_BASE", headSha: job.headSha }) };
-        const commitMessages = context.gateway.getPullRequestCommitMessages === undefined
-          ? []
-          : await context.gateway.getPullRequestCommitMessages(prRef);
+        const commitMessages = context.gateway.getPullRequestCommitMessages === undefined ? [] : await context.gateway.getPullRequestCommitMessages(prRef);
         const postIntent = await observeExactHead();
         if (!repositoryCurrent() || !identityCurrent(postIntent.pr)) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "STALE_INTENT", headSha: job.headSha }) };
         const reviewInputBase = parseReviewInputBaseV1({
-          schemaVersion: 1,
-          repository: { owner: repository.owner, name: repository.name },
-          pullRequestNumber: job.pullRequestNumber,
-          headSha: job.headSha,
-          baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
-          requestedAt: job.requestedAt,
-          perspectives: ["P1", "P2", "P3", "P4", "P5"],
-          reviewPolicyId: sha256Hex(REVIEW_POLICY_VERSION),
-          reviewConfigId,
+          schemaVersion: 1, repository: { owner: repository.owner, name: repository.name }, pullRequestNumber: job.pullRequestNumber,
+          headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, requestedAt: job.requestedAt,
+          perspectives: ["P1", "P2", "P3", "P4", "P5"], reviewPolicyId: sha256Hex(REVIEW_POLICY_VERSION), reviewConfigId,
           untrustedPullRequestText: {
-            title: bounded(postIntent.pr.title ?? "(untitled)", 1024),
-            body: bounded(postIntent.pr.body ?? "", 100000),
+            title: bounded(postIntent.pr.title ?? "(untitled)", 1024), body: bounded(postIntent.pr.body ?? "", 100000),
             commitMessages: commitMessages.map((message) => bounded(message, 10000)),
           },
         });
         const reviewInput: ReviewInputV1 = parseReviewInputV1({ ...reviewInputBase, inputDigest: reviewInputDigest(reviewInputBase) });
         let sealed: Awaited<ReturnType<typeof materializeExactHeadBundle>>;
         try {
-          sealed = await materializeExactHeadBundle(workspace.path, context.runner, reviewInput, {
+          sealed = await materializeExactHeadBundle(workspace.path, async (request) => {
+            try { return await context.runner(request); } catch (error) { if (isCommandResourceExhaustion(error)) materializationResourceExhausted = true; throw error; }
+          }, reviewInput, {
             repository: repository.externalId,
             pullRequestNumber: job.pullRequestNumber,
             headSha: job.headSha,
@@ -143,7 +140,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             protection: { headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, baseRefName: prData.baseRefName ?? repository.defaultBranch, reviewConfigId, state: prData.state, isDraft: prData.isDraft, mergeable: prData.mergeable, evaluated: await observeBranchProtectionEvidence(context.gateway, repository.owner, repository.name, repository.defaultBranch, prData) },
           });
         } catch (error) {
-          if (error instanceof EvidenceMaterializationError) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "EVIDENCE_MATERIALIZATION_FAILED", headSha: job.headSha }) };
+          if (error instanceof EvidenceMaterializationError) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: materializationResourceExhausted ? "COMMAND_RESOURCE_EXHAUSTED" : "EVIDENCE_MATERIALIZATION_FAILED", headSha: job.headSha }) };
           throw error;
         }
         sealedChangedPaths = sealed.changedPaths;
@@ -237,14 +234,13 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
     }, {
       githubUserCredential: context.credential,
       git: async (command) => {
-        const result = await context.runner({
-          command: command.command,
-          args: command.args,
-          env: command.env ?? process.env,
-          ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
-        });
+        const result = await context.runner({ command: command.command, args: command.args, env: command.env ?? process.env, ...(command.cwd === undefined ? {} : { cwd: command.cwd }) });
         return { ...result, exitCode: result.exitCode ?? 1 };
       },
     });
+    } catch (error) {
+      if (!workspaceDispatched && isCommandResourceExhaustion(error)) return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: detail({ state: "COMMAND_RESOURCE_EXHAUSTED", headSha: job.headSha }) };
+      throw error;
+    }
   },
 };
