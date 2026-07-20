@@ -148,10 +148,10 @@ export async function attemptRoute<T = string>(
             : options.outputValidator(response.output);
           return { kind: "success", output, providerId: target.providerId, model: target.model, attempts, ...(tool === undefined ? {} : { acceptedTool: tool }) };
         } catch (error) {
+          if (!(error instanceof ProviderOutputValidationError)) throw error;
           attempts.push({ providerId: target.providerId, model: target.model, retry, outcome: "schema" });
-          if (!(error instanceof ProviderOutputValidationError && error.repairable)
-            || target.providerId !== "codex_oauth" || adapter.repair === undefined
-            || !await options.isCurrent() || options.signal?.aborted) break;
+          if (!error.repairable || target.providerId !== "codex_oauth" || adapter.repair === undefined) break;
+          if (!await options.isCurrent() || options.signal?.aborted) return { kind: "cancelled", attempts };
           const repaired = await invokeBounded(
             adapter,
             { routeId: route.routeId, model: target.model, reasoning: target.reasoning, prompt, signal: new AbortController().signal, maxOutputBytes, ...(tool === undefined ? {} : { tool }), ...(options.outputBinding === undefined ? {} : { outputBinding: options.outputBinding }) },
@@ -166,7 +166,8 @@ export async function attemptRoute<T = string>(
             try {
               const output = options.outputValidator === undefined ? repaired.output as T : options.outputValidator(repaired.output);
               return { kind: "success", output, providerId: target.providerId, model: target.model, attempts, ...(tool === undefined ? {} : { acceptedTool: tool }) };
-            } catch {
+            } catch (error) {
+              if (!(error instanceof ProviderOutputValidationError)) throw error;
               attempts.push({
                 providerId: target.providerId,
                 model: target.model,
@@ -182,7 +183,7 @@ export async function attemptRoute<T = string>(
             retry,
             outcome: repaired.kind,
             repaired: true,
-            diagnosticCode: "repair_transport_failure",
+            ...(repaired.diagnosticCode === undefined ? {} : { diagnosticCode: repaired.diagnosticCode }),
           });
           break;
         }

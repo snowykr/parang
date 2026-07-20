@@ -398,7 +398,7 @@ test("schema-invalid output advances directly to a fallback without retrying the
   }, calls), credentials, "prompt", {
     isCurrent: () => true,
     outputValidator: (output) => {
-      if (output !== "valid") throw new TypeError("invalid output");
+      if (output !== "valid") throw new ProviderOutputValidationError("invalid output");
       return { parsed: output };
     },
   });
@@ -408,6 +408,16 @@ test("schema-invalid output advances directly to a fallback without retrying the
     attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }],
   });
   expect(calls).toEqual(["codex_oauth", "kimi_code_oauth"]);
+});
+test("validator programming exceptions propagate without fallback", async () => {
+  const defect = new Error("validator defect");
+  await expect(attemptRoute(route, adapters({
+    codex_oauth: [{ kind: "success", output: "invalid" }],
+    kimi_code_oauth: [{ kind: "success", output: "valid" }],
+  }), credentials, "prompt", {
+    isCurrent: () => true,
+    outputValidator: () => { throw defect; },
+  })).rejects.toBe(defect);
 });
 
 test("provider exhausts all configured retries and fallbacks without inventing success", async () => {
@@ -500,15 +510,15 @@ test("an invalid Codex correction falls through once and parse failures do not r
   ]);
   expect(calls).toBe(3);
 
-  const repairThrowing = adapters({ codex_oauth: [{ kind: "success", output: "invalid" }] });
-  (repairThrowing.codex_oauth as { repair: NonNullable<typeof repairThrowing.codex_oauth.repair> }).repair = async () => {
-    throw new Error("transport failure");
-  };
-  const thrown = await attemptRoute({ ...route, fallbacks: [] }, repairThrowing, credentials, "prompt", {
+  const repairFailure = adapters({ codex_oauth: [{ kind: "success", output: "invalid" }] });
+  (repairFailure.codex_oauth as { repair: NonNullable<typeof repairFailure.codex_oauth.repair> }).repair = async () => (
+    { kind: "transient", diagnosticCode: "response_server_failure" }
+  );
+  const repairFailureOutcome = await attemptRoute({ ...route, fallbacks: [] }, repairFailure, credentials, "prompt", {
     isCurrent: () => true,
     outputValidator: () => { throw new ProviderOutputValidationError("invalid envelope", true); },
   });
-  expect(thrown).toEqual({
+  expect(repairFailureOutcome).toEqual({
     kind: "exhausted",
     attempts: [
       { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" },
@@ -518,7 +528,7 @@ test("an invalid Codex correction falls through once and parse failures do not r
         retry: 0,
         outcome: "transient",
         repaired: true,
-        diagnosticCode: "repair_transport_failure",
+        diagnosticCode: "response_server_failure",
       },
     ],
   });
@@ -553,18 +563,29 @@ test("stale and cancelled validation paths do not invoke Codex repair", async ()
     },
   });
   expect(stale).toEqual({
-    kind: "exhausted",
+    kind: "cancelled",
     attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }],
   });
   expect(validatorCalls).toBe(1);
   expect(repairs).toBe(0);
 
   const controller = new AbortController();
-  controller.abort();
-  await attemptRoute({ ...route, fallbacks: [] }, map, credentials, "prompt", {
+  const cancellationMap = adapters({ codex_oauth: [{ kind: "success", output: "invalid" }] });
+  (cancellationMap.codex_oauth as { repair: NonNullable<typeof cancellationMap.codex_oauth.repair> }).repair = async () => {
+    repairs++;
+    return { kind: "success", output: "valid" };
+  };
+  const cancelled = await attemptRoute({ ...route, fallbacks: [] }, cancellationMap, credentials, "prompt", {
     signal: controller.signal,
     isCurrent: () => true,
-    outputValidator: () => { throw new ProviderOutputValidationError("invalid envelope", true); },
+    outputValidator: () => {
+      controller.abort();
+      throw new ProviderOutputValidationError("invalid envelope", true);
+    },
+  });
+  expect(cancelled).toEqual({
+    kind: "cancelled",
+    attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }],
   });
   expect(repairs).toBe(0);
 });

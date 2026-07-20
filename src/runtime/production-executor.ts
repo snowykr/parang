@@ -26,7 +26,6 @@ function isStaleHeadError(error: unknown): error is StaleHeadError { return erro
 function isCommandResourceExhaustion(error: unknown): boolean { return error instanceof CommandExecutionError || (error instanceof Error && /^(Command timed out|Command (stdout|stderr) exceeded output limit)$/.test(error.message)); }
 function firstMergeMethod(methods: readonly MergeMethod[]): MergeMethod { const method = methods[0]; if (!method) throw new Error("GitHub repository has no enabled merge method"); return method; }
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }
-function bounded(value: string, maximum: number): string { return value.slice(0, maximum); }
 export const internalProductionReviewExecutor: ProductionReviewExecutor = {
   async execute(job, context) {
     const storedRepository = context.repositories.getEnabledRepository(job.repositoryId);
@@ -119,8 +118,8 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, requestedAt: job.requestedAt,
           perspectives: ["P1", "P2", "P3", "P4", "P5"], reviewPolicyId: sha256Hex(REVIEW_POLICY_VERSION), reviewConfigId,
           untrustedPullRequestText: {
-            title: bounded(postIntent.pr.title ?? "(untitled)", 1024), body: bounded(postIntent.pr.body ?? "", 100000),
-            commitMessages: commitMessages.map((message) => bounded(message, 10000)),
+            title: (postIntent.pr.title ?? "(untitled)").slice(0, 1024), body: (postIntent.pr.body ?? "").slice(0, 100000),
+            commitMessages: commitMessages.map((message) => message.slice(0, 10000)),
           },
         });
         const reviewInput: ReviewInputV1 = parseReviewInputV1({ ...reviewInputBase, inputDigest: reviewInputDigest(reviewInputBase) });
@@ -196,7 +195,8 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           ...activePrimaryRoutes.map((route, index) => acceptedTool(primary.attempts[index], route)),
           ...synthesis.attempts.map((attempt, index) => acceptedTool(attempt, index === 0 ? "Challenger1" : `Challenger2:${index}`)),
         ]);
-        const verdict: Verdict = coverageSatisfied && evidenceValid ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
+        const modelOutputPublishable = coverageSatisfied && evidenceValid;
+        const verdict: Verdict = modelOutputPublishable ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
         const pr: HeadPullRequestRef = { ...prRef, headSha: job.headSha };
         const publishableVerdict: Verdict = verdict === "MERGE_READY" && !await mergeReadyCurrent() ? "OWNER_CONFIRMATION_REQUIRED" : verdict;
         const body = renderReview({
@@ -204,10 +204,10 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           reviewedHeadSha: job.headSha,
           baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
           ci: "PASSED",
-          summary: synthesis.value.summary,
-          findings: evidenceValid ? aggregate.findings : [],
-          perspectives: [...primary.results.values()].map((result) => ({ id: result.perspectiveId, completion: result.completion, ...(result.limitations[0] === undefined ? {} : { limitation: result.limitations[0] }) })),
-          limitations: [...aggregate.limitations, ...synthesis.value.limitations, ...(evidenceValid ? [] : ["Model evidence binding failed; owner confirmation is required."])],
+          summary: modelOutputPublishable ? synthesis.value.summary : "Automated review output was not safe to publish.",
+          findings: modelOutputPublishable ? aggregate.findings : [],
+          perspectives: modelOutputPublishable ? [...primary.results.values()].map((result) => ({ id: result.perspectiveId, completion: result.completion, ...(result.limitations[0] === undefined ? {} : { limitation: result.limitations[0] }) })) : [],
+          limitations: modelOutputPublishable ? [...aggregate.limitations, ...synthesis.value.limitations] : ["Owner confirmation is required before review output can be published or merged."],
           evidenceDigest,
           marker: `${job.id}:${job.headSha}`,
         });

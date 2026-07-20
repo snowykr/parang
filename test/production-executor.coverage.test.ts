@@ -8,11 +8,11 @@ import type { CommandRunner } from "../src/github-user/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ProviderAdapter, ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
-import { adapters, adaptersReadingSourceForEveryRoute, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
+import { adapters, adaptersReadingSourceForEveryRoute, adaptersWithCompleteCoverage, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
 import { CommandExecutionError } from "../src/runtime/production-command.js";
 import { createReviewWideBudget } from "../src/workers/review.js";
 
-async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly providerInvocations: number }> {
+async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly publishedBodies: readonly string[]; readonly providerInvocations: number }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
@@ -24,6 +24,7 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
   let mergeCommands = 0;
   let publications = 0;
   let providerInvocations = 0;
+  const publishedBodies: string[] = [];
   const countInvocations = (adapter: ProviderAdapter): ProviderAdapter => ({
     ...adapter,
     invoke: async (request, credential) => {
@@ -55,7 +56,10 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
     getPullRequest: async () => ({ number: 7, headRefOid: headSha, baseRefOid: baseSha, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", title: "Review target", body: "" }),
     getPullRequestChecks: async () => [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
     run: async (args) => {
-      if (args.includes("comment") || args.includes("POST")) publications += 1;
+      if (args.includes("comment") || args.includes("POST")) {
+        publications += 1;
+        publishedBodies.push(args.at(-1) ?? "");
+      }
       return { exitCode: 0, stdout: "[]", stderr: "" };
     },
   };
@@ -64,7 +68,7 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
       config, repositories, gateway, credential: { kind: "github_user", token: "test" }, adapters: countedAdapters,
       credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" }, openrouter_api: { value: "test" } }, runner, workspaceRoot,
     });
-    return { result, commands, mergeCommands, publications, providerInvocations };
+    return { result, commands, mergeCommands, publications, publishedBodies, providerInvocations };
   } finally {
     database.close();
   }
@@ -102,6 +106,41 @@ function adaptersWithFailedAttemptCoverage(): ProviderAdapterMap {
   });
   return { codex_oauth: adapter("codex_oauth"), kimi_code_oauth: adapter("kimi_code_oauth"), opencode_go_api: adapter("opencode_go_api"), openrouter_api: adapter("openrouter_api") };
 }
+function adaptersWithInvalidEvidence(): ProviderAdapterMap {
+  const complete = adaptersWithCompleteCoverage();
+  const invalid = (adapter: ProviderAdapter): ProviderAdapter => ({
+    ...adapter,
+    invoke: async (request, credential) => {
+      const original = await adapter.invoke(request, credential);
+      if (original.kind !== "success" || request.routeId !== "P1") return original;
+      const output = JSON.parse(original.output) as { payload: Record<string, unknown> };
+      output.payload = {
+        ...output.payload,
+        findings: [{
+          id: "33333333-3333-4333-8333-333333333333",
+          claim: "MODEL_SENTINEL_INVALID_EVIDENCE",
+          description: "MODEL_SENTINEL_DESCRIPTION",
+          path: "unsealed-model-path.ts",
+          range: { start: 1, end: 1 },
+          evidence: ["MODEL_SENTINEL_EVIDENCE"],
+          impact: "MODEL_SENTINEL_IMPACT",
+          requiredFix: "MODEL_SENTINEL_FIX",
+          priority: "P1",
+          confidence: 1,
+          evidenceIds: ["unsealed-evidence-id"],
+        }],
+        limitations: ["MODEL_SENTINEL_LIMITATION"],
+      };
+      return { kind: "success", output: JSON.stringify(output) };
+    },
+  });
+  return {
+    codex_oauth: invalid(complete.codex_oauth),
+    kimi_code_oauth: invalid(complete.kimi_code_oauth),
+    opencode_go_api: invalid(complete.opencode_go_api),
+    openrouter_api: invalid(complete.openrouter_api),
+  };
+}
 
 
 test("a current executor materializes a readable sealed path index but requires tool coverage and never merges", async () => {
@@ -114,6 +153,20 @@ test("a current executor materializes a readable sealed path index but requires 
   expect(indexReads).toHaveLength(1);
   expect(indexReads[0]).toContain("reviewed.ts");
   expect(execution.mergeCommands).toBe(0);
+  expect(execution.publishedBodies).toHaveLength(1);
+  expect(execution.publishedBodies[0]).toContain("Automated review output was not safe to publish.");
+  expect(execution.publishedBodies[0]).not.toContain("No findings.");
+  expect(execution.publishedBodies[0]).not.toContain("P1: COMPLETE");
+});
+test("invalid model evidence publishes only the server-authored owner-confirmation fallback", async () => {
+  const execution = await executeCoverageTest(adaptersWithInvalidEvidence(), "parang-invalid-evidence");
+  const body = execution.publishedBodies[0];
+  expect(execution.result).toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { coverageSatisfied: true } });
+  expect(execution.mergeCommands).toBe(0);
+  expect(body).toContain("Automated review output was not safe to publish.");
+  expect(body).toContain("Owner confirmation is required before review output can be published or merged.");
+  expect(body).not.toContain("MODEL_SENTINEL");
+  expect(body).not.toContain("P1: COMPLETE");
 });
 test("production shares and disposes its 60-minute review budget across primary and synthesis routes", async () => {
   const now = spyOn(Date, "now").mockReturnValue(1_000);
