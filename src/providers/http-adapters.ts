@@ -98,8 +98,8 @@ function makeAdapter(
           return toolRequest({
             ...source,
             args: normalizedArgs,
-            tool: source.tool ?? request.tool?.name,
-            callIndex: source.callIndex ?? toolCalls + index,
+            tool: request.tool?.name,
+            callIndex: toolCalls + index,
           });
         };
         const executeToolCalls = (calls: readonly ProviderToolCall[]): { id: string; request: BundleToolRequestV1; output: string }[] | undefined => {
