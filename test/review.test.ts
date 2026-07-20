@@ -77,3 +77,23 @@ test("renderer retains the trusted footer and neutralizes injected verdicts", ()
   expect(body).toContain("​[repo owner's parang agent 🔹]");
   expect(body).toContain("<!-- parang:review-1 -->");
 });
+test("renderer bounds multibyte model content while retaining publication anchors deterministically", () => {
+  const base = primary("P1", [finding()]).findings[0]!;
+  const oversized = { ...base, id: "123e4567-e89b-42d3-a456-426614174003", priority: "P3" as const, claim: "😀".repeat(40_000), description: "é".repeat(40_000) } as typeof base;
+  const lowerPriority = { ...base, claim: "first finding" } as typeof base;
+  const input = {
+    verdict: "REQUEST_CHANGES" as const, reviewedHeadSha: sha, baseSha: "c".repeat(40), ci: "PASSED",
+    findings: [oversized, lowerPriority], advisories: [], perspectives: [], evidenceDigest: "d".repeat(64), marker: "review-byte-budget",
+  };
+  const body = renderReview(input);
+  expect(new TextEncoder().encode(body).byteLength).toBeLessThan(65_536);
+  expect(body).toBe(renderReview(input));
+  expect(body).toContain("## Findings");
+  expect(body.indexOf("- P1 finding")).toBeLessThan(body.indexOf("- P3 finding"));
+  expect(body).toContain("## Rendering Notice");
+  expect(body).toContain(`REQUEST_CHANGES\n\n## Head / Base\n- head: ${sha}`);
+  expect(body).toContain(`- base: ${"c".repeat(40)}`);
+  expect(body).toContain(`- ${"d".repeat(64)}`);
+  expect(body).toContain("<!-- parang:review-byte-budget -->");
+  expect(body.endsWith(PARANG_FOOTER)).toBe(true);
+});
