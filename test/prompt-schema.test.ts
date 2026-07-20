@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { canonicalizeJson } from "../src/contracts/canonical.js";
 import { parseRouteOutputEnvelopeJson, type RouteOutputMetadata } from "../src/contracts/schemas.js";
 import { parseHex, parseUuid } from "../src/contracts/schemas.js";
-import { ROUTE_KIND_LINES, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
+import { REVIEW_OUTPUT_SCHEMA, ROUTE_KIND_LINES, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
 
 import { REVIEW_POLICY_VERSION, type RouteId } from "../contracts/review-policy-v1/policy.js";
 
@@ -56,10 +56,29 @@ test("every route prompt explicitly maps its route to the required output kind",
     Synthesizer: "synthesizer",
   };
 
-  expect(REVIEW_POLICY_VERSION).toBe("review-policy-v4");
+  expect(REVIEW_POLICY_VERSION).toBe("review-policy-v5");
   for (const [route, kind] of Object.entries(expectedKinds) as [RouteId, string][]) {
     expect(ROUTE_KIND_LINES[route]).toBe(`TRUSTED ROUTE KIND: ${route} uses kind "${kind}".`);
     expect(composePromptV1({ route, canonicalRouteInput: "{}" })).toContain(ROUTE_KIND_LINES[route]);
+  }
+});
+test("evidence-bearing routes define the exact closed finding and challenge shapes", () => {
+  const findingFields = ["\"id\":UUID", "\"claim\":Text(160)", "\"description\":Text(4000)", "\"path\":Text(1024)", "\"range\":{\"start\":positive safe integer,\"end\":positive safe integer >= start}", "\"evidence\":[Text(2000)]", "\"impact\":Text(2000)", "\"requiredFix\":Text(4000)", "\"priority\":Priority", "\"confidence\":Probability", "\"evidenceIds\":[UUID]", "\"rawProvenance\"?:[Text(200)]"];
+  const challengeFields = ["\"candidateId\":UUID", "\"disposition\":\"CONFIRM\"|\"REJECT\"|\"DUPLICATE\"|\"CHANGE_PRIORITY\"", "\"confidence\":Probability", "\"duplicateOf\":UUID|null", "\"oldPriority\":Priority|null", "\"newPriority\":Priority|null", "\"rationale\":Text(4000)", "\"evidenceIds\":[UUID]", "\"rawProvenance\"?:[Text(200)]"];
+
+  for (const field of findingFields) expect(REVIEW_OUTPUT_SCHEMA).toContain(field);
+  for (const field of challengeFields) expect(REVIEW_OUTPUT_SCHEMA).toContain(field);
+  expect(REVIEW_OUTPUT_SCHEMA).toContain("all fields except optional rawProvenance are required");
+  expect(REVIEW_OUTPUT_SCHEMA).toContain("evidenceIds are manifest-entry UUID foreign keys");
+  expect(REVIEW_OUTPUT_SCHEMA).toContain("For CONFIRM or REJECT, duplicateOf, oldPriority, and newPriority are null");
+  expect(REVIEW_OUTPUT_SCHEMA).toContain("for DUPLICATE, only duplicateOf is non-null");
+  expect(REVIEW_OUTPUT_SCHEMA).toContain("for CHANGE_PRIORITY, duplicateOf is null and oldPriority/newPriority are non-null and different");
+
+  for (const route of ["P1", "P2", "P3", "P4", "P5", "Challenger1"] as const) {
+    expect(composePromptV1({ route, canonicalRouteInput: "{}" })).toContain("ReviewFinding=");
+  }
+  for (const route of ["Challenger1", "Challenger2"] as const) {
+    expect(composePromptV1({ route, canonicalRouteInput: "{}" })).toContain("ChallengeDisposition=");
   }
 });
 
