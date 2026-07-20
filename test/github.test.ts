@@ -217,3 +217,17 @@ test("preflight accepts ruleset-only required checks when classic protection is 
   await expect(gateway.preflightRepository!({ owner: "acme", name: "widget", defaultBranch: "main" }))
     .resolves.toMatchObject({ requiredChecks: ["Rules CI"] });
 });
+test("preflight permits no merge method only for review-only repositories", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
+    const endpoint = request.args[1];
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "repos/acme/widget") return { exitCode: 0, stdout: JSON.stringify({ default_branch: "main", allow_squash_merge: false, allow_merge_commit: false, allow_rebase_merge: false }), stderr: "" };
+    if (endpoint === "repos/acme/widget/collaborators/owner/permission") return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
+    if (endpoint === "repos/acme/widget/branches/main/protection") return { exitCode: 404, stdout: "", stderr: "HTTP 404 Not Found" };
+    if (endpoint === "repos/acme/widget/rules/branches/main?per_page=100") return { exitCode: 0, stdout: JSON.stringify([[{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }]]), stderr: "" };
+    throw new Error(`Unexpected gh endpoint: ${endpoint}`);
+  });
+  const repository = { owner: "acme", name: "widget", defaultBranch: "main" };
+  await expect(gateway.preflightRepository!({ ...repository, mergeMode: "review_only" })).resolves.toMatchObject({ mergeMethods: [] });
+  await expect(gateway.preflightRepository!({ ...repository, mergeMode: "auto" })).rejects.toThrow("no enabled merge method");
+});

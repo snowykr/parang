@@ -21,7 +21,7 @@ function isNotFound(error: unknown): boolean {
 export async function preflightRepository(
   run: Run,
   verifyUser: (expectedLogin?: string) => Promise<GitHubUserIdentity>,
-  repository: Readonly<{ owner: string; name: string; defaultBranch: string }>,
+  repository: Readonly<{ owner: string; name: string; defaultBranch: string; mergeMode?: "auto" | "review_only" }>,
   expectedLogin?: string,
 ): Promise<RepositoryPreflight> {
   const slug = repositorySlug({ owner: repository.owner, repo: repository.name });
@@ -55,7 +55,7 @@ export async function preflightRepository(
   }
   if (requiredChecks.size === 0) throw new Error("Branch protection or branch rules must declare required CI status checks");
   const mergeMethods = ([settings.allow_squash_merge === true ? "SQUASH" : undefined, settings.allow_merge_commit === true ? "MERGE" : undefined, settings.allow_rebase_merge === true ? "REBASE" : undefined].filter((method): method is "SQUASH" | "MERGE" | "REBASE" => method !== undefined));
-  if (mergeMethods.length === 0) throw new Error("GitHub repository has no enabled merge method");
+  if (mergeMethods.length === 0 && repository.mergeMode !== "review_only") throw new Error("GitHub repository has no enabled merge method");
   return { login: identity.login, defaultBranch: repository.defaultBranch, mergeMethods, requiredChecks: [...requiredChecks] };
 }
 

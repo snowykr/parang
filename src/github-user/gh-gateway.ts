@@ -30,7 +30,7 @@ export interface GhGateway {
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
   getPullRequestCommitMessages?(pr: PullRequestRef): Promise<readonly string[]>;
-  preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string }>, expectedLogin?: string): Promise<RepositoryPreflight>;
+  preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string; mergeMode?: "auto" | "review_only" }>, expectedLogin?: string): Promise<RepositoryPreflight>;
   createPullRequestWebhook?(repository: Readonly<{ owner: string; name: string }>, url: string, secret: string): Promise<GitHubWebhook>;
   removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
   getExactHeadObservations?(pr: PullRequestRef, headSha: string): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
