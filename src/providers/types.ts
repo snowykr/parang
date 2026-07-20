@@ -45,6 +45,12 @@ export interface ProviderTool {
   transcriptDigest(): string;
 }
 
+export type ProviderOutputBinding = Readonly<{
+  runId: string;
+  inputDigest: string;
+  headSha: string;
+  baseSha: string;
+}>;
 export interface ProviderRequest {
   readonly routeId: RouteId;
   readonly model: string;
@@ -54,6 +60,8 @@ export interface ProviderRequest {
   readonly maxOutputBytes: number;
   /** A route-local sealed evidence reader. It is never serialized into prompts. */
   readonly tool?: ProviderTool;
+  /** Exact production context encoded as schema constants when available. */
+  readonly outputBinding?: ProviderOutputBinding;
 }
 
 export type ProviderSuccess = {
@@ -120,6 +128,8 @@ export interface Clock {
 export interface AttemptOptions<T = string> {
   /** Creates an isolated sealed evidence reader for each provider conversation. */
   readonly toolFactory?: () => ProviderTool;
+  /** Exact production context encoded as schema constants when available. */
+  readonly outputBinding?: ProviderOutputBinding;
   /**
    * Validates a provider's successful raw output before it can be accepted.
    * A thrown error rejects the output as schema-invalid.

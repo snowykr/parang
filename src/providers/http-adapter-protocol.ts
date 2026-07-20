@@ -85,7 +85,7 @@ export function codexBody(request: ProviderRequest, input: string | readonly obj
         type: "json_schema",
         name: "parang_route_output",
         strict: true,
-        schema: codexOutputSchema(request.routeId),
+        schema: codexOutputSchema(request.routeId, request.outputBinding),
       },
     },
     ...(tool === undefined ? {} : { tools: [tool] }),

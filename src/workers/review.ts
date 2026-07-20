@@ -73,6 +73,7 @@ export async function runReview(dependencies: ReviewWorkerDependencies): Promise
       ...(budget === undefined ? {} : { signal: budget.signal }),
       ...(budget === undefined ? {} : { timeoutMs: Math.max(1, budget.deadlineMs - budget.now()) }),
       toolFactory: () => dependencies.toolForRoute(routeId),
+      outputBinding: dependencies.expectedOutput,
       outputValidator: (output): PrimaryEnvelope => {
         const decoded = parsePrimaryEnvelope(output, dependencies.expectedOutput);
         if (decoded.kind !== "primary" || decoded.payload.kind !== "primary" || decoded.payload.perspectiveId !== routeId) {

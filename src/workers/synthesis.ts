@@ -41,6 +41,7 @@ interface RouteDependencies {
   readonly credentials: ProviderCredentials;
   readonly isCurrent: () => Promise<boolean>;
   readonly toolForRoute: (routeId: "Challenger1" | "Challenger2" | "Synthesizer", sessionId?: string) => ProviderTool;
+  readonly expectedOutput: RouteOutputMetadata;
   readonly budget?: ReviewWideBudget;
 }
 
@@ -62,6 +63,7 @@ async function invoke<T>(
     ...(budget === undefined ? {} : { signal: budget.signal }),
     ...(budget === undefined ? {} : { timeoutMs: Math.max(1, budget.deadlineMs - budget.now()) }),
     toolFactory: () => dependencies.toolForRoute(routeId, sessionId),
+    outputBinding: dependencies.expectedOutput,
     outputValidator,
   });
   if (exhausted()) return { kind: "exhausted", attempts: result.attempts };

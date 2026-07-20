@@ -83,6 +83,14 @@ test("Codex route schemas are closed and select the exact route envelope", () =>
   expect(primary.properties.payload.properties.findings.items.additionalProperties).toBeFalse();
   expect(primary.properties.payload.properties.findings.items.required).not.toContain("rawProvenance");
   expect(primary.properties.payload.properties.findings.items.properties.evidenceIds.items.maxLength).toBe(200);
+  const binding = { runId: "11111111-1111-4111-8111-111111111111", inputDigest: "a".repeat(64), headSha: "b".repeat(40), baseSha: "c".repeat(40) };
+  const bound = codexOutputSchema("P1", binding) as { properties: Record<string, unknown> };
+  expect(bound.properties).toMatchObject({
+    runId: { type: "string", const: binding.runId },
+    inputDigest: { type: "string", const: binding.inputDigest },
+    headSha: { type: "string", const: binding.headSha },
+    baseSha: { type: "string", const: binding.baseSha },
+  });
 });
 
 test("Codex-generated bundle calls validate only their matching closed argument contract", () => {

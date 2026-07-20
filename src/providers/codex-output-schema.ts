@@ -1,5 +1,5 @@
 import { MAX_REVIEW_WIDE_ITEMS } from "../contracts/schema-models.js";
-import type { RouteId } from "./types.js";
+import type { ProviderOutputBinding, RouteId } from "./types.js";
 
 type Schema = Readonly<Record<string, unknown>>;
 
@@ -32,15 +32,15 @@ const challengerTwoPayload = closed({ result: disposition });
 const synthesizerPayload = closed({ summary: text(4000), limitations: array(text(2000)) });
 
 /** Closed Responses API envelope; semantic metadata and cross-field checks remain parser authority. */
-export function codexOutputSchema(routeId: RouteId): Schema {
+export function codexOutputSchema(routeId: RouteId, binding?: ProviderOutputBinding): Schema {
   const kind = routeId.startsWith("P") ? "primary" : routeId === "Challenger1" ? "challenger1" : routeId === "Challenger2" ? "challenger2" : "synthesizer";
   const payload = kind === "primary" ? primaryPayload(routeId as "P1" | "P2" | "P3" | "P4" | "P5") : kind === "challenger1" ? challengerOnePayload : kind === "challenger2" ? challengerTwoPayload : synthesizerPayload;
   return closed({
     schemaVersion: { type: "integer", const: 1 },
-    runId: uuid,
-    inputDigest: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
-    headSha: { type: "string", pattern: "^[0-9a-fA-F]{40}$" },
-    baseSha: { type: "string", pattern: "^[0-9a-fA-F]{40}$" },
+    runId: binding === undefined ? uuid : { type: "string", const: binding.runId },
+    inputDigest: binding === undefined ? { type: "string", pattern: "^[0-9a-fA-F]{64}$" } : { type: "string", const: binding.inputDigest },
+    headSha: binding === undefined ? { type: "string", pattern: "^[0-9a-fA-F]{40}$" } : { type: "string", const: binding.headSha },
+    baseSha: binding === undefined ? { type: "string", pattern: "^[0-9a-fA-F]{40}$" } : { type: "string", const: binding.baseSha },
     kind: { type: "string", const: kind },
     payload,
   });

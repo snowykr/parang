@@ -133,6 +133,7 @@ export async function attemptRoute<T = string>(
           signal: new AbortController().signal,
           maxOutputBytes,
           ...(tool === undefined ? {} : { tool }),
+          ...(options.outputBinding === undefined ? {} : { outputBinding: options.outputBinding }),
         },
         credential,
         options.signal,
@@ -153,7 +154,7 @@ export async function attemptRoute<T = string>(
             || !await options.isCurrent() || options.signal?.aborted) break;
           const repaired = await invokeBounded(
             adapter,
-            { routeId: route.routeId, model: target.model, reasoning: target.reasoning, prompt, signal: new AbortController().signal, maxOutputBytes, ...(tool === undefined ? {} : { tool }) },
+            { routeId: route.routeId, model: target.model, reasoning: target.reasoning, prompt, signal: new AbortController().signal, maxOutputBytes, ...(tool === undefined ? {} : { tool }), ...(options.outputBinding === undefined ? {} : { outputBinding: options.outputBinding }) },
             credential,
             options.signal,
             timeoutMs,
