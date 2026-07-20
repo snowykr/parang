@@ -98,9 +98,14 @@ function makeAdapter(
           return callsWithRequest.map((call) => ({ ...call, output: JSON.stringify(request.tool!.call(call.request)) }));
         };
         const executeCodexToolCalls = (calls: readonly ProviderToolCall[]): { id: string; output: string }[] | undefined => {
-          if (request.tool === undefined || toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION) return undefined;
+          if (request.tool === undefined) return undefined;
           const bytes = calls.reduce((total, call) => total + new TextEncoder().encode(JSON.stringify(call.arguments)).byteLength, 0);
-          if (toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) return undefined;
+          if (toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION || toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) {
+            return calls.map((call) => ({
+              id: call.id,
+              output: JSON.stringify({ ok: false, error: { code: "evidence_budget_exhausted", message: "Finalize using evidence already read." } }),
+            }));
+          }
           toolCalls += calls.length;
           toolRequestBytes += bytes;
           return calls.map((call) => {
@@ -113,7 +118,7 @@ function makeAdapter(
             };
           });
         };
-        for (let round = 0; round <= MAX_TOOL_CALLS_PER_CONVERSATION; round++) {
+        for (let round = 0; round <= MAX_TOOL_CALLS_PER_CONVERSATION + 1; round++) {
           const body = providerId === "codex_oauth" ? codexBody(request, codexInput) : chatBody(request, messages);
           const response = await fetchImplementation(endpoint, {
             method: "POST",

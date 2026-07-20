@@ -247,7 +247,7 @@ test("Codex Responses provider continues a bounded incomplete response in the sa
   expect(requests).toHaveLength(2);
   expect(JSON.stringify(requests[1]?.input)).toContain("Continue the existing review");
 });
-test("Codex Responses provider accepts 64 sealed tool calls but rejects a 65th", async () => {
+test("Codex Responses provider accepts 64 sealed tool calls and tells a 65th call to finalize", async () => {
   const invoke = async (toolCallRounds: number) => {
     let requests = 0;
     let executed = 0;
@@ -290,8 +290,8 @@ test("Codex Responses provider accepts 64 sealed tool calls but rejects a 65th",
     executed: 64,
   });
   await expect(invoke(65)).resolves.toEqual({
-    response: { kind: "schema", diagnosticCode: "tool_execution_invalid" },
-    requests: 65,
+    response: { kind: "success", output: "complete" },
+    requests: 66,
     executed: 64,
   });
 });
