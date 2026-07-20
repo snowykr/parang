@@ -86,8 +86,18 @@ function makeAdapter(
         const parseProviderToolRequest = (call: ProviderToolCall, index: number): BundleToolRequestV1 | undefined => {
           if (typeof call.arguments !== "object" || call.arguments === null || Array.isArray(call.arguments)) return undefined;
           const source = call.arguments as Record<string, unknown>;
+          if (typeof source.args !== "object" || source.args === null || Array.isArray(source.args)) return undefined;
+          const args = source.args as Record<string, unknown>;
+          const normalizedArgs = source.op === "list"
+            ? { ...args, cursor: args.cursor ?? null, limit: args.limit ?? 100 }
+            : source.op === "read"
+              ? { ...args, offset: args.offset ?? 0, length: args.length ?? 8192 }
+              : source.op === "search"
+                ? { ...args, maxResults: args.maxResults ?? 20 }
+                : args;
           return toolRequest({
             ...source,
+            args: normalizedArgs,
             tool: source.tool ?? request.tool?.name,
             callIndex: source.callIndex ?? toolCalls + index,
           });

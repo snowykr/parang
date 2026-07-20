@@ -159,7 +159,7 @@ test("Codex Responses provider sends the required SSE request and completes a se
       requests.push(body);
       headers.push(new Headers(init?.headers));
       const item = requests.length === 1
-        ? { type: "function_call", name: "parang_bundle_read", call_id: "call-1", arguments: "{\"op\":\"list\",\"args\":{\"cursor\":null,\"limit\":1,\"entryId\":null,\"offset\":null,\"length\":null,\"query\":null,\"maxResults\":null}}" }
+        ? { type: "function_call", name: "parang_bundle_read", call_id: "call-1", arguments: "{\"op\":\"list\",\"args\":{\"entryId\":null,\"offset\":null,\"length\":null,\"query\":null,\"maxResults\":null}}" }
         : { type: "message", content: [{ type: "output_text", text: "sealed Codex result" }] };
       return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
     }) as unknown as typeof fetch,
@@ -177,7 +177,7 @@ test("Codex Responses provider sends the required SSE request and completes a se
   }, { value: "credential", accountId: "account-id" });
 
   expect(response).toEqual({ kind: "success", output: "sealed Codex result" });
-  expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } }]);
+  expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 100 } }]);
   expect(requests).toHaveLength(2);
   expect(requests[0]).toMatchObject({ model: "fake", store: false, stream: true });
   expect(requests[0]?.text).toMatchObject({
