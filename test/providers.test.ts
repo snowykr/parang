@@ -4,6 +4,7 @@ import { DEFAULT_PROVIDER_ROUTE_IDS_V1, DEFAULT_PROVIDER_ROUTES_V1, PROVIDERS } 
 import { attemptRoute } from "../src/providers/attempts.js";
 import { ROUTES, routeFor } from "../src/providers/routes.js";
 import { createHttpAdapters } from "../src/providers/http-adapters.js";
+import { codexBody, codexToolRound, toolRequest } from "../src/providers/http-adapter-protocol.js";
 import type { ProviderAdapterMap, ProviderRequest, ProviderResponse, RouteConfig } from "../src/providers/types.js";
 
 const route: RouteConfig = {
@@ -33,6 +34,33 @@ function adapters(responses: Record<string, ProviderResponse[]>, calls?: string[
 }
 
 const credentials = { codex_oauth: { value: "one" }, kimi_code_oauth: { value: "two" } };
+test("Codex declaration exposes API-compatible closed bundle arguments", () => {
+  const body = JSON.parse(codexBody({
+    routeId: "P1", model: "fake", reasoning: "high", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024,
+    tool: { name: "parang_bundle_read", call: () => ({}), transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) },
+  })) as { tools: Array<{ strict?: boolean; parameters: { oneOf?: unknown; anyOf?: unknown; properties: { args: { additionalProperties: boolean; properties: Record<string, unknown> } } } }> };
+  const declaration = body.tools[0];
+  expect(declaration?.strict).toBeUndefined();
+  expect(declaration?.parameters.oneOf).toBeUndefined();
+  expect(declaration?.parameters.anyOf).toBeUndefined();
+  expect(declaration?.parameters.properties.args.additionalProperties).toBeFalse();
+  expect(Object.keys(declaration?.parameters.properties.args.properties ?? {}).sort()).toEqual(["cursor", "entryId", "length", "limit", "maxResults", "offset", "query"]);
+});
+
+test("Codex-generated bundle calls validate only their matching closed argument contract", () => {
+  const calls = codexToolRound({ output: [
+    { type: "function_call", name: "parang_bundle_read", call_id: "list", arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":0,\"op\":\"list\",\"args\":{\"cursor\":null,\"limit\":1}}" },
+    { type: "function_call", name: "parang_bundle_read", call_id: "read", arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":1,\"op\":\"read\",\"args\":{\"entryId\":\"entry\",\"offset\":0,\"length\":1}}" },
+    { type: "function_call", name: "parang_bundle_read", call_id: "search", arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":2,\"op\":\"search\",\"args\":{\"query\":\"term\",\"maxResults\":1}}" },
+  ] });
+  expect(calls?.calls.map((call) => toolRequest(call.arguments))).toEqual([
+    { tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } },
+    { tool: "parang_bundle_read", callIndex: 1, op: "read", args: { entryId: "entry", offset: 0, length: 1 } },
+    { tool: "parang_bundle_read", callIndex: 2, op: "search", args: { query: "term", maxResults: 1 } },
+  ]);
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: {} })).toBeUndefined();
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1, extra: true } })).toBeUndefined();
+});
 test("HTTP provider completes a sealed bundle tool-call round trip through injected fetch", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const toolCalls: unknown[] = [];

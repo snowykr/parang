@@ -210,7 +210,7 @@ function toolDeclaration(request: ProviderRequest): object | undefined {
   return {
     type: "function",
     name: request.tool.name,
-    description: "Read sealed review evidence. Use only this tool for repository contents.",
+    description: "Read sealed review evidence. Match args to op exactly: list uses cursor and limit; read uses entryId, offset, and length; search uses query and maxResults.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -219,7 +219,19 @@ function toolDeclaration(request: ProviderRequest): object | undefined {
         tool: { const: request.tool.name },
         callIndex: { type: "integer", minimum: 0 },
         op: { enum: ["list", "read", "search"] },
-        args: { type: "object" },
+        args: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            cursor: { type: ["string", "null"], description: "list only; null for the first page" },
+            limit: { type: "integer", minimum: 1, description: "list only" },
+            entryId: { type: "string", description: "read only" },
+            offset: { type: "integer", minimum: 0, description: "read only" },
+            length: { type: "integer", minimum: 1, description: "read only" },
+            query: { type: "string", maxLength: 512, description: "search only" },
+            maxResults: { type: "integer", minimum: 1, description: "search only" },
+          },
+        },
       },
     },
   };
