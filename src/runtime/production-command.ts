@@ -59,7 +59,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     termination = new Promise((resolve) => {
       killTimer = setTimeout(() => {
         signal("SIGKILL");
-        resolve();
+        setTimeout(resolve, 100);
       }, COMMAND_TERMINATION_GRACE_MS);
     });
   };
