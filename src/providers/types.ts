@@ -35,7 +35,7 @@ export interface ProviderCredential {
 export type ProviderCredentials = Partial<Record<ProviderId, ProviderCredential>>;
 
 export interface ProviderToolTranscript {
-  readonly calls: readonly Readonly<{ readonly op?: "list" | "read" | "search"; readonly status: "ok" | "error"; readonly resultEntryIds: readonly string[]; readonly rawBytes: number }>[];
+  readonly calls: readonly Readonly<{ readonly op?: "list" | "read" | "search"; readonly status: "ok" | "error"; readonly resultEntryIds: readonly string[]; readonly rawBytes: number; readonly readRange?: Readonly<{ readonly entryId: string; readonly offset: number; readonly length: number }> }>[];
 }
 
 export interface ProviderTool {

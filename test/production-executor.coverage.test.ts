@@ -12,7 +12,7 @@ import { adapters, adaptersReadingSourceForEveryRoute, baseSha, config, headSha,
 import { CommandExecutionError } from "../src/runtime/production-command.js";
 import { createReviewWideBudget } from "../src/workers/review.js";
 
-async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly providerInvocations: number }> {
+async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly providerInvocations: number }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
@@ -47,7 +47,7 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
     }
     if (command.args[0] === "show") return oversizedHead ? { exitCode: 0, stdout: "", stdoutBytes: new Uint8Array(8_388_609), stderr: "" } : { exitCode: 0, stdout: "export const sealed = true;\n", stderr: "" };
     if (command.args[0] === "diff" && command.args.includes("--name-status")) return { exitCode: 0, stdout: "M\0reviewed.ts\0", stderr: "" };
-    if (command.args[0] === "diff") return { exitCode: 0, stdout: "diff --git a/reviewed.ts b/reviewed.ts\n", stderr: "" };
+    if (command.args[0] === "diff") return oversizedDiff ? { exitCode: 0, stdout: "", stdoutBytes: new Uint8Array(8_388_609), stderr: "" } : { exitCode: 0, stdout: "diff --git a/reviewed.ts b/reviewed.ts\n", stderr: "" };
     return { exitCode: 0, stdout: "", stderr: "" };
   };
   const gateway: GhGateway = {
@@ -171,6 +171,13 @@ test("an oversized changed head blob requires owner confirmation before provider
   const execution = await executeCoverageTest(noProviderRoutes, "parang-oversized-head", true);
   expect(execution.result).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "EVIDENCE_MATERIALIZATION_FAILED", headSha } });
   expect(providerRoutes).toBe(0);
+  expect(execution.publications).toBe(0);
+  expect(execution.mergeCommands).toBe(0);
+});
+test("an oversized generated binary diff requires owner confirmation before side effects", async () => {
+  const execution = await executeCoverageTest(adapters([]), "parang-oversized-diff", false, undefined, true);
+  expect(execution.result).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "EVIDENCE_MATERIALIZATION_FAILED", headSha } });
+  expect(execution.providerInvocations).toBe(0);
   expect(execution.publications).toBe(0);
   expect(execution.mergeCommands).toBe(0);
 });

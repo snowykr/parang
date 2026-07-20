@@ -26,29 +26,29 @@ function records(values: unknown[], source: string): Record<string, unknown>[] {
   });
 }
 function codeOwnersPattern(pattern: string): RegExp | undefined {
-  if (pattern.length === 0 || /[!\\[\]]/.test(pattern) || pattern.includes("\\")) return undefined;
+  if (pattern.length === 0 || pattern.length > 1_024 || /[!\\[\]]/.test(pattern) || pattern.includes("\\") || pattern.includes("***")) return undefined;
   const anchored = pattern.startsWith("/");
   const normalized = anchored ? pattern.slice(1) : pattern;
   if (normalized.length === 0) return undefined;
   let source = anchored ? "^" : "(?:^|.*/)";
   for (let index = 0; index < normalized.length; index += 1) {
     const character = normalized[index]!;
-    if (character === "*") {
-      if (normalized[index + 1] === "*") {
-        source += ".*";
-        index += 1;
-      } else source += "[^/]*";
-    } else if (character === "?") source += "[^/]";
+    if (character === "*" && normalized[index + 1] === "*") {
+      if (normalized[index + 2] === "/") { source += "(?:[^/]+/)*"; index += 2; }
+      else { source += ".*"; index += 1; }
+    } else if (character === "*") source += "[^/]*";
+    else if (character === "?") source += "[^/]";
     else source += character.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
   }
   return new RegExp(`${source}${normalized.endsWith("/") ? ".*" : "$"}`);
 }
 function parseCodeOwners(text: string): Readonly<{ readonly pattern: RegExp; readonly owners: readonly string[] }>[] | undefined { const entries: { pattern: RegExp; owners: readonly string[] }[] = [];
+  if (text.length > 1_000_000) return undefined;
   for (const rawLine of text.split(/\r?\n/)) { const line = rawLine.trim();
     if (line.length === 0 || line.startsWith("#")) continue;
     const fields = line.split(/\s+/);
     const pattern = codeOwnersPattern(fields.shift() ?? "");
-    if (pattern === undefined || fields.length === 0 || fields.some((owner) => !/^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9]))?$/.test(owner))) return undefined;
+    if (entries.length >= 10_000 || pattern === undefined || fields.length === 0 || fields.some((owner) => !/^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9]))?$/.test(owner))) return undefined;
     entries.push({ pattern, owners: fields.map((owner) => owner.toLowerCase()) });
   }
   return entries;
@@ -146,12 +146,7 @@ export async function githubRequirementsSatisfied( gateway: GhGateway, repositor
     const reviewers = new Set(approved.map((review) => ((review.user as Record<string, unknown>).login as string).toLowerCase()));
     if (reviewers.size < count) return false;
     if ((control.require_code_owner_reviews === true || control.require_code_owner_review === true) && !await codeOwnerApproval(reviewers)) return false;
-    if (control.require_last_push_approval === true) { const commits = await array(`repos/${slug}/pulls/${pr.number}/commits?per_page=100`);
-      const last = commits.at(-1);
-      const pusher = last?.author;
-      const login = pusher !== null && typeof pusher === "object" && !Array.isArray(pusher) ? (pusher as Record<string, unknown>).login : undefined;
-      if (typeof login !== "string" || !approved.some((review) => ((review.user as Record<string, unknown>).login as string).toLowerCase() !== login.toLowerCase())) return false;
-    }
+    if (control.require_last_push_approval === true) return false;
     return true;
   };
   const conversationsResolved = async (): Promise<boolean> => { const query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved}pageInfo{hasNextPage}}}}}";
@@ -213,8 +208,14 @@ export async function githubRequirementsSatisfied( gateway: GhGateway, repositor
     if (typeof type !== "string") return false;
     if (type === "required_status_checks") { if (parameters === null || typeof parameters !== "object" || Array.isArray(parameters)) return false;
       const configured = (parameters as Record<string, unknown>).required_status_checks;
-      if (!Array.isArray(configured) || configured.some((check) => check === null || typeof check !== "object" || Array.isArray(check) || typeof (check as Record<string, unknown>).context !== "string")) return false;
-      for (const check of configured) requiredChecks.add((check as Record<string, unknown>).context as string);
+      if (!Array.isArray(configured)) return false;
+      for (const check of configured) { if (check === null || typeof check !== "object" || Array.isArray(check) || typeof (check as Record<string, unknown>).context !== "string") return false;
+        const integrationId = (check as Record<string, unknown>).integration_id;
+        if (integrationId !== undefined && integrationId !== null) { if (typeof integrationId !== "number" || !Number.isSafeInteger(integrationId)) return false;
+          requiresCheckApplicationProvenance = true;
+        }
+        requiredChecks.add((check as Record<string, unknown>).context as string);
+      }
     } else if (type === "pull_request") { if (!await reviewRequirement(parameters)) return false;
       if (parameters === null || typeof parameters !== "object" || Array.isArray(parameters)) return false;
       const control = parameters as Record<string, unknown>;

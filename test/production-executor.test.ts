@@ -12,6 +12,11 @@ test("production composition auto-merges only an open, mergeable exact-head revi
   expect(reviewOnly.result).toMatchObject({ verdict: "MERGE_READY", detail: { coverageSatisfied: true, merge: "review_only" } });
   expect(reviewOnly.merges).toBe(0);
 });
+test("CI that stops passing during protection evaluation blocks merge-ready publication", async () => {
+  const result = await executeProduction("auto", undefined, { failChecksAfterRequirements: true });
+  expect(result.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
+  expect(result.merges).toBe(0);
+});
 test("automatic merge selects an enabled repository merge method", async () => {
   const result = await executeProduction("auto", undefined, { mergeMethods: ["MERGE"] });
 
@@ -42,6 +47,11 @@ test("real rules-array requirements fail closed for missing checks and empty req
   const noRequiredChecks = await executeProduction("auto", undefined, { contexts: [], rules: [] });
   expect(noRequiredChecks.result).toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED" });
   expect(noRequiredChecks.merges).toBe(0);
+  const rulesCheckWithIntegration = await executeProduction("auto", undefined, {
+    rules: [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "CI", integration_id: 42 }] } }],
+  });
+  expect(rulesCheckWithIntegration.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
+  expect(rulesCheckWithIntegration.merges).toBe(0);
 });
 test("required reviews, workflows, merge queues, and unknown rules fail closed", async () => {
   const review = await executeProduction("auto", undefined, {
@@ -89,6 +99,27 @@ test("missing code-owner approval, last-push approval, and unresolved conversati
     codeOwners: "*.ts @reviewer\n",
   });
   expect(unanchoredCodeOwner.result.verdict).toBe("MERGE_READY");
+  const zeroDirectoryGlob = await executeProduction("auto", undefined, {
+    rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }],
+    reviews: [{ id: 1, state: "APPROVED", commit_id: headSha, user: { login: "reviewer" } }],
+    codeOwners: "/docs/**/README.md @reviewer\n",
+    manifest: "M\0docs/README.md\0",
+  });
+  expect(zeroDirectoryGlob.result.verdict).toBe("MERGE_READY");
+  const nestedDirectoryGlob = await executeProduction("auto", undefined, {
+    rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }],
+    reviews: [{ id: 1, state: "APPROVED", commit_id: headSha, user: { login: "reviewer" } }],
+    codeOwners: "/docs/**/README.md @reviewer\n",
+    manifest: "M\0docs/guide/README.md\0",
+  });
+  expect(nestedDirectoryGlob.result.verdict).toBe("MERGE_READY");
+  const malformedCodeOwners = await executeProduction("auto", undefined, {
+    rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }],
+    reviews: [{ id: 1, state: "APPROVED", commit_id: headSha, user: { login: "reviewer" } }],
+    codeOwners: "/docs/***/README.md @reviewer\n",
+    manifest: "M\0docs/README.md\0",
+  });
+  expect(malformedCodeOwners.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
   const approvedPaths = Array.from({ length: 301 }, (_, index) => `A\0approved/${index}.ts\0`).join("");
   const completeApproved = await executeProduction("auto", undefined, {
     rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }],

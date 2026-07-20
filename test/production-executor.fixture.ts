@@ -81,12 +81,15 @@ export function adaptersReadingSourceForEveryRoute(): ProviderAdapterMap {
 export function adaptersWithCompleteCoverage(): ProviderAdapterMap {
   return adapterMap(async (request) => {
     if (request.tool === undefined) return;
-    const listed = request.tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string }[] };
-    const source = listed.entries.find((entry) => entry.kind === "blob");
+    const listed = request.tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string; size: number }[] };
+    const required = listed.entries.filter((entry) => entry.kind === "blob" || entry.kind === "diff" || entry.kind === "manifest");
     const ci = listed.entries.find((entry) => entry.kind === "ci");
-    if (source === undefined || ci === undefined) throw new Error("Missing sealed review evidence");
-    request.tool.call({ tool: "parang_bundle_read", callIndex: 1, op: "read", args: { entryId: source.entryId, offset: 0, length: 1_024 } });
-    if (request.routeId === "P4") request.tool.call({ tool: "parang_bundle_read", callIndex: 2, op: "read", args: { entryId: ci.entryId, offset: 0, length: 1_024 } });
+    if (required.length === 0 || ci === undefined) throw new Error("Missing sealed review evidence");
+    let callIndex = 1;
+    for (const entry of required) {
+      request.tool.call({ tool: "parang_bundle_read", callIndex: callIndex++, op: "read", args: { entryId: entry.entryId, offset: 0, length: entry.size } });
+    }
+    if (request.routeId === "P4") request.tool.call({ tool: "parang_bundle_read", callIndex, op: "read", args: { entryId: ci.entryId, offset: 0, length: ci.size } });
   });
 }
 

@@ -68,7 +68,7 @@ test("fresh enabled TOML repositories are provisioned through the lifecycle API"
     database.close();
   }
 });
-test("lifecycle performs startup recovery once and only reclaims expired leases on its periodic pass", async () => {
+test("lifecycle revokes a recovered review when its active exact head becomes PENDING", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -91,33 +91,48 @@ test("lifecycle performs startup recovery once and only reclaims expired leases 
 
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    stop();
     expect(executeStarted).toBeTrue();
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("RUNNING");
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("CANCELLED");
     releaseExecution();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await stop();
   } finally {
     database.close();
   }
 });
-test("CI polling retains failed and cancelled exact-head observations until they pass", () => {
+test("CI polling refreshes pending heads and active PASSED heads without duplicating jobs", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
-    const cancelledHead = "c".repeat(40);
-    repositories.recordCiAndEnqueue(repository.id, 8, cancelledHead, "CANCELLED");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
 
     expect(repositories.listPendingCiObservations()).toEqual([
       { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
-      { repositoryId: repository.id, pullRequestNumber: 8, headSha: cancelledHead },
     ]);
 
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    expect(first).not.toBeNull();
+    const completed = repositories.claimNextReviewJob();
+    if (!completed?.claimToken) throw new Error("review job was not claimed");
+    repositories.completeReviewJob(completed.id, completed.claimToken, "MERGE_READY", {});
     expect(repositories.listPendingCiObservations()).toEqual([
-      { repositoryId: repository.id, pullRequestNumber: 8, headSha: cancelledHead },
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
     ]);
+
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    expect(rerun?.id).toBe(first?.id);
+    const pendingRerun = repositories.claimNextReviewJob();
+    expect(pendingRerun?.id).toBe(first?.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    if (!pendingRerun?.claimToken) throw new Error("pending rerun was not claimed");
+    repositories.completeReviewJob(pendingRerun.id, pendingRerun.claimToken, "MERGE_READY", {});
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
+    const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    expect(failedRerun?.id).toBe(first?.id);
+    expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
   }

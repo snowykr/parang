@@ -4,7 +4,7 @@ import { createBundleV1, parseChangedPathManifestV1 } from "../src/contracts/bun
 import { parseReviewInputV1, reviewInputDigest } from "../src/contracts/review-input.js";
 import { parseReviewInput, parseTimestamp, parseUuid } from "../src/contracts/schemas.js";
 import { BundleTool, type BundleReaderDescriptorV1 } from "../src/review/bundle-tool.js";
-import { EvidenceMaterializationError, MAX_CHANGED_PATHS, materializeExactHeadBundle } from "../src/runtime/production-evidence.js";
+import { EvidenceMaterializationError, MAX_CHANGED_PATHS, hasCompleteChangedPathEvidence, materializeExactHeadBundle } from "../src/runtime/production-evidence.js";
 
 const runId = parseUuid("11111111-1111-4111-8111-111111111111");
 const requestedAt = parseTimestamp("2026-01-01T00:00:00.000Z");
@@ -36,6 +36,52 @@ test("materialization fails closed at path, cumulative-blob, and binary-diff bou
   await expect(materialize(Array.from({ length: MAX_CHANGED_PATHS + 1 }, (_, index) => `A\0${index}.ts\0`).join(""), new Uint8Array([1]))).rejects.toBeInstanceOf(EvidenceMaterializationError);
   await expect(materialize("A\0a\0A\0b\0A\0c\0", new Uint8Array(6_000_000).fill(1))).rejects.toThrow("Cumulative blob limit");
   await expect(materialize("A\0a\0", new Uint8Array([1]), new Uint8Array(8_388_609))).rejects.toThrow("Binary diff limit");
+});
+test("changed-path coverage requires every applicable blob plus diff and manifest reads", async () => {
+  const inputBase = parseReviewInput({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha, baseSha, requestedAt, perspectives: ["security"] });
+  const input = parseReviewInputV1({ schemaVersion: 1, ...inputBase, inputDigest: reviewInputDigest({ schemaVersion: 1, ...inputBase }) });
+  const materialInput = { ...input, reviewPolicyId: "c".repeat(64), reviewConfigId: "d".repeat(64), untrustedPullRequestText: { title: "", body: "", commitMessages: [] } } as never;
+  const sealed = await materializeExactHeadBundle(".", async (request) => {
+    if (request.args.includes("--name-status")) return { exitCode: 0, stdout: "M\0one.ts\0M\0two.ts\0", stderr: "" };
+    if (request.args[0] === "show") return request.args[1]?.includes("one.ts")
+      ? { exitCode: 0, stdout: "", stdoutBytes: new Uint8Array(1_048_577).fill(1), stderr: "" }
+      : { exitCode: 0, stdout: "two\n", stderr: "" };
+    return { exitCode: 0, stdout: "diff\n", stderr: "" };
+  }, materialInput, {}, { checks: {}, protection: {} });
+  const reads = (ids: readonly string[]) => ({
+    transcript: () => ({ calls: ids.map((entryId) => {
+      const size = sealed.entries.get(entryId as ReturnType<typeof parseUuid>)!.manifest.size;
+      return { status: "ok", op: "read", resultEntryIds: [entryId], rawBytes: size, readRange: { entryId, offset: 0, length: size } };
+    }) }),
+  }) as never;
+  const required = sealed.bundle.entries.filter((entry) => entry.kind === "blob" || entry.kind === "diff" || entry.kind === "manifest").map((entry) => entry.entryId);
+  expect(hasCompleteChangedPathEvidence(sealed, [reads(required.slice(0, -1))])).toBe(false);
+  expect(hasCompleteChangedPathEvidence(sealed, [reads(required)])).toBe(true);
+  const large = sealed.bundle.entries.filter((entry) => required.includes(entry.entryId)).sort((left, right) => right.size - left.size)[0]!;
+  expect(large.size).toBeGreaterThan(1_048_576);
+  const chunked = { transcript: () => ({ calls: [
+    { status: "ok", op: "read", resultEntryIds: [large.entryId], rawBytes: 1_048_576, readRange: { entryId: large.entryId, offset: 0, length: 1_048_576 } },
+    { status: "ok", op: "read", resultEntryIds: [large.entryId], rawBytes: large.size - 1_048_576, readRange: { entryId: large.entryId, offset: 1_048_576, length: large.size - 1_048_576 } },
+  ] }) } as never;
+  expect(hasCompleteChangedPathEvidence(sealed, [reads(required.filter((id) => id !== large.entryId)), chunked])).toBe(true);
+  const acceptedIncomplete = reads(required.slice(1));
+  const failedComplete = reads(required);
+  expect(hasCompleteChangedPathEvidence(sealed, [acceptedIncomplete])).toBe(false);
+  expect(hasCompleteChangedPathEvidence(sealed, [failedComplete, acceptedIncomplete])).toBe(true);
+});
+test("invalid UTF-8 changed paths and generated oversized entries fail as evidence materialization", async () => {
+  const inputBase = parseReviewInput({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha, baseSha, requestedAt, perspectives: ["security"] });
+  const input = parseReviewInputV1({ schemaVersion: 1, ...inputBase, inputDigest: reviewInputDigest({ schemaVersion: 1, ...inputBase }) });
+  const materialInput = { ...input, reviewPolicyId: "c".repeat(64), reviewConfigId: "d".repeat(64), untrustedPullRequestText: { title: "", body: "", commitMessages: [] } } as never;
+  await expect(materializeExactHeadBundle(".", async (request) =>
+    request.args.includes("--name-status") ? { exitCode: 0, stdout: "", stdoutBytes: new Uint8Array([0x41, 0, 0xff, 0]), stderr: "" } : { exitCode: 0, stdout: "", stderr: "" },
+  materialInput, {}, { checks: {}, protection: {} })).rejects.toBeInstanceOf(EvidenceMaterializationError);
+  const path = "x".repeat(9_000);
+  await expect(materializeExactHeadBundle(".", async (request) => {
+    if (request.args.includes("--name-status")) return { exitCode: 0, stdout: Array.from({ length: MAX_CHANGED_PATHS }, (_, index) => `A\0${index}${path}\0`).join(""), stderr: "" };
+    if (request.args[0] === "show") return { exitCode: 0, stdout: "x", stderr: "" };
+    return { exitCode: 0, stdout: "diff", stderr: "" };
+  }, materialInput, {}, { checks: {}, protection: {} })).rejects.toBeInstanceOf(EvidenceMaterializationError);
 });
 test("an exact-head file bundle is exposed only through its sealed reader", () => {
   const inputBase = parseReviewInput({

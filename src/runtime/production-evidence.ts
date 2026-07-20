@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { createBundleV1, parseChangedPathManifestV1, type BundleContentV1, type ChangedPathManifestEntryV1 } from "../contracts/bundle.js";
 import type { ReviewInputV1 } from "../contracts/review-input.js";
-import { parseTimestamp, parseUuid, type Timestamp, type Uuid } from "../contracts/schemas.js";
+import { parseTimestamp, parseUuid, type Hex, type Timestamp, type Uuid } from "../contracts/schemas.js";
 import type { CommandRunner } from "../github-user/types.js";
 import type { ProviderTool } from "../providers/types.js";
 import { REVIEW_POLICY_VERSION, DEFAULT_PROVIDER_ROUTES_V1 } from "../../contracts/review-policy-v1/policy.js";
@@ -25,6 +25,15 @@ async function gitBlob(workspacePath: string, runner: CommandRunner, sha: string
   const result = await evidenceCommand(runner, { command: "git", args: ["show", `${sha}:${path}`], env: process.env, cwd: workspacePath, maxStdoutBytes: 8_388_608 });
   if (result.exitCode !== 0) return undefined;
   return result.stdoutBytes ?? new TextEncoder().encode(result.stdout);
+}
+function changedPathOutput(result: Awaited<ReturnType<CommandRunner>>): string {
+  if (result.stdoutBytes === undefined) return result.stdout;
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(result.stdoutBytes); }
+  catch { throw new EvidenceMaterializationError("Changed paths contain invalid UTF-8"); }
+}
+function sealBundle(inputDigest: Hex, contents: readonly BundleContentV1[], expiresAt: Timestamp): ReturnType<typeof createBundleV1> {
+  try { return createBundleV1(inputDigest, contents, expiresAt); }
+  catch { throw new EvidenceMaterializationError("Cannot seal materialized evidence"); }
 }
 
 function parseChangedPaths(output: string): ChangedPath[] {
@@ -54,7 +63,9 @@ function parseChangedPaths(output: string): ChangedPath[] {
 export async function materializeExactHeadBundle(workspacePath: string, runner: CommandRunner, input: ReviewInputV1, contextValue: JsonValue, observations: Readonly<{ checks: JsonValue; protection: JsonValue }>): Promise<ReturnType<typeof createBundleV1> & Readonly<{ changedPaths: readonly ChangedPathManifestEntryV1[]; pathEntries: ReadonlyMap<string, Uuid>; ciEntryId: Uuid }>> {
   const names = await evidenceCommand(runner, { command: "git", args: ["diff", "--name-status", "-z", "-M", `${input.baseSha}..${input.headSha}`], env: process.env, cwd: workspacePath });
   if (names.exitCode !== 0) throw new EvidenceMaterializationError("Cannot enumerate review manifest");
-  const changed = parseChangedPathManifestV1(parseChangedPaths(names.stdout));
+  let changed: readonly ChangedPathManifestEntryV1[];
+  try { changed = parseChangedPathManifestV1(parseChangedPaths(changedPathOutput(names))); }
+  catch (error) { if (error instanceof EvidenceMaterializationError) throw error; throw new EvidenceMaterializationError("Cannot enumerate review manifest"); }
   if (changed.length > MAX_CHANGED_PATHS) throw new EvidenceMaterializationError("Changed path limit exceeded");
   const contents: BundleContentV1[] = [];
   const pathDigests = new Map<string, string>();
@@ -90,7 +101,7 @@ export async function materializeExactHeadBundle(workspacePath: string, runner: 
   contents.push({ kind: "ci", bytes: new TextEncoder().encode(canonicalizeJson(observations.checks)) });
   contents.push({ kind: "protection", bytes: new TextEncoder().encode(canonicalizeJson(observations.protection)) });
   const expiresAt = parseTimestamp(new Date(Date.now() + 60 * 60 * 1000).toISOString()) as Timestamp;
-  const preliminary = createBundleV1(input.inputDigest, contents, expiresAt);
+  const preliminary = sealBundle(input.inputDigest, contents, expiresAt);
   const pathEntries = new Map<string, Uuid>();
   for (const [path, digest] of pathDigests) {
     const entry = preliminary.bundle.entries.find((candidate) => candidate.kind === "blob" && candidate.digest === digest);
@@ -99,13 +110,33 @@ export async function materializeExactHeadBundle(workspacePath: string, runner: 
     pathEntries.set(path.slice(path.indexOf(":") + 1), entry.entryId);
   }
   contents.push({ kind: "callsite_index", bytes: new TextEncoder().encode(canonicalizeJson({ manifest, paths: [...pathEntries].map(([path, entryId]) => ({ path, entryId })) } as JsonValue)) });
-  const materialized = createBundleV1(input.inputDigest, contents, expiresAt);
+  const materialized = sealBundle(input.inputDigest, contents, expiresAt);
   const ciEntry = materialized.bundle.entries.find((entry) => entry.kind === "ci");
   if (!ciEntry) throw new TypeError("Missing sealed exact-head CI observation");
   return Object.freeze({ ...materialized, changedPaths: changed, pathEntries, ciEntryId: ciEntry.entryId });
 }
-function wasSuccessfullyRead(tool: ProviderTool, entryId: Uuid, size: number): boolean {
-  return tool.transcript().calls.some((call) => call.status === "ok" && call.op === "read" && call.resultEntryIds.includes(entryId) && call.rawBytes >= size);
+function wasSuccessfullyRead(tools: readonly ProviderTool[], entryId: Uuid, size: number): boolean {
+  const ranges = tools.flatMap((tool) => tool.transcript().calls)
+    .filter((call) => call.status === "ok" && call.readRange?.entryId === entryId && call.readRange.length > 0)
+    .map((call) => call.readRange!)
+    .sort((left, right) => left.offset - right.offset);
+  let coveredUntil = 0;
+  for (const range of ranges) {
+    if (range.offset > coveredUntil) return false;
+    coveredUntil = Math.max(coveredUntil, range.offset + range.length);
+    if (coveredUntil >= size) return true;
+  }
+  return false;
+}
+export function hasCompleteChangedPathEvidence(sealed: Awaited<ReturnType<typeof materializeExactHeadBundle>>, acceptedTools: readonly ProviderTool[]): boolean {
+  const read = (entryId: Uuid | undefined): boolean => {
+    const entry = entryId === undefined ? undefined : sealed.bundle.entries.find((candidate) => candidate.entryId === entryId);
+    return entry !== undefined && wasSuccessfullyRead(acceptedTools, entry.entryId, entry.size);
+  };
+  const entry = (kind: BundleContentV1["kind"]) => sealed.bundle.entries.find((candidate) => candidate.kind === kind)?.entryId;
+  return read(entry("diff")) && read(entry("manifest")) && sealed.changedPaths.every((path) =>
+    (path.oldPath === null || read(sealed.pathEntries.get(`base:${path.oldPath}`)))
+    && (path.newPath === null || read(sealed.pathEntries.get(`head:${path.newPath}`))));
 }
 
 export function validateFindingEvidence(finding: { readonly path: string; readonly range: { readonly start: number; readonly end: number }; readonly evidenceIds: readonly string[] }, sealed: Awaited<ReturnType<typeof materializeExactHeadBundle>>, acceptedTool: ProviderTool): void {
@@ -120,7 +151,7 @@ export function validateFindingEvidence(finding: { readonly path: string; readon
     if (!manifest) throw new TypeError(`Finding ${finding.path} references orphan evidence`);
     const bytes = sealed.entries.get(manifest.entryId);
     if (!bytes || bytes.manifest.digest !== manifest.digest || bytes.bytes.byteLength !== manifest.size) throw new TypeError("Finding evidence is not sealed");
-    if (!wasSuccessfullyRead(acceptedTool, manifest.entryId, manifest.size)) throw new TypeError(`Finding ${finding.path} cites evidence that was not successfully read by its accepted conversation`);
+    if (!wasSuccessfullyRead([acceptedTool], manifest.entryId, manifest.size)) throw new TypeError(`Finding ${finding.path} cites evidence that was not successfully read by its accepted conversation`);
   }
 }
 export interface EvidenceAttempt {
@@ -199,6 +230,6 @@ export function validateDispositionEvidence(disposition: { readonly candidateId:
     const manifest = sealed.bundle.entries.find((candidate) => candidate.entryId === evidenceId);
     const entry = manifest === undefined ? undefined : sealed.entries.get(manifest.entryId);
     if (!manifest || !entry || entry.manifest.digest !== manifest.digest || entry.bytes.byteLength !== manifest.size) throw new TypeError(`${route} disposition for ${disposition.candidateId} references orphan evidence`);
-    if (!wasSuccessfullyRead(acceptedTool, manifest.entryId, manifest.size)) throw new TypeError(`${route} disposition for ${disposition.candidateId} cites evidence that was not successfully read by its accepted conversation`);
+    if (!wasSuccessfullyRead([acceptedTool], manifest.entryId, manifest.size)) throw new TypeError(`${route} disposition for ${disposition.candidateId} cites evidence that was not successfully read by its accepted conversation`);
   }
 }

@@ -20,6 +20,7 @@ type Guard = {
   readonly manifest?: string;
   readonly mergeQueue?: unknown;
   readonly mergeMethods?: readonly ("SQUASH" | "MERGE" | "REBASE")[];
+  readonly failChecksAfterRequirements?: boolean;
 };
 
 export async function executeProduction(mergeMode: "auto" | "review_only", pullRequest: Pick<Awaited<ReturnType<GhGateway["getPullRequest"]>>, "state" | "isDraft" | "mergeable" | "baseRefOid"> = { state: "OPEN", isDraft: false, mergeable: "MERGEABLE", baseRefOid: baseSha }, guard: Guard = {}): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly merges: number; readonly mergeArgs: readonly string[]; readonly publishedBodies: readonly string[] }> {
@@ -33,6 +34,7 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
     .run(job.claimToken!, job.id, "2026-01-01T00:00:00.000Z");
   let merges = 0;
   const publishedBodies: string[] = [];
+  let requirementsObserved = false;
   let mergeArgs: readonly string[] = [];
   const runner: CommandRunner = async (command) => {
     if (command.command === "gh") {
@@ -61,12 +63,17 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
           mergeMethods: guard.mergeMethods ?? ["SQUASH"],
           requiredChecks: ["CI"],
         }),
-        getPullRequestChecks: async () => guard.checks ?? [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
+        getPullRequestChecks: async () => guard.failChecksAfterRequirements && requirementsObserved
+          ? [{ name: "CI", state: "FAILURE", bucket: "fail", link: null, workflow: null }]
+          : guard.checks ?? [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
         run: async (args) => {
           if (args[0] === "pr" && args[1] === "comment") publishedBodies.push(args.at(-1) ?? "");
           const endpoint = args[1] ?? "";
           if (endpoint.endsWith("/protection")) return { exitCode: 0, stdout: JSON.stringify(guard.protection ?? { url: "https://api.github.test/protection", name: "main", protection_url: "https://github.test/protection", required_status_checks: { contexts: guard.contexts ?? ["CI"], checks: (guard.contexts ?? ["CI"]).map((context) => ({ context })), strict: true }, required_pull_request_reviews: null, required_signatures: { enabled: false }, required_linear_history: { enabled: false }, required_conversation_resolution: { enabled: true }, required_deployments: null, restrictions: null, enforce_admins: { enabled: true }, allow_force_pushes: { enabled: false }, allow_deletions: { enabled: false }, block_creations: { enabled: false }, lock_branch: { enabled: false }, allow_fork_syncing: { enabled: false } }), stderr: "" };
-          if (endpoint.includes("/rules/branches/")) return { exitCode: 0, stdout: JSON.stringify([guard.rules ?? [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "CI" }] } }]]), stderr: "" };
+          if (endpoint.includes("/rules/branches/")) {
+            requirementsObserved = true;
+            return { exitCode: 0, stdout: JSON.stringify([guard.rules ?? [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "CI" }] } }]]), stderr: "" };
+          }
           if (args[1] === "graphql") return { exitCode: 0, stdout: JSON.stringify(guard.conversations ?? { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } }), stderr: "" };
           if (endpoint.includes("/pulls/7/reviews")) return { exitCode: 0, stdout: JSON.stringify([guard.reviews ?? []]), stderr: "" };
           if (endpoint.includes("/actions/runs")) return { exitCode: 0, stdout: JSON.stringify([guard.workflows ?? { total_count: 0, workflow_runs: [] }]), stderr: "" };

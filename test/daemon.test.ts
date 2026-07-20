@@ -175,6 +175,41 @@ test("PENDING webhook observation schedules no review until a PASSED observation
     database.close();
   }
 });
+test("daemon periodically refreshes a PASSED exact head while its review remains active", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    let refreshes = 0;
+    let executions = 0;
+    let releaseExecution!: () => void;
+    const executionHeld = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => {
+        refreshes += 1;
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
+      },
+      executeReview: async () => {
+        executions += 1;
+        await executionHeld;
+        return { verdict: "MERGE_READY", detail: {} };
+      },
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 1_000,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(refreshes).toBeGreaterThanOrEqual(2);
+    expect(executions).toBe(1);
+    releaseExecution();
+    await stop();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
 test("production runtime requires no external executor environment and uses the internal stale-head terminal path", async () => {
   const database = new ParangDatabase(":memory:");
   try {

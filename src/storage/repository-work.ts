@@ -31,13 +31,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  /** Returns each PR's latest non-passed exact-head observation for periodic CI refresh. */
+  /** Returns each PR's latest exact-head observation that can still affect a review. */
   listPendingCiObservations(): readonly PendingCiObservation[] {
     const rows = this.database.sqlite.query<{
       repository_id: string;
       pull_request_number: number;
       head_sha: string;
-    }, []>("SELECT pending.repository_id, pending.pull_request_number, pending.head_sha FROM ci_snapshots AS pending WHERE pending.status != 'PASSED' AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid) ORDER BY pending.rowid").all();
+    }, []>("SELECT current.repository_id, current.pull_request_number, current.head_sha FROM ci_snapshots AS current WHERE NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number AND newer.rowid > current.rowid) AND (current.status != 'PASSED' OR EXISTS (SELECT 1 FROM review_jobs AS jobs WHERE jobs.repository_id = current.repository_id AND jobs.pull_request_number = current.pull_request_number AND jobs.head_sha = current.head_sha AND jobs.state IN ('QUEUED', 'RUNNING', 'COMPLETED'))) ORDER BY current.rowid").all();
     return rows.map((row) => ({
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
@@ -60,7 +60,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       const existing = this.database.sqlite.query<JobRow, [string, number, string, string, string]>(
         "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
       ).get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
-      if (existing !== null && existing !== undefined && (existing.state === "COMPLETED" || existing.state === "RUNNING")) return mapJob(existing);
+      if (existing !== null && existing !== undefined && existing.state === "RUNNING") return mapJob(existing);
+      if (existing?.state === "COMPLETED") {
+        const rerun = this.database.sqlite.query<{ found: number }, [string, number, string, string]>("SELECT EXISTS(SELECT 1 FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = ?1 AND snapshots.pull_request_number = ?2 AND snapshots.head_sha = ?3 AND snapshots.status != 'PASSED' AND snapshots.rowid > (SELECT authorization.rowid FROM review_jobs AS jobs JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id WHERE jobs.id = ?4)) AS found")
+          .get(repositoryId, pullRequestNumber, headSha, existing.id);
+        if (rerun?.found !== 1) return mapJob(existing);
+      }
       if (existing) {
         const requestedAt = now();
         this.database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED', requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ? WHERE id = ?")

@@ -8,7 +8,7 @@ export type BundleReaderDescriptorV1 = Readonly<{ readerId: Uuid; inputDigest: H
 export type BundleToolRequestV1 = Readonly<{ tool: "parang_bundle_read"; callIndex: number; op: "list"; args: { cursor: string | null; limit: number } }> | Readonly<{ tool: "parang_bundle_read"; callIndex: number; op: "read"; args: { entryId: string; offset: number; length: number } }> | Readonly<{ tool: "parang_bundle_read"; callIndex: number; op: "search"; args: { query: string; maxResults: number } }>;
 export type BundleEntryBytesV1 = Readonly<{ manifest: BundleManifestEntryV1; bytes: Uint8Array }>;
 type EntryBytes = BundleEntryBytesV1;
-type Call = Readonly<{ callIndex: number; op: BundleToolRequestV1["op"]; argsDigest: Hex; status: "ok" | "error"; resultEntryIds: readonly Uuid[]; rawBytes: number }>;
+type Call = Readonly<{ callIndex: number; op: BundleToolRequestV1["op"]; argsDigest: Hex; status: "ok" | "error"; resultEntryIds: readonly Uuid[]; rawBytes: number; readRange?: Readonly<{ entryId: Uuid; offset: number; length: number }> }>;
 export type BundleToolTranscriptV1 = Readonly<{ readerId: Uuid; inputDigest: Hex; rootDigest: Hex; calls: readonly Call[]; coverageDigest: Hex }>;
 type ErrorResult = Readonly<{ tool: "parang_bundle_read"; callIndex: number; op: BundleToolRequestV1["op"]; status: "error"; error: { code: ToolErrorCode; message: string } }>;
 
@@ -177,7 +177,10 @@ export class BundleTool {
   }
 
   #ok(request: BundleToolRequestV1, resultEntryIds: readonly Uuid[], response: object, rawBytes = 0): object {
-    this.#calls.push({ callIndex: request.callIndex, op: request.op, argsDigest: digestArgs(request.args), status: "ok", resultEntryIds, rawBytes });
+    const readRange = request.op === "read" && resultEntryIds[0] !== undefined
+      ? { entryId: resultEntryIds[0], offset: request.args.offset, length: rawBytes }
+      : undefined;
+    this.#calls.push({ callIndex: request.callIndex, op: request.op, argsDigest: digestArgs(request.args), status: "ok", resultEntryIds, rawBytes, ...(readRange === undefined ? {} : { readRange }) });
     return response;
   }
 

@@ -17,7 +17,7 @@ import { publicationConfirmsVerdict, publishReview } from "../workers/publicatio
 import { mergeReview } from "../workers/merge.js";
 import { githubRequirementsSatisfied } from "./production-github-requirements.js";
 import { observeBranchProtectionEvidence } from "./production-branch-evidence.js";
-import { EvidenceMaterializationError, materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
+import { EvidenceMaterializationError, hasCompleteChangedPathEvidence, materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
 import { CommandExecutionError, passed, storedReviewConfigId } from "./production-command.js";
 import type { ProductionReviewExecutor } from "./production.js";
@@ -85,7 +85,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           sealedChangedPaths,
         );
         if (!requirementsSatisfied) return false;
-        return repositoryCurrent() && identityCurrent((await observeExactHead()).pr) && repositoryCurrent();
+        return await current();
       } catch (error) {
         if (isStaleHeadError(error)) return false;
         return false;
@@ -191,7 +191,10 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           && hasMeaningfulCoverage(acceptedTool(synthesis.attempts[0], "Challenger1"))
           && synthesis.challengerTwo.every((challenge, index) => hasMeaningfulCoverage(acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`)));
         const p4ReadExactHeadCi = hasReadEvidence(acceptedTool(primary.attempts[3], "P4"), sealed.ciEntryId);
-        const coverageSatisfied = routeCoverageSatisfied && p4ReadExactHeadCi;
+        const coverageSatisfied = routeCoverageSatisfied && p4ReadExactHeadCi && hasCompleteChangedPathEvidence(sealed, [
+          ...activePrimaryRoutes.map((route, index) => acceptedTool(primary.attempts[index], route)),
+          ...synthesis.attempts.map((attempt, index) => acceptedTool(attempt, index === 0 ? "Challenger1" : `Challenger2:${index}`)),
+        ]);
         const verdict: Verdict = coverageSatisfied ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
         const pr: HeadPullRequestRef = { ...prRef, headSha: job.headSha };
         const publishableVerdict: Verdict = verdict === "MERGE_READY" && !await mergeReadyCurrent() ? "OWNER_CONFIRMATION_REQUIRED" : verdict;
