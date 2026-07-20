@@ -8,6 +8,7 @@ import {
   MAX_TOOL_CALLS_PER_CONVERSATION,
   MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION,
 } from "../src/providers/http-adapters.js";
+import { codexOutputSchema } from "../src/providers/codex-output-schema.js";
 import { codexBody, codexToolRound, toolRequest } from "../src/providers/http-adapter-protocol.js";
 import type { ProviderAdapterMap, ProviderRequest, ProviderResponse, RouteConfig } from "../src/providers/types.js";
 
@@ -49,6 +50,31 @@ test("Codex declaration exposes API-compatible closed bundle arguments", () => {
   expect(declaration?.parameters.anyOf).toBeUndefined();
   expect(declaration?.parameters.properties.args.additionalProperties).toBeFalse();
   expect(Object.keys(declaration?.parameters.properties.args.properties ?? {}).sort()).toEqual(["cursor", "entryId", "length", "limit", "maxResults", "offset", "query"]);
+});
+test("Codex route schemas are closed and select the exact route envelope", () => {
+  const expected = {
+    P1: ["perspectiveId", "completion", "findings", "limitations"],
+    P2: ["perspectiveId", "completion", "findings", "limitations"],
+    P3: ["perspectiveId", "completion", "findings", "limitations"],
+    P4: ["perspectiveId", "completion", "findings", "limitations"],
+    P5: ["perspectiveId", "completion", "findings", "limitations"],
+    Challenger1: ["results", "missedFindings"],
+    Challenger2: ["result"],
+    Synthesizer: ["summary", "limitations"],
+  } as const;
+  const kinds = { P1: "primary", P2: "primary", P3: "primary", P4: "primary", P5: "primary", Challenger1: "challenger1", Challenger2: "challenger2", Synthesizer: "synthesizer" } as const;
+  for (const [routeId, fields] of Object.entries(expected)) {
+    const schema = codexOutputSchema(routeId as keyof typeof expected) as { additionalProperties: boolean; required: string[]; properties: { kind: { type: string; const: string }; payload: { additionalProperties: boolean; required: string[] } } };
+    expect(schema.additionalProperties).toBeFalse();
+    expect(schema.required).toEqual(["schemaVersion", "runId", "inputDigest", "headSha", "baseSha", "kind", "payload"]);
+    expect(schema.properties.kind).toEqual({ type: "string", const: kinds[routeId as keyof typeof kinds] });
+    expect(schema.properties.payload.additionalProperties).toBeFalse();
+    expect(schema.properties.payload.required).toEqual([...fields]);
+  }
+  const primary = codexOutputSchema("P1") as { properties: { payload: { properties: { findings: { items: { additionalProperties: boolean; required: string[]; properties: { evidenceIds: { items: { maxLength: number } } } } } } } } };
+  expect(primary.properties.payload.properties.findings.items.additionalProperties).toBeFalse();
+  expect(primary.properties.payload.properties.findings.items.required).not.toContain("rawProvenance");
+  expect(primary.properties.payload.properties.findings.items.properties.evidenceIds.items.maxLength).toBe(200);
 });
 
 test("Codex-generated bundle calls validate only their matching closed argument contract", () => {
@@ -135,6 +161,9 @@ test("Codex Responses provider sends the required SSE request and completes a se
   expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } }]);
   expect(requests).toHaveLength(2);
   expect(requests[0]).toMatchObject({ model: "fake", store: false, stream: true });
+  expect(requests[0]?.text).toMatchObject({
+    format: { type: "json_schema", name: "parang_route_output", strict: true },
+  });
   expect(requests[1]?.input).toEqual(expect.arrayContaining([
     expect.objectContaining({ type: "function_call", call_id: "call-1" }),
     expect.objectContaining({ type: "function_call_output", call_id: "call-1", output: JSON.stringify({ status: "ok", entries: [] }) }),

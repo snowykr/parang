@@ -1,4 +1,5 @@
 import type { BundleToolRequestV1 } from "../review/bundle-tool.js";
+import { codexOutputSchema } from "./codex-output-schema.js";
 import type { ProviderRequest, ProviderResponse } from "./types.js";
 
 export interface ProviderToolCall {
@@ -75,6 +76,14 @@ export function codexBody(request: ProviderRequest, input: string | readonly obj
     input,
     store: false,
     stream: true,
+    text: {
+      format: {
+        type: "json_schema",
+        name: "parang_route_output",
+        strict: true,
+        schema: codexOutputSchema(request.routeId),
+      },
+    },
     ...(tool === undefined ? {} : { tools: [tool] }),
   });
 }
