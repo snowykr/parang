@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { DEFAULT_PROVIDER_ROUTES_V1 } from "../contracts/review-policy-v1/policy.js";
 import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, startDaemonLifecycle } from "../src/cli/main.js";
-import { createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
+import { configuredProviderCredentials, createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ParangConfig } from "../src/config/types.js";
@@ -8,6 +9,31 @@ import type { ParangConfig } from "../src/config/types.js";
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto" as const, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
+test("production provider credentials attach a trimmed Codex account ID only to configured Codex OAuth", () => {
+  expect(configuredProviderCredentials({
+    PARANG_CODEX_OAUTH_TOKEN: " codex-token ",
+    PARANG_CODEX_ACCOUNT_ID: " account-id ",
+    PARANG_KIMI_CODE_OAUTH_TOKEN: "kimi-token",
+  })).toEqual({
+    codex_oauth: { value: "codex-token", accountId: "account-id" },
+    kimi_code_oauth: { value: "kimi-token" },
+  });
+  expect(configuredProviderCredentials({
+    PARANG_CODEX_OAUTH_TOKEN: "codex-token",
+    PARANG_CODEX_ACCOUNT_ID: " \t\n",
+  })).toEqual({ codex_oauth: { value: "codex-token" } });
+  expect(configuredProviderCredentials({
+    PARANG_KIMI_CODE_OAUTH_TOKEN: "kimi-token",
+    PARANG_CODEX_ACCOUNT_ID: "account-id",
+  })).toEqual({ kimi_code_oauth: { value: "kimi-token" } });
+});
+test("Codex policy targets use the supported gpt-5.5 model", () => {
+  for (const route of Object.values(DEFAULT_PROVIDER_ROUTES_V1)) {
+    for (const target of [route.primary, ...route.fallbacks]) {
+      if (target.provider === "codex_oauth") expect(target.model).toBe("gpt-5.5");
+    }
+  }
+});
 
 test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
   const database = new ParangDatabase(":memory:");

@@ -3,6 +3,7 @@ import {
   chatBody,
   classifyStatus,
   codexBody,
+  codexResponseFromSse,
   codexToolRound,
   isAbort,
   readBounded,
@@ -59,15 +60,25 @@ function makeAdapter(
           const body = providerId === "codex_oauth" ? codexBody(request, codexInput) : chatBody(request, messages);
           const response = await fetchImplementation(endpoint, {
             method: "POST",
-            headers: { authorization: `Bearer ${credential.value}`, "content-type": "application/json" },
+            headers: providerId === "codex_oauth" ? {
+              authorization: `Bearer ${credential.value}`,
+              "content-type": "application/json",
+              accept: "text/event-stream",
+              "openai-beta": "responses=experimental",
+              originator: "pi",
+              "user-agent": "pi",
+              ...(credential.accountId === undefined ? {} : { "chatgpt-account-id": credential.accountId }),
+            } : { authorization: `Bearer ${credential.value}`, "content-type": "application/json" },
             body,
             signal: request.signal,
           });
           if (!response.ok) return classifyStatus(response);
           const raw = await readBounded(response, request.maxOutputBytes);
           if (raw === undefined) return { kind: "schema" };
-          let parsed: unknown;
-          try { parsed = JSON.parse(raw); } catch { return { kind: "schema" }; }
+          const parsed = providerId === "codex_oauth" ? codexResponseFromSse(raw) : (() => {
+            try { return JSON.parse(raw) as unknown; } catch { return undefined; }
+          })();
+          if (parsed === undefined) return { kind: "schema" };
           if (providerId === "codex_oauth") {
             const roundResult = codexToolRound(parsed);
             if (roundResult === undefined) return { kind: "schema" };

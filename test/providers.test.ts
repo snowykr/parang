@@ -71,53 +71,71 @@ test("HTTP provider completes a sealed bundle tool-call round trip through injec
   expect(JSON.stringify(requests[0])).toContain("parang_bundle_read");
   expect(JSON.stringify(requests[1])).toContain("call-1");
 });
-test("Codex Responses provider completes a sealed bundle function-call round trip through injected fetch", async () => {
+test("Codex Responses provider sends the required SSE request and completes a sealed bundle function-call round trip", async () => {
   const requests: Array<Record<string, unknown>> = [];
+  const headers: Headers[] = [];
   const toolCalls: unknown[] = [];
   const adapters = createHttpAdapters({
     endpoints: { codex_oauth: "https://tool-server.invalid/v1/responses" },
     fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       requests.push(body);
-      if (requests.length === 1) {
-        return new Response(JSON.stringify({
-          output: [{
-            type: "function_call",
-            name: "parang_bundle_read",
-            call_id: "call-1",
-            arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":0,\"op\":\"list\",\"args\":{\"cursor\":null,\"limit\":1}}",
-          }],
-        }));
-      }
-      return new Response(JSON.stringify({
-        output: [{ type: "message", content: [{ type: "output_text", text: "sealed Codex result" }] }],
-      }));
+      headers.push(new Headers(init?.headers));
+      const item = requests.length === 1
+        ? { type: "function_call", name: "parang_bundle_read", call_id: "call-1", arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":0,\"op\":\"list\",\"args\":{\"cursor\":null,\"limit\":1}}" }
+        : { type: "message", content: [{ type: "output_text", text: "sealed Codex result" }] };
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
     }) as unknown as typeof fetch,
   });
 
   const response = await adapters.codex_oauth.invoke({
-    routeId: "P1",
-    model: "fake",
-    reasoning: "high",
-    prompt: "sealed prompt",
-    signal: new AbortController().signal,
-    maxOutputBytes: 1_024,
+    routeId: "P1", model: "fake", reasoning: "high", prompt: "sealed prompt",
+    signal: new AbortController().signal, maxOutputBytes: 1_024,
     tool: {
       name: "parang_bundle_read",
       call(request) { toolCalls.push(request); return { status: "ok", entries: [] }; },
       transcriptDigest: () => "d".repeat(64),
       transcript: () => ({ calls: [] }),
     },
-  }, { value: "credential" });
+  }, { value: "credential", accountId: "account-id" });
 
   expect(response).toEqual({ kind: "success", output: "sealed Codex result" });
   expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } }]);
   expect(requests).toHaveLength(2);
-  expect(requests[0]?.tools).toEqual([expect.objectContaining({ type: "function", name: "parang_bundle_read" })]);
+  expect(requests[0]).toMatchObject({ model: "fake", store: false, stream: true });
   expect(requests[1]?.input).toEqual(expect.arrayContaining([
     expect.objectContaining({ type: "function_call", call_id: "call-1" }),
     expect.objectContaining({ type: "function_call_output", call_id: "call-1", output: JSON.stringify({ status: "ok", entries: [] }) }),
   ]));
+  expect(headers[0]?.get("authorization")).toBe("Bearer credential");
+  expect(headers[0]?.get("accept")).toBe("text/event-stream");
+  expect(headers[0]?.get("openai-beta")).toBe("responses=experimental");
+  expect(headers[0]?.get("originator")).toBe("pi");
+  expect(headers[0]?.get("user-agent")).toBe("pi");
+  expect(headers[0]?.get("chatgpt-account-id")).toBe("account-id");
+});
+test("Codex Responses provider accepts ordered text SSE output and omits account header for opaque tokens", async () => {
+  let headers: Headers | undefined;
+  const adapters = createHttpAdapters({
+    fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      headers = new Headers(init?.headers);
+      const one = { type: "message", content: [{ type: "output_text", text: "first " }] };
+      const two = { type: "message", content: [{ type: "output_text", text: "second" }] };
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: one })}\n\nevent: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: two })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+    }) as unknown as typeof fetch,
+  });
+  const response = await adapters.codex_oauth.invoke({ routeId: "P1", model: "fake", reasoning: "high", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024 }, { value: "opaque" });
+  expect(response).toEqual({ kind: "success", output: "first second" });
+  expect(headers?.has("chatgpt-account-id")).toBeFalse();
+});
+test("Codex Responses provider rejects malformed or incomplete SSE streams", async () => {
+  const streams = ["event: response.completed\ndata: nope\n\n", "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n"];
+  const adapters = createHttpAdapters({
+    fetch: (async () => new Response(streams.shift())) as unknown as typeof fetch,
+  });
+  const request = { routeId: "P1" as const, model: "fake", reasoning: "high" as const, prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024 };
+  await expect(adapters.codex_oauth.invoke(request, { value: "opaque" })).resolves.toEqual({ kind: "schema" });
+  await expect(adapters.codex_oauth.invoke(request, { value: "opaque" })).resolves.toEqual({ kind: "schema" });
 });
 
 test("runtime routes preserve policy target order and per-target reasoning", () => {

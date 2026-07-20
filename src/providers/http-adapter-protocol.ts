@@ -73,6 +73,8 @@ export function codexBody(request: ProviderRequest, input: string | readonly obj
     model: request.model,
     reasoning: { effort: request.reasoning },
     input,
+    store: false,
+    stream: true,
     ...(tool === undefined ? {} : { tools: [tool] }),
   });
 }
@@ -158,6 +160,40 @@ export function codexToolRound(value: unknown): { input: object[]; calls: readon
     try { calls.push({ id: call.call_id, arguments: JSON.parse(call.arguments) }); } catch { return undefined; }
   }
   return calls.length > 0 && calls.length <= 32 ? { input, calls } : calls.length === 0 ? { input, calls } : undefined;
+}
+export function codexResponseFromSse(raw: string): unknown | undefined {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  if (normalized.length === 0 || !normalized.endsWith("\n\n")) return undefined;
+  const output: object[] = [];
+  let completed = false;
+  for (const frame of normalized.split("\n\n")) {
+    if (frame === "") continue;
+    const lines = frame.split("\n");
+    let event: string | undefined;
+    const data: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        if (event !== undefined) return undefined;
+        event = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        data.push(line.slice(5).trimStart());
+      } else return undefined;
+    }
+    if (event === undefined || data.length !== 1) return undefined;
+    let value: unknown;
+    try { value = JSON.parse(data[0]!); } catch { return undefined; }
+    if (!isObject(value) || value.type !== event) return undefined;
+    if (completed || event === "error" || event === "response.error" || event === "response.failed" || event === "response.incomplete") return undefined;
+    if (event === "response.output_item.done") {
+      if (!isObject(value.item)) return undefined;
+      output.push(value.item);
+    } else if (event === "response.completed") {
+      if (completed) return undefined;
+      completed = true;
+    } else if (!event.startsWith("response.")) return undefined;
+  }
+  return completed ? { output } : undefined;
 }
 
 function retryAfterMs(response: Response): number | undefined {

@@ -28,6 +28,8 @@ export interface RouteConfig {
 /** Opaque to logs and result payloads; only adapter implementations may read it. */
 export interface ProviderCredential {
   readonly value: string;
+  /** ChatGPT account identifier required by Codex OAuth tokens when available. */
+  readonly accountId?: string;
 }
 
 export type ProviderCredentials = Partial<Record<ProviderId, ProviderCredential>>;

@@ -25,11 +25,15 @@ export interface ProductionReviewContext {
 }
 export interface ProductionRuntimeOptions { readonly config: ParangConfig; readonly repositories: Repositories; readonly runner?: CommandRunner; readonly environment?: Readonly<Record<string, string | undefined>>; }
 const providerEnvironment: Readonly<Record<keyof ProviderCredentials, string>> = { codex_oauth: "PARANG_CODEX_OAUTH_TOKEN", kimi_code_oauth: "PARANG_KIMI_CODE_OAUTH_TOKEN", opencode_go_api: "PARANG_OPENCODE_GO_API_TOKEN", openrouter_api: "PARANG_OPENROUTER_API_TOKEN" };
-function configuredProviderCredentials(environment: Readonly<Record<string, string | undefined>>): ProviderCredentials {
+export function configuredProviderCredentials(environment: Readonly<Record<string, string | undefined>>): ProviderCredentials {
   const credentials: ProviderCredentials = {};
+  const accountId = environment.PARANG_CODEX_ACCOUNT_ID?.trim();
   for (const [provider, name] of Object.entries(providerEnvironment) as [keyof ProviderCredentials, string][]) {
     const value = environment[name]?.trim();
-    if (value !== undefined && value !== "") credentials[provider] = { value };
+    if (value === undefined || value === "") continue;
+    credentials[provider] = provider === "codex_oauth" && accountId !== undefined && accountId !== ""
+      ? { value, accountId }
+      : { value };
   }
   if (Object.keys(credentials).length === 0) throw new Error("At least one provider credential must be set");
   return credentials;
