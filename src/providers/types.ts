@@ -64,7 +64,13 @@ export type ProviderSuccess = {
 export type ProviderFailureKind = "transient" | "timeout" | "schema" | "auth" | "permanent" | "cancelled";
 export type ProviderDiagnosticCode =
   | "corrected_envelope_validation_rejected"
-  | "repair_transport_failure";
+  | "repair_transport_failure"
+  | "response_body_oversized"
+  | "response_protocol_invalid"
+  | "tool_round_invalid"
+  | "final_output_invalid"
+  | "tool_execution_invalid"
+  | "conversation_round_limit";
 
 export type ProviderFailure = {
   readonly kind: ProviderFailureKind;

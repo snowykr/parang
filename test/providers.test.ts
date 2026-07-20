@@ -222,7 +222,7 @@ test("Codex Responses provider accepts 64 sealed tool calls but rejects a 65th",
     executed: 64,
   });
   await expect(invoke(65)).resolves.toEqual({
-    response: { kind: "schema" },
+    response: { kind: "schema", diagnosticCode: "tool_execution_invalid" },
     requests: 65,
     executed: 64,
   });
@@ -266,8 +266,8 @@ test("Codex Responses provider rejects malformed or incomplete SSE streams", asy
     fetch: (async () => new Response(streams.shift())) as unknown as typeof fetch,
   });
   const request = { routeId: "P1" as const, model: "fake", reasoning: "high" as const, prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024 };
-  await expect(adapters.codex_oauth.invoke(request, { value: "opaque" })).resolves.toEqual({ kind: "schema" });
-  await expect(adapters.codex_oauth.invoke(request, { value: "opaque" })).resolves.toEqual({ kind: "schema" });
+  await expect(adapters.codex_oauth.invoke(request, { value: "opaque" })).resolves.toEqual({ kind: "schema", diagnosticCode: "response_protocol_invalid" });
+  await expect(adapters.codex_oauth.invoke(request, { value: "opaque" })).resolves.toEqual({ kind: "schema", diagnosticCode: "response_protocol_invalid" });
 });
 
 test("runtime routes preserve policy target order and per-target reasoning", () => {

@@ -186,7 +186,13 @@ export async function attemptRoute<T = string>(
           break;
         }
       }
-      attempts.push({ providerId: target.providerId, model: target.model, retry, outcome: response.kind });
+      attempts.push({
+        providerId: target.providerId,
+        model: target.model,
+        retry,
+        outcome: response.kind,
+        ...(response.diagnosticCode === undefined ? {} : { diagnosticCode: response.diagnosticCode }),
+      });
       if (response.kind !== "transient" && response.kind !== "timeout") break;
       if (retry === 0 && !await waitForRetry(options.signal, retryDelay(response), clock)) return { kind: "cancelled", attempts };
     }

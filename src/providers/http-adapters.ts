@@ -41,7 +41,7 @@ function makeAdapter(
     previous: ProviderResponse,
   ): Promise<ProviderResponse> => {
     const input = previous.kind === "success" ? continuations.get(previous) : undefined;
-    if (input === undefined) return { kind: "schema" };
+    if (input === undefined) return { kind: "schema", diagnosticCode: "response_protocol_invalid" };
     try {
       const response = await fetchImplementation(endpoint, {
         method: "POST",
@@ -66,7 +66,7 @@ function makeAdapter(
       const round = parsed === undefined ? undefined : codexToolRound(parsed);
       const output = parsed === undefined || round === undefined || round.calls.length !== 0 ? undefined : textFromCodex(parsed);
       return output === undefined || new TextEncoder().encode(output).byteLength > repairRequest.maxOutputBytes
-        ? { kind: "schema" }
+        ? { kind: "schema", diagnosticCode: "final_output_invalid" }
         : { kind: "success", output };
     } catch (error) {
       return isAbort(error)
@@ -114,23 +114,23 @@ function makeAdapter(
           });
           if (!response.ok) return classifyStatus(response);
           const raw = await readBounded(response, request.maxOutputBytes);
-          if (raw === undefined) return { kind: "schema" };
+          if (raw === undefined) return { kind: "schema", diagnosticCode: "response_body_oversized" };
           const parsed = providerId === "codex_oauth" ? codexResponseFromSse(raw) : (() => {
             try { return JSON.parse(raw) as unknown; } catch { return undefined; }
           })();
-          if (parsed === undefined) return { kind: "schema" };
+          if (parsed === undefined) return { kind: "schema", diagnosticCode: "response_protocol_invalid" };
           if (providerId === "codex_oauth") {
             const roundResult = codexToolRound(parsed);
-            if (roundResult === undefined) return { kind: "schema" };
+            if (roundResult === undefined) return { kind: "schema", diagnosticCode: "tool_round_invalid" };
             if (roundResult.calls.length === 0) {
               const output = textFromCodex(parsed);
-              if (output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes) return { kind: "schema" };
+              if (output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes) return { kind: "schema", diagnosticCode: "final_output_invalid" };
               const result: ProviderResponse = { kind: "success", output };
               continuations.set(result, [...codexInput, ...roundResult.input]);
               return result;
             }
             const calls = executeToolCalls(roundResult.calls);
-            if (calls === undefined) return { kind: "schema" };
+            if (calls === undefined) return { kind: "schema", diagnosticCode: "tool_execution_invalid" };
             codexInput = [
               ...codexInput,
               ...roundResult.input,
@@ -139,17 +139,19 @@ function makeAdapter(
             continue;
           }
           const calls = toolCallsFromChat(parsed);
-          if (calls === undefined) return { kind: "schema" };
+          if (calls === undefined) return { kind: "schema", diagnosticCode: "tool_round_invalid" };
           if (calls.length === 0) {
             const output = textFromChat(parsed);
-            return output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes ? { kind: "schema" } : { kind: "success", output };
+            return output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes
+              ? { kind: "schema", diagnosticCode: "final_output_invalid" }
+              : { kind: "success", output };
           }
           const toolResults = executeToolCalls(calls);
-          if (toolResults === undefined) return { kind: "schema" };
+          if (toolResults === undefined) return { kind: "schema", diagnosticCode: "tool_execution_invalid" };
           messages.push({ role: "assistant", tool_calls: toolResults.map((call) => ({ id: call.id, type: "function", function: { name: request.tool!.name, arguments: JSON.stringify(call.request) } })) });
           for (const call of toolResults) messages.push({ role: "tool", tool_call_id: call.id, content: call.output });
         }
-        return { kind: "schema" };
+        return { kind: "schema", diagnosticCode: "conversation_round_limit" };
       } catch (error) {
         return isAbort(error) ? { kind: "cancelled" } : { kind: "transient" };
       }
