@@ -153,7 +153,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         const expectedOutput: RouteOutputMetadata = { runId: parseUuid(job.id), inputDigest: reviewInput.inputDigest, headSha: reviewInput.headSha, baseSha: reviewInput.baseSha };
         const prompt = (route: "P1" | "P2" | "P3" | "P4" | "P5" | "Challenger1" | "Challenger2" | "Synthesizer", extra: unknown): string => composePromptV1({ route, canonicalRouteInput: canonicalizeJson(JSON.parse(JSON.stringify({ ...expectedOutput, bundle, extra })) as JsonValue) });
         const primary = await runReview({ adapters: context.adapters, credentials: context.credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute });
-        if (primary.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: primary.kind.toUpperCase(), routeId: primary.kind === "exhausted" ? primary.routeId : null, attempts: primary.attempts.length }) };
+        if (primary.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: primary.kind.toUpperCase(), routeId: primary.kind === "exhausted" ? primary.routeId : null, attempts: primary.attempts.length, routeAttempts: primary.attempts.at(-1)?.attempts ?? [] }) };
         const synthesis = await runSynthesis({
           adapters: context.adapters,
           credentials: context.credentials,
@@ -165,7 +165,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           synthesizerPrompt: async (first, second) => prompt("Synthesizer", { first, second }),
           toolForRoute,
         });
-        if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), routeId: synthesis.kind === "exhausted" ? synthesis.routeId : null, attempts: synthesis.attempts.length }) };
+        if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), routeId: synthesis.kind === "exhausted" ? synthesis.routeId : null, attempts: synthesis.attempts.length, routeAttempts: synthesis.attempts.at(-1)?.attempts ?? [] }) };
         const acceptedTool = (outcome: RouteAttemptOutcome<unknown> | undefined, route: string): ProviderTool => {
           if (outcome?.kind !== "success" || outcome.acceptedTool === undefined) throw new TypeError(`Accepted ${route} conversation has no evidence transcript`);
           return outcome.acceptedTool;
