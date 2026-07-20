@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
 
 import { DEFAULT_PROVIDER_ROUTE_IDS_V1, DEFAULT_PROVIDER_ROUTES_V1, PROVIDERS } from "../contracts/review-policy-v1/policy.js";
-import { attemptRoute } from "../src/providers/attempts.js";
+import { attemptRoute, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "../src/providers/attempts.js";
 import { ROUTES, routeFor } from "../src/providers/routes.js";
-import { createHttpAdapters } from "../src/providers/http-adapters.js";
+import {
+  createHttpAdapters,
+  MAX_TOOL_CALLS_PER_CONVERSATION,
+  MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION,
+} from "../src/providers/http-adapters.js";
 import { codexBody, codexToolRound, toolRequest } from "../src/providers/http-adapter-protocol.js";
 import type { ProviderAdapterMap, ProviderRequest, ProviderResponse, RouteConfig } from "../src/providers/types.js";
 
@@ -141,6 +145,73 @@ test("Codex Responses provider sends the required SSE request and completes a se
   expect(headers[0]?.get("originator")).toBe("pi");
   expect(headers[0]?.get("user-agent")).toBe("pi");
   expect(headers[0]?.get("chatgpt-account-id")).toBe("account-id");
+});
+test("Codex Responses provider accepts 64 sealed tool calls but rejects a 65th", async () => {
+  const invoke = async (toolCallRounds: number) => {
+    let requests = 0;
+    let executed = 0;
+    const adapters = createHttpAdapters({
+      fetch: (async () => {
+        const item = requests++ < toolCallRounds
+          ? {
+            type: "function_call",
+            name: "parang_bundle_read",
+            call_id: `call-${requests}`,
+            arguments: JSON.stringify({
+              tool: "parang_bundle_read",
+              callIndex: requests - 1,
+              op: "list",
+              args: { cursor: null, limit: 1 },
+            }),
+          }
+          : { type: "message", content: [{ type: "output_text", text: "complete" }] };
+        return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+      }) as unknown as typeof fetch,
+    });
+    const response = await adapters.codex_oauth.invoke({
+      routeId: "P1", model: "fake", reasoning: "high", prompt: "p",
+      signal: new AbortController().signal, maxOutputBytes: 1_024,
+      tool: {
+        name: "parang_bundle_read",
+        call: () => { executed++; return { status: "ok" }; },
+        transcriptDigest: () => "d".repeat(64),
+        transcript: () => ({ calls: [] }),
+      },
+    }, { value: "credential" });
+    return { response, requests, executed };
+  };
+
+  expect(MAX_TOOL_CALLS_PER_CONVERSATION).toBe(64);
+  expect(MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION).toBe(128 * 1024);
+  await expect(invoke(64)).resolves.toEqual({
+    response: { kind: "success", output: "complete" },
+    requests: 65,
+    executed: 64,
+  });
+  await expect(invoke(65)).resolves.toEqual({
+    response: { kind: "schema" },
+    requests: 65,
+    executed: 64,
+  });
+});
+test("route timeout defaults and caps at ten minutes without waiting", async () => {
+  const scheduled: number[] = [];
+  const outcome = await attemptRoute(route, adapters({
+    codex_oauth: [{ kind: "success", output: "review" }],
+  }), { codex_oauth: { value: "credential" } }, "prompt", {
+    isCurrent: () => true,
+    timeoutMs: MAX_TIMEOUT_MS + 1,
+    clock: {
+      now: () => 0,
+      setTimeout: (_callback, delayMs) => { scheduled.push(delayMs); return 0; },
+      clearTimeout: () => {},
+    },
+  });
+
+  expect(DEFAULT_TIMEOUT_MS).toBe(600_000);
+  expect(MAX_TIMEOUT_MS).toBe(600_000);
+  expect(scheduled).toEqual([MAX_TIMEOUT_MS]);
+  expect(outcome.kind).toBe("success");
 });
 test("Codex Responses provider accepts ordered text SSE output and omits account header for opaque tokens", async () => {
   let headers: Headers | undefined;

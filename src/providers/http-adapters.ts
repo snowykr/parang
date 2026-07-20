@@ -26,8 +26,8 @@ const defaultEndpoints = {
   opencode_go_api: "https://api.opencode.ai/v1/chat/completions",
   openrouter_api: "https://openrouter.ai/api/v1/chat/completions",
 } as const;
-export const MAX_TOOL_CALLS_PER_CONVERSATION = 32;
-export const MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION = 64 * 1024;
+export const MAX_TOOL_CALLS_PER_CONVERSATION = 64;
+export const MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION = 128 * 1024;
 
 function makeAdapter(
   providerId: ProviderAdapter["providerId"],
