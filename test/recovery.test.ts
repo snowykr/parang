@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
-import { startDaemonLifecycle, type DaemonRuntime } from "../src/cli/main.js";
+import { startDaemonLifecycle, type DaemonRuntime, seedRepositoryPolicies } from "../src/cli/main.js";
 import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
 import { mergeReview } from "../src/workers/merge.js";
 
@@ -68,6 +69,21 @@ test("fresh enabled TOML repositories are provisioned through the lifecycle API"
     database.close();
   }
 });
+test("startup repository seeding surfaces conflicting local repository identities", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+
+    expect(() => seedRepositoryPolicies({
+      providers: {},
+      repositories: [{ ...repository, id: "repo-2", enabled: true, mergeMode: "auto" }],
+    }, repositories)).toThrow(RepositoryIdentityConflictError);
+    expect(repositories.listRepositories()).toMatchObject([repository]);
+  } finally {
+    database.close();
+  }
+});
 test("lifecycle revokes a recovered review when its active exact head becomes PENDING", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -91,7 +107,7 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
 
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(executeStarted).toBeTrue();
+    expect(executeStarted).toBeFalse();
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("CANCELLED");
     releaseExecution();
     await stop();

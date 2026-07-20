@@ -3,28 +3,48 @@ import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
 const bool = (value: boolean | undefined): number => value === false ? 0 : 1;
+export class RepositoryIdentityConflictError extends Error {
+  constructor(provider: Provider, externalId: string, existingId: string, requestedId: string) {
+    super(`Repository ${provider}:${externalId} is already bound to local id ${existingId}, not ${requestedId}`);
+    this.name = "RepositoryIdentityConflictError";
+  }
+}
 export class RepositoryLifecycle {
   constructor(protected readonly database: ParangDatabase) {}
 
   upsertRepository(input: RepositoryInput): void {
-    const timestamp = now();
-    this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
-      default_branch = excluded.default_branch, enabled = excluded.enabled, merge_mode = excluded.merge_mode,
-      review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = excluded.webhook_url, webhook_id = excluded.webhook_id,
-      updated_at = excluded.updated_at`)
-      .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
-        input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+    this.database.transaction(() => {
+      this.assertRepositoryIdentity(input);
+      const timestamp = now();
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
+        default_branch = excluded.default_branch, enabled = excluded.enabled, merge_mode = excluded.merge_mode,
+        review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = excluded.webhook_url, webhook_id = excluded.webhook_id,
+        updated_at = excluded.updated_at`)
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
+          input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+    });
   }
   /** Seeds TOML policy without overriding lifecycle changes already durable in SQLite. */
   seedRepository(input: RepositoryInput): void {
-    const timestamp = now();
-    this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(provider, external_id) DO NOTHING`)
-      .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
-        input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+    this.database.transaction(() => {
+      this.assertRepositoryIdentity(input);
+      const timestamp = now();
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, external_id) DO NOTHING`)
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
+          input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+    });
+  }
+  private assertRepositoryIdentity(input: RepositoryInput): void {
+    const existing = this.database.sqlite.query<{ id: string }, [Provider, string]>(
+      "SELECT id FROM repositories WHERE provider = ? AND external_id = ?",
+    ).get(input.provider, input.externalId);
+    if (existing && existing.id !== input.id) {
+      throw new RepositoryIdentityConflictError(input.provider, input.externalId, existing.id, input.id);
+    }
   }
   listRepositories(): readonly RepositoryInput[] {
     const rows = this.database.sqlite.query<{

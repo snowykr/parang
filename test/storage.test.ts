@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
+import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 
@@ -42,6 +43,43 @@ test("CI schedules only a passed current head and delivery recording is idempote
     database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?")
       .run("2099-01-01T00:00:00.000Z", repository.id, 7, "new-head");
     expect(repositories.enqueueReviewForPassedHead(repository.id, 7, "current-head")).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+test("repository identity conflicts preserve the original row and its foreign-key work", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING");
+
+    expect(() => repositories.upsertRepository({ ...repository, id: "repo-2", owner: "other" })).toThrow(RepositoryIdentityConflictError);
+    expect(repositories.listRepositories()).toMatchObject([repository]);
+    expect(repositories.listPendingCiObservations()).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: "a".repeat(40) },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("repository seed conflicts fail while same-id seeds remain idempotent and preserve tombstones", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.seedRepository(repository);
+    repositories.seedRepository({ ...repository, owner: "changed" });
+    expect(repositories.listRepositories()).toMatchObject([repository]);
+    repositories.upsertRepository({ ...repository, owner: "updated" });
+    expect(repositories.listRepositories()).toMatchObject([{ ...repository, owner: "updated" }]);
+    repositories.seedRepository({ ...repository, owner: "changed" });
+    expect(repositories.listRepositories()).toMatchObject([{ ...repository, owner: "updated" }]);
+
+    expect(() => repositories.seedRepository({ ...repository, id: "repo-2" })).toThrow(RepositoryIdentityConflictError);
+    repositories.removeRepository(repository.id);
+    repositories.seedRepository(repository);
+    expect(repositories.listEnabledRepositories()).toEqual([]);
   } finally {
     database.close();
   }

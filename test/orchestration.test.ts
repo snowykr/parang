@@ -173,14 +173,33 @@ test("transient review failures retry twice before becoming terminal", async () 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
     const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })!;
-    const fail = async () => { throw new Error("transient provider failure"); };
+    const failureMessage = `transient provider failure\n${"x".repeat(2_000)}`;
+    const fail = async () => { throw new Error(failureMessage); };
 
     await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(0);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(0);
     await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(0);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(0);
     await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("FAILED");
+    const audit = database.sqlite.query<{ detail_json: string }, []>("SELECT detail_json FROM audit_log WHERE event_type = 'review.failed'").get();
+    const outbox = database.sqlite.query<{ topic: string; payload_json: string }, []>("SELECT topic, payload_json FROM outbox WHERE topic = 'review.failed'").get();
+    const terminalFailure = { repositoryId: "repo-1", pullRequestNumber: 7, headSha, attempt: 3 };
+    const auditPayload = audit === null || audit === undefined ? undefined : JSON.parse(audit.detail_json);
+    const outboxPayload = outbox === null || outbox === undefined ? undefined : JSON.parse(outbox.payload_json);
+    expect(auditPayload).toMatchObject(terminalFailure);
+    expect(typeof auditPayload?.error).toBe("string");
+    expect(auditPayload?.error.length).toBe(2_000);
+    expect(auditPayload?.error).not.toMatch(/[\u0000-\u001F\u007F]/);
+    expect({ topic: outbox?.topic, payload: outboxPayload }).toEqual({ topic: "review.failed", payload: auditPayload });
+    expect(await runOneReview(repositories, fail)).toBeFalse();
+    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })?.state).toBe("FAILED");
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(1);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(1);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();

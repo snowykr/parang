@@ -53,9 +53,17 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
     const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
+    if (pr.state === "CLOSED" || pr.state === "MERGED") {
+      return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
+    }
+    if (pr.state !== "OPEN") return undefined;
     const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
-    if (observed.state !== "OPEN" || observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
+    if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
+    if (observed.state === "CLOSED" || observed.state === "MERGED") {
+      return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
+    }
+    if (observed.state !== "OPEN") return undefined;
     return {
       repositoryId: repository.id,
       pullRequestNumber,
@@ -116,6 +124,18 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     refreshCi,
     publishCiFailure,
     clearCiFailure,
+    async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
+      if (repository.provider !== "github" || !gateway.listOpenPullRequests) throw new Error("Authenticated GitHub open pull request discovery is unavailable");
+      const pullRequests = await gateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
+      return pullRequests.map((pr) => ({
+        repositoryId: repository.id,
+        pullRequestNumber: pr.number,
+        headSha: pr.headSha,
+        status: "PENDING" as const,
+        baseSha: pr.baseSha,
+        reviewConfigId: storedReviewConfigId(repository),
+      }));
+    },
     async reconcileAmbiguousMerge(repository, pullRequestNumber, headSha): Promise<void> {
       await reconcileMerge({ repositories: options.repositories, repositoryId: repository.id, pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, observe: async (pr) => { const observed = await gateway.getPullRequest(pr); return { state: observed.state === "MERGED" ? "MERGED" : observed.state === "OPEN" ? "OPEN" : observed.state === "CLOSED" ? "CLOSED" : "UNKNOWN", headSha }; } });
     },

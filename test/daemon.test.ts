@@ -218,6 +218,118 @@ test("daemon periodically refreshes a PASSED exact head while its review remains
     database.close();
   }
 });
+test("daemon startup backfills discovered open pull requests exactly once", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let discoveries = 0;
+    let refreshes = 0;
+    const runtime = {
+      discoverOpenPullRequests: async () => {
+        discoveries += 1;
+        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const }];
+      },
+      refreshCi: async () => {
+        refreshes += 1;
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    };
+    await startDaemonLifecycle(repositories, runtime)();
+    await startDaemonLifecycle(repositories, runtime)();
+
+    expect(discoveries).toBe(2);
+    expect(refreshes).toBe(1);
+    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, headSha }]);
+  } finally {
+    database.close();
+  }
+});
+test("tracked closed exact head is cancelled before checks and removed from polling", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    let refreshes = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => {
+        refreshes += 1;
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED" as const };
+      },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await Bun.sleep(2);
+    await stop();
+
+    expect(refreshes).toBe(1);
+    expect(repositories.listPendingCiObservations()).toEqual([]);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({ state: "CANCELLED" });
+  } finally {
+    database.close();
+  }
+});
+test("malformed startup discovery fails closed", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const diagnostics: unknown[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: "not-a-sha", status: "PENDING" as const }],
+      refreshCi: async () => { throw new Error("malformed discovery must not refresh"); },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      diagnose: (diagnostic) => diagnostics.push(diagnostic),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop();
+
+    expect(diagnostics).toHaveLength(1);
+    expect(repositories.listPendingCiObservations()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("production refresh persists a closed exact head without querying checks", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let checkQueries = 0;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "user-token",
+        PARANG_CODEX_OAUTH_TOKEN: "codex",
+        PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
+        PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
+      },
+      runner: async ({ args }) => {
+        if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+        if (args[1] === "checks") {
+          checkQueries += 1;
+          throw new Error("closed pull request must not query checks");
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ number: 7, headRefOid: headSha, baseRefOid: baseSha, baseRefName: "main", title: "", body: "", state: "CLOSED", isDraft: false, mergeable: "MERGEABLE" }),
+          stderr: "",
+        };
+      },
+    });
+    expect(await runtime.refreshCi(repository, 7, headSha)).toEqual({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED" });
+    expect(checkQueries).toBe(0);
+  } finally {
+    database.close();
+  }
+});
 test("production runtime requires no external executor environment and uses the internal stale-head terminal path", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -452,6 +564,83 @@ test("daemon diagnoses a live-claim heartbeat failure without throwing from its 
     expect(diagnostics[0]).toMatchObject({ component: "review-worker", error: expect.objectContaining({ message: "heartbeat storage failure" }) });
     releaseExecution();
     await stop();
+  } finally {
+    database.close();
+  }
+});
+test("policy-relevant pull-request reviews explicitly requeue a completed exact-head review once", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const complete = (): void => {
+      const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+      const claimed = job && repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error("expected claimed review");
+      repositories.completeReviewJob(claimed.id, claimed.claimToken, "MERGE_READY", {});
+    };
+    const runtime = { refreshCi: async () => undefined, executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }) };
+    const review = (deliveryId: string, action: string, state: string, commit = headSha) => ({
+      deliveryId, event: "pull_request_review", payload: { action, repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } }, review: { state, commit_id: commit } },
+    });
+    complete();
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("approved", "submitted", "approved"));
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("approved", "submitted", "approved"));
+    const approved = repositories.claimNextReviewJob();
+    expect(approved).toMatchObject({ state: "RUNNING", headSha });
+    if (!approved?.claimToken) throw new Error("expected approved requeue");
+    repositories.completeReviewJob(approved.id, approved.claimToken, "MERGE_READY", {});
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("dismissed", "dismissed", "dismissed"));
+    expect(repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", headSha });
+    for (const event of [
+      review("stale", "submitted", "approved", "c".repeat(40)),
+      review("irrelevant-action", "edited", "approved"),
+      review("irrelevant-state", "submitted", "commented"),
+      { deliveryId: "malformed", event: "pull_request_review", payload: { action: "submitted" } },
+    ]) await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, event);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("webhook claims are heartbeated and stale owners cannot complete", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let beginRefresh!: () => void;
+    const refreshStarted = new Promise<void>((resolve) => { beginRefresh = resolve; });
+    let releaseRefresh!: () => void;
+    const refreshHeld = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+    let refreshes = 0;
+    const runtime = {
+      refreshCi: async () => { refreshes += 1; beginRefresh(); await refreshHeld; return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const }; },
+      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      webhookClaimLeaseMs: 8,
+      webhookHeartbeatIntervalMs: 1,
+    };
+    const webhook = { deliveryId: "heartbeated", event: "pull_request", payload: { repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
+    const dispatch = dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    await refreshStarted;
+    await Bun.sleep(20);
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    expect(refreshes).toBe(1);
+    releaseRefresh();
+    await dispatch;
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    expect(refreshes).toBe(1);
+
+    const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
+    repositories.heartbeatWebhookDeliveryClaim = (deliveryId, claimToken, leaseMs) => {
+      repositories.releaseWebhookDeliveryClaim(deliveryId, claimToken);
+      heartbeat(deliveryId, claimToken, leaseMs);
+    };
+    const lost = { ...webhook, deliveryId: "lost-heartbeat" };
+    await expect(dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, { ...runtime, refreshCi: async () => { await Bun.sleep(10); return undefined; } }, lost)).rejects.toThrow("claim is no longer current");
+    repositories.heartbeatWebhookDeliveryClaim = heartbeat;
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, lost);
+    expect(refreshes).toBe(2);
   } finally {
     database.close();
   }

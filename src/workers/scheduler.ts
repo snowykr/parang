@@ -28,7 +28,8 @@ export async function runOneReview(
     if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
   } catch (error) {
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
-    repositories.retryReviewJob(job.id, job.claimToken, error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    repositories.retryReviewJob(job.id, job.claimToken, message);
     throw error;
   }
   return true;
