@@ -64,17 +64,28 @@ export function parseWebhook(value: unknown): GitHubWebhook {
   return { id: number(webhook.id, "id"), active: boolean(webhook.active, "active"), url: string(object(webhook.config).url, "config.url"), events: array(webhook.events, "gh JSON field events must be an array").map((event) => string(event, "events")) };
 }
 
+const webhookEvents = ["pull_request", "pull_request_review"] as const;
+
+function hasPolicyWebhookEvents(events: unknown): boolean {
+  if (!Array.isArray(events) || !events.every((event) => typeof event === "string")) {
+    throw new TypeError("GitHub webhook events must be an array of strings");
+  }
+  return events.length === webhookEvents.length && webhookEvents.every((event) => events.includes(event));
+}
+
 export async function createPullRequestWebhook(
   run: Run,
   runner: CommandRunner,
   env: Readonly<Record<string, string | undefined>>, repository: Readonly<{ owner: string; name: string }>, url: string, secret: string,
 ): Promise<GitHubWebhook> {
   const slug = repositorySlug({ owner: repository.owner, repo: repository.name });
-  const body = JSON.stringify({ name: "web", active: true, events: ["pull_request"], config: { url, secret, content_type: "json" } });
+  const body = JSON.stringify({ name: "web", active: true, events: webhookEvents, config: { url, secret, content_type: "json" } });
   const hooks = slurpedPaginatedArray((await run(["api", `repos/${slug}/hooks?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh hooks JSON must be a slurped array").map(object);
   const matching = hooks.filter((hook) => {
     const config = object(hook.config);
-    return config.url === url && Array.isArray(hook.events) && hook.events.length === 1 && hook.events[0] === "pull_request";
+    if (config.url !== url) return false;
+    hasPolicyWebhookEvents(hook.events);
+    return true;
   });
   if (matching.length > 1) throw new Error("Multiple matching pull request webhooks require manual reconciliation");
   const existing = matching[0];

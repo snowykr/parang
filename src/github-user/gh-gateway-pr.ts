@@ -1,6 +1,6 @@
-import { assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef } from "./types.js";
+import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
-import type { PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-gateway.js";
+import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-gateway.js";
 import { GhApiError } from "./gh-gateway-repository.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
@@ -8,6 +8,27 @@ function isNoRequiredChecksYet(error: GhApiError): boolean {
   return error.exitCode === 1
     && error.stdout.trim().length === 0
     && /^no required checks reported on the '[^\r\n']+' branch$/i.test(error.stderr.trim());
+}
+export async function listOpenPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
+  const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(repository)}/pulls?state=open&per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh open pull requests JSON must be a slurped array");
+  const pullRequests = new Map<number, OpenPullRequest>();
+  for (const entry of values) {
+    const pull = object(entry);
+    const current = {
+      number: number(pull.number, "number"),
+      headSha: string(object(pull.head).sha, "head.sha"),
+      baseSha: string(object(pull.base).sha, "base.sha"),
+    };
+    if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
+    assertHeadSha(current.headSha);
+    assertHeadSha(current.baseSha);
+    const previous = pullRequests.get(current.number);
+    if (previous !== undefined && (previous.headSha !== current.headSha || previous.baseSha !== current.baseSha)) {
+      throw new Error("Duplicate open pull request has conflicting exact SHAs");
+    }
+    pullRequests.set(current.number, current);
+  }
+  return [...pullRequests.values()];
 }
 
 export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<PullRequestData> {

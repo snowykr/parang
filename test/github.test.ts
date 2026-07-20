@@ -88,7 +88,7 @@ test("webhook creation sends its secret only in the JSON stdin body", async () =
         id: 7,
         active: true,
         config: { url: "https://parang.example/webhook" },
-        events: ["pull_request"],
+        events: ["pull_request", "pull_request_review"],
       }),
       stderr: "",
     };
@@ -101,9 +101,78 @@ test("webhook creation sends its secret only in the JSON stdin body", async () =
   expect(JSON.parse(request?.stdin as string)).toEqual({
     name: "web",
     active: true,
-    events: ["pull_request"],
+    events: ["pull_request", "pull_request_review"],
     config: { url: "https://parang.example/webhook", secret, content_type: "json" },
   });
+});
+test("webhook reconciliation updates a pull-request-only hook with both policy events", async () => {
+  const requests: CommandRequest[] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    requests.push(input);
+    if (input.args[1] === "repos/acme/widget/hooks?per_page=100") {
+      return { exitCode: 0, stdout: JSON.stringify([[{
+        id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request"],
+      }]]), stderr: "" };
+    }
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", "pull_request_review"],
+      }),
+      stderr: "",
+    };
+  });
+
+  await gateway.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "rotated-secret");
+
+  expect(requests[1]?.args).toEqual(["api", "repos/acme/widget/hooks/7", "--method", "PATCH", "--input", "-"]);
+  expect(JSON.parse(requests[1]?.stdin as string).events).toEqual(["pull_request", "pull_request_review"]);
+});
+
+test("webhook reconciliation recognizes policy events in any order", async () => {
+  let request: CommandRequest | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    request = input;
+    if (input.args[1] === "repos/acme/widget/hooks?per_page=100") {
+      return { exitCode: 0, stdout: JSON.stringify([[{
+        id: 8, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request_review", "pull_request"],
+      }]]), stderr: "" };
+    }
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        id: 8, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", "pull_request_review"],
+      }),
+      stderr: "",
+    };
+  });
+
+  await gateway.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret");
+
+  expect(request?.args).toEqual(["api", "repos/acme/widget/hooks/8", "--method", "PATCH", "--input", "-"]);
+});
+
+test("webhook reconciliation fails closed for duplicate or malformed event subscriptions", async () => {
+  const duplicate = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify([[
+      { id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", "pull_request_review"] },
+      { id: 8, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request_review", "pull_request"] },
+    ]]),
+    stderr: "",
+  }));
+  await expect(duplicate.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret"))
+    .rejects.toThrow("Multiple matching pull request webhooks");
+
+  const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify([[{
+      id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", null],
+    }]]),
+    stderr: "",
+  }));
+  await expect(malformed.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret"))
+    .rejects.toThrow("events must be an array of strings");
 });
 
 test("merge invokes gh with the exact head pin and no forbidden flags", async () => {
@@ -230,4 +299,43 @@ test("preflight permits no merge method only for review-only repositories", asyn
   const repository = { owner: "acme", name: "widget", defaultBranch: "main" };
   await expect(gateway.preflightRepository!({ ...repository, mergeMode: "review_only" })).resolves.toMatchObject({ mergeMethods: [] });
   await expect(gateway.preflightRepository!({ ...repository, mergeMode: "auto" })).rejects.toThrow("no enabled merge method");
+});
+test("open pull request discovery paginates and deduplicates repeated items", async () => {
+  let request: CommandRequest | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    request = input;
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify([
+        [{ number: 2, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }],
+        [{ number: 2, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }, { number: 1, head: { sha: "c".repeat(40) }, base: { sha: "d".repeat(40) } }],
+      ]),
+      stderr: "",
+    };
+  });
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
+    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40) },
+    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40) },
+  ]);
+  expect(request?.args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100", "--method", "GET", "--paginate", "--slurp"]);
+  expect(request?.env.GH_TOKEN).toBe("test-token");
+});
+
+test("open pull request discovery rejects malformed or unknown response shapes", async () => {
+  const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0, stdout: JSON.stringify([[{ number: 0, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }]]), stderr: "",
+  }));
+  await expect(malformed.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("positive integer");
+
+  const unknown = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0, stdout: JSON.stringify([{ number: 1, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }]), stderr: "",
+  }));
+  await expect(unknown.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("slurped array");
+});
+
+test("open pull request discovery returns an empty paginated result", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0, stdout: "[]", stderr: "",
+  }));
+  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
 });
