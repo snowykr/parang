@@ -212,11 +212,7 @@ export function codexSseFailureCode(raw: string): "response_incomplete" | "respo
   for (const line of raw.replace(/\r\n/g, "\n").split("\n")) {
     if (!line.startsWith("data:")) continue;
     try {
-      const value = JSON.parse(line.slice(5).trimStart()) as {
-        type?: unknown;
-        error?: { code?: unknown; type?: unknown };
-        response?: { error?: { code?: unknown; type?: unknown } };
-      };
+      const value = JSON.parse(line.slice(5).trimStart()) as { type?: unknown; error?: { code?: unknown; type?: unknown }; response?: { error?: { code?: unknown; type?: unknown } } };
       if (value.type === "response.incomplete") return "response_incomplete";
       if (value.type === "error" || value.type === "response.error" || value.type === "response.failed") {
         const error = value.error ?? value.response?.error;
@@ -226,13 +222,10 @@ export function codexSseFailureCode(raw: string): "response_incomplete" | "respo
         if (code.includes("invalid") || code.includes("request")) return "response_invalid_request";
         return "response_failed";
       }
-    } catch {
-      return "response_protocol_invalid";
-    }
+    } catch { return "response_protocol_invalid"; }
   }
   return "response_protocol_invalid";
 }
-
 function retryAfterMs(response: Response): number | undefined {
   const value = response.headers.get("retry-after");
   if (value === null) return undefined;

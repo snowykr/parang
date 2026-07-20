@@ -183,6 +183,39 @@ test("Codex Responses provider sends the required SSE request and completes a se
   expect(headers[0]?.get("user-agent")).toBe("pi");
   expect(headers[0]?.get("chatgpt-account-id")).toBe("account-id");
 });
+test("Codex Responses provider returns a bounded tool error so the same conversation can correct invalid arguments", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  let executed = 0;
+  const adapter = createHttpAdapters({
+    fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      requests.push(JSON.parse(String(init?.body)));
+      const item = requests.length === 1
+        ? { type: "function_call", name: "parang_bundle_read", call_id: "bad-call", arguments: "{\"op\":\"read\"}" }
+        : { type: "message", content: [{ type: "output_text", text: "corrected" }] };
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+    }) as unknown as typeof fetch,
+  }).codex_oauth;
+
+  const response = await adapter.invoke({
+    routeId: "P1", model: "fake", reasoning: "high", prompt: "p",
+    signal: new AbortController().signal, maxOutputBytes: 2_048,
+    tool: {
+      name: "parang_bundle_read",
+      call: () => { executed++; return {}; },
+      transcriptDigest: () => "d".repeat(64),
+      transcript: () => ({ calls: [] }),
+    },
+  }, { value: "credential" });
+
+  expect(response).toEqual({ kind: "success", output: "corrected" });
+  expect(executed).toBe(0);
+  expect(requests).toHaveLength(2);
+  const correction = (requests[1]?.input as Array<{ type?: string; output?: string }>).find((item) => item.type === "function_call_output");
+  expect(JSON.parse(correction?.output ?? "{}")).toEqual({
+    ok: false,
+    error: { code: "invalid_request", message: "Use the declared parang_bundle_read request schema." },
+  });
+});
 test("Codex Responses provider accepts 64 sealed tool calls but rejects a 65th", async () => {
   const invoke = async (toolCallRounds: number) => {
     let requests = 0;

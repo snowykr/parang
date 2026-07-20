@@ -97,6 +97,22 @@ function makeAdapter(
           toolRequestBytes += bytes;
           return callsWithRequest.map((call) => ({ ...call, output: JSON.stringify(request.tool!.call(call.request)) }));
         };
+        const executeCodexToolCalls = (calls: readonly ProviderToolCall[]): { id: string; output: string }[] | undefined => {
+          if (request.tool === undefined || toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION) return undefined;
+          const bytes = calls.reduce((total, call) => total + new TextEncoder().encode(JSON.stringify(call.arguments)).byteLength, 0);
+          if (toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) return undefined;
+          toolCalls += calls.length;
+          toolRequestBytes += bytes;
+          return calls.map((call) => {
+            const parsed = toolRequest(call.arguments);
+            return {
+              id: call.id,
+              output: parsed === undefined
+                ? JSON.stringify({ ok: false, error: { code: "invalid_request", message: "Use the declared parang_bundle_read request schema." } })
+                : JSON.stringify(request.tool!.call(parsed)),
+            };
+          });
+        };
         for (let round = 0; round <= MAX_TOOL_CALLS_PER_CONVERSATION; round++) {
           const body = providerId === "codex_oauth" ? codexBody(request, codexInput) : chatBody(request, messages);
           const response = await fetchImplementation(endpoint, {
@@ -135,7 +151,7 @@ function makeAdapter(
               continuations.set(result, [...codexInput, ...roundResult.input]);
               return result;
             }
-            const calls = executeToolCalls(roundResult.calls);
+            const calls = executeCodexToolCalls(roundResult.calls);
             if (calls === undefined) return { kind: "schema", diagnosticCode: "tool_execution_invalid" };
             codexInput = [
               ...codexInput,
