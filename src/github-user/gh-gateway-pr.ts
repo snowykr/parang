@@ -4,6 +4,11 @@ import type { PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-
 import { GhApiError } from "./gh-gateway-repository.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
+function isNoRequiredChecksYet(error: GhApiError): boolean {
+  return error.exitCode === 1
+    && error.stdout.trim().length === 0
+    && /^no required checks reported on the '[^\r\n']+' branch$/i.test(error.stderr.trim());
+}
 
 export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<PullRequestData> {
   assertPullRequestRef(pr);
@@ -40,8 +45,8 @@ export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promis
   try {
     output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--required", "--json", "name,state,bucket,link,workflow"])).stdout;
   } catch (error) {
-    if (!(error instanceof GhApiError) || error.exitCode !== 8) throw error;
-    output = error.stdout;
+    if (!(error instanceof GhApiError) || (error.exitCode !== 8 && !isNoRequiredChecksYet(error))) throw error;
+    output = error.exitCode === 8 ? error.stdout : "[]";
   }
   const values = parseJson(output);
   if (!Array.isArray(values)) throw new Error("gh checks JSON must be an array");

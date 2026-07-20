@@ -35,6 +35,45 @@ test("pending pull request checks are parsed from gh exit code 8 output", async 
   })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]);
   expect(request?.args).toContain("--required");
 });
+test("no required checks reported yet are treated as an empty check list", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "no required checks reported on the 'develop' branch",
+  }));
+
+  await expect(gateway.getPullRequestChecks!({
+    owner: "acme",
+    repo: "widget",
+    number: 42,
+  })).resolves.toEqual([]);
+});
+test("unrelated gh exit code 1 check failures are rejected", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "HTTP 401: Bad credentials",
+  }));
+
+  await expect(gateway.getPullRequestChecks!({
+    owner: "acme",
+    repo: "widget",
+    number: 42,
+  })).rejects.toThrow("Bad credentials");
+});
+test("no-required-checks response with stdout is rejected as malformed", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 1,
+    stdout: "not JSON",
+    stderr: "no required checks reported on the 'develop' branch",
+  }));
+
+  await expect(gateway.getPullRequestChecks!({
+    owner: "acme",
+    repo: "widget",
+    number: 42,
+  })).rejects.toThrow("no required checks");
+});
 test("webhook creation sends its secret only in the JSON stdin body", async () => {
   const secret = "webhook-secret";
   let request: CommandRequest | undefined;
