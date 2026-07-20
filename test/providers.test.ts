@@ -72,6 +72,10 @@ test("Codex route schemas are closed and select the exact route envelope", () =>
     expect(schema.additionalProperties).toBeFalse();
     expect(schema.required).toEqual(["schemaVersion", "runId", "inputDigest", "headSha", "baseSha", "kind", "payload"]);
     expect(schema.properties.kind).toEqual({ type: "string", const: kinds[routeId as keyof typeof kinds] });
+    if (routeId.startsWith("P")) {
+      const perspective = (schema as unknown as { properties: { payload: { properties: { perspectiveId: unknown } } } }).properties.payload.properties.perspectiveId;
+      expect(perspective).toEqual({ type: "string", const: routeId });
+    }
     expect(schema.properties.payload.additionalProperties).toBeFalse();
     expect(schema.properties.payload.required).toEqual([...fields]);
   }

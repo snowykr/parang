@@ -23,8 +23,8 @@ const disposition = closed({
   confidence: { type: "number", minimum: 0, maximum: 1 }, duplicateOf: nullableUuid,
   oldPriority: nullablePriority, newPriority: nullablePriority, rationale: text(4000), evidenceIds: array(text(200)),
 });
-const primaryPayload = closed({
-  perspectiveId: { type: "string", enum: ["P1", "P2", "P3", "P4", "P5"] },
+const primaryPayload = (perspectiveId: "P1" | "P2" | "P3" | "P4" | "P5") => closed({
+  perspectiveId: { type: "string", const: perspectiveId },
   completion: { type: "string", enum: ["COMPLETE", "INCONCLUSIVE"] }, findings: array(finding, MAX_REVIEW_WIDE_ITEMS), limitations: array(text(2000)),
 });
 const challengerOnePayload = closed({ results: array(disposition, MAX_REVIEW_WIDE_ITEMS), missedFindings: array(finding, MAX_REVIEW_WIDE_ITEMS) });
@@ -34,7 +34,7 @@ const synthesizerPayload = closed({ summary: text(4000), limitations: array(text
 /** Closed Responses API envelope; semantic metadata and cross-field checks remain parser authority. */
 export function codexOutputSchema(routeId: RouteId): Schema {
   const kind = routeId.startsWith("P") ? "primary" : routeId === "Challenger1" ? "challenger1" : routeId === "Challenger2" ? "challenger2" : "synthesizer";
-  const payload = kind === "primary" ? primaryPayload : kind === "challenger1" ? challengerOnePayload : kind === "challenger2" ? challengerTwoPayload : synthesizerPayload;
+  const payload = kind === "primary" ? primaryPayload(routeId as "P1" | "P2" | "P3" | "P4" | "P5") : kind === "challenger1" ? challengerOnePayload : kind === "challenger2" ? challengerTwoPayload : synthesizerPayload;
   return closed({
     schemaVersion: { type: "integer", const: 1 },
     runId: uuid,
