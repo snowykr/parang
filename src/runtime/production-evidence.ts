@@ -139,19 +139,32 @@ export function hasCompleteChangedPathEvidence(sealed: Awaited<ReturnType<typeof
     && (path.newPath === null || read(sealed.pathEntries.get(`head:${path.newPath}`))));
 }
 
+export class ModelEvidenceValidationError extends TypeError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelEvidenceValidationError";
+  }
+}
+export function modelEvidenceIsValid(validate: () => void): boolean {
+  try { validate(); return true; } catch (error) {
+    if (error instanceof ModelEvidenceValidationError) return false;
+    throw error;
+  }
+}
+
 export function validateFindingEvidence(finding: { readonly path: string; readonly range: { readonly start: number; readonly end: number }; readonly evidenceIds: readonly string[] }, sealed: Awaited<ReturnType<typeof materializeExactHeadBundle>>, acceptedTool: ProviderTool): void {
   const entryId = sealed.pathEntries.get(finding.path);
-  if (!entryId || !finding.evidenceIds.includes(entryId)) throw new TypeError(`Finding ${finding.path} is not bound to its sealed file entry`);
+  if (!entryId || !finding.evidenceIds.includes(entryId)) throw new ModelEvidenceValidationError(`Finding ${finding.path} is not bound to its sealed file entry`);
   const entry = sealed.entries.get(entryId);
-  if (!entry) throw new TypeError(`Finding ${finding.path} references a missing sealed entry`);
+  if (!entry) throw new ModelEvidenceValidationError(`Finding ${finding.path} references a missing sealed entry`);
   const lines = Buffer.from(entry.bytes).toString("utf8").split("\n").length;
-  if (finding.range.start < 1 || finding.range.end < finding.range.start || finding.range.end > lines) throw new TypeError(`Finding ${finding.path} has an invalid sealed range`);
+  if (finding.range.start < 1 || finding.range.end < finding.range.start || finding.range.end > lines) throw new ModelEvidenceValidationError(`Finding ${finding.path} has an invalid sealed range`);
   for (const evidenceId of finding.evidenceIds) {
     const manifest = sealed.bundle.entries.find((candidate) => candidate.entryId === evidenceId);
-    if (!manifest) throw new TypeError(`Finding ${finding.path} references orphan evidence`);
+    if (!manifest) throw new ModelEvidenceValidationError(`Finding ${finding.path} references orphan evidence`);
     const bytes = sealed.entries.get(manifest.entryId);
-    if (!bytes || bytes.manifest.digest !== manifest.digest || bytes.bytes.byteLength !== manifest.size) throw new TypeError("Finding evidence is not sealed");
-    if (!wasSuccessfullyRead([acceptedTool], manifest.entryId, manifest.size)) throw new TypeError(`Finding ${finding.path} cites evidence that was not successfully read by its accepted conversation`);
+    if (!bytes || bytes.manifest.digest !== manifest.digest || bytes.bytes.byteLength !== manifest.size) throw new ModelEvidenceValidationError("Finding evidence is not sealed");
+    if (!wasSuccessfullyRead([acceptedTool], manifest.entryId, manifest.size)) throw new ModelEvidenceValidationError(`Finding ${finding.path} cites evidence that was not successfully read by its accepted conversation`);
   }
 }
 export interface EvidenceAttempt {
@@ -225,11 +238,11 @@ export async function persistEvidence(evidenceRoot: string | undefined, evidence
 }
 export function validateDispositionEvidence(disposition: { readonly candidateId: string; readonly disposition: string; readonly evidenceIds: readonly string[] }, sealed: Awaited<ReturnType<typeof materializeExactHeadBundle>>, route: "Challenger1" | "Challenger2", acceptedTool: ProviderTool): void {
   const material = disposition.disposition === "CONFIRM" || disposition.disposition === "REJECT" || disposition.disposition === "CHANGE_PRIORITY";
-  if (material && disposition.evidenceIds.length === 0) throw new TypeError(`${route} material disposition for ${disposition.candidateId} requires sealed evidence`);
+  if (material && disposition.evidenceIds.length === 0) throw new ModelEvidenceValidationError(`${route} material disposition for ${disposition.candidateId} requires sealed evidence`);
   for (const evidenceId of disposition.evidenceIds) {
     const manifest = sealed.bundle.entries.find((candidate) => candidate.entryId === evidenceId);
     const entry = manifest === undefined ? undefined : sealed.entries.get(manifest.entryId);
-    if (!manifest || !entry || entry.manifest.digest !== manifest.digest || entry.bytes.byteLength !== manifest.size) throw new TypeError(`${route} disposition for ${disposition.candidateId} references orphan evidence`);
-    if (!wasSuccessfullyRead([acceptedTool], manifest.entryId, manifest.size)) throw new TypeError(`${route} disposition for ${disposition.candidateId} cites evidence that was not successfully read by its accepted conversation`);
+    if (!manifest || !entry || entry.manifest.digest !== manifest.digest || entry.bytes.byteLength !== manifest.size) throw new ModelEvidenceValidationError(`${route} disposition for ${disposition.candidateId} references orphan evidence`);
+    if (!wasSuccessfullyRead([acceptedTool], manifest.entryId, manifest.size)) throw new ModelEvidenceValidationError(`${route} disposition for ${disposition.candidateId} cites evidence that was not successfully read by its accepted conversation`);
   }
 }

@@ -4,13 +4,21 @@ import { createBundleV1, parseChangedPathManifestV1 } from "../src/contracts/bun
 import { parseReviewInputV1, reviewInputDigest } from "../src/contracts/review-input.js";
 import { parseReviewInput, parseTimestamp, parseUuid } from "../src/contracts/schemas.js";
 import { BundleTool, type BundleReaderDescriptorV1 } from "../src/review/bundle-tool.js";
-import { EvidenceMaterializationError, MAX_CHANGED_PATHS, hasCompleteChangedPathEvidence, materializeExactHeadBundle } from "../src/runtime/production-evidence.js";
+import { EvidenceMaterializationError, MAX_CHANGED_PATHS, ModelEvidenceValidationError, hasCompleteChangedPathEvidence, materializeExactHeadBundle, modelEvidenceIsValid } from "../src/runtime/production-evidence.js";
 
 const runId = parseUuid("11111111-1111-4111-8111-111111111111");
 const requestedAt = parseTimestamp("2026-01-01T00:00:00.000Z");
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 
+test("model evidence failures downgrade safely without masking implementation errors", () => {
+  expect(modelEvidenceIsValid(() => {
+    throw new ModelEvidenceValidationError("unbound model evidence");
+  })).toBeFalse();
+  expect(() => modelEvidenceIsValid(() => {
+    throw new TypeError("implementation defect");
+  })).toThrow("implementation defect");
+});
 test("a pinned changed-path manifest preserves applicable A/D/M/R paths and rejects unsupported entries", () => {
   expect(parseChangedPathManifestV1([
     { status: "A", oldPath: null, newPath: "added.ts" },

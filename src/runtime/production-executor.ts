@@ -17,7 +17,7 @@ import { publicationConfirmsVerdict, publishReview } from "../workers/publicatio
 import { mergeReview } from "../workers/merge.js";
 import { githubRequirementsSatisfied } from "./production-github-requirements.js";
 import { observeBranchProtectionEvidence } from "./production-branch-evidence.js";
-import { EvidenceMaterializationError, hasCompleteChangedPathEvidence, materializeExactHeadBundle, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
+import { EvidenceMaterializationError, hasCompleteChangedPathEvidence, materializeExactHeadBundle, modelEvidenceIsValid, persistEvidence, validateDispositionEvidence, validateFindingEvidence } from "./production-evidence.js";
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
 import { CommandExecutionError, passed, storedReviewConfigId } from "./production-command.js";
 import type { ProductionReviewExecutor } from "./production.js";
@@ -27,7 +27,6 @@ function isCommandResourceExhaustion(error: unknown): boolean { return error ins
 function firstMergeMethod(methods: readonly MergeMethod[]): MergeMethod { const method = methods[0]; if (!method) throw new Error("GitHub repository has no enabled merge method"); return method; }
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }
 function bounded(value: string, maximum: number): string { return value.slice(0, maximum); }
-/** The closed production executor derives every verdict from the frozen route policy. */
 export const internalProductionReviewExecutor: ProductionReviewExecutor = {
   async execute(job, context) {
     const storedRepository = context.repositories.getEnabledRepository(job.repositoryId);
@@ -169,16 +168,18 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           if (outcome?.kind !== "success" || outcome.acceptedTool === undefined) throw new TypeError(`Accepted ${route} conversation has no evidence transcript`);
           return outcome.acceptedTool;
         };
-        for (const result of primary.results.values()) {
-          const tool = acceptedTool(primary.attempts[Number(result.perspectiveId.slice(1)) - 1], result.perspectiveId);
-          for (const finding of result.findings) validateFindingEvidence(finding, sealed, tool);
-        }
-        const challengerOneTool = acceptedTool(synthesis.attempts[0], "Challenger1");
-        for (const finding of synthesis.challengerOne.missedFindings) validateFindingEvidence(finding, sealed, challengerOneTool);
-        for (const disposition of synthesis.challengerOne.results) validateDispositionEvidence(disposition, sealed, "Challenger1", challengerOneTool);
-        for (const [index, challenge] of synthesis.challengerTwo.entries()) {
-          validateDispositionEvidence(challenge.result, sealed, "Challenger2", acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`));
-        }
+        const evidenceValid = modelEvidenceIsValid(() => {
+          for (const result of primary.results.values()) {
+            const tool = acceptedTool(primary.attempts[Number(result.perspectiveId.slice(1)) - 1], result.perspectiveId);
+            for (const finding of result.findings) validateFindingEvidence(finding, sealed, tool);
+          }
+          const challengerOneTool = acceptedTool(synthesis.attempts[0], "Challenger1");
+          for (const finding of synthesis.challengerOne.missedFindings) validateFindingEvidence(finding, sealed, challengerOneTool);
+          for (const disposition of synthesis.challengerOne.results) validateDispositionEvidence(disposition, sealed, "Challenger1", challengerOneTool);
+          for (const [index, challenge] of synthesis.challengerTwo.entries()) {
+            validateDispositionEvidence(challenge.result, sealed, "Challenger2", acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`));
+          }
+        });
         const retainedResults = { primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as unknown as JsonValue;
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         const evidenceAttempt = context.repositories.getRunningReviewAttempt(job.id, job.claimToken) ?? { runId: job.claimToken, attempt: 0 };
@@ -195,7 +196,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           ...activePrimaryRoutes.map((route, index) => acceptedTool(primary.attempts[index], route)),
           ...synthesis.attempts.map((attempt, index) => acceptedTool(attempt, index === 0 ? "Challenger1" : `Challenger2:${index}`)),
         ]);
-        const verdict: Verdict = coverageSatisfied ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
+        const verdict: Verdict = coverageSatisfied && evidenceValid ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
         const pr: HeadPullRequestRef = { ...prRef, headSha: job.headSha };
         const publishableVerdict: Verdict = verdict === "MERGE_READY" && !await mergeReadyCurrent() ? "OWNER_CONFIRMATION_REQUIRED" : verdict;
         const body = renderReview({
@@ -204,9 +205,9 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           baseSha: expectedBaseSha ?? initial.pr.baseRefOid,
           ci: "PASSED",
           summary: synthesis.value.summary,
-          findings: aggregate.findings,
+          findings: evidenceValid ? aggregate.findings : [],
           perspectives: [...primary.results.values()].map((result) => ({ id: result.perspectiveId, completion: result.completion, ...(result.limitations[0] === undefined ? {} : { limitation: result.limitations[0] }) })),
-          limitations: [...aggregate.limitations, ...synthesis.value.limitations],
+          limitations: [...aggregate.limitations, ...synthesis.value.limitations, ...(evidenceValid ? [] : ["Model evidence binding failed; owner confirmation is required."])],
           evidenceDigest,
           marker: `${job.id}:${job.headSha}`,
         });
