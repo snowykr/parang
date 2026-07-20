@@ -82,30 +82,30 @@ function makeAdapter(
         const messages: object[] = [{ role: "user", content: request.prompt }];
         let codexInput: object[] = [{ role: "user", content: request.prompt }];
         let toolCalls = 0;
+        let toolAttempts = 0;
         let toolRequestBytes = 0;
-        const parseProviderToolRequest = (call: ProviderToolCall, index: number): BundleToolRequestV1 | undefined => {
-          if (typeof call.arguments !== "object" || call.arguments === null || Array.isArray(call.arguments)) return undefined;
+        const parseProviderToolRequest = (call: ProviderToolCall, callIndex: number): { request?: BundleToolRequestV1; reason?: "shape" | "op" | "required_field" } => {
+          if (typeof call.arguments !== "object" || call.arguments === null || Array.isArray(call.arguments)) return { reason: "shape" };
           const source = call.arguments as Record<string, unknown>;
-          if (typeof source.args !== "object" || source.args === null || Array.isArray(source.args)) return undefined;
-          const args = source.args as Record<string, unknown>;
-          const normalizedArgs = source.op === "list"
-            ? { ...args, cursor: args.cursor ?? null, limit: args.limit ?? 100 }
-            : source.op === "read"
-              ? { ...args, offset: args.offset ?? 0, length: args.length ?? 8192 }
-              : source.op === "search"
-                ? { ...args, maxResults: args.maxResults ?? 20 }
-                : args;
-          return toolRequest({
-            ...source,
-            args: normalizedArgs,
-            tool: request.tool?.name,
-            callIndex: toolCalls + index,
-          });
+          const op = typeof source.op === "string" ? source.op.toLowerCase() : undefined;
+          if (op !== "list" && op !== "read" && op !== "search") return { reason: "op" };
+          const nested = source.args;
+          if (nested !== undefined && nested !== null && (typeof nested !== "object" || Array.isArray(nested))) return { reason: "shape" };
+          const args = (nested === undefined || nested === null ? source : nested) as Record<string, unknown>;
+          if ((op === "read" && (args.entryId === undefined || args.entryId === null))
+            || (op === "search" && (args.query === undefined || args.query === null))) return { reason: "required_field" };
+          const canonicalArgs = op === "list"
+            ? { cursor: args.cursor ?? null, limit: args.limit ?? 100 }
+            : op === "read"
+              ? { entryId: args.entryId, offset: args.offset ?? 0, length: args.length ?? 8192 }
+              : { query: args.query, maxResults: args.maxResults ?? 20 };
+          const canonicalRequest = toolRequest({ tool: request.tool?.name, callIndex, op, args: canonicalArgs });
+          return canonicalRequest === undefined ? { reason: "shape" } : { request: canonicalRequest };
         };
         const executeToolCalls = (calls: readonly ProviderToolCall[]): { id: string; request: BundleToolRequestV1; output: string }[] | undefined => {
-          if (request.tool === undefined || toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION) return undefined;
+          if (request.tool === undefined || toolAttempts + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION) return undefined;
           const validated = calls.map((call, index) => {
-            const parsed = parseProviderToolRequest(call, index);
+            const parsed = parseProviderToolRequest(call, toolCalls + index).request;
             return parsed === undefined ? undefined : { id: call.id, request: parsed };
           });
           if (validated.some((call) => call === undefined)) return undefined;
@@ -113,28 +113,32 @@ function makeAdapter(
           const bytes = callsWithRequest.reduce((total, call) => total + new TextEncoder().encode(JSON.stringify(call.request)).byteLength, 0);
           if (toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) return undefined;
           toolCalls += callsWithRequest.length;
+          toolAttempts += callsWithRequest.length;
           toolRequestBytes += bytes;
           return callsWithRequest.map((call) => ({ ...call, output: JSON.stringify(request.tool!.call(call.request)) }));
         };
         const executeCodexToolCalls = (calls: readonly ProviderToolCall[]): { id: string; output: string }[] | undefined => {
           if (request.tool === undefined) return undefined;
           const bytes = calls.reduce((total, call) => total + new TextEncoder().encode(JSON.stringify(call.arguments)).byteLength, 0);
-          if (toolCalls + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION || toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) {
+          if (toolAttempts + calls.length > MAX_TOOL_CALLS_PER_CONVERSATION || toolRequestBytes + bytes > MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION) {
             return calls.map((call) => ({
               id: call.id,
               output: JSON.stringify({ ok: false, error: { code: "evidence_budget_exhausted", message: "Finalize using evidence already read." } }),
             }));
           }
-          const results = calls.map((call, index) => {
-            const parsed = parseProviderToolRequest(call, index);
+          let nextCallIndex = toolCalls;
+          const results = calls.map((call) => {
+            const parsed = parseProviderToolRequest(call, nextCallIndex);
+            if (parsed.request !== undefined) nextCallIndex++;
             return {
               id: call.id,
-              output: parsed === undefined
-                ? JSON.stringify({ ok: false, error: { code: "invalid_request", message: "Use the declared parang_bundle_read request schema." } })
-                : JSON.stringify(request.tool!.call(parsed)),
+              output: parsed.request === undefined
+                ? JSON.stringify({ ok: false, error: { code: "invalid_request", reason: parsed.reason } })
+                : JSON.stringify(request.tool!.call(parsed.request)),
             };
           });
-          toolCalls += calls.length;
+          toolCalls = nextCallIndex;
+          toolAttempts += calls.length;
           toolRequestBytes += bytes;
           return results;
         };

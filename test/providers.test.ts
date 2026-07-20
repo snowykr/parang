@@ -148,7 +148,7 @@ test("HTTP provider completes a sealed bundle tool-call round trip through injec
   expect(JSON.stringify(requests[0])).toContain("parang_bundle_read");
   expect(JSON.stringify(requests[1])).toContain("call-1");
 });
-test("Codex Responses provider sends the required SSE request and completes a sealed bundle function-call round trip", async () => {
+test("Codex Responses provider canonicalizes minimal and flat list calls while ignoring model metadata", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const headers: Headers[] = [];
   const toolCalls: unknown[] = [];
@@ -159,8 +159,10 @@ test("Codex Responses provider sends the required SSE request and completes a se
       requests.push(body);
       headers.push(new Headers(init?.headers));
       const item = requests.length === 1
-        ? { type: "function_call", name: "parang_bundle_read", call_id: "call-1", arguments: "{\"tool\":\"model-supplied\",\"callIndex\":99,\"op\":\"list\",\"args\":{\"entryId\":null,\"offset\":null,\"length\":null,\"query\":null,\"maxResults\":null}}" }
-        : { type: "message", content: [{ type: "output_text", text: "sealed Codex result" }] };
+        ? { type: "function_call", name: "parang_bundle_read", call_id: "minimal-list", arguments: "{\"op\":\"list\"}" }
+        : requests.length === 2
+          ? { type: "function_call", name: "parang_bundle_read", call_id: "flat-list", arguments: "{\"tool\":\"model-supplied\",\"callIndex\":99,\"op\":\"LIST\",\"cursor\":null,\"limit\":null,\"entryId\":null,\"unrelated\":null}" }
+          : { type: "message", content: [{ type: "output_text", text: "sealed Codex result" }] };
       return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
     }) as unknown as typeof fetch,
   });
@@ -177,15 +179,22 @@ test("Codex Responses provider sends the required SSE request and completes a se
   }, { value: "credential", accountId: "account-id" });
 
   expect(response).toEqual({ kind: "success", output: "sealed Codex result" });
-  expect(toolCalls).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 100 } }]);
-  expect(requests).toHaveLength(2);
+  expect(toolCalls).toEqual([
+    { tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 100 } },
+    { tool: "parang_bundle_read", callIndex: 1, op: "list", args: { cursor: null, limit: 100 } },
+  ]);
+  expect(requests).toHaveLength(3);
   expect(requests[0]).toMatchObject({ model: "fake", store: false, stream: true });
   expect(requests[0]?.text).toMatchObject({
     format: { type: "json_schema", name: "parang_route_output", strict: true },
   });
   expect(requests[1]?.input).toEqual(expect.arrayContaining([
-    expect.objectContaining({ type: "function_call", call_id: "call-1" }),
-    expect.objectContaining({ type: "function_call_output", call_id: "call-1", output: JSON.stringify({ status: "ok", entries: [] }) }),
+    expect.objectContaining({ type: "function_call", call_id: "minimal-list" }),
+    expect.objectContaining({ type: "function_call_output", call_id: "minimal-list", output: JSON.stringify({ status: "ok", entries: [] }) }),
+  ]));
+  expect(requests[2]?.input).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "function_call", call_id: "flat-list" }),
+    expect.objectContaining({ type: "function_call_output", call_id: "flat-list", output: JSON.stringify({ status: "ok", entries: [] }) }),
   ]));
   expect(headers[0]?.get("authorization")).toBe("Bearer credential");
   expect(headers[0]?.get("accept")).toBe("text/event-stream");
@@ -194,15 +203,17 @@ test("Codex Responses provider sends the required SSE request and completes a se
   expect(headers[0]?.get("user-agent")).toBe("pi");
   expect(headers[0]?.get("chatgpt-account-id")).toBe("account-id");
 });
-test("Codex Responses provider returns a bounded tool error so the same conversation can correct invalid arguments", async () => {
+test("Codex Responses provider returns a bounded malformed-read reason and accepts a same-conversation correction", async () => {
   const requests: Array<Record<string, unknown>> = [];
-  let executed = 0;
+  const executed: unknown[] = [];
   const adapter = createHttpAdapters({
     fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       requests.push(JSON.parse(String(init?.body)));
       const item = requests.length === 1
-        ? { type: "function_call", name: "parang_bundle_read", call_id: "bad-call", arguments: "{\"op\":\"read\"}" }
-        : { type: "message", content: [{ type: "output_text", text: "corrected" }] };
+        ? { type: "function_call", name: "parang_bundle_read", call_id: "bad-call", arguments: "{\"op\":\"read\",\"args\":{}}" }
+        : requests.length === 2
+          ? { type: "function_call", name: "parang_bundle_read", call_id: "corrected-call", arguments: "{\"op\":\"read\",\"entryId\":\"entry\",\"offset\":0,\"length\":1}" }
+          : { type: "message", content: [{ type: "output_text", text: "corrected" }] };
       return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
     }) as unknown as typeof fetch,
   }).codex_oauth;
@@ -212,19 +223,19 @@ test("Codex Responses provider returns a bounded tool error so the same conversa
     signal: new AbortController().signal, maxOutputBytes: 2_048,
     tool: {
       name: "parang_bundle_read",
-      call: () => { executed++; return {}; },
+      call: (toolRequest) => { executed.push(toolRequest); return {}; },
       transcriptDigest: () => "d".repeat(64),
       transcript: () => ({ calls: [] }),
     },
   }, { value: "credential" });
 
   expect(response).toEqual({ kind: "success", output: "corrected" });
-  expect(executed).toBe(0);
-  expect(requests).toHaveLength(2);
+  expect(executed).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 1 } }]);
+  expect(requests).toHaveLength(3);
   const correction = (requests[1]?.input as Array<{ type?: string; output?: string }>).find((item) => item.type === "function_call_output");
   expect(JSON.parse(correction?.output ?? "{}")).toEqual({
     ok: false,
-    error: { code: "invalid_request", message: "Use the declared parang_bundle_read request schema." },
+    error: { code: "invalid_request", reason: "required_field" },
   });
 });
 test("Codex Responses provider continues a bounded incomplete response in the same conversation", async () => {
