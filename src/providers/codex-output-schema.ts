@@ -1,10 +1,11 @@
+import { MAX_REVIEW_WIDE_ITEMS } from "../contracts/schema-models.js";
 import type { RouteId } from "./types.js";
 
 type Schema = Readonly<Record<string, unknown>>;
 
 const uuid = { type: "string", pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$" };
 const text = (maxLength: number): Schema => ({ type: "string", minLength: 1, maxLength });
-const array = (items: Schema): Schema => ({ type: "array", items });
+const array = (items: Schema, maxItems?: number): Schema => ({ type: "array", items, ...(maxItems === undefined ? {} : { maxItems }) });
 const closed = (properties: Record<string, Schema>): Schema => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties });
 const range = closed({ start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 } });
 const priority = { type: "string", enum: ["P0", "P1", "P2", "P3"] };
@@ -24,9 +25,9 @@ const disposition = closed({
 });
 const primaryPayload = closed({
   perspectiveId: { type: "string", enum: ["P1", "P2", "P3", "P4", "P5"] },
-  completion: { type: "string", enum: ["COMPLETE", "INCONCLUSIVE"] }, findings: array(finding), limitations: array(text(2000)),
+  completion: { type: "string", enum: ["COMPLETE", "INCONCLUSIVE"] }, findings: array(finding, MAX_REVIEW_WIDE_ITEMS), limitations: array(text(2000)),
 });
-const challengerOnePayload = closed({ results: array(disposition), missedFindings: array(finding) });
+const challengerOnePayload = closed({ results: array(disposition, MAX_REVIEW_WIDE_ITEMS), missedFindings: array(finding, MAX_REVIEW_WIDE_ITEMS) });
 const challengerTwoPayload = closed({ result: disposition });
 const synthesizerPayload = closed({ summary: text(4000), limitations: array(text(2000)) });
 

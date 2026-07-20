@@ -1,13 +1,54 @@
 import type { RepositoryConfig } from "../config/types.js";
 import type { CommandRequest, CommandResult } from "../github-user/types.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
+export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
+export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
+export type CommandExecutionFailure = "timeout" | "stdout_overflow" | "stderr_overflow";
+export class CommandExecutionError extends Error {
+  constructor(readonly kind: CommandExecutionFailure) {
+    super(kind === "timeout" ? "Command timed out" : `Command ${kind === "stdout_overflow" ? "stdout" : "stderr"} exceeded output limit`);
+    this.name = "CommandExecutionError";
+  }
+}
+function positive(value: number | undefined, fallback: number, name: string): number {
+  const result = value ?? fallback;
+  if (!Number.isSafeInteger(result) || result < 1) throw new TypeError(`${name} must be a positive safe integer`);
+  return result;
+}
 export async function bunCommandRunner(request: CommandRequest): Promise<CommandResult> {
   const stdin = request.stdin === undefined ? undefined : typeof request.stdin === "string" ? new TextEncoder().encode(request.stdin) : request.stdin;
   if (stdin !== undefined && stdin.byteLength > MAX_COMMAND_STDIN_BYTES) throw new RangeError(`Command stdin exceeds ${MAX_COMMAND_STDIN_BYTES} bytes`);
+  const stdoutLimit = positive(request.maxStdoutBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStdoutBytes");
+  const stderrLimit = positive(request.maxStderrBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStderrBytes");
+  const timeout = Math.min(positive(request.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, "timeoutMs"), request.deadlineMs === undefined ? Infinity : Math.max(0, request.deadlineMs - Date.now()));
+  if (timeout < 1 || !Number.isFinite(timeout)) {
+    if (timeout === Infinity) throw new TypeError("Invalid command timeout");
+    throw new CommandExecutionError("timeout");
+  }
   const child = Bun.spawn([request.command, ...request.args], { env: request.env, ...(request.cwd === undefined ? {} : { cwd: request.cwd }), stdin: stdin ?? "ignore", stdout: "pipe", stderr: "pipe" });
-  const [stdoutBuffer, stderr, exitCode] = await Promise.all([new Response(child.stdout).arrayBuffer(), new Response(child.stderr).text(), child.exited]);
-  const stdoutBytes = new Uint8Array(stdoutBuffer);
-  return { exitCode, stdout: new TextDecoder().decode(stdoutBytes), stdoutBytes, stderr };
+  let failure: CommandExecutionFailure | undefined;
+  const stop = (kind: CommandExecutionFailure): void => { if (failure === undefined) { failure = kind; child.kill(); } };
+  const collect = async (stream: ReadableStream<Uint8Array>, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of stream) {
+      size += chunk.byteLength;
+      if (size > limit) { stop(kind); continue; }
+      chunks.push(chunk);
+    }
+    const bytes = new Uint8Array(size > limit ? 0 : size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return bytes;
+  };
+  const timer = setTimeout(() => stop("timeout"), timeout);
+  try {
+    const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([collect(child.stdout, stdoutLimit, "stdout_overflow"), collect(child.stderr, stderrLimit, "stderr_overflow"), child.exited]);
+    if (failure !== undefined) throw new CommandExecutionError(failure);
+    return { exitCode, stdout: new TextDecoder().decode(stdoutBytes), stdoutBytes, stderr: new TextDecoder().decode(stderrBytes) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 export function passed(checks: readonly { readonly bucket: string }[]): boolean { return checks.length > 0 && checks.every(isPassed); }
 export function isPassed(check: { readonly bucket: string }): boolean { return check.bucket === "pass" || check.bucket === "PASS"; }

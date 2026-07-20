@@ -5,6 +5,13 @@ import {
   type Timestamp, type ToolErrorCode, type Uuid,
 } from "./schema-primitives.js";
 
+/** Maximum accepted findings or dispositions per review-wide model response. */
+export const MAX_REVIEW_WIDE_ITEMS = 50;
+function boundedArray<T>(value: unknown, path: string, parser: Parser<T>): readonly T[] {
+  const values = parseArray(value, path, parser);
+  if (values.length > MAX_REVIEW_WIDE_ITEMS) invalid(path, `must contain at most ${MAX_REVIEW_WIDE_ITEMS} items`);
+  return values;
+}
 function invalid(path: string, message: string): never { throw new TypeError(`${path}: ${message}`); }
 
 const verdicts = ["OWNER_CONFIRMATION_REQUIRED", "REQUEST_CHANGES", "MERGE_READY"] as const;
@@ -154,15 +161,15 @@ export const parseReviewModelOutput: Parser<ReviewModelOutput> = (value) => {
   const kind = enumValue(required(source, "kind", "reviewModelOutput"), "reviewModelOutput.kind", ["primary", "challenger1", "challenger2", "synthesizer"] as const);
   if (kind === "primary") {
     const primary = closedObject(value, "primaryOutput", ["kind", "perspectiveId", "completion", "findings", "limitations"]);
-    const findings = parseArray(required(primary, "findings", "primaryOutput"), "primaryOutput.findings", parseReviewFinding);
+    const findings = boundedArray(required(primary, "findings", "primaryOutput"), "primaryOutput.findings", parseReviewFinding);
     uniqueIds(findings, "primaryOutput.findings");
     return { kind, perspectiveId: enumValue(required(primary, "perspectiveId", "primaryOutput"), "primaryOutput.perspectiveId", ["P1", "P2", "P3", "P4", "P5"] as const), completion: enumValue(required(primary, "completion", "primaryOutput"), "primaryOutput.completion", ["COMPLETE", "INCONCLUSIVE"] as const), findings, limitations: parseArray(required(primary, "limitations", "primaryOutput"), "primaryOutput.limitations", (item) => parseBoundedText(item, 2000)) };
   }
   if (kind === "challenger1") {
     const challenge = closedObject(value, "challengerOneOutput", ["kind", "results", "missedFindings"]);
-    const results = parseArray(required(challenge, "results", "challengerOneOutput"), "challengerOneOutput.results", parseChallengeDisposition);
+    const results = boundedArray(required(challenge, "results", "challengerOneOutput"), "challengerOneOutput.results", parseChallengeDisposition);
     if (new Set(results.map((item) => item.candidateId)).size !== results.length) invalid("challengerOneOutput.results", "contains duplicate IDs");
-    const missedFindings = parseArray(required(challenge, "missedFindings", "challengerOneOutput"), "challengerOneOutput.missedFindings", parseReviewFinding);
+    const missedFindings = boundedArray(required(challenge, "missedFindings", "challengerOneOutput"), "challengerOneOutput.missedFindings", parseReviewFinding);
     uniqueIds(missedFindings, "challengerOneOutput.missedFindings");
     return { kind, results, missedFindings };
   }

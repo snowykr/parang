@@ -41,6 +41,12 @@ test("production command runner preserves non-UTF-8 stdout bytes", async () => {
   expect(result.exitCode).toBe(0);
   expect([...result.stdoutBytes ?? []]).toEqual([255, 0, 97]);
 });
+test("production command runner kills timeout and output-overflow processes", async () => {
+  const request = (args: readonly string[], limits: Record<string, number>) => bunCommandRunner({ command: "bun", args, env: process.env, ...limits });
+  await expect(request(["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 20 })).rejects.toMatchObject({ kind: "timeout" });
+  await expect(request(["-e", "process.stdout.write('x'.repeat(32))"], { maxStdoutBytes: 16 })).rejects.toMatchObject({ kind: "stdout_overflow" });
+  await expect(request(["-e", "process.stderr.write('x'.repeat(32))"], { maxStderrBytes: 16 })).rejects.toMatchObject({ kind: "stderr_overflow" });
+});
 test("configuration rejects non-GitHub provider declarations in JSON and TOML", () => {
   expect(() => parseConfig({
     providers: { gitlab: { apiUrl: "https://gitlab.com" } },

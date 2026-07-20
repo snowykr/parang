@@ -4,6 +4,7 @@ import { createBundleV1, parseChangedPathManifestV1 } from "../src/contracts/bun
 import { parseReviewInputV1, reviewInputDigest } from "../src/contracts/review-input.js";
 import { parseReviewInput, parseTimestamp, parseUuid } from "../src/contracts/schemas.js";
 import { BundleTool, type BundleReaderDescriptorV1 } from "../src/review/bundle-tool.js";
+import { EvidenceMaterializationError, MAX_CHANGED_PATHS, materializeExactHeadBundle } from "../src/runtime/production-evidence.js";
 
 const runId = parseUuid("11111111-1111-4111-8111-111111111111");
 const requestedAt = parseTimestamp("2026-01-01T00:00:00.000Z");
@@ -23,6 +24,18 @@ test("a pinned changed-path manifest preserves applicable A/D/M/R paths and reje
     { status: "R", oldPath: "before.ts", newPath: "after.ts" },
   ]);
   expect(() => parseChangedPathManifestV1([{ status: "C", oldPath: "before.ts", newPath: "after.ts" }])).toThrow("unsupported");
+});
+test("materialization fails closed at path, cumulative-blob, and binary-diff bounds", async () => {
+  const inputBase = parseReviewInput({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha, baseSha, requestedAt, perspectives: ["security"] });
+  const input = parseReviewInputV1({ schemaVersion: 1, ...inputBase, inputDigest: reviewInputDigest({ schemaVersion: 1, ...inputBase }) });
+  const materialize = (manifest: string, blob: Uint8Array, diff = new Uint8Array()) => materializeExactHeadBundle(".", async (request) => {
+    if (request.args[0] === "diff" && request.args.includes("--name-status")) return { exitCode: 0, stdout: manifest, stderr: "" };
+    if (request.args[0] === "show") return { exitCode: 0, stdout: "", stdoutBytes: blob, stderr: "" };
+    return { exitCode: 0, stdout: "", stdoutBytes: diff, stderr: "" };
+  }, input, {}, { checks: {}, protection: {} });
+  await expect(materialize(Array.from({ length: MAX_CHANGED_PATHS + 1 }, (_, index) => `A\0${index}.ts\0`).join(""), new Uint8Array([1]))).rejects.toBeInstanceOf(EvidenceMaterializationError);
+  await expect(materialize("A\0a\0A\0b\0A\0c\0", new Uint8Array(6_000_000).fill(1))).rejects.toThrow("Cumulative blob limit");
+  await expect(materialize("A\0a\0", new Uint8Array([1]), new Uint8Array(8_388_609))).rejects.toThrow("Binary diff limit");
 });
 test("an exact-head file bundle is exposed only through its sealed reader", () => {
   const inputBase = parseReviewInput({

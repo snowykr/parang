@@ -1,3 +1,4 @@
+import type { ReviewWideBudget } from "./review.js";
 import { attemptRoute } from "../providers/attempts.js";
 import { routeFor } from "../providers/routes.js";
 import { ProviderOutputValidationError, type OutputValidator, type ProviderAdapterMap, type ProviderCredentials, type ProviderTool, type RouteAttemptOutcome } from "../providers/types.js";
@@ -23,6 +24,8 @@ export interface SynthesisDependencies {
   readonly challengerTwoPrompts: (challenge: ChallengerOneOutput) => Promise<readonly Readonly<{ candidateId: string; prompt: string }>[]>;
   readonly synthesizerPrompt: (challengeOne: ChallengerOneOutput, challengeTwo: readonly ChallengerTwoOutput[]) => Promise<string>;
   readonly toolForRoute: (routeId: "Challenger1" | "Challenger2" | "Synthesizer", sessionId?: string) => ProviderTool;
+  /** The budget created for the primary phase; it is consumed across every route. */
+  readonly budget?: ReviewWideBudget;
 }
 
 function parseEnvelope(output: string, expected: RouteOutputMetadata): RouteOutputEnvelope {
@@ -38,6 +41,7 @@ interface RouteDependencies {
   readonly credentials: ProviderCredentials;
   readonly isCurrent: () => Promise<boolean>;
   readonly toolForRoute: (routeId: "Challenger1" | "Challenger2" | "Synthesizer", sessionId?: string) => ProviderTool;
+  readonly budget?: ReviewWideBudget;
 }
 
 async function invoke<T>(
@@ -47,12 +51,20 @@ async function invoke<T>(
   dependencies: RouteDependencies,
   sessionId?: string,
 ): Promise<RouteAttemptOutcome<T>> {
+  const budget = dependencies.budget;
+  const exhausted = () => budget !== undefined && (budget.signal.aborted || budget.now() >= budget.deadlineMs || budget.remainingRouteAttempts <= 0);
+  if (exhausted()) return { kind: "exhausted", attempts: [] };
   if (!await dependencies.isCurrent()) return { kind: "cancelled", attempts: [] };
+  if (exhausted()) return { kind: "exhausted", attempts: [] };
+  if (budget !== undefined) budget.remainingRouteAttempts--;
   const result = await attemptRoute(routeFor(routeId), dependencies.adapters, dependencies.credentials, prompt, {
-    isCurrent: dependencies.isCurrent,
+    isCurrent: async () => !exhausted() && dependencies.isCurrent(),
+    ...(budget === undefined ? {} : { signal: budget.signal }),
+    ...(budget === undefined ? {} : { timeoutMs: Math.max(1, budget.deadlineMs - budget.now()) }),
     toolFactory: () => dependencies.toolForRoute(routeId, sessionId),
     outputValidator,
   });
+  if (exhausted()) return { kind: "exhausted", attempts: result.attempts };
   const fresh = await dependencies.isCurrent();
   return fresh ? result : { kind: "cancelled", attempts: result.attempts };
 }
@@ -72,7 +84,15 @@ export async function runSynthesis(dependencies: SynthesisDependencies): Promise
   if (first.kind === "exhausted") return { kind: "exhausted", routeId: "Challenger1", attempts };
   const challengerOne = first.output.payload;
   const challengerTwo: ChallengerTwoOutput[] = [];
-  for (const { candidateId, prompt } of await dependencies.challengerTwoPrompts(challengerOne)) {
+  const prompts = await dependencies.challengerTwoPrompts(challengerOne);
+  const promptByCandidate = new Map(prompts.map((item) => [item.candidateId, item.prompt]));
+  if (prompts.length !== challengerOne.missedFindings.length || promptByCandidate.size !== prompts.length) {
+    throw new ProviderOutputValidationError("Challenger2 prompts must exactly match accepted missed findings");
+  }
+  for (const finding of challengerOne.missedFindings) {
+    const candidateId = finding.id;
+    const prompt = promptByCandidate.get(candidateId);
+    if (prompt === undefined) throw new ProviderOutputValidationError("Challenger2 prompts must exactly match accepted missed findings");
     const result = await invoke("Challenger2", prompt, (output): ChallengerTwoEnvelope => {
       const envelope = parseEnvelope(output, dependencies.expectedOutput);
       if (envelope.kind !== "challenger2" || envelope.payload.kind !== "challenger2" || envelope.payload.result.candidateId !== candidateId) {

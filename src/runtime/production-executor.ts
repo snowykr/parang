@@ -11,7 +11,7 @@ import { renderReview } from "../review/renderer.js";
 import { composePromptV1 } from "../../contracts/review-policy-v1/prompts.js";
 import { REVIEW_POLICY_VERSION } from "../../contracts/review-policy-v1/policy.js";
 import { dispatchReviewWorkspace } from "../workspace/clone.js";
-import { runReview } from "../workers/review.js";
+import { createReviewWideBudget, runReview } from "../workers/review.js";
 import { runSynthesis } from "../workers/synthesis.js";
 import { publicationConfirmsVerdict, publishReview } from "../workers/publication.js";
 import { mergeReview } from "../workers/merge.js";
@@ -101,7 +101,6 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
       throw error;
     }
     if (!repositoryCurrent() || !identityCurrent(initial.pr) || !passed(JSON.parse(JSON.stringify(initial.checks)) as readonly { readonly bucket: string }[])) return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: detail({ state: initial.pr.isDraft ? "DRAFT" : "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
-
     return dispatchReviewWorkspace({
       ciGate: { requirePassedExactHead: async () => current() },
       clone: { repository: { owner: repository.owner, repo: repository.name }, headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid, workspaceRoot: context.workspaceRoot },
@@ -152,7 +151,9 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         const bundle = { inputDigest: reviewInput.inputDigest, rootDigest: sealed.bundle.rootDigest, repository: repository.externalId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: expectedBaseSha ?? initial.pr.baseRefOid } as JsonValue;
         const expectedOutput: RouteOutputMetadata = { runId: parseUuid(job.id), inputDigest: reviewInput.inputDigest, headSha: reviewInput.headSha, baseSha: reviewInput.baseSha };
         const prompt = (route: "P1" | "P2" | "P3" | "P4" | "P5" | "Challenger1" | "Challenger2" | "Synthesizer", extra: unknown): string => composePromptV1({ route, canonicalRouteInput: canonicalizeJson(JSON.parse(JSON.stringify({ ...expectedOutput, bundle, extra })) as JsonValue) });
-        const primary = await runReview({ adapters: context.adapters, credentials: context.credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute });
+        const budget = createReviewWideBudget();
+        try {
+        const primary = await runReview({ adapters: context.adapters, credentials: context.credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute, budget });
         if (primary.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: primary.kind.toUpperCase(), routeId: primary.kind === "exhausted" ? primary.routeId : null, attempts: primary.attempts.length, routeAttempts: primary.attempts.at(-1)?.attempts ?? [] }) };
         const synthesis = await runSynthesis({
           adapters: context.adapters,
@@ -164,6 +165,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           challengerTwoPrompts: async (challenge) => challenge.missedFindings.map((finding) => ({ candidateId: finding.id, prompt: prompt("Challenger2", { finding }) })),
           synthesizerPrompt: async (first, second) => prompt("Synthesizer", { first, second }),
           toolForRoute,
+          budget,
         });
         if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), routeId: synthesis.kind === "exhausted" ? synthesis.routeId : null, attempts: synthesis.attempts.length, routeAttempts: synthesis.attempts.at(-1)?.attempts ?? [] }) };
         const acceptedTool = (outcome: RouteAttemptOutcome<unknown> | undefined, route: string): ProviderTool => {
@@ -230,6 +232,7 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             ...(merge === undefined ? {} : { merge: merge.kind }),
           }),
         };
+        } finally { budget.dispose(); }
       },
     }, {
       githubUserCredential: context.credential,

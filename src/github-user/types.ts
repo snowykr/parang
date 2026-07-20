@@ -36,6 +36,14 @@ export interface CommandRequest {
   readonly cwd?: string;
   /** Optional bounded standard input, supplied separately from process arguments. */
   readonly stdin?: string | Uint8Array;
+  /** Maximum execution time; deadline takes precedence when sooner. */
+  readonly timeoutMs?: number;
+  /** Absolute Unix-millisecond execution deadline. */
+  readonly deadlineMs?: number;
+  /** Maximum captured stdout bytes. */
+  readonly maxStdoutBytes?: number;
+  /** Maximum captured stderr bytes. */
+  readonly maxStderrBytes?: number;
 }
 
 export interface CommandResult {

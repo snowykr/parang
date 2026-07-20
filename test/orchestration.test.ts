@@ -58,6 +58,17 @@ test("a non-current CI/head produces zero review side effects", async () => {
   expect(outcome).toEqual({ kind: "stale", attempts: [] });
   expect(calls).toEqual([]);
 });
+test("an exhausted shared review budget invokes no route or prompt builder", async () => {
+  const calls: string[] = [];
+  const budget = { deadlineMs: Date.now() + 60_000, remainingRouteAttempts: 0, signal: new AbortController().signal, now: Date.now, dispose: () => {} };
+  const outcome = await runReview({
+    adapters: successfulAdapters(calls), credentials: { codex_oauth: { value: "test" } },
+    isCurrent: async () => true, cloneAndBuildPrompt: async () => { calls.push("build"); return "unexpected"; },
+    expectedOutput: outputMetadata, toolForRoute: () => noOpTool, budget,
+  });
+  expect(outcome).toEqual({ kind: "exhausted", routeId: "P1", attempts: [] });
+  expect(calls).toEqual([]);
+});
 
 test("passed current head reviews primary perspectives serially with each route's policy reasoning", async () => {
   const calls: string[] = [];

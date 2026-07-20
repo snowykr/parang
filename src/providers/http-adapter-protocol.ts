@@ -1,5 +1,6 @@
 import type { BundleToolRequestV1 } from "../review/bundle-tool.js";
 import { codexOutputSchema } from "./codex-output-schema.js";
+import { toolDeclaration } from "./http-tool-protocol.js";
 import type { ProviderRequest, ProviderResponse } from "./types.js";
 
 export interface ProviderToolCall {
@@ -214,37 +215,6 @@ function retryAfterMs(response: Response): number | undefined {
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
 
-function toolDeclaration(request: ProviderRequest): object | undefined {
-  if (request.tool === undefined) return undefined;
-  return {
-    type: "function",
-    name: request.tool.name,
-    description: "Read sealed review evidence. Match args to op exactly: list uses cursor and limit; read uses entryId, offset, and length; search uses query and maxResults.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      required: ["tool", "callIndex", "op", "args"],
-      properties: {
-        tool: { const: request.tool.name },
-        callIndex: { type: "integer", minimum: 0 },
-        op: { enum: ["list", "read", "search"] },
-        args: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            cursor: { type: ["string", "null"], description: "list only; null for the first page" },
-            limit: { type: "integer", minimum: 1, description: "list only" },
-            entryId: { type: "string", description: "read only" },
-            offset: { type: "integer", minimum: 0, description: "read only" },
-            length: { type: "integer", minimum: 1, description: "read only" },
-            query: { type: "string", maxLength: 512, description: "search only" },
-            maxResults: { type: "integer", minimum: 1, description: "search only" },
-          },
-        },
-      },
-    },
-  };
-}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

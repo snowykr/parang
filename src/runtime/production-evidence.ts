@@ -9,13 +9,20 @@ import type { ProviderTool } from "../providers/types.js";
 import { REVIEW_POLICY_VERSION, DEFAULT_PROVIDER_ROUTES_V1 } from "../../contracts/review-policy-v1/policy.js";
 type ChangedPath = ChangedPathManifestEntryV1;
 export class EvidenceMaterializationError extends Error { constructor(message: string) { super(message); this.name = "EvidenceMaterializationError"; } }
+export const MAX_CHANGED_PATHS = 1_000;
+export const MAX_CUMULATIVE_BLOB_BYTES = 16_777_216;
+export const MAX_BINARY_DIFF_BYTES = 8_388_608;
+async function evidenceCommand(runner: CommandRunner, request: Parameters<CommandRunner>[0]): Promise<Awaited<ReturnType<CommandRunner>>> {
+  try { return await runner(request); }
+  catch { throw new EvidenceMaterializationError("Evidence command exceeded execution limits"); }
+}
 
 function lineCount(bytes: Uint8Array): number {
   return Buffer.from(bytes).toString("utf8").split("\n").length;
 }
 
 async function gitBlob(workspacePath: string, runner: CommandRunner, sha: string, path: string): Promise<Uint8Array | undefined> {
-  const result = await runner({ command: "git", args: ["show", `${sha}:${path}`], env: process.env, cwd: workspacePath });
+  const result = await evidenceCommand(runner, { command: "git", args: ["show", `${sha}:${path}`], env: process.env, cwd: workspacePath, maxStdoutBytes: 8_388_608 });
   if (result.exitCode !== 0) return undefined;
   return result.stdoutBytes ?? new TextEncoder().encode(result.stdout);
 }
@@ -45,17 +52,21 @@ function parseChangedPaths(output: string): ChangedPath[] {
 
 
 export async function materializeExactHeadBundle(workspacePath: string, runner: CommandRunner, input: ReviewInputV1, contextValue: JsonValue, observations: Readonly<{ checks: JsonValue; protection: JsonValue }>): Promise<ReturnType<typeof createBundleV1> & Readonly<{ changedPaths: readonly ChangedPathManifestEntryV1[]; pathEntries: ReadonlyMap<string, Uuid>; ciEntryId: Uuid }>> {
-  const names = await runner({ command: "git", args: ["diff", "--name-status", "-z", "-M", `${input.baseSha}..${input.headSha}`], env: process.env, cwd: workspacePath });
-  if (names.exitCode !== 0) throw new Error(`Cannot enumerate review manifest: ${names.stderr}`);
+  const names = await evidenceCommand(runner, { command: "git", args: ["diff", "--name-status", "-z", "-M", `${input.baseSha}..${input.headSha}`], env: process.env, cwd: workspacePath });
+  if (names.exitCode !== 0) throw new EvidenceMaterializationError("Cannot enumerate review manifest");
   const changed = parseChangedPathManifestV1(parseChangedPaths(names.stdout));
+  if (changed.length > MAX_CHANGED_PATHS) throw new EvidenceMaterializationError("Changed path limit exceeded");
   const contents: BundleContentV1[] = [];
   const pathDigests = new Map<string, string>();
   const pathLines = new Map<string, number>();
+  let totalBlobBytes = 0;
   const addBlob = async (sha: string, path: string, side: "base" | "head"): Promise<void> => {
     const bytes = await gitBlob(workspacePath, runner, sha, path);
     if (bytes === undefined) throw new EvidenceMaterializationError(`Cannot materialize ${side} blob for ${path}`);
     if (bytes.byteLength === 0) throw new EvidenceMaterializationError(`Cannot seal empty ${side} blob for ${path}`);
     if (bytes.byteLength > 8_388_608) throw new EvidenceMaterializationError(`Cannot seal oversized ${side} blob for ${path}`);
+    totalBlobBytes += bytes.byteLength;
+    if (totalBlobBytes > MAX_CUMULATIVE_BLOB_BYTES) throw new EvidenceMaterializationError("Cumulative blob limit exceeded");
     contents.push({ kind: "blob", bytes });
     pathDigests.set(`${side}:${path}`, createHash("sha256").update(bytes).digest("hex"));
     pathLines.set(`${side}:${path}`, lineCount(bytes));
@@ -64,9 +75,10 @@ export async function materializeExactHeadBundle(workspacePath: string, runner: 
     if (change.oldPath !== null) await addBlob(input.baseSha, change.oldPath, "base");
     if (change.newPath !== null) await addBlob(input.headSha, change.newPath, "head");
   }
-  const diff = await runner({ command: "git", args: ["diff", "--no-ext-diff", "--binary", "-M", `${input.baseSha}..${input.headSha}`], env: process.env, cwd: workspacePath });
-  if (diff.exitCode !== 0) throw new Error(`Cannot materialize exact-head diff: ${diff.stderr}`);
-  const diffBytes = new TextEncoder().encode(diff.stdout);
+  const diff = await evidenceCommand(runner, { command: "git", args: ["diff", "--no-ext-diff", "--binary", "-M", `${input.baseSha}..${input.headSha}`], env: process.env, cwd: workspacePath, maxStdoutBytes: MAX_BINARY_DIFF_BYTES });
+  if (diff.exitCode !== 0) throw new EvidenceMaterializationError("Cannot materialize exact-head diff");
+  const diffBytes = diff.stdoutBytes ?? new TextEncoder().encode(diff.stdout);
+  if (diffBytes.byteLength > MAX_BINARY_DIFF_BYTES) throw new EvidenceMaterializationError("Binary diff limit exceeded");
   if (diffBytes.byteLength > 0) contents.push({ kind: "diff", bytes: diffBytes });
   const manifest = changed.map((change) => ({ ...change, baseBlob: change.oldPath === null ? null : pathDigests.get(`base:${change.oldPath}`) ?? null, headBlob: change.newPath === null ? null : pathDigests.get(`head:${change.newPath}`) ?? null }));
   contents.push({ kind: "manifest", bytes: new TextEncoder().encode(canonicalizeJson(manifest as JsonValue)) });

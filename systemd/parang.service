@@ -1,6 +1,6 @@
 [Unit]
 Description=Parang GitHub pull-request review agent
-Documentation=https://github.com/parang/parang
+Documentation=https://github.com/snowykr/parang
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=60

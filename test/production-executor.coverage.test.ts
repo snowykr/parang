@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
@@ -9,6 +9,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ProviderAdapter, ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
 import { adapters, adaptersReadingSourceForEveryRoute, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
+import { createReviewWideBudget } from "../src/workers/review.js";
 
 async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number }> {
   const database = new ParangDatabase(":memory:");
@@ -97,6 +98,30 @@ test("a current executor materializes a readable sealed path index but requires 
   expect(indexReads).toHaveLength(1);
   expect(indexReads[0]).toContain("reviewed.ts");
   expect(execution.mergeCommands).toBe(0);
+});
+test("production shares and disposes its 60-minute review budget across primary and synthesis routes", async () => {
+  const now = spyOn(Date, "now").mockReturnValue(1_000);
+  const clear = spyOn(globalThis, "clearTimeout");
+  const defaultBudget = createReviewWideBudget();
+  expect(defaultBudget.deadlineMs).toBe(3_601_000);
+  defaultBudget.dispose();
+  expect(clear).toHaveBeenCalled();
+  clear.mockRestore();
+  now.mockRestore();
+
+  const invocations: { routeId: string; signal: AbortSignal }[] = [];
+  const baseAdapters = adapters([]);
+  const observe = (adapter: ProviderAdapter): ProviderAdapter => ({ ...adapter, invoke: async (request, credential) => {
+    invocations.push({ routeId: request.routeId, signal: request.signal });
+    return adapter.invoke(request, credential);
+  } });
+  const execution = await executeCoverageTest({
+    codex_oauth: observe(baseAdapters.codex_oauth), kimi_code_oauth: observe(baseAdapters.kimi_code_oauth),
+    opencode_go_api: observe(baseAdapters.opencode_go_api), openrouter_api: observe(baseAdapters.openrouter_api),
+  }, "parang-shared-budget");
+  expect(execution.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
+  expect(invocations.map(({ routeId }) => routeId)).toContain("P1");
+  expect(invocations.map(({ routeId }) => routeId)).toContain("Synthesizer");
 });
 
 test("P4 source-only reads require owner confirmation and prevent auto merge", async () => {

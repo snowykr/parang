@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 
 import { canonicalizeJson } from "../src/contracts/canonical.js";
+import { MAX_REVIEW_WIDE_ITEMS } from "../src/contracts/schema-models.js";
+import { codexOutputSchema } from "../src/providers/codex-output-schema.js";
 import { parseRouteOutputEnvelopeJson, type RouteOutputMetadata } from "../src/contracts/schemas.js";
 import { parseHex, parseUuid } from "../src/contracts/schemas.js";
 import { REVIEW_OUTPUT_SCHEMA, ROUTE_KIND_LINES, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
@@ -90,4 +92,19 @@ test("prompt-compliant route output envelope parses only with matching metadata"
     payload: { kind: "primary", perspectiveId: "P1", completion: "COMPLETE", findings: [], limitations: [] },
   });
   expect(() => parseRouteOutputEnvelopeJson(envelope({ headSha: "d".repeat(40) }), metadata)).toThrow("metadata does not match");
+});
+test("review-wide arrays accept fifty items and reject overflow in parser and Codex schema", () => {
+  const findings = Array.from({ length: MAX_REVIEW_WIDE_ITEMS }, (_, index) => ({
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    claim: "claim", description: "description", path: "file.ts", range: { start: 1, end: 1 },
+    evidence: ["evidence"], impact: "impact", requiredFix: "fix", priority: "P1", confidence: 1, evidenceIds: ["evidence-id"],
+  }));
+  const parsed = parseRouteOutputEnvelopeJson(envelope({ payload: { perspectiveId: "P1", completion: "COMPLETE", findings, limitations: [] } }), metadata);
+  expect(parsed.payload.kind === "primary" && parsed.payload.findings).toHaveLength(MAX_REVIEW_WIDE_ITEMS);
+  const challenger = parseRouteOutputEnvelopeJson(envelope({ kind: "challenger1", payload: { results: [], missedFindings: findings } }), metadata);
+  expect(challenger.payload.kind === "challenger1" && challenger.payload.missedFindings).toHaveLength(MAX_REVIEW_WIDE_ITEMS);
+  expect(() => parseRouteOutputEnvelopeJson(envelope({ payload: { perspectiveId: "P1", completion: "COMPLETE", findings: [...findings, { ...findings[0], id: "10000000-0000-4000-8000-000000000000" }], limitations: [] } }), metadata)).toThrow("at most 50");
+  const schema = codexOutputSchema("Challenger1") as { properties: { payload: { properties: { results: { maxItems: number }; missedFindings: { maxItems: number } } } } };
+  expect(schema.properties.payload.properties.results.maxItems).toBe(MAX_REVIEW_WIDE_ITEMS);
+  expect(schema.properties.payload.properties.missedFindings.maxItems).toBe(MAX_REVIEW_WIDE_ITEMS);
 });
