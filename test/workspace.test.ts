@@ -51,9 +51,10 @@ test("exact-head clone uses safe git argv and locks the checked-out workspace", 
 test("authenticated exact-base clone fetches and verifies an initially absent base SHA", async () => {
   const root = await temporaryRoot();
   const calls: GitCommand[] = [];
+  const credential = { kind: "github_user" as const, token: "github-user-token" };
   try {
     await cloneExactHead({ repository, headSha, baseSha, workspaceRoot: root, workspaceName: "base" }, {
-      githubUserCredential: { kind: "github_user", token: "github-user-token" },
+      githubUserCredential: credential,
       git: async (command) => {
         calls.push(command);
         if (command.args[0] === "clone") await mkdir(join(root, "base"), { recursive: true });
@@ -67,7 +68,10 @@ test("authenticated exact-base clone fetches and verifies an initially absent ba
     expect(calls.map((command) => command.args)).toContainEqual(["fetch", "--depth", "1", "origin", baseSha]);
     expect(calls.map((command) => command.args)).toContainEqual(["rev-parse", "--verify", "--end-of-options", `${baseSha}^{commit}`]);
     for (const command of calls.filter((candidate) => candidate.args[0] === "fetch")) {
-      expect(command.env?.GIT_CONFIG_VALUE_0).toBe("Authorization: Bearer github-user-token");
+      const header = command.env?.GIT_CONFIG_VALUE_0;
+      if (header === undefined) throw new Error("Authenticated fetch is missing its process-local HTTP header");
+      expect(header).toMatch(/^Authorization: Basic [A-Za-z0-9+/]+={0,2}$/);
+      expect(Buffer.from(header.slice("Authorization: Basic ".length), "base64").toString()).toBe(`x-access-token:${credential.token}`);
     }
   } finally {
     await cleanupWorkspace(root);
@@ -96,20 +100,25 @@ test("authenticated private clone keeps the token out of git argv, remote URLs, 
   const token = "github-user-token";
   const calls: GitCommand[] = [];
   try {
-    await expect(cloneExactHead({ repository, headSha, workspaceRoot: root, workspaceName: "private" }, {
+    const error = await cloneExactHead({ repository, headSha, workspaceRoot: root, workspaceName: "private" }, {
       githubUserCredential: { kind: "github_user", token },
       git: async (command) => {
         calls.push(command);
-        return { exitCode: 1, stdout: "", stderr: `authentication failed for ${token}` };
+        return { exitCode: 1, stdout: "", stderr: `authentication failed with ${command.env?.GIT_CONFIG_VALUE_0}` };
       },
-    })).rejects.not.toThrow(token);
+    }).catch((failure: unknown) => failure);
 
+    const encodedCredential = Buffer.from(`x-access-token:${token}`).toString("base64");
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("[REDACTED]");
+    expect((error as Error).message).not.toContain(token);
+    expect((error as Error).message).not.toContain(encodedCredential);
     const captured = JSON.stringify(calls.map(({ args, cwd }) => ({ args, cwd })));
     expect(captured).not.toContain(token);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.args).toEqual(["init", "--quiet"]);
     expect(calls[0]?.cwd).toBe(join(root, "private"));
-    expect(calls[0]?.env?.GIT_CONFIG_VALUE_0).toBe(`Authorization: Bearer ${token}`);
+    expect(calls[0]?.env?.GIT_CONFIG_VALUE_0).toMatch(/^Authorization: Basic [A-Za-z0-9+/]+={0,2}$/);
   } finally {
     await cleanupWorkspace(root);
   }

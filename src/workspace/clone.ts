@@ -52,6 +52,10 @@ export function githubCloneUrl(repository: RepositoryRef, host = "github.com"): 
   return `https://${normalizeGitHubHost(host)}/${repositorySlug(repository)}.git`;
 }
 
+function githubAuthorizationHeader(token: string): string {
+  return `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+}
+
 function githubCloneEnvironment(credential: GitHubUserCredential | undefined, host: string): Readonly<Record<string, string | undefined>> | undefined {
   if (credential === undefined) return undefined;
   if (credential.kind !== "github_user" || credential.token.length === 0) {
@@ -64,10 +68,16 @@ function githubCloneEnvironment(credential: GitHubUserCredential | undefined, ho
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: `http.https://${host}/.extraheader`,
-    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${credential.token}`,
+    GIT_CONFIG_VALUE_0: githubAuthorizationHeader(credential.token),
   };
 }
 
+function redactGitHubCredential(message: string, token: string): string {
+  return message
+    .replaceAll(githubAuthorizationHeader(token), "[REDACTED]")
+    .replaceAll(Buffer.from(`x-access-token:${token}`).toString("base64"), "[REDACTED]")
+    .replaceAll(token, "[REDACTED]");
+}
 
 /** Clones only an immutable SHA, verifies it, then locks the checkout before returning it. */
 export async function cloneExactHead(request: ExactHeadCloneRequest, dependencies: ExactHeadCloneDependencies = {}): Promise<ClonedWorkspace> {
@@ -109,7 +119,7 @@ export async function cloneExactHead(request: ExactHeadCloneRequest, dependencie
     return { path: destination, repository: request.repository, headSha: request.headSha, ...(request.baseSha === undefined ? {} : { baseSha: request.baseSha }) };
   } catch (error) {
     if (dependencies.githubUserCredential && error instanceof Error) {
-      throw new Error(error.message.replaceAll(dependencies.githubUserCredential.token, "[REDACTED]"));
+      throw new Error(redactGitHubCredential(error.message, dependencies.githubUserCredential.token));
     }
     throw error;
   } finally {
