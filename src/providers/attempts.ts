@@ -1,3 +1,4 @@
+import { ProviderOutputValidationError } from "./types.js";
 import type {
   AttemptOptions,
   AttemptRecord,
@@ -44,6 +45,7 @@ async function invokeBounded(
   externalSignal: AbortSignal | undefined,
   timeoutMs: number,
   clock: Clock,
+  operation: (request: ProviderRequest, credential: ProviderCredential) => Promise<ProviderResponse> = adapter.invoke.bind(adapter),
 ): Promise<ProviderResponse> {
   const controller = new AbortController();
   let resolveAbort: ((response: ProviderResponse) => void) | undefined;
@@ -62,8 +64,7 @@ async function invokeBounded(
   }, timeoutMs);
 
   try {
-    const invoked = adapter
-      .invoke({ ...request, signal: controller.signal }, credential)
+    const invoked = operation({ ...request, signal: controller.signal }, credential)
       .catch((error: unknown) => failureFromException(error));
     return await Promise.race([invoked, aborted]);
   } finally {
@@ -145,8 +146,43 @@ export async function attemptRoute<T = string>(
             ? response.output as T
             : options.outputValidator(response.output);
           return { kind: "success", output, providerId: target.providerId, model: target.model, attempts, ...(tool === undefined ? {} : { acceptedTool: tool }) };
-        } catch {
+        } catch (error) {
           attempts.push({ providerId: target.providerId, model: target.model, retry, outcome: "schema" });
+          if (!(error instanceof ProviderOutputValidationError && error.repairable)
+            || target.providerId !== "codex_oauth" || adapter.repair === undefined
+            || !await options.isCurrent() || options.signal?.aborted) break;
+          const repaired = await invokeBounded(
+            adapter,
+            { routeId: route.routeId, model: target.model, reasoning: target.reasoning, prompt, signal: new AbortController().signal, maxOutputBytes, ...(tool === undefined ? {} : { tool }) },
+            credential,
+            options.signal,
+            timeoutMs,
+            clock,
+            (repairRequest, repairCredential) => adapter.repair!(repairRequest, repairCredential, response),
+          );
+          if (!await options.isCurrent() || repaired.kind === "cancelled") return { kind: "cancelled", attempts };
+          if (repaired.kind === "success") {
+            try {
+              const output = options.outputValidator === undefined ? repaired.output as T : options.outputValidator(repaired.output);
+              return { kind: "success", output, providerId: target.providerId, model: target.model, attempts, ...(tool === undefined ? {} : { acceptedTool: tool }) };
+            } catch {
+              attempts.push({
+                providerId: target.providerId,
+                model: target.model,
+                retry,
+                outcome: "schema",
+                repaired: true,
+                diagnosticCode: "corrected_envelope_validation_rejected",
+              });
+            }
+          } else attempts.push({
+            providerId: target.providerId,
+            model: target.model,
+            retry,
+            outcome: repaired.kind,
+            repaired: true,
+            diagnosticCode: "repair_transport_failure",
+          });
           break;
         }
       }

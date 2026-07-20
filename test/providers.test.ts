@@ -10,7 +10,9 @@ import {
 } from "../src/providers/http-adapters.js";
 import { codexOutputSchema } from "../src/providers/codex-output-schema.js";
 import { codexBody, codexToolRound, toolRequest } from "../src/providers/http-adapter-protocol.js";
-import type { ProviderAdapterMap, ProviderRequest, ProviderResponse, RouteConfig } from "../src/providers/types.js";
+import { ProviderOutputValidationError, type ProviderAdapterMap, type ProviderRequest, type ProviderResponse, type RouteConfig } from "../src/providers/types.js";
+import { parseHex, parseUuid, type RouteOutputMetadata } from "../src/contracts/schemas.js";
+import { runReview } from "../src/workers/review.js";
 
 const route: RouteConfig = {
   routeId: "P1",
@@ -367,4 +369,217 @@ test("missing provider credentials are recorded without invoking a provider", as
     attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "auth" }],
   });
   expect(calls).toEqual(["kimi_code_oauth"]);
+});
+test("Codex repairs one validator-rejected envelope on the same target", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const adapters = createHttpAdapters({
+    fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      const text = bodies.length === 1 ? "invalid" : "valid";
+      const item = { type: "message", content: [{ type: "output_text", text }] };
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+    }) as unknown as typeof fetch,
+  });
+  const outcome = await attemptRoute(route, adapters, credentials, "prompt", {
+    isCurrent: () => true,
+    outputValidator: (output) => {
+      if (output !== "valid") throw new ProviderOutputValidationError("invalid envelope", true);
+      return output;
+    },
+  });
+  expect(outcome).toMatchObject({ kind: "success", output: "valid", providerId: "codex_oauth", model: "primary" });
+  expect(bodies).toHaveLength(2);
+  const continuation = bodies[1]?.input as Array<{ content?: Array<{ text?: string }>; type?: string }>;
+  expect(continuation).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "message", content: [{ type: "output_text", text: "invalid" }] }),
+  ]));
+  const correction = continuation.at(-1)?.content?.[0]?.text;
+  expect(correction).toContain("correct_final_envelope");
+  expect(correction).not.toContain("invalid envelope");
+});
+
+test("an invalid Codex correction falls through once and parse failures do not repair", async () => {
+  let calls = 0;
+  const httpAdapters = createHttpAdapters({
+    fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+      calls++;
+      const body = JSON.parse(String(init?.body)) as { input?: unknown };
+      if (body.input !== undefined) {
+        const item = { type: "message", content: [{ type: "output_text", text: "invalid" }] };
+        return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: "valid" } }] }));
+    }) as unknown as typeof fetch,
+  });
+  const outcome = await attemptRoute(route, httpAdapters, credentials, "prompt", {
+    isCurrent: () => true,
+    outputValidator: (output) => {
+      if (output !== "valid") throw new ProviderOutputValidationError("invalid envelope", true);
+      return output;
+    },
+  });
+  expect(outcome).toMatchObject({ kind: "success", output: "valid", providerId: "kimi_code_oauth" });
+  expect(outcome.attempts).toEqual([
+    { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" },
+    {
+      providerId: "codex_oauth",
+      model: "primary",
+      retry: 0,
+      outcome: "schema",
+      repaired: true,
+      diagnosticCode: "corrected_envelope_validation_rejected",
+    },
+  ]);
+  expect(calls).toBe(3);
+
+  const repairThrowing = adapters({ codex_oauth: [{ kind: "success", output: "invalid" }] });
+  (repairThrowing.codex_oauth as { repair: NonNullable<typeof repairThrowing.codex_oauth.repair> }).repair = async () => {
+    throw new Error("transport failure");
+  };
+  const thrown = await attemptRoute({ ...route, fallbacks: [] }, repairThrowing, credentials, "prompt", {
+    isCurrent: () => true,
+    outputValidator: () => { throw new ProviderOutputValidationError("invalid envelope", true); },
+  });
+  expect(thrown).toEqual({
+    kind: "exhausted",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" },
+      {
+        providerId: "codex_oauth",
+        model: "primary",
+        retry: 0,
+        outcome: "transient",
+        repaired: true,
+        diagnosticCode: "repair_transport_failure",
+      },
+    ],
+  });
+
+  calls = 0;
+  const malformed = createHttpAdapters({
+    fetch: (async () => {
+      calls++;
+      return new Response("event: response.completed\ndata: {}");
+    }) as unknown as typeof fetch,
+  });
+  await attemptRoute({ ...route, fallbacks: [] }, malformed, credentials, "prompt", {
+    isCurrent: () => true,
+    outputValidator: () => { throw new Error("must not run"); },
+  });
+  expect(calls).toBe(1);
+});
+test("stale and cancelled validation paths do not invoke Codex repair", async () => {
+  let repairs = 0;
+  let validatorCalls = 0;
+  const map = adapters({ codex_oauth: [{ kind: "success", output: "invalid" }] });
+  (map.codex_oauth as { repair: NonNullable<typeof map.codex_oauth.repair> }).repair = async () => {
+    repairs++;
+    return { kind: "success", output: "valid" };
+  };
+  let currentChecks = 0;
+  const stale = await attemptRoute({ ...route, fallbacks: [] }, map, credentials, "prompt", {
+    isCurrent: () => ++currentChecks <= 3,
+    outputValidator: () => {
+      validatorCalls++;
+      throw new ProviderOutputValidationError("invalid envelope", true);
+    },
+  });
+  expect(stale).toEqual({
+    kind: "exhausted",
+    attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }],
+  });
+  expect(validatorCalls).toBe(1);
+  expect(repairs).toBe(0);
+
+  const controller = new AbortController();
+  controller.abort();
+  await attemptRoute({ ...route, fallbacks: [] }, map, credentials, "prompt", {
+    signal: controller.signal,
+    isCurrent: () => true,
+    outputValidator: () => { throw new ProviderOutputValidationError("invalid envelope", true); },
+  });
+  expect(repairs).toBe(0);
+});
+test("stale or cancelled in-flight repairs cannot accept corrected output or tools", async () => {
+  const run = async (cancel: (controller: AbortController, stale: () => void) => void) => {
+    let current = true;
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const repairStarted = new Promise<void>((resolve) => { started = resolve; });
+    const controller = new AbortController();
+    const map = adapters({ codex_oauth: [{ kind: "success", output: "invalid" }] });
+    (map.codex_oauth as { repair: NonNullable<typeof map.codex_oauth.repair> }).repair = async () => {
+      started();
+      await pending;
+      return { kind: "success", output: "valid" };
+    };
+    const outcomePromise = attemptRoute({ ...route, fallbacks: [] }, map, credentials, "prompt", {
+      signal: controller.signal,
+      isCurrent: () => current,
+      toolFactory: () => ({ name: "parang_bundle_read", call: () => ({}), transcript: () => ({ calls: [] }), transcriptDigest: () => "d".repeat(64) }),
+      outputValidator: (output) => {
+        if (output !== "valid") throw new ProviderOutputValidationError("invalid envelope", true);
+        return output;
+      },
+    });
+    await repairStarted;
+    cancel(controller, () => { current = false; });
+    release();
+    return outcomePromise;
+  };
+
+  await expect(run((_controller, stale) => stale())).resolves.toEqual({ kind: "cancelled", attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }] });
+  await expect(run((controller) => controller.abort())).resolves.toEqual({ kind: "cancelled", attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" }] });
+});
+test("review repair eligibility excludes bound-context and route identity failures", async () => {
+  const metadata: RouteOutputMetadata = {
+    runId: parseUuid("11111111-1111-4111-8111-111111111111"),
+    inputDigest: parseHex("b".repeat(64), 64, 64),
+    headSha: parseHex("a".repeat(40), 40, 40),
+    baseSha: parseHex("c".repeat(40), 40, 40),
+  };
+  const outputFor = (routeId: string) => JSON.stringify({
+    schemaVersion: 1, ...metadata, kind: "primary",
+    payload: { perspectiveId: routeId, completion: "COMPLETE", findings: [], limitations: [] },
+  });
+  const run = async (firstOutput: string) => {
+    let repairs = 0;
+    let first = true;
+    const adapter = {
+      providerId: "codex_oauth" as const,
+      invoke: async (request: ProviderRequest) => {
+        const output = first ? firstOutput : outputFor(request.routeId);
+        first = false;
+        return { kind: "success" as const, output };
+      },
+      repair: async (request: ProviderRequest) => {
+        repairs++;
+        return { kind: "success" as const, output: outputFor(request.routeId) };
+      },
+    };
+    const map: ProviderAdapterMap = {
+      codex_oauth: adapter,
+      kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => ({ kind: "permanent" }) },
+      opencode_go_api: { providerId: "opencode_go_api", invoke: async () => ({ kind: "permanent" }) },
+      openrouter_api: { providerId: "openrouter_api", invoke: async () => ({ kind: "permanent" }) },
+    };
+    return { outcome: await runReview({
+      adapters: map, credentials: { codex_oauth: { value: "credential" } }, isCurrent: async () => true,
+      expectedOutput: metadata, cloneAndBuildPrompt: async () => "prompt",
+      toolForRoute: () => ({ name: "parang_bundle_read", call: () => ({}), transcript: () => ({ calls: [] }), transcriptDigest: () => "d".repeat(64) }),
+    }), repairs };
+  };
+
+  expect((await run("{")).repairs).toBe(1);
+  const metadataMismatch = JSON.stringify({ schemaVersion: 1, ...metadata, runId: "22222222-2222-4222-8222-222222222222", kind: "primary", payload: { perspectiveId: "P1", completion: "COMPLETE", findings: [], limitations: [] } });
+  const mismatched = await run(metadataMismatch);
+  expect(mismatched.repairs).toBe(0);
+  expect(mismatched.outcome).toMatchObject({ kind: "exhausted", routeId: "P1" });
+  const wrongPerspective = await run(outputFor("P2"));
+  expect(wrongPerspective.repairs).toBe(0);
+  expect(wrongPerspective.outcome).toMatchObject({ kind: "exhausted", routeId: "P1" });
+  const wrongKind = await run(JSON.stringify({ schemaVersion: 1, ...metadata, kind: "challenger1", payload: { results: [], missedFindings: [] } }));
+  expect(wrongKind.repairs).toBe(0);
+  expect(wrongKind.outcome).toMatchObject({ kind: "exhausted", routeId: "P1" });
 });

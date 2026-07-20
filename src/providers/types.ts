@@ -62,18 +62,25 @@ export type ProviderSuccess = {
 };
 
 export type ProviderFailureKind = "transient" | "timeout" | "schema" | "auth" | "permanent" | "cancelled";
+export type ProviderDiagnosticCode =
+  | "corrected_envelope_validation_rejected"
+  | "repair_transport_failure";
 
 export type ProviderFailure = {
   readonly kind: ProviderFailureKind;
   readonly status?: number;
   readonly retryAfterMs?: number;
+  readonly diagnosticCode?: ProviderDiagnosticCode;
 };
 
 export type ProviderResponse = ProviderSuccess | ProviderFailure;
 export class ProviderOutputValidationError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  readonly repairable: boolean;
+
+  constructor(message: string, repairable = false, options?: ErrorOptions) {
     super(message, options);
     this.name = "ProviderOutputValidationError";
+    this.repairable = repairable;
   }
 }
 
@@ -82,6 +89,11 @@ export type OutputValidator<T> = (output: string) => T;
 export interface ProviderAdapter {
   readonly providerId: ProviderId;
   invoke(request: ProviderRequest, credential: ProviderCredential): Promise<ProviderResponse>;
+  /**
+   * Continues a parseable Codex final response once after strict output
+   * validation rejects it. Other adapters do not implement this.
+   */
+  repair?(request: ProviderRequest, credential: ProviderCredential, previous: ProviderSuccess): Promise<ProviderResponse>;
 }
 
 export type ProviderAdapterMap = {
@@ -115,6 +127,9 @@ export type AttemptRecord = {
   readonly model: string;
   readonly retry: 0 | 1;
   readonly outcome: Exclude<ProviderFailureKind, "cancelled">;
+  /** Present only for the single corrected-envelope repair attempt. */
+  readonly repaired?: true;
+  readonly diagnosticCode?: ProviderDiagnosticCode;
 };
 
 export type RouteAttemptOutcome<T = string> =

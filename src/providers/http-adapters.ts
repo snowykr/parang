@@ -34,6 +34,46 @@ function makeAdapter(
   endpoint: string,
   fetchImplementation: typeof fetch,
 ): ProviderAdapter {
+  const continuations = new WeakMap<object, readonly object[]>();
+  const repair = async (
+    repairRequest: ProviderRequest,
+    repairCredential: ProviderCredential,
+    previous: ProviderResponse,
+  ): Promise<ProviderResponse> => {
+    const input = previous.kind === "success" ? continuations.get(previous) : undefined;
+    if (input === undefined) return { kind: "schema" };
+    try {
+      const response = await fetchImplementation(endpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${repairCredential.value}`,
+          "content-type": "application/json",
+          accept: "text/event-stream",
+          "openai-beta": "responses=experimental",
+          originator: "pi",
+          "user-agent": "pi",
+          ...(repairCredential.accountId === undefined ? {} : { "chatgpt-account-id": repairCredential.accountId }),
+        },
+        body: codexBody(repairRequest, [...input, {
+          role: "user",
+          content: [{ type: "input_text", text: "{\"task\":\"correct_final_envelope\",\"validation_error\":\"strict output validation rejected the final envelope\",\"instruction\":\"Preserve prior analysis and emit only a corrected envelope.\"}" }],
+        }]),
+        signal: repairRequest.signal,
+      });
+      if (!response.ok) return classifyStatus(response);
+      const raw = await readBounded(response, repairRequest.maxOutputBytes);
+      const parsed = raw === undefined ? undefined : codexResponseFromSse(raw);
+      const round = parsed === undefined ? undefined : codexToolRound(parsed);
+      const output = parsed === undefined || round === undefined || round.calls.length !== 0 ? undefined : textFromCodex(parsed);
+      return output === undefined || new TextEncoder().encode(output).byteLength > repairRequest.maxOutputBytes
+        ? { kind: "schema" }
+        : { kind: "success", output };
+    } catch (error) {
+      return isAbort(error)
+        ? { kind: "cancelled" }
+        : { kind: "transient", diagnosticCode: "repair_transport_failure" };
+    }
+  };
   return {
     providerId,
     async invoke(request: ProviderRequest, credential: ProviderCredential): Promise<ProviderResponse> {
@@ -84,7 +124,10 @@ function makeAdapter(
             if (roundResult === undefined) return { kind: "schema" };
             if (roundResult.calls.length === 0) {
               const output = textFromCodex(parsed);
-              return output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes ? { kind: "schema" } : { kind: "success", output };
+              if (output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes) return { kind: "schema" };
+              const result: ProviderResponse = { kind: "success", output };
+              continuations.set(result, [...codexInput, ...roundResult.input]);
+              return result;
             }
             const calls = executeToolCalls(roundResult.calls);
             if (calls === undefined) return { kind: "schema" };
@@ -111,6 +154,7 @@ function makeAdapter(
         return isAbort(error) ? { kind: "cancelled" } : { kind: "transient" };
       }
     },
+    ...(providerId === "codex_oauth" ? { repair } : {}),
   };
 }
 

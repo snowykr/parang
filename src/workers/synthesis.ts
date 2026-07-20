@@ -2,7 +2,7 @@ import type { ReviewWideBudget } from "./review.js";
 import { attemptRoute } from "../providers/attempts.js";
 import { routeFor } from "../providers/routes.js";
 import { ProviderOutputValidationError, type OutputValidator, type ProviderAdapterMap, type ProviderCredentials, type ProviderTool, type RouteAttemptOutcome } from "../providers/types.js";
-import { parseRouteOutputEnvelopeJson, type ChallengerOneOutput, type ChallengerTwoOutput, type PrimaryPerspectiveOutput, type RouteOutputEnvelope, type RouteOutputMetadata, type SynthesizerOutput } from "../contracts/schemas.js";
+import { parseRouteOutputEnvelopeJson, RouteOutputValidationError, type ChallengerOneOutput, type ChallengerTwoOutput, type PrimaryPerspectiveOutput, type RouteOutputEnvelope, type RouteOutputMetadata, type SynthesizerOutput } from "../contracts/schemas.js";
 
 type ChallengerOneEnvelope = RouteOutputEnvelope & Readonly<{ payload: ChallengerOneOutput }>;
 type ChallengerTwoEnvelope = RouteOutputEnvelope & Readonly<{ payload: ChallengerTwoOutput }>;
@@ -32,7 +32,7 @@ function parseEnvelope(output: string, expected: RouteOutputMetadata): RouteOutp
   try {
     return parseRouteOutputEnvelopeJson(output, expected);
   } catch (error) {
-    throw new ProviderOutputValidationError("provider output does not match the route envelope", { cause: error });
+    throw new ProviderOutputValidationError("provider output does not match the route envelope", error instanceof RouteOutputValidationError && error.repairable, { cause: error });
   }
 }
 

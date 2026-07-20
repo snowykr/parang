@@ -1,7 +1,7 @@
 import { attemptRoute } from "../providers/attempts.js";
 import { routeFor } from "../providers/routes.js";
 import { ProviderOutputValidationError, type ProviderAdapterMap, type ProviderCredentials, type ProviderTool, type RouteAttemptOutcome } from "../providers/types.js";
-import { parseRouteOutputEnvelopeJson, type PrimaryPerspectiveOutput, type RouteOutputEnvelope, type RouteOutputMetadata } from "../contracts/schemas.js";
+import { parseRouteOutputEnvelopeJson, RouteOutputValidationError, type PrimaryPerspectiveOutput, type RouteOutputEnvelope, type RouteOutputMetadata } from "../contracts/schemas.js";
 
 export type PrimaryRouteId = "P1" | "P2" | "P3" | "P4" | "P5";
 type PrimaryEnvelope = RouteOutputEnvelope & Readonly<{ payload: PrimaryPerspectiveOutput }>;
@@ -51,7 +51,7 @@ function parsePrimaryEnvelope(output: string, expected: RouteOutputMetadata): Ro
   try {
     return parseRouteOutputEnvelopeJson(output, expected);
   } catch (error) {
-    throw new ProviderOutputValidationError("provider output does not match the route envelope", { cause: error });
+    throw new ProviderOutputValidationError("provider output does not match the route envelope", error instanceof RouteOutputValidationError && error.repairable, { cause: error });
   }
 }
 
