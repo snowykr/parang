@@ -144,6 +144,15 @@ function makeAdapter(
           if (providerId === "codex_oauth") {
             const roundResult = codexToolRound(parsed);
             if (roundResult === undefined) return { kind: "schema", diagnosticCode: "tool_round_invalid" };
+            const incomplete = (parsed as { incomplete?: unknown }).incomplete === true;
+            if (incomplete && roundResult.calls.length === 0) {
+              codexInput = [
+                ...codexInput,
+                ...roundResult.input,
+                { role: "user", content: [{ type: "input_text", text: "Continue the existing review and emit only the complete final envelope." }] },
+              ];
+              continue;
+            }
             if (roundResult.calls.length === 0) {
               const output = textFromCodex(parsed);
               if (output === undefined || new TextEncoder().encode(output).byteLength > request.maxOutputBytes) return { kind: "schema", diagnosticCode: "final_output_invalid" };

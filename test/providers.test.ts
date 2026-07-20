@@ -224,6 +224,26 @@ test("Codex Responses provider returns a bounded tool error so the same conversa
     error: { code: "invalid_request", message: "Use the declared parang_bundle_read request schema." },
   });
 });
+test("Codex Responses provider continues a bounded incomplete response in the same conversation", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const adapter = createHttpAdapters({
+    fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      requests.push(JSON.parse(String(init?.body)));
+      const item = { type: "message", content: [{ type: "output_text", text: requests.length === 1 ? "partial" : "complete" }] };
+      const terminal = requests.length === 1 ? "response.incomplete" : "response.completed";
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: ${terminal}\ndata: ${JSON.stringify({ type: terminal })}\n\n`);
+    }) as unknown as typeof fetch,
+  }).codex_oauth;
+
+  const response = await adapter.invoke({
+    routeId: "P1", model: "fake", reasoning: "high", prompt: "p",
+    signal: new AbortController().signal, maxOutputBytes: 2_048,
+  }, { value: "credential" });
+
+  expect(response).toEqual({ kind: "success", output: "complete" });
+  expect(requests).toHaveLength(2);
+  expect(JSON.stringify(requests[1]?.input)).toContain("Continue the existing review");
+});
 test("Codex Responses provider accepts 64 sealed tool calls but rejects a 65th", async () => {
   const invoke = async (toolCallRounds: number) => {
     let requests = 0;

@@ -178,7 +178,7 @@ export function codexResponseFromSse(raw: string): unknown | undefined {
   const normalized = raw.replace(/\r\n/g, "\n");
   if (normalized.length === 0 || !normalized.endsWith("\n\n")) return undefined;
   const output: object[] = [];
-  let completed = false;
+  let completed = false, incomplete = false;
   for (const frame of normalized.split("\n\n")) {
     if (frame === "") continue;
     const lines = frame.split("\n");
@@ -197,16 +197,18 @@ export function codexResponseFromSse(raw: string): unknown | undefined {
     let value: unknown;
     try { value = JSON.parse(data[0]!); } catch { return undefined; }
     if (!isObject(value) || value.type !== event) return undefined;
-    if (completed || event === "error" || event === "response.error" || event === "response.failed" || event === "response.incomplete") return undefined;
+    if (completed || event === "error" || event === "response.error" || event === "response.failed") return undefined;
     if (event === "response.output_item.done") {
       if (!isObject(value.item)) return undefined;
       output.push(value.item);
     } else if (event === "response.completed") {
-      if (completed) return undefined;
+      completed = true;
+    } else if (event === "response.incomplete") {
+      incomplete = true;
       completed = true;
     } else if (!event.startsWith("response.")) return undefined;
   }
-  return completed ? { output } : undefined;
+  return completed ? { output, ...(incomplete ? { incomplete: true } : {}) } : undefined;
 }
 export function codexSseFailureCode(raw: string): "response_incomplete" | "response_failed" | "response_context_limit" | "response_server_failure" | "response_invalid_request" | "response_protocol_invalid" {
   for (const line of raw.replace(/\r\n/g, "\n").split("\n")) {
@@ -234,7 +236,6 @@ function retryAfterMs(response: Response): number | undefined {
   const date = Date.parse(value);
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
-
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
