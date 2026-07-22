@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "profile": "pi-v1",
+  "computeSeam": "after-materializeExactHeadBundle",
+  "acceptedConversation": {
+    "requireSuccessOutcome": true,
+    "requireAcceptedTool": true,
+    "evidenceAuthority": "acceptedTool-only",
+    "failedCancelledExhaustedOrRepairedTranscriptAuthority": false
+  },
+  "evidence": {
+    "findingsRequireSealedPathEntry": true,
+    "findingsRequireAcceptedConversationRead": true,
+    "materialDispositionsRequireEvidence": true,
+    "p1RequiresCompleteDiffAndManifestReads": true,
+    "p4RequiresExactHeadCiRead": true,
+    "completeChangedPathEvidenceRequiredForApprove": true,
+    "synthesizerRequiresCompleteManifestRead": true
+  },
+  "currentness": {
+    "reviewedHeadShaMustEqualExpectedHeadOid": true,
+    "repositoryReviewConfigIdMustMatch": true,
+    "liveClaimMustMatch": true,
+    "checkBeforeFilePersistence": true,
+    "checkBeforeDatabaseEvidenceRecord": true,
+    "publicationAndMergeRecheckCurrentness": true
+  },
+  "mergeReady": {
+    "authority": "existing-ordinary-lifecycle-only",
+    "piMayPublishOrMergeDirectly": false,
+    "requireTerminalVerdict": true,
+    "requireEvidenceValid": true,
+    "requireCurrentExactHead": true,
+    "requireCurrentPassingCi": true,
+    "requireBranchProtection": true,
+    "requireMergeability": true,
+    "requirePublicationFreshness": true,
+    "failureVerdict": "OWNER_CONFIRMATION_REQUIRED"
+  },
+  "forbiddenPhase0Effects": [
+    "runtime-activation",
+    "config-activation",
+    "dependency-change",
+    "sql-or-schema-change",
+    "http-endpoint-change",
+    "lifecycle-authority-change",
+    "ordinary-provider-change"
+  ]
+}

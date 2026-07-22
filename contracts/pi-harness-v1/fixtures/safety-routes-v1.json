@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "correctedEnvelopeRepair": [
+    {
+      "caseId": "target-0-original-schema",
+      "records": [{ "retry": 0, "outcome": "schema" }],
+      "reduction": "attempt-correction"
+    },
+    {
+      "caseId": "target-0-repair-success",
+      "records": [{ "retry": 0, "outcome": "schema" }],
+      "reduction": "accept-route"
+    },
+    {
+      "caseId": "target-0-repair-schema-failure",
+      "records": [
+        { "retry": 0, "outcome": "schema" },
+        { "retry": 0, "outcome": "schema", "repaired": true, "diagnosticCode": "corrected_envelope_validation_rejected" }
+      ],
+      "reduction": "exhaust-entered-route"
+    },
+    {
+      "caseId": "target-1-repair-server-failure",
+      "records": [
+        { "retry": 1, "outcome": "schema" },
+        { "retry": 1, "outcome": "server", "repaired": true }
+      ],
+      "reduction": "exhaust-entered-route"
+    }
+  ],
+  "outerBoundaryParity": [
+    {
+      "caseId": "primary-pre-route-stale",
+      "worker": "primary",
+      "result": { "kind": "stale" },
+      "append": []
+    },
+    {
+      "caseId": "primary-pre-route-exhausted",
+      "worker": "primary",
+      "result": { "kind": "exhausted", "routeId": "P1" },
+      "append": []
+    },
+    {
+      "caseId": "primary-entered-cancelled-no-child-failure",
+      "worker": "primary",
+      "result": { "kind": "cancelled" },
+      "append": [{ "kind": "cancelled", "attempts": [] }]
+    },
+    {
+      "caseId": "c1-pre-admission-cancelled",
+      "worker": "synthesis",
+      "result": { "kind": "cancelled" },
+      "append": [{ "kind": "cancelled", "attempts": [] }]
+    },
+    {
+      "caseId": "c2-pre-admission-exhausted",
+      "worker": "synthesis",
+      "result": { "kind": "exhausted" },
+      "append": [{ "kind": "exhausted", "attempts": [] }]
+    },
+    {
+      "caseId": "synthesizer-pre-admission-exhausted",
+      "worker": "synthesis",
+      "result": { "kind": "exhausted" },
+      "append": [{ "kind": "exhausted", "attempts": [] }]
+    }
+  ]
+}

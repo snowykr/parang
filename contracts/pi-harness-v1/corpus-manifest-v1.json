@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "profile": "pi-v1",
+  "corpora": [
+    {
+      "corpusId": "parang-pr-1",
+      "repository": "snowykr/parang",
+      "pullRequest": 1,
+      "baseOid": "96e0772fadfe7a9c302c35c4814277438a46f513",
+      "headOid": "e526b2709e9813569dc95a67198826fcfad1c3db",
+      "capture": {
+        "command": "git diff --no-ext-diff --binary 96e0772fadfe7a9c302c35c4814277438a46f513 e526b2709e9813569dc95a67198826fcfad1c3db",
+        "sha256": "f4984fa6d610aa1fc519163597b9cf938989b3bee09c34540974dcc5e5f5a250",
+        "bytes": 739375,
+        "lines": 12919,
+        "changedPaths": 107,
+        "additions": 12273,
+        "deletions": 0
+      }
+    },
+    {
+      "corpusId": "pandas-booster-pr-18",
+      "repository": "snowykr/pandas-booster",
+      "pullRequest": 18,
+      "baseOid": "e0c3b24888704ddbd9bb7905d8dd31dcd4e2e866",
+      "headOid": "47c20a076430e99cdce91c04d1a36c6df434fbb3",
+      "capture": {
+        "patchBytes": 256797,
+        "diffLines": 7687,
+        "changedPaths": 52,
+        "additions": 4524,
+        "deletions": 2154,
+        "sealedBundleEntries": 94,
+        "sealedBundleBytes": 863780
+      }
+    }
+  ],
+  "ordering": "corpusId-utf8-ascending",
+  "authority": "phase-0-fixture-only"
+}
