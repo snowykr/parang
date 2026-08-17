@@ -1,6 +1,8 @@
 export { attemptRoute, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS } from "./attempts.js";
 export { createHttpAdapters } from "./http-adapters.js";
 export type { HttpAdapterOptions } from "./http-adapters.js";
+export { createPiCodexAdapter } from "./pi-adapter.js";
+export type { PiCodexAdapterOptions } from "./pi-adapter.js";
 export { ROUTES, routeFor } from "./routes.js";
 export {
   DEFAULT_PROVIDER_ROUTE_IDS_V1,

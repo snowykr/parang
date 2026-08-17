@@ -1,11 +1,12 @@
 import type { BundleToolRequestV1 } from "../review/bundle-tool.js";
 import { codexOutputSchema } from "./codex-output-schema.js";
-import { toolDeclaration } from "./http-tool-protocol.js";
+import { MAX_PROVIDER_READ_BYTES, toolDeclaration } from "./http-tool-protocol.js";
 import type { ProviderRequest, ProviderResponse } from "./types.js";
 
 export interface ProviderToolCall {
   readonly id: string;
   readonly arguments: unknown;
+  readonly rawArgumentBytes: number;
 }
 
 export function classifyStatus(response: Response): ProviderResponse {
@@ -24,11 +25,14 @@ export function isAbort(error: unknown): boolean {
   return error instanceof DOMException ? error.name === "AbortError" : error instanceof Error && error.name === "AbortError";
 }
 
-export async function readBounded(response: Response, maximum: number): Promise<string | undefined> {
+export async function readBounded(
+  response: Response,
+  maximum: number,
+  reserve?: (bytes: number) => boolean,
+): Promise<string | undefined> {
   const length = response.headers.get("content-length");
   if (length !== null && Number(length) > maximum) return undefined;
   if (response.body === null) return "";
-
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let total = 0;
@@ -38,7 +42,7 @@ export async function readBounded(response: Response, maximum: number): Promise<
       const chunk = await reader.read();
       if (chunk.done) break;
       total += chunk.value.byteLength;
-      if (total > maximum) {
+      if (total > maximum || reserve?.(chunk.value.byteLength) === false) {
         await reader.cancel();
         return undefined;
       }
@@ -132,7 +136,10 @@ export function toolCallsFromChat(value: unknown): readonly ProviderToolCall[] |
     if (typeof call !== "object" || call === null) return undefined;
     const value = call as { id?: unknown; type?: unknown; function?: { name?: unknown; arguments?: unknown } };
     if (typeof value.id !== "string" || value.type !== "function" || value.function?.name !== "parang_bundle_read" || typeof value.function.arguments !== "string") return undefined;
-    try { result.push({ id: value.id, arguments: JSON.parse(value.function.arguments) }); } catch { return undefined; }
+    try {
+      const rawArgumentBytes = new TextEncoder().encode(value.function.arguments).byteLength;
+      result.push({ id: value.id, arguments: JSON.parse(value.function.arguments), rawArgumentBytes });
+    } catch { return undefined; }
   }
   return result;
 }
@@ -147,7 +154,7 @@ export function toolRequest(value: unknown): BundleToolRequestV1 | undefined {
   }
   if (op === "read" && hasOnlyKeys(args, ["entryId", "offset", "length"], ["cursor", "limit", "query", "maxResults"])
     && typeof args.entryId === "string" && isSafeInteger(args.offset) && args.offset >= 0
-    && isSafeInteger(args.length) && args.length >= 1 && args.length <= 8192) {
+    && isSafeInteger(args.length) && args.length >= 1 && args.length <= MAX_PROVIDER_READ_BYTES) {
     return { tool: "parang_bundle_read", callIndex, op, args: { entryId: args.entryId, offset: args.offset, length: args.length } };
   }
   if (op === "search" && hasOnlyKeys(args, ["query", "maxResults"], ["cursor", "limit", "entryId", "offset", "length"])
@@ -170,7 +177,10 @@ export function codexToolRound(value: unknown): { input: object[]; calls: readon
     const call = item as { type?: unknown; name?: unknown; call_id?: unknown; arguments?: unknown };
     if (call.type !== "function_call") continue;
     if (call.name !== "parang_bundle_read" || typeof call.call_id !== "string" || typeof call.arguments !== "string") return undefined;
-    try { calls.push({ id: call.call_id, arguments: JSON.parse(call.arguments) }); } catch { return undefined; }
+    try {
+      const rawArgumentBytes = new TextEncoder().encode(call.arguments).byteLength;
+      calls.push({ id: call.call_id, arguments: JSON.parse(call.arguments), rawArgumentBytes });
+    } catch { return undefined; }
   }
   return calls.length > 0 && calls.length <= 32 ? { input, calls } : calls.length === 0 ? { input, calls } : undefined;
 }

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { DEFAULT_PROVIDER_ROUTE_IDS_V1, DEFAULT_PROVIDER_ROUTES_V1, PROVIDERS } from "../contracts/review-policy-v1/policy.js";
-import { attemptRoute, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "../src/providers/attempts.js";
+import { attemptRoute, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, MAX_PROVIDER_BODY_BYTES, MAX_ROUTE_FETCHES, MAX_ROUTE_RAW_READ_BYTES, MAX_ROUTE_TOOL_CALLS, MAX_ROUTE_TOOL_REQUEST_BYTES, MAX_ROUTE_TOOL_RESULT_BYTES, MAX_ROUTE_TRANSMITTED_BODY_BYTES, MAX_TIMEOUT_MS } from "../src/providers/attempts.js";
 import { ROUTES, routeFor } from "../src/providers/routes.js";
 import {
   createHttpAdapters,
@@ -9,10 +9,11 @@ import {
   MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION,
 } from "../src/providers/http-adapters.js";
 import { codexOutputSchema } from "../src/providers/codex-output-schema.js";
-import { codexBody, codexToolRound, toolRequest } from "../src/providers/http-adapter-protocol.js";
-import { ProviderOutputValidationError, type ProviderAdapterMap, type ProviderRequest, type ProviderResponse, type RouteConfig } from "../src/providers/types.js";
+import { chatBody, codexBody, codexToolRound, toolRequest } from "../src/providers/http-adapter-protocol.js";
+import { ProviderOutputValidationError, type ProviderAdapter, type ProviderAdapterMap, type ProviderRequest, type ProviderResponse, type RouteConfig } from "../src/providers/types.js";
 import { parseHex, parseUuid, type RouteOutputMetadata } from "../src/contracts/schemas.js";
 import { runReview } from "../src/workers/review.js";
+import { runSynthesis } from "../src/workers/synthesis.js";
 
 const route: RouteConfig = {
   routeId: "P1",
@@ -41,6 +42,11 @@ function adapters(responses: Record<string, ProviderResponse[]>, calls?: string[
 }
 
 const credentials = { codex_oauth: { value: "one" }, kimi_code_oauth: { value: "two" } };
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((next) => { resolve = next; });
+  return { promise, resolve };
+}
 test("Codex declaration exposes API-compatible closed bundle arguments", () => {
   const body = JSON.parse(codexBody({
     routeId: "P1", model: "gpt-5.6-terra", reasoning: "xhigh", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024,
@@ -107,8 +113,138 @@ test("Codex-generated bundle calls validate only their matching closed argument 
   expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: {} })).toBeUndefined();
   expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1, extra: true } })).toBeUndefined();
   expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 101 } })).toBeUndefined();
-  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 8193 } })).toBeUndefined();
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 262_145 } })).toBeUndefined();
   expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "search", args: { query: "term", maxResults: 21 } })).toBeUndefined();
+});
+test("Chat and Codex provider read declarations bound length from 1 through 262144 bytes", () => {
+  const request = {
+    routeId: "P1" as const, model: "fake", reasoning: "high" as const, prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024,
+    tool: { name: "parang_bundle_read" as const, call: () => ({}), transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) },
+  };
+  type ReadDeclaration = { parameters: { properties: { args: { properties: { length: { minimum: number; maximum: number } } } } } };
+  const declarations = [
+    (JSON.parse(chatBody(request)) as { tools: Array<{ function: ReadDeclaration }> }).tools[0]?.function,
+    (JSON.parse(codexBody(request)) as { tools: ReadDeclaration[] }).tools[0],
+  ];
+  for (const declaration of declarations) {
+    expect(declaration?.parameters.properties.args.properties.length).toMatchObject({ type: "integer", minimum: 1, maximum: 262_144 });
+  }
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 262_144 } })).toEqual(
+    { tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 262_144 } },
+  );
+  expect(toolRequest({ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 262_145 } })).toBeUndefined();
+});
+test("provider sends an exact 262144-byte read request to its sealed tool", async () => {
+  const executed: unknown[] = [];
+  let round = 0;
+  const adapter = createHttpAdapters({
+    fetch: (async () => {
+      const item = round++ === 0
+        ? { type: "function_call", name: "parang_bundle_read", call_id: "read", arguments: "{\"op\":\"read\",\"entryId\":\"entry\",\"offset\":0,\"length\":262144}" }
+        : { type: "message", content: [{ type: "output_text", text: "done" }] };
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+    }) as unknown as typeof fetch,
+  }).codex_oauth;
+  await expect(adapter.invoke({ routeId: "P1", model: "fake", reasoning: "high", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 1_024, tool: { name: "parang_bundle_read", call: (request) => { executed.push(request); return {}; }, transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) } }, { value: "credential" })).resolves.toEqual({ kind: "success", output: "done" });
+  expect(executed).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "entry", offset: 0, length: 262_144 } }]);
+});
+test("production-issued route ledger admits exactly 256 small fetches and denies the 257th through attemptRoute", async () => {
+  const outcome = await attemptRoute({ ...route, fallbacks: [] }, {
+    codex_oauth: {
+      providerId: "codex_oauth",
+      invoke: async (request) => {
+        const ledger = request.invocation;
+        if (ledger === undefined) throw new Error("Missing route ledger");
+        expect(ledger.reserveToolBudget(MAX_ROUTE_TOOL_CALLS, MAX_ROUTE_TOOL_REQUEST_BYTES)).toBeTrue();
+        expect(ledger.reserveToolBudget(1, 0)).toBeFalse();
+        expect(ledger.reserveRawReadBytes(MAX_ROUTE_RAW_READ_BYTES)).toBeTrue();
+        expect(ledger.reserveRawReadBytes(1)).toBeFalse();
+        expect(ledger.reserveToolResultBytes(MAX_ROUTE_TOOL_RESULT_BYTES)).toBeTrue();
+        expect(ledger.reserveToolResultBytes(1)).toBeFalse();
+        for (let fetch = 0; fetch < MAX_ROUTE_FETCHES; fetch++) expect(ledger.reserveFetch(1)).toBeTrue();
+        expect(ledger.reserveFetch(1)).toBeFalse();
+        return { kind: "schema", diagnosticCode: "route_budget_exhausted" };
+      },
+    },
+    kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => ({ kind: "permanent" }) },
+    opencode_go_api: { providerId: "opencode_go_api", invoke: async () => ({ kind: "permanent" }) },
+    openrouter_api: { providerId: "openrouter_api", invoke: async () => ({ kind: "permanent" }) },
+  }, { codex_oauth: { value: "credential" } }, "p", { isCurrent: () => true });
+  expect(outcome).toEqual({ kind: "exhausted", attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema", diagnosticCode: "route_budget_exhausted" }] });
+});
+test("production-issued route ledger enforces provider-body and cumulative transmitted-body exact boundaries", async () => {
+  const reservations: boolean[] = [];
+  const outcome = await attemptRoute({ ...route, fallbacks: [] }, {
+    codex_oauth: {
+      providerId: "codex_oauth",
+      invoke: async (request) => {
+        const ledger = request.invocation;
+        if (ledger === undefined) throw new Error("Missing route ledger");
+        reservations.push(ledger.reserveFetch(MAX_PROVIDER_BODY_BYTES + 1));
+        for (let body = 0; body < 16; body++) reservations.push(ledger.reserveFetch(MAX_PROVIDER_BODY_BYTES));
+        reservations.push(ledger.reserveFetch(1));
+        return { kind: "schema", diagnosticCode: "route_budget_exhausted" };
+      },
+    },
+    kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => ({ kind: "permanent" }) },
+    opencode_go_api: { providerId: "opencode_go_api", invoke: async () => ({ kind: "permanent" }) },
+    openrouter_api: { providerId: "openrouter_api", invoke: async () => ({ kind: "permanent" }) },
+  }, { codex_oauth: { value: "credential" } }, "p", { isCurrent: () => true });
+  expect(MAX_PROVIDER_BODY_BYTES).toBe(33_554_432);
+  expect(MAX_ROUTE_TRANSMITTED_BODY_BYTES).toBe(536_870_912);
+  expect(reservations).toEqual([false, ...Array.from({ length: 16 }, () => true), false]);
+  expect(outcome).toEqual({ kind: "exhausted", attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema", diagnosticCode: "route_budget_exhausted" }] });
+});
+test("retry and fallback share route budget while receiving fresh sealed tools", async () => {
+  const tools: object[] = [];
+  const seen: Array<{ providerId: string; generation: number; tool: object | undefined }> = [];
+  let primaryCalls = 0;
+  const adapter = (providerId: keyof ProviderAdapterMap): ProviderAdapter => ({
+    providerId,
+    invoke: async (request) => {
+      seen.push({ providerId, generation: request.invocation?.generation ?? -1, tool: request.tool });
+      if (providerId === "codex_oauth" && primaryCalls === 0) {
+        request.tool?.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } });
+      }
+      if (providerId === "codex_oauth") {
+        expect(request.invocation?.reserveToolBudget(primaryCalls++ === 0 ? 191 : 2, 0)).toBe(primaryCalls === 1);
+        return primaryCalls === 1 ? { kind: "transient" } : { kind: "permanent" };
+      }
+      expect(request.invocation?.reserveToolBudget(1, 0)).toBeTrue();
+      return { kind: "success", output: "done" };
+    },
+  });
+  const outcome = await attemptRoute(route, {
+    codex_oauth: adapter("codex_oauth"), kimi_code_oauth: adapter("kimi_code_oauth"),
+    opencode_go_api: adapter("opencode_go_api"), openrouter_api: adapter("openrouter_api"),
+  }, credentials, "p", {
+    isCurrent: () => true,
+    toolFactory: () => {
+      const calls: unknown[] = [];
+      const transcriptCalls: Array<{ status: "ok"; resultEntryIds: string[]; rawBytes: number }> = [];
+      const tool = {
+        name: "parang_bundle_read" as const,
+        call: (request: unknown) => {
+          calls.push(request);
+          transcriptCalls.push({ status: "ok", resultEntryIds: [], rawBytes: 0 });
+          return {};
+        },
+        transcriptDigest: () => "d".repeat(64),
+        transcript: () => ({ calls: transcriptCalls }),
+      };
+      tools.push(tool);
+      return tool;
+    },
+    clock: { now: () => 0, setTimeout: (callback, delay) => { if (delay === 1_000) callback(); return 0; }, clearTimeout: () => {} },
+  });
+  expect(outcome).toMatchObject({ kind: "success", providerId: "kimi_code_oauth" });
+  expect(seen.map(({ generation }) => generation)).toEqual([1, 2, 3]);
+  expect(new Set(seen.map(({ tool }) => tool)).size).toBe(3);
+  expect(tools).toHaveLength(3);
+  expect(outcome).toMatchObject({ acceptedTool: tools[2] });
+  expect((tools[0] as { transcript(): { calls: readonly unknown[] } }).transcript().calls).toHaveLength(1);
+  if (outcome.kind !== "success" || outcome.acceptedTool === undefined) throw new Error("Expected accepted fallback tool");
+  expect(outcome.acceptedTool.transcript().calls).toEqual([]);
 });
 test("HTTP provider completes a sealed bundle tool-call round trip through injected fetch", async () => {
   const requests: Array<Record<string, unknown>> = [];
@@ -258,7 +394,7 @@ test("Codex Responses provider continues a bounded incomplete response in the sa
   expect(requests).toHaveLength(2);
   expect(JSON.stringify(requests[1]?.input)).toContain("Continue the existing review");
 });
-test("Codex Responses provider accepts 64 sealed tool calls and tells a 65th call to finalize", async () => {
+test("Codex Responses provider accepts 192 sealed tool calls and tells a 193rd call to finalize", async () => {
   const invoke = async (toolCallRounds: number) => {
     let requests = 0;
     let executed = 0;
@@ -293,17 +429,101 @@ test("Codex Responses provider accepts 64 sealed tool calls and tells a 65th cal
     return { response, requests, executed };
   };
 
-  expect(MAX_TOOL_CALLS_PER_CONVERSATION).toBe(64);
-  expect(MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION).toBe(128 * 1024);
-  await expect(invoke(64)).resolves.toEqual({
+  expect(MAX_TOOL_CALLS_PER_CONVERSATION).toBe(192);
+  expect(MAX_TOOL_REQUEST_BYTES_PER_CONVERSATION).toBe(1_048_576);
+  await expect(invoke(192)).resolves.toEqual({
     response: { kind: "success", output: "complete" },
-    requests: 65,
-    executed: 64,
+    requests: 193,
+    executed: 192,
   });
-  await expect(invoke(65)).resolves.toEqual({
-    response: { kind: "success", output: "complete" },
-    requests: 66,
-    executed: 64,
+  await expect(invoke(193)).resolves.toEqual({
+    response: { kind: "schema", diagnosticCode: "route_budget_exhausted" },
+    requests: 193,
+    executed: 192,
+  });
+});
+test("raw provider tool arguments use their original bytes across chat and Codex invoke budgets", async () => {
+  const rawArguments = (bytes: number) => {
+    const prefix = "{\"op\":\"list\",\"ignored\":\"";
+    return `${prefix}${"x".repeat(bytes - prefix.length - 2)}"}`;
+  };
+  const callsFor = (bytes: number) => [rawArguments(Math.floor(bytes / 2)), rawArguments(Math.ceil(bytes / 2))];
+  const invokeChat = async (bytes: number) => {
+    let executed = 0;
+    let requests = 0;
+    const adapter = createHttpAdapters({
+      fetch: (async () => new Response(JSON.stringify(++requests === 1
+        ? { choices: [{ message: { tool_calls: callsFor(bytes).map((rawArgument, index) => ({ id: `chat-${index}`, type: "function", function: { name: "parang_bundle_read", arguments: rawArgument } })) } }] }
+        : { choices: [{ message: { content: "complete" } }] }))) as unknown as typeof fetch,
+    }).kimi_code_oauth;
+    const response = await adapter.invoke({
+      routeId: "P1", model: "fake", reasoning: "high", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 2_000_000,
+      tool: { name: "parang_bundle_read", call: () => { executed++; return {}; }, transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) },
+    }, { value: "credential" });
+    return { response, executed };
+  };
+  const invokeCodex = async (bytes: number) => {
+    let executed = 0;
+    let requests = 0;
+    const adapter = createHttpAdapters({
+      fetch: (async () => {
+        const output = ++requests === 1
+          ? callsFor(bytes).map((rawArgument, index) => ({ type: "function_call", name: "parang_bundle_read", call_id: `codex-${index}`, arguments: rawArgument }))
+          : [{ type: "message", content: [{ type: "output_text", text: "complete" }] }];
+        return new Response(`${output.map((item) => `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\n`).join("")}event: response.completed\ndata: {"type":"response.completed"}\n\n`);
+      }) as unknown as typeof fetch,
+    }).codex_oauth;
+    const response = await adapter.invoke({
+      routeId: "P1", model: "fake", reasoning: "high", prompt: "p", signal: new AbortController().signal, maxOutputBytes: 2_000_000,
+      tool: { name: "parang_bundle_read", call: () => { executed++; return {}; }, transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) },
+    }, { value: "credential" });
+    return { response, executed };
+  };
+
+  for (const invoke of [invokeChat, invokeCodex]) {
+    await expect(invoke(MAX_ROUTE_TOOL_REQUEST_BYTES)).resolves.toEqual({ response: { kind: "success", output: "complete" }, executed: 2 });
+    await expect(invoke(MAX_ROUTE_TOOL_REQUEST_BYTES + 1)).resolves.toEqual({
+      response: { kind: "schema", diagnosticCode: "route_budget_exhausted" }, executed: 0,
+    });
+  }
+});
+test("production-issued Codex repair charges raw ignored tool metadata before canonicalization", async () => {
+  const rawArguments = (bytes: number) => {
+    const prefix = "{\"op\":\"list\",\"ignored\":\"";
+    return `${prefix}${"x".repeat(bytes - prefix.length - 2)}"}`;
+  };
+  const repair = async (bytes: number) => {
+    let requests = 0;
+    let executed = 0;
+    const adapter = createHttpAdapters({
+      fetch: (async () => {
+        const output = ++requests === 1
+          ? [{ type: "message", content: [{ type: "output_text", text: "invalid" }] }]
+          : requests === 2
+            ? [rawArguments(Math.floor(bytes / 2)), rawArguments(Math.ceil(bytes / 2))].map((rawArgument, index) => ({ type: "function_call", name: "parang_bundle_read", call_id: `repair-${index}`, arguments: rawArgument }))
+            : [{ type: "message", content: [{ type: "output_text", text: "valid" }] }];
+        return new Response(`${output.map((item) => `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\n`).join("")}event: response.completed\ndata: {"type":"response.completed"}\n\n`);
+      }) as unknown as typeof fetch,
+    });
+    const outcome = await attemptRoute({ ...route, fallbacks: [] }, adapter, { codex_oauth: { value: "credential" } }, "p", {
+      isCurrent: () => true,
+      maxOutputBytes: 2_000_000,
+      outputValidator: (output) => {
+        if (output === "invalid") throw new ProviderOutputValidationError("invalid", true);
+        return output;
+      },
+      toolFactory: () => ({ name: "parang_bundle_read", call: () => { executed++; return {}; }, transcriptDigest: () => "d".repeat(64), transcript: () => ({ calls: [] }) }),
+    });
+    return { outcome, executed };
+  };
+
+  await expect(repair(MAX_ROUTE_TOOL_REQUEST_BYTES)).resolves.toMatchObject({ outcome: { kind: "success", output: "valid" }, executed: 2 });
+  await expect(repair(MAX_ROUTE_TOOL_REQUEST_BYTES + 1)).resolves.toMatchObject({
+    outcome: { kind: "exhausted", attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema" },
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "schema", repaired: true, diagnosticCode: "route_budget_exhausted" },
+    ] },
+    executed: 0,
   });
 });
 test("route timeout defaults and caps at ten minutes without waiting", async () => {
@@ -324,6 +544,157 @@ test("route timeout defaults and caps at ten minutes without waiting", async () 
   expect(MAX_TIMEOUT_MS).toBe(600_000);
   expect(scheduled).toEqual([MAX_TIMEOUT_MS]);
   expect(outcome.kind).toBe("success");
+});
+test("timer expiry retries without relying on staleness", async () => {
+  let expire!: () => void;
+  let calls = 0;
+  const outcome = await attemptRoute({ ...route, fallbacks: [] }, {
+    codex_oauth: {
+      providerId: "codex_oauth",
+      invoke: async () => {
+        calls++;
+        if (calls === 1) {
+          expire();
+          return await new Promise<never>(() => {});
+        }
+        return { kind: "success", output: "review" };
+      },
+    },
+    kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => ({ kind: "permanent" }) },
+    opencode_go_api: { providerId: "opencode_go_api", invoke: async () => ({ kind: "permanent" }) },
+    openrouter_api: { providerId: "openrouter_api", invoke: async () => ({ kind: "permanent" }) },
+  }, { codex_oauth: { value: "credential" } }, "prompt", {
+    isCurrent: () => true,
+    timeoutMs: 2,
+    clock: {
+      now: () => 0,
+      setTimeout: (callback, delay) => {
+        if (delay === 2) expire = callback;
+        else callback();
+        return delay;
+      },
+      clearTimeout: () => {},
+    },
+  });
+  expect(outcome).toMatchObject({
+    kind: "success",
+    providerId: "codex_oauth",
+    attempts: [{ providerId: "codex_oauth", model: "primary", retry: 0, outcome: "timeout" }],
+  });
+  expect(calls).toBe(2);
+});
+test("local expiry wins over an abort-aware adapter settlement and issues fresh retry and fallback leases", async () => {
+  let expire!: () => void;
+  const generations: number[] = [];
+  const started = deferred();
+  const outcomePromise = attemptRoute(route, {
+    codex_oauth: {
+      providerId: "codex_oauth",
+      invoke: async (request) => {
+        generations.push(request.invocation?.generation ?? -1);
+        if (generations.length === 1) {
+          started.resolve();
+          return new Promise<ProviderResponse>((resolve) => request.signal.addEventListener("abort", () => resolve({ kind: "cancelled" }), { once: true }));
+        }
+        return { kind: "permanent" };
+      },
+    },
+    kimi_code_oauth: {
+      providerId: "kimi_code_oauth",
+      invoke: async (request) => {
+        generations.push(request.invocation?.generation ?? -1);
+        return { kind: "success", output: "fallback" };
+      },
+    },
+    opencode_go_api: { providerId: "opencode_go_api", invoke: async () => ({ kind: "permanent" }) },
+    openrouter_api: { providerId: "openrouter_api", invoke: async () => ({ kind: "permanent" }) },
+  }, credentials, "prompt", {
+    isCurrent: () => true,
+    timeoutMs: 2,
+    clock: {
+      now: () => 0,
+      setTimeout: (callback, delay) => {
+        if (delay === 2) expire = callback;
+        else callback();
+        return delay;
+      },
+      clearTimeout: () => {},
+    },
+  });
+  await started.promise;
+  expire();
+  await expect(outcomePromise).resolves.toMatchObject({
+    kind: "success",
+    providerId: "kimi_code_oauth",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "timeout" },
+      { providerId: "codex_oauth", model: "primary", retry: 1, outcome: "permanent" },
+    ],
+  });
+  expect(generations).toEqual([1, 2, 3]);
+});
+test("timeout revokes an abort-ignoring delayed FINAL response while current remains true", async () => {
+  const started = deferred();
+  const release = deferred();
+  const finished = deferred();
+  let expire!: () => void;
+  let invocations = 0;
+  let lateOutput: ProviderResponse | undefined;
+  const toolCalls: unknown[] = [];
+  const transcripts: Array<{ status: "ok"; resultEntryIds: string[]; rawBytes: number }> = [];
+  const outcome = attemptRoute({ ...route, fallbacks: [] }, {
+    codex_oauth: {
+      providerId: "codex_oauth",
+      invoke: async (request) => {
+        if (invocations++ !== 0) return { kind: "permanent" };
+        started.resolve();
+        await release.promise;
+        try {
+          request.tool?.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 1 } });
+        } catch (error) {
+          expect(error).toMatchObject({ name: "AbortError" });
+        }
+        lateOutput = { kind: "success", output: "late FINAL" };
+        finished.resolve();
+        return lateOutput;
+      },
+    },
+    kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => ({ kind: "permanent" }) },
+    opencode_go_api: { providerId: "opencode_go_api", invoke: async () => ({ kind: "permanent" }) },
+    openrouter_api: { providerId: "openrouter_api", invoke: async () => ({ kind: "permanent" }) },
+  }, { codex_oauth: { value: "credential" } }, "prompt", {
+    isCurrent: () => true,
+    timeoutMs: 1,
+    clock: {
+      now: () => 0,
+      setTimeout: (callback, delay) => {
+        if (delay === 1) expire = callback;
+        else callback();
+        return delay;
+      },
+      clearTimeout: () => {},
+    },
+    toolFactory: () => ({
+      name: "parang_bundle_read",
+      call: (request) => { toolCalls.push(request); transcripts.push({ status: "ok", resultEntryIds: [], rawBytes: 0 }); return {}; },
+      transcript: () => ({ calls: transcripts }),
+      transcriptDigest: () => "d".repeat(64),
+    }),
+  });
+  await started.promise;
+  expire();
+  await expect(outcome).resolves.toEqual({
+    kind: "exhausted",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "timeout" },
+      { providerId: "codex_oauth", model: "primary", retry: 1, outcome: "permanent" },
+    ],
+  });
+  release.resolve();
+  await finished.promise;
+  expect(lateOutput).toEqual({ kind: "success", output: "late FINAL" });
+  expect(toolCalls).toEqual([]);
+  expect(transcripts).toEqual([]);
 });
 test("Codex Responses provider accepts ordered text SSE output and omits account header for opaque tokens", async () => {
   let headers: Headers | undefined;
@@ -557,6 +928,81 @@ test("an invalid Codex correction falls through once and parse failures do not r
   });
   expect(calls).toBe(1);
 });
+test("repair records the target retry that produced the rejected envelope", async () => {
+  const immediateRetryClock = {
+    now: () => 0,
+    setTimeout: (callback: () => void, delayMs: number) => {
+      if (delayMs === DEFAULT_RETRY_DELAY_MS) queueMicrotask(callback);
+      return delayMs;
+    },
+    clearTimeout: () => {},
+  };
+  const repairSuccess = adapters({ codex_oauth: [{ kind: "transient" }, { kind: "success", output: "invalid" }] });
+  (repairSuccess.codex_oauth as { repair: NonNullable<typeof repairSuccess.codex_oauth.repair> }).repair = async () => ({ kind: "success", output: "valid" });
+  await expect(attemptRoute({ ...route, fallbacks: [] }, repairSuccess, credentials, "prompt", {
+    isCurrent: () => true,
+    clock: immediateRetryClock,
+    outputValidator: (output) => {
+      if (output !== "valid") throw new ProviderOutputValidationError("invalid envelope", true);
+      return output;
+    },
+  })).resolves.toEqual({
+    kind: "success",
+    output: "valid",
+    providerId: "codex_oauth",
+    model: "primary",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "transient" },
+      { providerId: "codex_oauth", model: "primary", retry: 1, outcome: "schema" },
+    ],
+  });
+
+  const repairFailure = adapters({ codex_oauth: [{ kind: "transient" }, { kind: "success", output: "invalid" }] });
+  (repairFailure.codex_oauth as { repair: NonNullable<typeof repairFailure.codex_oauth.repair> }).repair = async () => (
+    { kind: "transient", diagnosticCode: "response_server_failure" }
+  );
+  await expect(attemptRoute({ ...route, fallbacks: [] }, repairFailure, credentials, "prompt", {
+    isCurrent: () => true,
+    clock: immediateRetryClock,
+    outputValidator: () => { throw new ProviderOutputValidationError("invalid envelope", true); },
+  })).resolves.toEqual({
+    kind: "exhausted",
+    attempts: [
+      { providerId: "codex_oauth", model: "primary", retry: 0, outcome: "transient" },
+      { providerId: "codex_oauth", model: "primary", retry: 1, outcome: "schema" },
+      {
+        providerId: "codex_oauth",
+        model: "primary",
+        retry: 1,
+        outcome: "transient",
+        repaired: true,
+        diagnosticCode: "response_server_failure",
+      },
+    ],
+  });
+});
+test("synthesis records one empty terminal outcome before Challenger1 admission", async () => {
+  let prompts = 0;
+  const metadata: RouteOutputMetadata = {
+    runId: parseUuid("11111111-1111-4111-8111-111111111111"),
+    inputDigest: parseHex("b".repeat(64), 64, 64),
+    headSha: parseHex("a".repeat(40), 40, 40),
+    baseSha: parseHex("c".repeat(40), 40, 40),
+  };
+  const outcome = await runSynthesis({
+    adapters: adapters({}),
+    credentials: { codex_oauth: { value: "credential" } },
+    isCurrent: async () => false,
+    expectedOutput: metadata,
+    primary: new Map(),
+    challengerOnePrompt: async () => { prompts++; return "unexpected"; },
+    challengerTwoPrompts: async () => { throw new Error("unexpected"); },
+    synthesizerPrompt: async () => { throw new Error("unexpected"); },
+    toolForRoute: () => ({ name: "parang_bundle_read", call: () => ({}), transcript: () => ({ calls: [] }), transcriptDigest: () => "d".repeat(64) }),
+  });
+  expect(outcome).toEqual({ kind: "stale", attempts: [{ kind: "cancelled", attempts: [] }] });
+  expect(prompts).toBe(0);
+});
 test("stale and cancelled validation paths do not invoke Codex repair", async () => {
   let repairs = 0;
   let validatorCalls = 0;
@@ -682,4 +1128,118 @@ test("review repair eligibility excludes bound-context and route identity failur
   const wrongKind = await run(JSON.stringify({ schemaVersion: 1, ...metadata, kind: "challenger1", payload: { results: [], missedFindings: [] } }));
   expect(wrongKind.repairs).toBe(0);
   expect(wrongKind.outcome).toMatchObject({ kind: "exhausted", routeId: "P1" });
+});
+test("abort-ignoring Codex fetches cannot use a revoked lease", async () => {
+  const run = async (revoke: (controller: AbortController, timeout: () => void, stale: () => void) => void) => {
+    const started = deferred();
+    const release = deferred();
+    const finished = deferred();
+    const controller = new AbortController();
+    const calls: unknown[] = [];
+    const transcripts: Array<{ status: "ok"; resultEntryIds: string[]; rawBytes: number }> = [];
+    const posts: Record<string, unknown>[] = [];
+    let current = true;
+    let timeout!: () => void;
+    const adapter = createHttpAdapters({
+      fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+        posts.push(JSON.parse(String(init?.body)));
+        started.resolve();
+        await release.promise;
+        finished.resolve();
+        const item = { type: "function_call", name: "parang_bundle_read", call_id: "late", arguments: "{\"op\":\"list\",\"cursor\":null,\"limit\":1}" };
+        return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+      }) as unknown as typeof fetch,
+    });
+    const outcome = attemptRoute({ ...route, fallbacks: [] }, adapter, credentials, "p", {
+      signal: controller.signal,
+      isCurrent: () => current,
+      timeoutMs: 1,
+      clock: {
+        now: () => 0,
+        setTimeout: (callback, delay) => {
+          if (delay === 1) timeout = callback;
+          else callback();
+          return 0;
+        },
+        clearTimeout: () => {},
+      },
+      toolFactory: () => ({
+        name: "parang_bundle_read",
+        call: (request) => { calls.push(request); transcripts.push({ status: "ok", resultEntryIds: [], rawBytes: 0 }); return { evidence: "late" }; },
+        transcript: () => ({ calls: transcripts }),
+        transcriptDigest: () => "d".repeat(64),
+      }),
+    });
+    await started.promise;
+    revoke(controller, timeout, () => { current = false; });
+    release.resolve();
+    await finished.promise;
+    return { outcome: await outcome, calls, transcripts, posts };
+  };
+
+  const timedOut = await run((_controller, timeout, stale) => { stale(); timeout(); });
+  expect(timedOut.outcome).toEqual({ kind: "cancelled", attempts: [] });
+  expect(timedOut.calls).toEqual([]);
+  expect(timedOut.transcripts).toEqual([]);
+  expect(timedOut.posts).toHaveLength(1);
+  expect(timedOut.posts.flatMap((body) => body.input as unknown[])).not.toContainEqual(expect.objectContaining({ type: "function_call_output" }));
+
+  const cancelled = await run((controller) => controller.abort());
+  expect(cancelled.outcome).toEqual({ kind: "cancelled", attempts: [] });
+  expect(cancelled.calls).toEqual([]);
+  expect(cancelled.transcripts).toEqual([]);
+  expect(cancelled.posts).toHaveLength(1);
+  expect(cancelled.posts.flatMap((body) => body.input as unknown[])).not.toContainEqual(expect.objectContaining({ type: "function_call_output" }));
+});
+test("Codex repair re-reads evidence using only its fresh accepted tool", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const tools: object[] = [];
+  const toolCalls: unknown[][] = [];
+  const toolTranscripts: Array<Array<{ status: "ok"; resultEntryIds: string[]; rawBytes: number }>> = [];
+  let round = 0;
+  const adapters = createHttpAdapters({
+    fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      const currentRound = round++;
+      const item = currentRound === 0
+        ? { type: "message", content: [{ type: "output_text", text: "invalid" }] }
+        : currentRound === 1
+          ? { type: "function_call", name: "parang_bundle_read", call_id: "fresh-read", arguments: "{\"tool\":\"parang_bundle_read\",\"callIndex\":0,\"op\":\"read\",\"args\":{\"entryId\":\"evidence\",\"offset\":0,\"length\":1}}" }
+          : { type: "message", content: [{ type: "output_text", text: "valid" }] };
+      return new Response(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\nevent: response.completed\ndata: {"type":"response.completed"}\n\n`);
+    }) as unknown as typeof fetch,
+  });
+  const outcome = await attemptRoute({ ...route, fallbacks: [] }, adapters, credentials, "p", {
+    isCurrent: () => true,
+    toolFactory: () => {
+      const calls: unknown[] = [];
+      const transcript: Array<{ status: "ok"; resultEntryIds: string[]; rawBytes: number }> = [];
+      const tool = {
+        name: "parang_bundle_read" as const,
+        call: (request: unknown) => {
+          calls.push(request);
+          transcript.push({ status: "ok", resultEntryIds: ["evidence"], rawBytes: 1 });
+          return { entryId: "evidence", text: "fresh" };
+        },
+        transcript: () => ({ calls: transcript }),
+        transcriptDigest: () => "d".repeat(64),
+      };
+      tools.push(tool);
+      toolCalls.push(calls);
+      toolTranscripts.push(transcript);
+      return tool;
+    },
+    outputValidator: (output) => {
+      if (output !== "valid") throw new ProviderOutputValidationError("invalid envelope", true);
+      return output;
+    },
+  });
+  expect(outcome).toMatchObject({ kind: "success", output: "valid", acceptedTool: tools[1] });
+  expect(tools).toHaveLength(2);
+  expect(toolCalls[0]).toEqual([]);
+  expect(toolTranscripts[0]).toEqual([]);
+  expect(toolCalls[1]).toEqual([{ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: "evidence", offset: 0, length: 1 } }]);
+  expect(toolTranscripts[1]).toEqual([{ status: "ok", resultEntryIds: ["evidence"], rawBytes: 1 }]);
+  expect(bodies).toHaveLength(3);
+  expect(JSON.stringify(bodies[2]?.input)).toContain("fresh");
 });

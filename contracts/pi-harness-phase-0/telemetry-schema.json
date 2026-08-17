@@ -4,8 +4,28 @@
     "algorithm": "sha256",
     "encoding": "lowercase-hex",
     "length": 16,
+    "derivation": "first-16-characters",
     "sourceFields": ["runId", "reviewId"],
-    "rawIdentifiersForbidden": true
+    "independentPerId": true,
+    "rawIdentifiersForbidden": true,
+    "concurrentPairing": {
+      "key": ["runIdHash", "reviewIdHash"],
+      "pairing": "same-source-identifier-pair-only",
+      "crossPairingForbidden": true,
+      "missingRawId": "reject"
+    }
+  },
+  "sampling": {
+    "clock": "performance.now()",
+    "rssSource": "process.memoryUsage().rss",
+    "timeline": "monotonic",
+    "schedule": "250-ms-monotonic-slots",
+    "atMostOneSamplePerSlot": true,
+    "requiredSample": "one-valid-sample-for-every-elapsed-monotonic-slot-through-settlement",
+    "gapComparison": "gapMs<=500-pass;gapMs>500-fail",
+    "500msGap": "pass",
+    "501msGap": "fail",
+    "missingSample": "fail-closed"
   },
   "records": {
     "sample": {
@@ -42,16 +62,28 @@
     "capMs": 43200000,
     "sampleCapacity": 172801,
     "sampleStorage": "BigUint64Array",
+    "sampleStorageBound": "fixed-capacity-used-prefix-only",
     "maximumSamplesPerMonotonicSlot": 1,
     "capacityOverflow": "fail-closed",
     "p95Method": "nearest-rank",
     "p95Rank": "ceil(0.95*sampleCount)",
+    "p95Selection": "ascending-rss[ceil(0.95*sampleCount)-1]",
     "p95RssThresholdBytes": 1610612736,
+    "p95RssComparison": "p95RssBytes<=p95RssThresholdBytes-pass;p95RssBytes>p95RssThresholdBytes-fail",
     "durationThresholdMs": 28800000,
-    "canaryObservationDays": 14,
-    "canaryMinimumComputations": 50,
-    "canaryPerMemberRequired": true,
-    "canaryMaximumFailures": 0,
-    "missingOrIncompleteSampling": "reject"
+    "durationMeasurement": "settledMonotonicMs-startedMonotonicMs",
+    "durationComparison": "durationMs<=durationThresholdMs-pass;durationMs>durationThresholdMs-fail"
+  },
+  "canary": {
+    "observationDays": 14,
+    "minimumComputations": 50,
+    "perMemberRequired": true,
+    "maximumFailures": 0,
+    "approvedBoundary": "all-required-samples-present;maxGapMs<=500;p95RssBytes<=1610612736;durationMs<=28800000;sampleCount<=172801",
+    "failureReasons": ["gap", "missing-sample", "capacity-overflow", "p95-rss-threshold", "duration-threshold", "raw-id-absence"],
+    "failureDisposition": {
+      "canary": "reject-fail-closed",
+      "mergeReady": "ineligible"
+    }
   }
 }

@@ -38,6 +38,19 @@ export class RepositoryLifecycle {
           input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
     });
   }
+  /** Replaces only a repository's policy identity; lifecycle data remains durable. */
+  reconcileRepositoryPolicy(id: string, reviewConfigId: string): boolean {
+    return this.database.transaction(() => {
+      const current = this.database.sqlite.query<{ review_config_id: string | null; updated_at: string }, [string]>(
+        "SELECT review_config_id, updated_at FROM repositories WHERE id = ?",
+      ).get(id);
+      if (current === null) return false;
+      if (current.review_config_id === reviewConfigId) return false;
+      return this.database.sqlite.query(
+        "UPDATE repositories SET review_config_id = ?, updated_at = ? WHERE id = ? AND review_config_id IS ? AND updated_at = ?",
+      ).run(reviewConfigId, now(), id, current.review_config_id, current.updated_at).changes === 1;
+    });
+  }
   private assertRepositoryIdentity(input: RepositoryInput): void {
     const existing = this.database.sqlite.query<{ id: string }, [Provider, string]>(
       "SELECT id FROM repositories WHERE provider = ? AND external_id = ?",

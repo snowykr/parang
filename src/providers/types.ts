@@ -44,6 +44,20 @@ export interface ProviderTool {
   transcript(): ProviderToolTranscript;
   transcriptDigest(): string;
 }
+/**
+ * Private per-invocation capability. It is not serialized and is only used by
+ * provider transport to make cancelled generations unable to act.
+ */
+export interface ProviderInvocationLease {
+  readonly generation: number;
+  readonly tool?: ProviderTool;
+  isActive(): boolean;
+  close(): void;
+  reserveToolBudget(calls: number, bytes: number): boolean;
+  reserveRawReadBytes(bytes: number): boolean;
+  reserveToolResultBytes(bytes: number): boolean;
+  reserveFetch(bodyBytes: number): boolean;
+}
 
 export type ProviderOutputBinding = Readonly<{
   runId: string;
@@ -62,6 +76,8 @@ export interface ProviderRequest {
   readonly tool?: ProviderTool;
   /** Exact production context encoded as schema constants when available. */
   readonly outputBinding?: ProviderOutputBinding;
+  /** Optional for API-compatible direct invokes; route attempts always supply it. */
+  readonly invocation?: ProviderInvocationLease;
 }
 
 export type ProviderSuccess = {
@@ -83,7 +99,8 @@ export type ProviderDiagnosticCode =
   | "response_failed"
   | "response_context_limit"
   | "response_server_failure"
-  | "response_invalid_request";
+  | "response_invalid_request"
+  | "route_budget_exhausted";
 
 export type ProviderFailure = {
   readonly kind: ProviderFailureKind;

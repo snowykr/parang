@@ -154,7 +154,7 @@ export class BundleTool {
 
   #search(request: Extract<BundleToolRequestV1, { op: "search" }>): object {
     const { query, maxResults } = request.args;
-    if (typeof query !== "string" || !query || query.length > 512 || !Number.isSafeInteger(maxResults) || maxResults < 1 || maxResults > 100) return this.#fail(request, "INVALID_ARGUMENT", "invalid search arguments");
+    if (typeof query !== "string" || !query || new TextEncoder().encode(query).byteLength > 512 || !Number.isSafeInteger(maxResults) || maxResults < 1 || maxResults > 100) return this.#fail(request, "INVALID_ARGUMENT", "invalid search arguments");
     let entries: readonly EntryBytes[];
     try { entries = this.#validatedAuthorizedEntries(); } catch { return this.#fail(request, "CORRUPT", "entry bytes are corrupt"); }
     let matches: { entryId: Uuid; score: number; locations: { byteStart: number; byteEnd: number; lineStart: number; lineEnd: number }[] }[];

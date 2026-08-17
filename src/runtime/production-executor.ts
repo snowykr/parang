@@ -2,7 +2,7 @@ import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canoni
 import { parseReviewInputBaseV1, parseReviewInputV1, reviewInputDigest, type ReviewInputV1 } from "../contracts/review-input.js";
 import type { ChangedPathManifestEntryV1 } from "../contracts/bundle.js";
 import { parseUuid, type RouteOutputMetadata, type Verdict } from "../contracts/schemas.js";
-import type { ProviderTool, RouteAttemptOutcome } from "../providers/types.js";
+import type { ProviderTool, RouteAttemptOutcome, ProviderCredential, ProviderRequest, ProviderResponse, ProviderSuccess } from "../providers/types.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
 import type { HeadPullRequestRef, MergeMethod } from "../github-user/types.js";
@@ -13,6 +13,7 @@ import { REVIEW_POLICY_VERSION } from "../../contracts/review-policy-v1/policy.j
 import { dispatchReviewWorkspace } from "../workspace/clone.js";
 import { createReviewWideBudget, runReview } from "../workers/review.js";
 import { runSynthesis } from "../workers/synthesis.js";
+import { runPiCompute } from "../providers/pi-compute.js";
 import { publicationConfirmsVerdict, publishReview } from "../workers/publication.js";
 import { mergeReview } from "../workers/merge.js";
 import { githubRequirementsSatisfied } from "./production-github-requirements.js";
@@ -21,10 +22,21 @@ import { EvidenceMaterializationError, hasCompleteChangedPathEvidence, materiali
 import { createReviewSessions, hasMeaningfulCoverage, hasReadEvidence } from "./production-session.js";
 import { CommandExecutionError, passed, storedReviewConfigId } from "./production-command.js";
 import type { ProductionReviewExecutor } from "./production.js";
+import { PiRssObservation, StructuredLogger } from "../observability/logger.js";
 class StaleHeadError extends Error { constructor(message: string) { super(message); this.name = "StaleHeadError"; } }
 function isStaleHeadError(error: unknown): error is StaleHeadError { return error instanceof StaleHeadError || (error instanceof Error && /pull request head (does not match|changed while observing)/i.test(error.message)); }
 function isCommandResourceExhaustion(error: unknown): boolean { return error instanceof CommandExecutionError || (error instanceof Error && /^(Command timed out|Command (stdout|stderr) exceeded output limit)$/.test(error.message)); }
 function firstMergeMethod(methods: readonly MergeMethod[]): MergeMethod { const method = methods[0]; if (!method) throw new Error("GitHub repository has no enabled merge method"); return method; }
+function combinedAbortSignal(first: AbortSignal, second: AbortSignal): AbortSignal {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  if (first.aborted || second.aborted) abort();
+  else {
+    first.addEventListener("abort", abort, { once: true });
+    second.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
+}
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }
 export const internalProductionReviewExecutor: ProductionReviewExecutor = {
   async execute(job, context) {
@@ -147,12 +159,41 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         const expectedOutput: RouteOutputMetadata = { runId: parseUuid(job.id), inputDigest: reviewInput.inputDigest, headSha: reviewInput.headSha, baseSha: reviewInput.baseSha };
         const prompt = (route: "P1" | "P2" | "P3" | "P4" | "P5" | "Challenger1" | "Challenger2" | "Synthesizer", extra: unknown): string => composePromptV1({ route, canonicalRouteInput: canonicalizeJson(JSON.parse(JSON.stringify({ ...expectedOutput, bundle, extra })) as JsonValue) });
         const budget = createReviewWideBudget();
+        const pi = context.pi?.eligibleRepositoryIds.includes(repository.id) === true ? context.pi : undefined;
+        const piAbort = pi === undefined ? undefined : new AbortController();
+        const observation = pi === undefined ? undefined : new PiRssObservation(new StructuredLogger(), { runId: job.claimToken ?? "", reviewId: job.id }, { onFailure: () => piAbort?.abort() });
+        let piSettled = false;
+        let piComputing = pi !== undefined;
+        const settlePi = (): boolean => {
+          if (observation === undefined || piSettled) return true;
+          piSettled = true;
+          try { return observation.settle().canary === "approved"; } catch { return false; }
+        };
         try {
-        const primary = await runReview({ adapters: context.adapters, credentials: context.credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute, budget });
+          observation?.start();
+          if (piAbort?.signal.aborted) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "PI_COMPUTATION_FAILED", headSha: job.headSha }) };
+          const piAdapter = pi?.createAdapter();
+          const adapters = piAdapter === undefined ? context.adapters : {
+            ...context.adapters,
+            codex_oauth: {
+              ...piAdapter,
+              invoke: (request: ProviderRequest, credential: ProviderCredential): Promise<ProviderResponse> => piAdapter.invoke({ ...request, signal: combinedAbortSignal(request.signal, piAbort!.signal) }, credential),
+              ...(piAdapter.repair === undefined ? {} : { repair: (request: ProviderRequest, credential: ProviderCredential, previous: ProviderSuccess): Promise<ProviderResponse> => piAdapter.repair!({ ...request, signal: combinedAbortSignal(request.signal, piAbort!.signal) }, credential, previous) }),
+            },
+          };
+          const credentials = pi === undefined ? context.credentials : { ...context.credentials, codex_oauth: { value: pi.credential } };
+        const primary = pi === undefined
+          ? await runReview({ adapters, credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute, budget })
+          : (await runPiCompute({
+            runPrimary: () => runReview({ adapters, credentials, isCurrent: current, expectedOutput, cloneAndBuildPrompt: async (route) => prompt(route, { route }), toolForRoute, budget }),
+            primaryCompleted: (outcome) => outcome.kind === "completed",
+            runSynthesis: async () => undefined,
+          })).primary;
+        if (piAbort?.signal.aborted) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "PI_COMPUTATION_FAILED", headSha: job.headSha }) };
         if (primary.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: primary.kind.toUpperCase(), routeId: primary.kind === "exhausted" ? primary.routeId : null, attempts: primary.attempts.length, routeAttempts: primary.attempts.at(-1)?.attempts ?? [] }) };
         const synthesis = await runSynthesis({
-          adapters: context.adapters,
-          credentials: context.credentials,
+          adapters,
+          credentials,
           isCurrent: current,
           expectedOutput,
           primary: primary.results,
@@ -162,40 +203,60 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
           toolForRoute,
           budget,
         });
+        if (piAbort?.signal.aborted) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "PI_COMPUTATION_FAILED", headSha: job.headSha }) };
         if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), routeId: synthesis.kind === "exhausted" ? synthesis.routeId : null, attempts: synthesis.attempts.length, routeAttempts: synthesis.attempts.at(-1)?.attempts ?? [] }) };
-        const acceptedTool = (outcome: RouteAttemptOutcome<unknown> | undefined, route: string): ProviderTool => {
-          if (outcome?.kind !== "success" || outcome.acceptedTool === undefined) throw new TypeError(`Accepted ${route} conversation has no evidence transcript`); return outcome.acceptedTool;
-        };
-        let evidenceValid = modelEvidenceIsValid(() => {
-          for (const result of primary.results.values()) {
-            const tool = acceptedTool(primary.attempts[Number(result.perspectiveId.slice(1)) - 1], result.perspectiveId);
-            for (const finding of result.findings) validateFindingEvidence(finding, sealed, tool);
+        if (!settlePi()) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "PI_RSS_SETTLEMENT_FAILED", headSha: job.headSha }) };
+        piComputing = false;
+        const acceptedTool = (outcome: RouteAttemptOutcome<unknown> | undefined): ProviderTool | undefined =>
+          outcome?.kind === "success" ? outcome.acceptedTool : undefined;
+        const validateEvidence = (tool: ProviderTool | undefined, validate: (accepted: ProviderTool) => void): boolean =>
+          tool !== undefined && modelEvidenceIsValid(() => validate(tool));
+        let evidenceValid = true;
+        for (const result of primary.results.values()) {
+          if (result.findings.length > 0) {
+            evidenceValid &&= validateEvidence(acceptedTool(primary.attempts[Number(result.perspectiveId.slice(1)) - 1]), (tool) => {
+              for (const finding of result.findings) validateFindingEvidence(finding, sealed, tool);
+            });
           }
-          const challengerOneTool = acceptedTool(synthesis.attempts[0], "Challenger1");
-          for (const finding of synthesis.challengerOne.missedFindings) validateFindingEvidence(finding, sealed, challengerOneTool);
-          for (const disposition of synthesis.challengerOne.results) validateDispositionEvidence(disposition, sealed, "Challenger1", challengerOneTool);
-          for (const [index, challenge] of synthesis.challengerTwo.entries()) {
-            validateDispositionEvidence(challenge.result, sealed, "Challenger2", acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`));
-          }
-        });
+        }
+        if (synthesis.challengerOne.missedFindings.length > 0 || synthesis.challengerOne.results.length > 0) {
+          evidenceValid &&= validateEvidence(acceptedTool(synthesis.attempts[0]), (tool) => {
+            for (const finding of synthesis.challengerOne.missedFindings) validateFindingEvidence(finding, sealed, tool);
+            for (const disposition of synthesis.challengerOne.results) validateDispositionEvidence(disposition, sealed, "Challenger1", tool);
+          });
+        }
+        for (const [index, challenge] of synthesis.challengerTwo.entries()) {
+          evidenceValid &&= validateEvidence(acceptedTool(synthesis.attempts[index + 1]), (tool) =>
+            validateDispositionEvidence(challenge.result, sealed, "Challenger2", tool));
+        }
         const retainedResults = { primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as unknown as JsonValue;
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         const evidenceAttempt = context.repositories.getRunningReviewAttempt(job.id, job.claimToken) ?? { runId: job.claimToken, attempt: 0 };
+        if (!await current()) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
         await persistEvidence(context.evidenceRoot, evidenceAttempt, sealed, reviewInput, retainedResults);
+        if (!await current()) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
         if (context.evidenceRoot !== undefined) context.repositories.recordReviewEvidence(evidenceAttempt.runId);
         const evidenceDigest = sha256Hex(canonicalizeJson({ bundle, primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as JsonValue));
         const { result: aggregate, valid: aggregateValid } = aggregateReviewSafely([...primary.results.values()], synthesis.challengerOne, new Map(synthesis.challengerTwo.map((challenge) => [challenge.result.candidateId, challenge.result])));
         evidenceValid &&= aggregateValid;
         const activePrimaryRoutes = ["P1", "P2", "P3", "P4", "P5"] as const;
-        const routeCoverageSatisfied = activePrimaryRoutes.every((route, index) => hasMeaningfulCoverage(acceptedTool(primary.attempts[index], route)))
-          && hasMeaningfulCoverage(acceptedTool(synthesis.attempts[0], "Challenger1"))
-          && synthesis.challengerTwo.every((challenge, index) => hasMeaningfulCoverage(acceptedTool(synthesis.attempts[index + 1], `Challenger2:${challenge.result.candidateId}`)));
-        const p4ReadExactHeadCi = hasReadEvidence(acceptedTool(primary.attempts[3], "P4"), sealed.ciEntryId);
-        const coverageSatisfied = routeCoverageSatisfied && p4ReadExactHeadCi && hasCompleteChangedPathEvidence(sealed, [
-          ...activePrimaryRoutes.map((route, index) => acceptedTool(primary.attempts[index], route)),
-          ...synthesis.attempts.map((attempt, index) => acceptedTool(attempt, index === 0 ? "Challenger1" : `Challenger2:${index}`)),
-        ]);
-        const modelOutputPublishable = evidenceValid && (aggregate.verdict === "REQUEST_CHANGES" || coverageSatisfied);
+        const primaryTools = activePrimaryRoutes.map((_, index) => acceptedTool(primary.attempts[index]));
+        const challengerOneTool = acceptedTool(synthesis.attempts[0]);
+        const challengerTwoTools = synthesis.challengerTwo.map((_, index) => acceptedTool(synthesis.attempts[index + 1]));
+        const synthesizerTool = acceptedTool(synthesis.attempts.at(-1));
+        const routeCoverageSatisfied = primaryTools.every((tool) => tool !== undefined && hasMeaningfulCoverage(tool))
+          && challengerOneTool !== undefined && hasMeaningfulCoverage(challengerOneTool)
+          && challengerTwoTools.every((tool) => tool !== undefined && hasMeaningfulCoverage(tool));
+        const p4ReadExactHeadCi = primaryTools[3] !== undefined && hasReadEvidence(primaryTools[3], sealed.ciEntryId);
+        const coverageTools = [...primaryTools, challengerOneTool, ...challengerTwoTools];
+        const coverageSatisfied = routeCoverageSatisfied && p4ReadExactHeadCi
+          && coverageTools.every((tool): tool is ProviderTool => tool !== undefined)
+          && hasCompleteChangedPathEvidence(sealed, coverageTools);
+        const synthesizerCoverageSatisfied = synthesizerTool !== undefined
+          && hasMeaningfulCoverage(synthesizerTool)
+          && hasCompleteChangedPathEvidence(sealed, [synthesizerTool]);
+        const modelOutputPublishable = evidenceValid
+          && (aggregate.verdict === "REQUEST_CHANGES" || coverageSatisfied && synthesizerCoverageSatisfied);
         const verdict: Verdict = modelOutputPublishable ? aggregate.verdict : "OWNER_CONFIRMATION_REQUIRED";
         const pr: HeadPullRequestRef = { ...prRef, headSha: job.headSha };
         const publishableVerdict: Verdict = verdict === "MERGE_READY" && !await mergeReadyCurrent() ? "OWNER_CONFIRMATION_REQUIRED" : verdict;
@@ -233,7 +294,13 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             ...(merge === undefined ? {} : { merge: merge.kind }),
           }),
         };
-        } finally { budget.dispose(); }
+        } catch (error) {
+          if (piComputing) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "PI_COMPUTATION_FAILED", headSha: job.headSha }) };
+          throw error;
+        } finally {
+          settlePi();
+          budget.dispose();
+        }
       },
     }, {
       githubUserCredential: context.credential,

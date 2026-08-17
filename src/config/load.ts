@@ -57,7 +57,7 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
-  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "mergeMode"], path);
+  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "mergeMode", "piHarnessEnabled", "piHarnessProfile"], path);
   const provider = stringAt(value, "provider", path);
   if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
   const enabled = value.enabled;
@@ -68,6 +68,10 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const name = stringAt(value, "name", path);
   const externalId = stringAt(value, "externalId", path);
   if (externalId !== `${owner}/${name}`) format(`${path}.externalId`, "must equal the GitHub repository full_name owner/name");
+  const piHarnessEnabled = value.piHarnessEnabled;
+  if (piHarnessEnabled !== undefined && typeof piHarnessEnabled !== "boolean") format(`${path}.piHarnessEnabled`, "must be a boolean");
+  const piHarnessProfile = value.piHarnessProfile;
+  if (piHarnessProfile !== undefined && piHarnessProfile !== "pi-v1") format(`${path}.piHarnessProfile`, 'must be "pi-v1" or omitted');
   return {
     id: stringAt(value, "id", path),
     provider,
@@ -77,6 +81,8 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
     defaultBranch: stringAt(value, "defaultBranch", path),
     enabled,
     mergeMode: mergeMode ?? "auto",
+    ...(piHarnessEnabled === undefined ? {} : { piHarnessEnabled }),
+    ...(piHarnessProfile === undefined ? {} : { piHarnessProfile }),
   };
 }
 
@@ -101,7 +107,7 @@ function parseNotifications(value: unknown): NotificationConfig {
 
 export function parseConfig(value: unknown): ParangConfig {
   if (!isRecord(value)) format("config", "must be an object");
-  noUnknownKeys(value, ["providers", "repositories", "notifications"], "config");
+  noUnknownKeys(value, ["providers", "repositories", "notifications", "pi_harness_approval_manifest", "pi_harness_profile"], "config");
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
@@ -120,8 +126,18 @@ export function parseConfig(value: unknown): ParangConfig {
     identities.add(identity);
     if (!providers[repository.provider]) format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
   }
+  const piHarnessApprovalManifest = optionalStringAt(value, "pi_harness_approval_manifest", "config");
+  const piHarnessProfileValue = value.pi_harness_profile;
+  if (piHarnessProfileValue !== undefined && piHarnessProfileValue !== "pi-v1") format("config.pi_harness_profile", 'must be "pi-v1"');
+  const piHarnessProfile = piHarnessProfileValue as "pi-v1" | undefined;
   const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
-  return notifications === undefined ? { providers, repositories } : { providers, repositories, notifications };
+  return {
+    providers,
+    repositories,
+    ...(piHarnessApprovalManifest === undefined ? {} : { piHarnessApprovalManifest }),
+    ...(piHarnessProfile === undefined ? {} : { piHarnessProfile }),
+    ...(notifications === undefined ? {} : { notifications }),
+  };
 }
 
 /** Parses strict JSON or a deliberately small TOML subset (tables and scalar assignments). */

@@ -1,0 +1,2063 @@
+{
+  "schemaVersion": 1,
+  "profile": "pi-v1",
+  "ordering": {
+    "changedPaths": "git diff --name-status -M order",
+    "sealedEntries": "changed-path order, with base then head for each path"
+  },
+  "corpora": [
+    {
+      "corpusId": "parang-pr-1",
+      "repository": "snowykr/parang",
+      "pullRequest": 1,
+      "baseOid": "96e0772fadfe7a9c302c35c4814277438a46f513",
+      "headOid": "e526b2709e9813569dc95a67198826fcfad1c3db",
+      "capture": {
+        "sha256": "f4984fa6d610aa1fc519163597b9cf938989b3bee09c34540974dcc5e5f5a250",
+        "bytes": 739375,
+        "lines": 12919,
+        "changedPaths": 107,
+        "additions": 12273,
+        "deletions": 0
+      },
+      "bundle": {
+        "sealedEntries": 107,
+        "sealedBytes": 708049,
+        "sealedEntriesSha256": "907aaf387b983f768c366e85f3e6613825267f09789a75fe9e4d2b1e2c4f70f3"
+      },
+      "changedPaths": [
+        {
+          "operation": "A",
+          "target": ".github/workflows/ci.yml"
+        },
+        {
+          "operation": "A",
+          "target": ".gitignore"
+        },
+        {
+          "operation": "A",
+          "target": "biome.json"
+        },
+        {
+          "operation": "A",
+          "target": "bun.lock"
+        },
+        {
+          "operation": "A",
+          "target": "config/parang.example.toml"
+        },
+        {
+          "operation": "A",
+          "target": "contracts/review-policy-v1/fixtures.ts"
+        },
+        {
+          "operation": "A",
+          "target": "contracts/review-policy-v1/policy.ts"
+        },
+        {
+          "operation": "A",
+          "target": "contracts/review-policy-v1/prompts.ts"
+        },
+        {
+          "operation": "A",
+          "target": "contracts/review-policy-v1/source-locks.ts"
+        },
+        {
+          "operation": "A",
+          "target": "package.json"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/bin.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/commands.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/daemon/lifecycle.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/daemon/run.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/daemon/webhook-lease.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/main.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/cli/repository-api.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/config/load.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/config/types.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/contracts/bundle.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/contracts/canonical.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/contracts/review-input.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/contracts/schema-models.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/contracts/schema-primitives.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/contracts/schemas.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/gh-gateway-json.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/gh-gateway-pr.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/gh-gateway-repository.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/gh-gateway.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/merge.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/publisher.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/types.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/github-user/webhooks.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/http/handler.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/http/server.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/index.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/notifications/outbox.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/observability/logger.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/observability/metrics.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/attempts.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/codex-output-schema.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/http-adapter-protocol.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/http-adapters.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/http-tool-protocol.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/index.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/routes.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/providers/types.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/review/aggregator.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/review/bundle-tool.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/review/renderer.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/review/security-detector.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/review/terminal-slots.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production-branch-evidence.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production-command.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production-evidence.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production-executor.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production-github-requirements.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production-session.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/runtime/production.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/backup.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/database.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/lease.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/repositories.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/repository-lifecycle.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/repository-stores.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/repository-types.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/repository-work.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/storage/schema.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/action-heartbeat.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/ci-gate.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/cleanup.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/merge.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/publication.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/reconciler.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/review.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/scheduler.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workers/synthesis.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workspace/cleanup.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workspace/clone.ts"
+        },
+        {
+          "operation": "A",
+          "target": "src/workspace/readonly.ts"
+        },
+        {
+          "operation": "A",
+          "target": "systemd/parang.env.example"
+        },
+        {
+          "operation": "A",
+          "target": "systemd/parang.service"
+        },
+        {
+          "operation": "A",
+          "target": "test/branch-evidence.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/ci-evidence.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/ci-failure.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/cli.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/config.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/contracts.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/daemon.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/evidence-recovery.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/evidence-tools.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/github.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/notifications.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/orchestration.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/production-evidence.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/production-executor.coverage.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/production-executor.execute.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/production-executor.fixture.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/production-executor.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/prompt-schema.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/providers.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/publication.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/recovery.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/review.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/storage.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "test/workspace.test.ts"
+        },
+        {
+          "operation": "A",
+          "target": "tsconfig.json"
+        }
+      ],
+      "sealedEntries": [
+        {
+          "role": "head",
+          "path": ".github/workflows/ci.yml",
+          "gitOid": "4190c483987b43023485abd6f6fded36615f2c08",
+          "sha256": "9af7cf3da269e8d9c71e3a110bdcd1c1bf7a592ea4fb991d814ebcf05273a316",
+          "bytes": 2366
+        },
+        {
+          "role": "head",
+          "path": ".gitignore",
+          "gitOid": "4238ed1042c11ab19307d2b532cd5c9f33f07cc4",
+          "sha256": "b6986f8862b748a0772a8286717c1c3dfb1e9287726f44029670e907c97c01a4",
+          "bytes": 52
+        },
+        {
+          "role": "head",
+          "path": "biome.json",
+          "gitOid": "033f223bdae60094c6d137d0bc45e56d382ed33c",
+          "sha256": "4333bfbd339d76395f48c0fe46ec136e0d745262810e4b33db26d9f7d2a71807",
+          "bytes": 1415
+        },
+        {
+          "role": "head",
+          "path": "bun.lock",
+          "gitOid": "089ecef5df2c6e48a4de7283bae08cc2a4e5d371",
+          "sha256": "3b0614abe5439867feb9758376af1bb6008195f4537d864f16dab77e2e160679",
+          "bytes": 8864
+        },
+        {
+          "role": "head",
+          "path": "config/parang.example.toml",
+          "gitOid": "c0d8e7b7178bba51e8943ad8ff1c74e4e578c92f",
+          "sha256": "ad7c999f94fa0db8511afdc6d3c37b6720e317865dc29037b321bd33dbf5d56e",
+          "bytes": 1259
+        },
+        {
+          "role": "head",
+          "path": "contracts/review-policy-v1/fixtures.ts",
+          "gitOid": "372f6853f8014939a1052dad1ad8bf2ffc72d296",
+          "sha256": "64de736416c1c3bf3524eb6e5845b6f6f6e560f30f6d250f3cdade61104cdd21",
+          "bytes": 3026
+        },
+        {
+          "role": "head",
+          "path": "contracts/review-policy-v1/policy.ts",
+          "gitOid": "c2563daeea744b28ebe5012f567ef4138ce7a197",
+          "sha256": "77df9896c903030d4087726d7989d9f6a746410817bc892f6769fc84e49ac4d4",
+          "bytes": 6786
+        },
+        {
+          "role": "head",
+          "path": "contracts/review-policy-v1/prompts.ts",
+          "gitOid": "29d26e26ca4bbc58ec03b722a6036ebda4b4f23f",
+          "sha256": "a8decdb461d7c97e91c7e0d32ca4b5618853b5580adfdc68bebd5b93de0f3f60",
+          "bytes": 6896
+        },
+        {
+          "role": "head",
+          "path": "contracts/review-policy-v1/source-locks.ts",
+          "gitOid": "8933eb0c794ccdab17d5db748866d4eab88a341e",
+          "sha256": "3162ef502935324375160e68fb24c95212057a9e6dbc4da58e97561b363fb4e6",
+          "bytes": 4114
+        },
+        {
+          "role": "head",
+          "path": "package.json",
+          "gitOid": "1b267642d6a8da688a85a88c1a8b678caaf2add3",
+          "sha256": "45a5f1fa3abf71910fc962ac5220f233aca2ce454284958532b446564cb5c08f",
+          "bytes": 599
+        },
+        {
+          "role": "head",
+          "path": "src/cli/bin.ts",
+          "gitOid": "b8e850414d7006fe960d7877d46e754aa6cdca84",
+          "sha256": "d735486df0b007cc07d32b6bbe6d777e523bcf5653920db054c6202116e7002b",
+          "bytes": 1364
+        },
+        {
+          "role": "head",
+          "path": "src/cli/commands.ts",
+          "gitOid": "3d08547903d4d415399f00bf2879fa070307d060",
+          "sha256": "db96298fffa9804dd48310cb0d7a378d5617b0f1abe7f92ebf7d4bd5521a11a1",
+          "bytes": 5673
+        },
+        {
+          "role": "head",
+          "path": "src/cli/daemon/lifecycle.ts",
+          "gitOid": "de2fd98fc8f12c494f0611d5e184deb1581cfad7",
+          "sha256": "f9bffd430e65c2201d7d4b1a35cd97d0687999b9f737e4151d13712dd272d6c6",
+          "bytes": 15669
+        },
+        {
+          "role": "head",
+          "path": "src/cli/daemon/run.ts",
+          "gitOid": "93c3a69e2063bc75e80d9240e90f782a256eb701",
+          "sha256": "24fcd757d93076b2a9ce3a07069169a21ee43006c43aa48db8edabfa192e9463",
+          "bytes": 7312
+        },
+        {
+          "role": "head",
+          "path": "src/cli/daemon/webhook-lease.ts",
+          "gitOid": "b93f817303671d97a6aff1427e939ccd9dcf9441",
+          "sha256": "8d00fd56431b28a7416d7d448f858216c4743dce4a8a84f0977332cc4752711d",
+          "bytes": 1808
+        },
+        {
+          "role": "head",
+          "path": "src/cli/main.ts",
+          "gitOid": "9185f65c4daf3082018a466c9f91c43201d23520",
+          "sha256": "6ef198dfcb045b5e21b15d98b83c012c490274a4f22e3526e76d58092e69a330",
+          "bytes": 140
+        },
+        {
+          "role": "head",
+          "path": "src/cli/repository-api.ts",
+          "gitOid": "5d58822c5db8be30eb4666b54cac095c10753e4e",
+          "sha256": "a25263975b2cdde93df85507d685cbe28509b03251ba1211bf3bdd897b3ca2d3",
+          "bytes": 5907
+        },
+        {
+          "role": "head",
+          "path": "src/config/load.ts",
+          "gitOid": "2fc858dd236620eab9df92934450910beae1c9fc",
+          "sha256": "a02b84f392f9d72a20ae4747ccae9a4bdad3a02ab6004a51985d981c84cb1de3",
+          "bytes": 9712
+        },
+        {
+          "role": "head",
+          "path": "src/config/types.ts",
+          "gitOid": "f171c9e5c473b03c1227c9c1561d7f7b29e03946",
+          "sha256": "8b6fe4bbb476d1d15d29c191ba783e4c179fa56a9102ca9b0894426b428ec677",
+          "bytes": 951
+        },
+        {
+          "role": "head",
+          "path": "src/contracts/bundle.ts",
+          "gitOid": "a964994d0eabe62650aaf8a32ff5be96656d3580",
+          "sha256": "98e879916aa08d15c4269270e89ce29386e0f3bca4f0e8204a6183709acd0361",
+          "bytes": 10350
+        },
+        {
+          "role": "head",
+          "path": "src/contracts/canonical.ts",
+          "gitOid": "40812df69e45f9fad6f3b77b935c1f11a2c27155",
+          "sha256": "15c8889b32015912b643a75f89fff357bb59c7845d5eb8f48c0773bf13fe38b9",
+          "bytes": 2301
+        },
+        {
+          "role": "head",
+          "path": "src/contracts/review-input.ts",
+          "gitOid": "9bbaad8709c4069002333803a7f609ee2e597ac8",
+          "sha256": "f0a1a828406ab2f3b08d34a2f900c8dc7e2bcad2a3927ace3d794c733bd125f9",
+          "bytes": 6614
+        },
+        {
+          "role": "head",
+          "path": "src/contracts/schema-models.ts",
+          "gitOid": "c75b6af60d824f784b08ea9452946b69e88333dd",
+          "sha256": "398aa6a30cbc5c9c4b6d437cd8ad5f63fbef818dba98a41cca7d0c5c2da87848",
+          "bytes": 16987
+        },
+        {
+          "role": "head",
+          "path": "src/contracts/schema-primitives.ts",
+          "gitOid": "6a1ec4703d4fcc7cf8aa088292bfae915a173dae",
+          "sha256": "013e306c09006e2946aa8083a02e9cf220b552af393bec55c45f62f97222654d",
+          "bytes": 4284
+        },
+        {
+          "role": "head",
+          "path": "src/contracts/schemas.ts",
+          "gitOid": "f63b63724a6400175d285adcfa79c22156bb70a3",
+          "sha256": "5b405c99e407630c1bc6fc330df52e26c824b560af0620e01477eb557412be4b",
+          "bytes": 3842
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/gh-gateway-json.ts",
+          "gitOid": "eabee3c50f6d80e19fbf5ce58a6fa330e48f5770",
+          "sha256": "12e66cbef88e071fb10b2d6db035a2100a80913dc7bdbb2e5da5234e68faa15b",
+          "bytes": 1571
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/gh-gateway-pr.ts",
+          "gitOid": "2cef1bb2b1f506093b40c57d1ad7ff215ba74fb5",
+          "sha256": "989e18b55190dbb2b371bcccccb75ae7b6b6e304582ff6b0465698fdf7aef01d",
+          "bytes": 5564
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/gh-gateway-repository.ts",
+          "gitOid": "6d376442dad22d579612e676dbe598c57f3f8629",
+          "sha256": "37fe4f40991c4bd589da1bb0aa841b7791efa96d90f879a2d35cafbd5e615bba",
+          "bytes": 6526
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/gh-gateway.ts",
+          "gitOid": "ea4b26b1c326ba715ffd0ff8a63223b7bbd8f7fa",
+          "sha256": "2553509fdec41c9e5623508ba908b013803bb6c98be40e0d242e4d35312832d3",
+          "bytes": 7011
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/merge.ts",
+          "gitOid": "9633d9af298d7cdbc2656e28d5c8b8342ee36335",
+          "sha256": "9cd5706a9de8439f4026d51294ecd91eaec4964a6d44b6b0c20681d41a612f60",
+          "bytes": 3013
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/publisher.ts",
+          "gitOid": "975267514abdfc32ee92897b2dd7a47707f99e6e",
+          "sha256": "2ace161807b0d420b964cd39219f33c3d3bbe9767f2a3774c2aeb78ca0a9c679",
+          "bytes": 6446
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/types.ts",
+          "gitOid": "d74d40391be28d9d948023b9225576e7f8d2a419",
+          "sha256": "7d810f0339bdcc676dd1901291919c8c65503904d07b35cc44934130168228f5",
+          "bytes": 3670
+        },
+        {
+          "role": "head",
+          "path": "src/github-user/webhooks.ts",
+          "gitOid": "48064f03d7dcd54e76a0649ae4d3101b77acdc4b",
+          "sha256": "6b759b60cd51f1db9a31866fd4441ff042e6a95dc7f2aab3bb407f46103921cc",
+          "bytes": 1710
+        },
+        {
+          "role": "head",
+          "path": "src/http/handler.ts",
+          "gitOid": "fd1c1dde5bf35d69a910b72cff55ddffc5f78f96",
+          "sha256": "12493aee601f026f22447f7e3d0157c5eef35bb14bc056cceaaaa118c743d2dd",
+          "bytes": 4739
+        },
+        {
+          "role": "head",
+          "path": "src/http/server.ts",
+          "gitOid": "ed39f347e34eaeac636d678e96f7f4af34880723",
+          "sha256": "e272645cdefe2e5a181bafbf8c6d1c35a3ab88e3644b09cb00fb8c17dcf4a503",
+          "bytes": 851
+        },
+        {
+          "role": "head",
+          "path": "src/index.ts",
+          "gitOid": "75cce2493c11884beda013af34d0f120ef015b22",
+          "sha256": "958fc6d198ce17ed0887afa48d07fc2a75ae31db291b5f890e4666caa40ae051",
+          "bytes": 2448
+        },
+        {
+          "role": "head",
+          "path": "src/notifications/outbox.ts",
+          "gitOid": "a4d8f232db4294916693f63199f32cf8464fdde2",
+          "sha256": "c0e7aa11396a2a14c53be61578a25e9f69d4441df78c6308a5fa5a88c2215971",
+          "bytes": 8500
+        },
+        {
+          "role": "head",
+          "path": "src/observability/logger.ts",
+          "gitOid": "290e3207d7222bf4dc768f891659df12fe167351",
+          "sha256": "f63e6277fe09caeda5f2b8f8c2cf03aae964e81d1d7b29442278a44dd2f5a0c9",
+          "bytes": 2107
+        },
+        {
+          "role": "head",
+          "path": "src/observability/metrics.ts",
+          "gitOid": "3b0f75138f1536d6c17fdf29ae8d578cd4f7b9f6",
+          "sha256": "739db19e47fae256d9f6fc88fdab46b23227f00903abf4fa7b41d34d0a37c6ca",
+          "bytes": 3987
+        },
+        {
+          "role": "head",
+          "path": "src/providers/attempts.ts",
+          "gitOid": "993ead7de30144bb520b2aa4c24b47f7b75ec5a1",
+          "sha256": "6c66ade3a4ec77e41212c1939e17875f99dd4970b0bfc4412f9517a446501b41",
+          "bytes": 8329
+        },
+        {
+          "role": "head",
+          "path": "src/providers/codex-output-schema.ts",
+          "gitOid": "f32683ea93076c492e2a8b4e8d390cd6b91b0ac9",
+          "sha256": "067d5872a4f35c6ad6945e4c5879dc9594f5c13ff9cbab1739855a567043b459",
+          "bytes": 3485
+        },
+        {
+          "role": "head",
+          "path": "src/providers/http-adapter-protocol.ts",
+          "gitOid": "3eb1bb28d3e9fa5ff469e415dac9db0d6a11f763",
+          "sha256": "a979fc5d08aea3be9b1543a9441d0acdd7a921cfaa43bf6cedcc545b799c8741",
+          "bytes": 12045
+        },
+        {
+          "role": "head",
+          "path": "src/providers/http-adapters.ts",
+          "gitOid": "da4522aad56194b38a70c7691cc669320033a61b",
+          "sha256": "e6672c406017a9e2896fe52a35313d491fbbe792e8d0d0182fddd32c26191f26",
+          "bytes": 12970
+        },
+        {
+          "role": "head",
+          "path": "src/providers/http-tool-protocol.ts",
+          "gitOid": "ea5c8afd63afb5425e74a09a7dc1fe130f818721",
+          "sha256": "e3df52b132f5f858f8512cfc12a3898249bffbc4075298dcced2f96bd64319d2",
+          "bytes": 1341
+        },
+        {
+          "role": "head",
+          "path": "src/providers/index.ts",
+          "gitOid": "9a63aad439ee728e965837725a61a3a779683f00",
+          "sha256": "07aca2ce2345bf712d749c01e2eb0bed95735f3c5bc85b26234a709e924e8fae",
+          "bytes": 956
+        },
+        {
+          "role": "head",
+          "path": "src/providers/routes.ts",
+          "gitOid": "a85bb4a13d633d72fa19dd1795e33789331f19d8",
+          "sha256": "8a0fe8032a9e953479d6eef6edbbc3c1b0a93db5e996d30aea2e28a78db045dc",
+          "bytes": 1041
+        },
+        {
+          "role": "head",
+          "path": "src/providers/types.ts",
+          "gitOid": "c7b8eb00da3714cc7b9e2f2fd4a538877e45c06f",
+          "sha256": "68fedd7dcadb0f4b2a1c978164c165ae42d6ab3bca747deecf99b5f698089279",
+          "bytes": 5613
+        },
+        {
+          "role": "head",
+          "path": "src/review/aggregator.ts",
+          "gitOid": "185b78d0aa37f3c37866432afaa449bff43844d1",
+          "sha256": "16826bea7b0f421bab74fe2f364402ed2649f9c815cb504fd757ad9050481dc9",
+          "bytes": 11158
+        },
+        {
+          "role": "head",
+          "path": "src/review/bundle-tool.ts",
+          "gitOid": "2939d2c41964f1c532b911125620b1ecebd9cd18",
+          "sha256": "3808cf22ccd9b77ebdadd20a5c120462201279f2f6fe4b61bbcf7055decdd485",
+          "bytes": 15674
+        },
+        {
+          "role": "head",
+          "path": "src/review/renderer.ts",
+          "gitOid": "c525391cf37d568c0c4aabbdbb49482e02ba5941",
+          "sha256": "da3c2a64c2381ac4b148b1d1ced98e86645374bc2e7b8e7effb91d94cc019df9",
+          "bytes": 8186
+        },
+        {
+          "role": "head",
+          "path": "src/review/security-detector.ts",
+          "gitOid": "fb1ab97f7a9c3dad48ec4a944455c261bf911ed0",
+          "sha256": "600d330e34f9b89e360849d37e5a471f19870da5340975280006076d1a52ffaf",
+          "bytes": 4620
+        },
+        {
+          "role": "head",
+          "path": "src/review/terminal-slots.ts",
+          "gitOid": "8d0a177273d1af5b072be26cf9614f1b48be8ea7",
+          "sha256": "8ca16b7e4ffe39bd4858dde9dca5b3617bb70e2a0b3c05c6fc9c0005103e5383",
+          "bytes": 2175
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production-branch-evidence.ts",
+          "gitOid": "78d0eb2a83c62d84358c6554abbaed65d4629705",
+          "sha256": "c4e7fef52e9c9cf1771c2124b98e069e522354650dd1e5f7923a5edb162efe58",
+          "bytes": 1410
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production-command.ts",
+          "gitOid": "fa392ba739d303e32c65a90ca8cf2d0ca33b9fc6",
+          "sha256": "f37157b03cd4d980c7507e2e2a7625e6924130abedd154e7c65239d30665d864",
+          "bytes": 5956
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production-evidence.ts",
+          "gitOid": "753d057a26de4882a1cf12b119a71a63c6ae7099",
+          "sha256": "dfd7cf4be6dc55bdf4ce231cd8c1b4172ae9c8545e15021cc4f419e8f55af897",
+          "bytes": 17984
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production-executor.ts",
+          "gitOid": "d39be7619e970e0b068deddae88f6c9cb523248e",
+          "sha256": "d6d4e2a5d9aae2cebffa5d7b8259bb18e12c89984342b3927979cb55b9ed278e",
+          "bytes": 20398
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production-github-requirements.ts",
+          "gitOid": "a7e28a43240a675ff36e3994858e897c4848f6ab",
+          "sha256": "9191e8bc61f38b4ed846c002dcb03430b55a90f11cf89a33a54527e85e12c4e1",
+          "bytes": 18923
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production-session.ts",
+          "gitOid": "28d72526a3b483bc275b42e214c175a6b3ec62b3",
+          "sha256": "588bf3a0b1705118a9b8d206db8d98d7ece8de0ca57b289a2c1faf8494afeeeb",
+          "bytes": 3019
+        },
+        {
+          "role": "head",
+          "path": "src/runtime/production.ts",
+          "gitOid": "3bd114ce24a1909d0a4cf2c553b4885a2d391d97",
+          "sha256": "ddcc014722f3e750642c8435e14b1400eab25e818691b5278b8eb28839c442ae",
+          "bytes": 13691
+        },
+        {
+          "role": "head",
+          "path": "src/storage/backup.ts",
+          "gitOid": "1f9fa45cec1ad6214a15386b6467df3432395b7d",
+          "sha256": "1e82f783e4e85cf68b17e8a5a533466f9755024fcb673ecf4db1682dacb7d88c",
+          "bytes": 2786
+        },
+        {
+          "role": "head",
+          "path": "src/storage/database.ts",
+          "gitOid": "b24256c8ae93873aa542eb4db700bbacaaea427b",
+          "sha256": "620c44b3571f548fcef832eee80bb497b09f60866cd3f42a61ff46e1674188bb",
+          "bytes": 2677
+        },
+        {
+          "role": "head",
+          "path": "src/storage/lease.ts",
+          "gitOid": "32f71065326642452f5c30ec9ec9dd439bfa01de",
+          "sha256": "a194e139653b14999b3366cdac04afd61f757a9c2c1495f3c5a629b7f686fe66",
+          "bytes": 354
+        },
+        {
+          "role": "head",
+          "path": "src/storage/repositories.ts",
+          "gitOid": "7b4db7436ed6af54636104cfdea8aef1b413b8f8",
+          "sha256": "ffcb16ff3c07fc761987ef1f8f5d87640578368fb60e26f25b6db20b90393027",
+          "bytes": 94
+        },
+        {
+          "role": "head",
+          "path": "src/storage/repository-lifecycle.ts",
+          "gitOid": "a40d789ee95db80c5670295783e999eefa636df7",
+          "sha256": "d4e6b506445e8042d4f92912296da7b3e0e5be9db4d4649bf6f1de9133fbba1f",
+          "bytes": 10196
+        },
+        {
+          "role": "head",
+          "path": "src/storage/repository-stores.ts",
+          "gitOid": "8ef14c6263873c7a42102706e330fea82cdc97e4",
+          "sha256": "6ab3d4505eea0ef94f7957916e850dd21633907a9d205d90eecd6faa39f6cfa0",
+          "bytes": 15692
+        },
+        {
+          "role": "head",
+          "path": "src/storage/repository-types.ts",
+          "gitOid": "21813cf8b41ea861fb7579c1e5ed16374e76165b",
+          "sha256": "0208888fb89808b9f082778f45ad407ef04112cb0d8e3f2f9cde2cf3bf1b93c4",
+          "bytes": 2053
+        },
+        {
+          "role": "head",
+          "path": "src/storage/repository-work.ts",
+          "gitOid": "6d51329d83faad3cffa7d825feed21c55bb94009",
+          "sha256": "7a5c430a7ab9cf5032dc997e0424717a784ebf0af0f659d8f22dcd8c53a059c7",
+          "bytes": 18614
+        },
+        {
+          "role": "head",
+          "path": "src/storage/schema.ts",
+          "gitOid": "6c7d2dcae293790a23fafad7a89ca53e7b815a86",
+          "sha256": "67970aa5809f87a03f1b8d8b1a1274d69ef898a09f1d12808b09d05b71a2bbf8",
+          "bytes": 9612
+        },
+        {
+          "role": "head",
+          "path": "src/workers/action-heartbeat.ts",
+          "gitOid": "5b5d069190f2669a38661bc62c22a710bfaf378c",
+          "sha256": "bc69c90d07e679939060a677950aaeb89ed83e9c64b6e1982a733f31aa532e64",
+          "bytes": 546
+        },
+        {
+          "role": "head",
+          "path": "src/workers/ci-gate.ts",
+          "gitOid": "88266cda014b7eaac0110f78ed1879701ac5734c",
+          "sha256": "eaa2a0f3e9b132b2dfb33625a41b603b030f3e351068b86759058b2df13c5da1",
+          "bytes": 1187
+        },
+        {
+          "role": "head",
+          "path": "src/workers/cleanup.ts",
+          "gitOid": "d3f588ee2671dee2202ed4dec0f0b119c94267d0",
+          "sha256": "8cfca62284d3cd40cd89493d28c91a0963e1de7032e4af0c6b10dbbb4c41c82f",
+          "bytes": 2421
+        },
+        {
+          "role": "head",
+          "path": "src/workers/merge.ts",
+          "gitOid": "031ac9c94c7c9a8c7950d8e8a989a40ee1f29e93",
+          "sha256": "da26bb92d5161e0a51120f453351523109d90ce90ab09277d9f2e67a5c2b4ead",
+          "bytes": 3384
+        },
+        {
+          "role": "head",
+          "path": "src/workers/publication.ts",
+          "gitOid": "7642cf121f32146d34d5248c6ce930faf6926c06",
+          "sha256": "013c0770cbe4cdbb72b1d5731b7709d53d421ce581bb9b72b59807d774dbdeed",
+          "bytes": 4552
+        },
+        {
+          "role": "head",
+          "path": "src/workers/reconciler.ts",
+          "gitOid": "cb2c697f22db08ee5723e951c0b9f7b63ad5361b",
+          "sha256": "b828c918ec9222f3adfe39aada60160aee48663c0d0e4ad3ffdf47bc4a112e75",
+          "bytes": 2221
+        },
+        {
+          "role": "head",
+          "path": "src/workers/review.ts",
+          "gitOid": "530796c5e0fae7fde53f31ffef0d675f6531c087",
+          "sha256": "4b64af1b1712ff2a38fd225092b9c91cb48c9d66aa129ef2642631ebac8ce324",
+          "bytes": 5596
+        },
+        {
+          "role": "head",
+          "path": "src/workers/scheduler.ts",
+          "gitOid": "d63a95b972d8f9c6a0bba2a07a548f96dc8ae5d0",
+          "sha256": "fbea7be65dc7547249d6e5985e283dabf3cc807dac8ae73241e95426ac840a2e",
+          "bytes": 2499
+        },
+        {
+          "role": "head",
+          "path": "src/workers/synthesis.ts",
+          "gitOid": "3562bc6f0f5f7cca50ffda382708e8681f68c3e7",
+          "sha256": "640f9c932458c45fae1b60786ee19f77c35080084eb5810f97ece43913bc1e06",
+          "bytes": 7868
+        },
+        {
+          "role": "head",
+          "path": "src/workspace/cleanup.ts",
+          "gitOid": "a00d70ff2b2447c54a2c7b420facea7bee1668a8",
+          "sha256": "59f509c6aead7f4dc5ec39ccf65f1c0aecd93e3623840f870de4888a5ca71ffb",
+          "bytes": 1031
+        },
+        {
+          "role": "head",
+          "path": "src/workspace/clone.ts",
+          "gitOid": "c8fb692c7452b93d7db614f1bc24a72aa42349e1",
+          "sha256": "8febe24f5c4ef72cb027e030464d7d0fbb80121d5caca273e9e24de939f28e49",
+          "bytes": 7649
+        },
+        {
+          "role": "head",
+          "path": "src/workspace/readonly.ts",
+          "gitOid": "1e95f68dc036565d932b812ac2da80ea56e8963e",
+          "sha256": "273c0504d290918d1705904af01a94b050bcf3d6a0e424eeb794df6f67cc9b09",
+          "bytes": 2561
+        },
+        {
+          "role": "head",
+          "path": "systemd/parang.env.example",
+          "gitOid": "dd3fb4c266156983fabe123be3b5a59b36a1a22e",
+          "sha256": "3c966e6e32015e31cd85e378ef0ebbb5b47e83bae7c91573eab383e1dcd3e208",
+          "bytes": 802
+        },
+        {
+          "role": "head",
+          "path": "systemd/parang.service",
+          "gitOid": "e379c21b59651040bd366fcfc7a253b1d4e52b2e",
+          "sha256": "6d176c6d2dfa3d925057a1b2e626f4f5a691166de2b69128cfe6ad7c9540b193",
+          "bytes": 1270
+        },
+        {
+          "role": "head",
+          "path": "test/branch-evidence.test.ts",
+          "gitOid": "9d1bfe7ce7500cd4135aae74cd777b7839269360",
+          "sha256": "aa4db7c49dbfce00f650d15d923dddd928b9abed50d80daa65ecefaf02620ae2",
+          "bytes": 1558
+        },
+        {
+          "role": "head",
+          "path": "test/ci-evidence.test.ts",
+          "gitOid": "0a200128ecb77a13563361150f30957d5191f828",
+          "sha256": "c8de2506ce2cb6a390bd0bae5d1344ed81f9cf545ebf23840fc27ee2f87b0962",
+          "bytes": 2018
+        },
+        {
+          "role": "head",
+          "path": "test/ci-failure.test.ts",
+          "gitOid": "cbcca918f1107a60f04e4ae45bc36a862222e903",
+          "sha256": "40ab49b40a9e12ae962c286a7b42db320c67846d9b03b944f434eca6bdaa3cfa",
+          "bytes": 8117
+        },
+        {
+          "role": "head",
+          "path": "test/cli.test.ts",
+          "gitOid": "58728c89f570574fe46c2dbbfb101146f763c39a",
+          "sha256": "8b95eeaad16d4867f6d16c11860092e0280135cd24f93c9007fec17c5fe73429",
+          "bytes": 7836
+        },
+        {
+          "role": "head",
+          "path": "test/config.test.ts",
+          "gitOid": "9e6f930a4d131fca28f597d0c4ede3e6f09d1cb2",
+          "sha256": "98d30c1054b7f6b9d97be3b09b235a4f9d597776ac1667949aea405c65b9eb22",
+          "bytes": 6449
+        },
+        {
+          "role": "head",
+          "path": "test/contracts.test.ts",
+          "gitOid": "bd0c6203b06862586f4cff2275afb9e47ca47705",
+          "sha256": "2d9c6acddb96213000f78ae41b6988c9582f4761d68687133f656f95189c054d",
+          "bytes": 1100
+        },
+        {
+          "role": "head",
+          "path": "test/daemon.test.ts",
+          "gitOid": "b27b2008c2d40898ad6dea102ad258aee78b4f05",
+          "sha256": "34a2eaac0a6eab9c2f6d6810b38fa3769ae4514ca15b8e51905de4788fff6bcb",
+          "bytes": 33657
+        },
+        {
+          "role": "head",
+          "path": "test/evidence-recovery.test.ts",
+          "gitOid": "79cd7fd54829f259de3b4bcf52b4accdbe95263f",
+          "sha256": "5f45371aae018d549420f29c527ddf44102c5d075fb59107c767244f79a82ef2",
+          "bytes": 2764
+        },
+        {
+          "role": "head",
+          "path": "test/evidence-tools.test.ts",
+          "gitOid": "a4532fd30b66c494f95b75a358e6524d3811ae67",
+          "sha256": "9ec0df2f166e0f99179b2c049706ae8d6cc309da1db1ce8d5196e467533783f3",
+          "bytes": 4865
+        },
+        {
+          "role": "head",
+          "path": "test/github.test.ts",
+          "gitOid": "105dbaaa5cae487ef5645c973fc63abbbb302b72",
+          "sha256": "1a7509f764b4e08c61f3952c4b45ba7f453600d0e26fd7c7f7db9c4cf33a9c81",
+          "bytes": 18236
+        },
+        {
+          "role": "head",
+          "path": "test/notifications.test.ts",
+          "gitOid": "582b2abd056040ae4153436a19ad89350950d545",
+          "sha256": "f9371eb682cead8af97beb173e19d4907b6dcaf7f8b49c73e1c07143febadb0e",
+          "bytes": 3457
+        },
+        {
+          "role": "head",
+          "path": "test/orchestration.test.ts",
+          "gitOid": "fa79f0cf18c15e848ac88ea6d6e44a5e0912aced",
+          "sha256": "edcbd0ca215fd2c98108a94e7559dafd30a0039661ef2a8224394694e19b0df2",
+          "bytes": 13455
+        },
+        {
+          "role": "head",
+          "path": "test/production-evidence.test.ts",
+          "gitOid": "cf8312019130c2abdd6df9e0d5cb8484343bd03b",
+          "sha256": "97ed831bfeb370be02a918875b80d3c96bd6c90d62881d8001c0d686d0ee7bc6",
+          "bytes": 13181
+        },
+        {
+          "role": "head",
+          "path": "test/production-executor.coverage.test.ts",
+          "gitOid": "7430921ebebdd70aa77471af3a5c0e195940581b",
+          "sha256": "30dc1400471e1b1ee7e111513db81ca524f933b1493f078e51721faf0fc06389",
+          "bytes": 18381
+        },
+        {
+          "role": "head",
+          "path": "test/production-executor.execute.ts",
+          "gitOid": "3c30dc80db13caf63b659ac1585aeba286817aa6",
+          "sha256": "1f42257b25589eb603b799e81f2b1614671c9d8a0f110ec05686a82d5f3dd2fd",
+          "bytes": 7275
+        },
+        {
+          "role": "head",
+          "path": "test/production-executor.fixture.ts",
+          "gitOid": "093a3935776fe9d11b189f38c5504140425a0529",
+          "sha256": "9399dab362e158b4f787ee1943d335a3b126bcec9a4fbaf8aae2a7a1f3025368",
+          "bytes": 5358
+        },
+        {
+          "role": "head",
+          "path": "test/production-executor.test.ts",
+          "gitOid": "34153b7c36dfea42acdbe53491f066537d1b90f8",
+          "sha256": "d9b360504a0a86b88ddd3b260cfd1759f56a80d004f8ded654f69df610869934",
+          "bytes": 10666
+        },
+        {
+          "role": "head",
+          "path": "test/prompt-schema.test.ts",
+          "gitOid": "53b43551cbbdaabdb9408049a19639a8506131d6",
+          "sha256": "ec02430ea2520c698f69e64e39fbcbf744fe857beeb41d8eea4ca75256a019d4",
+          "bytes": 6600
+        },
+        {
+          "role": "head",
+          "path": "test/providers.test.ts",
+          "gitOid": "60189342412c1fe11296c93cfa3457618a46eb30",
+          "sha256": "22bf32ff84402dae5738490296fa1c431712dc028f3bc9110c6ee9818f6e89ce",
+          "bytes": 37407
+        },
+        {
+          "role": "head",
+          "path": "test/publication.test.ts",
+          "gitOid": "27f7277988d166e15966511d78c2e09004164373",
+          "sha256": "7315e95ac06b2dc4dd1bcb7d3f59ec497109c6f619207d7eee59932a24e1e867",
+          "bytes": 10360
+        },
+        {
+          "role": "head",
+          "path": "test/recovery.test.ts",
+          "gitOid": "471a59f1eb36d9971736fbffca3149a74d052143",
+          "sha256": "0e20b2a7871febabc8fb9d6cebb290dab5406690886cd778b56b0730fe4c8185",
+          "bytes": 13509
+        },
+        {
+          "role": "head",
+          "path": "test/review.test.ts",
+          "gitOid": "9469d3c64d4df02cf0991b96322600a583b35406",
+          "sha256": "333e81a67926e18db751f9fe6191836d064705f6abca6b924dd394fc6f8be2f6",
+          "bytes": 5275
+        },
+        {
+          "role": "head",
+          "path": "test/storage.test.ts",
+          "gitOid": "ef64704b0f0d0b2cffbbbfbad2a06b7c313dac1a",
+          "sha256": "804e81976a42481d07addff6e8fef30074ad6e66218ab08768255ebb907bd887",
+          "bytes": 6691
+        },
+        {
+          "role": "head",
+          "path": "test/workspace.test.ts",
+          "gitOid": "3f29eb6ef99fc67e77a120ca2baf58fb3fb8e414",
+          "sha256": "60891386c470230b3f3d3904d3c7c816f89224649aec62fe89f55981c86349f4",
+          "bytes": 8366
+        },
+        {
+          "role": "head",
+          "path": "tsconfig.json",
+          "gitOid": "832a47c4cc2c47afe4926f620b36833a72390a83",
+          "sha256": "18124871ef2170d0d65d47b2fce7a7591b5a7249e783c39517ea28c8ae6efd1d",
+          "bytes": 395
+        }
+      ]
+    },
+    {
+      "corpusId": "pandas-booster-pr-18",
+      "repository": "snowykr/pandas-booster",
+      "pullRequest": 18,
+      "baseOid": "e0c3b24888704ddbd9bb7905d8dd31dcd4e2e866",
+      "headOid": "47c20a076430e99cdce91c04d1a36c6df434fbb3",
+      "capture": {
+        "sha256": "603e91f36e5d9a57f58f9c31bf9b5bcb66f41244aa2c5e8031c78b0ea650fceb",
+        "bytes": 257110,
+        "lines": 7687,
+        "changedPaths": 52,
+        "additions": 4524,
+        "deletions": 2154
+      },
+      "bundle": {
+        "sealedEntries": 84,
+        "sealedBytes": 554410,
+        "sealedEntriesSha256": "0ee410dea69938fdbcfdaeb25619839954734d33dcc670be7c3537645ca5797f"
+      },
+      "changedPaths": [
+        {
+          "operation": "M",
+          "source": "README.md",
+          "target": "README.md"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/benchmark.py",
+          "target": "benchmarks/benchmark.py"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/cli.py",
+          "target": "benchmarks/cli.py"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/datasets.py",
+          "target": "benchmarks/datasets.py"
+        },
+        {
+          "operation": "A",
+          "target": "benchmarks/median_presets.py"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/profile_json.py",
+          "target": "benchmarks/profile_json.py"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/profile_json_payload.py",
+          "target": "benchmarks/profile_json_payload.py"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/reporting_stats.py",
+          "target": "benchmarks/reporting_stats.py"
+        },
+        {
+          "operation": "M",
+          "source": "benchmarks/runner.py",
+          "target": "benchmarks/runner.py"
+        },
+        {
+          "operation": "M",
+          "source": "python/pandas_booster/_rust.pyi",
+          "target": "python/pandas_booster/_rust.pyi"
+        },
+        {
+          "operation": "M",
+          "source": "src/aggregation.rs",
+          "target": "src/aggregation.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/aggregation/float.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/aggregation/float_tests.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/aggregation/integer.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/aggregation/integer_tests.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/aggregation/variance.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/aggregation/variance_tests.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/api_f64.rs",
+          "target": "src/groupby/api_f64.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/api_f64_stats.rs",
+          "target": "src/groupby/api_f64_stats.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/api_f64_stats_tests.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/api_i64.rs",
+          "target": "src/groupby/api_i64.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/mod.rs",
+          "target": "src/groupby/mod.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/profile.rs",
+          "target": "src/groupby/profile.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/result.rs",
+          "target": "src/groupby/result.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/routing.rs",
+          "target": "src/groupby/routing.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/routing_median.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/routing_median_estimates.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/groupby/routing_tests.rs",
+          "target": "src/groupby/routing_tests.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/sorted_median.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/sorted_median_dense.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/sorted_median_hooks.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/sorted_median_sparse.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/groupby/sorted_median_tests.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/median.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/python_wrappers/convert.rs",
+          "target": "src/python_wrappers/convert.rs"
+        },
+        {
+          "operation": "A",
+          "target": "src/python_wrappers/convert_tests.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/python_wrappers/mod.rs",
+          "target": "src/python_wrappers/mod.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/python_wrappers/register.rs",
+          "target": "src/python_wrappers/register.rs"
+        },
+        {
+          "operation": "M",
+          "source": "src/python_wrappers/single/sorted_f64.rs",
+          "target": "src/python_wrappers/single/sorted_f64.rs"
+        },
+        {
+          "operation": "M",
+          "source": "tests/benchmark/_report_output_helpers.py",
+          "target": "tests/benchmark/_report_output_helpers.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/benchmark/test_cli_contract.py",
+          "target": "tests/benchmark/test_cli_contract.py"
+        },
+        {
+          "operation": "A",
+          "target": "tests/benchmark/test_generate_docs_contract.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/benchmark/test_profile_json.py",
+          "target": "tests/benchmark/test_profile_json.py"
+        },
+        {
+          "operation": "A",
+          "target": "tests/benchmark/test_profile_json_evidence.py"
+        },
+        {
+          "operation": "A",
+          "target": "tests/benchmark/test_profile_json_payload.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/benchmark/test_report_output_stats.py",
+          "target": "tests/benchmark/test_report_output_stats.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/conftest.py",
+          "target": "tests/conftest.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/edge_cases/test_median_dispatch_contracts.py",
+          "target": "tests/edge_cases/test_median_dispatch_contracts.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/edge_cases/test_median_rollback_contracts.py",
+          "target": "tests/edge_cases/test_median_rollback_contracts.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/groupby/test_single_median.py",
+          "target": "tests/groupby/test_single_median.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/rust_stub_exports/_helpers.py",
+          "target": "tests/rust_stub_exports/_helpers.py"
+        },
+        {
+          "operation": "M",
+          "source": "tests/rust_stub_exports/test_export_surface.py",
+          "target": "tests/rust_stub_exports/test_export_surface.py"
+        }
+      ],
+      "sealedEntries": [
+        {
+          "role": "base",
+          "path": "README.md",
+          "gitOid": "efaf204732892923a744c85fde5a027ad4ab7755",
+          "sha256": "79ce016e98cdf33de6e146de323ca658b4a3ae55b08ff135f6d85e08f499206b",
+          "bytes": 22471
+        },
+        {
+          "role": "head",
+          "path": "README.md",
+          "gitOid": "b8be8916db1bd8a67165c940a2bd40fc6b37093b",
+          "sha256": "eb7f53fb05a6f566c19597befce37a9b37ec206f5b1bb256c6a5f32836d46ad6",
+          "bytes": 23791
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/benchmark.py",
+          "gitOid": "5536af884a492b71906a64bfeb2b239a74db2d8e",
+          "sha256": "6ddf89d1a3e4d75e2f149d18fef592127948e9a6f30e8b3cc52e9919200acb6f",
+          "bytes": 5087
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/benchmark.py",
+          "gitOid": "227fc3416868f324861895f3c3cb57dcaaa59e24",
+          "sha256": "d61473768ba80b3bf4b476c068df028a3071539efb97af413fa172a79e7e34a1",
+          "bytes": 5839
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/cli.py",
+          "gitOid": "f1b3c74821e9da8f664c118fc1707ea64ce2bdd7",
+          "sha256": "b55bce66199cd5cfa5365733a2cb1f765e04f42f218af19d37a937993dd7a849",
+          "bytes": 8623
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/cli.py",
+          "gitOid": "22c123d39847c07c43db439b00dcbb2de74ceafe",
+          "sha256": "53febb494baea5a3b5b19a1ae972c25e52263b7788574d1144d657822970ecfb",
+          "bytes": 8860
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/datasets.py",
+          "gitOid": "323059ab0098022abb8df6a9248c85a525d4cdb5",
+          "sha256": "04f9733ac85bdeada4d28694d77630a0f6ff9d2ee15c081a592f48645ede7b63",
+          "bytes": 6514
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/datasets.py",
+          "gitOid": "54a91bb62d0a87d0af273dfad3ebd7d69e1c8c4e",
+          "sha256": "e33dcd2753ba5d02b3bc8ddf50955765c580a563122e7e8cdc3a77e14873d38b",
+          "bytes": 8477
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/median_presets.py",
+          "gitOid": "b9cd8ac5b198f6a5ef5e659a888ac78c7bcfbe74",
+          "sha256": "14650962d08519a9ecd1f7820fe1d9af145877e00f3eb0274503f78fc7641fea",
+          "bytes": 3543
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/profile_json.py",
+          "gitOid": "43edacdb5de9c65ee37657fd9f78b2005ca6f185",
+          "sha256": "02913d4371a1a864acaf65f21b05239f02cd4fbbf011310106983264175d33c3",
+          "bytes": 8221
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/profile_json.py",
+          "gitOid": "d4baa0e2d178e38ce90256f313fe5b6c8a6baa23",
+          "sha256": "96982ec93e032a78f9212aa423d2a2f5cb2809fec34b0b1ea48b58f3b36af9ec",
+          "bytes": 9516
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/profile_json_payload.py",
+          "gitOid": "2b7f7c712594b4d36358827d772c8792585de323",
+          "sha256": "6bac0e0e6f2b4023424bcfd13df8dfe3dc6eb8b565935ecaecc8a39a4493c917",
+          "bytes": 7242
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/profile_json_payload.py",
+          "gitOid": "379f4d4034d2699ad5ee1ccc4482ff40e6165783",
+          "sha256": "66633fc93361efa18903d3428e01600d0642d3b375cc2a9ef982c36083f752fb",
+          "bytes": 9997
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/reporting_stats.py",
+          "gitOid": "35e88258d9ccd1318c71aebaeaa0e943e10ccc59",
+          "sha256": "ba9d762cede509611a089c1cca58bcaa1f09edb20cf840e8ed2b65e92923ddab",
+          "bytes": 5049
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/reporting_stats.py",
+          "gitOid": "908bdd4020bce47c3406af9bd6d71e5035f4b1fd",
+          "sha256": "f0d47a8112e595f032baf4ce56d7b5788949b6a47e3505063b14caacfc76d6f5",
+          "bytes": 7106
+        },
+        {
+          "role": "base",
+          "path": "benchmarks/runner.py",
+          "gitOid": "dbe72908490da7f8d810583adf1700fb26e17ad8",
+          "sha256": "9540ba77e53a717c72a85e969da028768ad790bc746a9f5f77b88ebbcd44f175",
+          "bytes": 8607
+        },
+        {
+          "role": "head",
+          "path": "benchmarks/runner.py",
+          "gitOid": "a123f6520186b4b5fff7c28c6a73bf15b503da91",
+          "sha256": "221c777a7b35eaebf26b127a7e5ba902a7023cd07ea71159f5418971bd55f93c",
+          "bytes": 8717
+        },
+        {
+          "role": "base",
+          "path": "python/pandas_booster/_rust.pyi",
+          "gitOid": "ce64ff5414d99101ecd7d460c78ae1e2dc930579",
+          "sha256": "9ff19384697f572f6454f6b861c3c1d730bf974fd5d96df582f3c195548407a0",
+          "bytes": 19907
+        },
+        {
+          "role": "head",
+          "path": "python/pandas_booster/_rust.pyi",
+          "gitOid": "bca657e103739be66dd52ca26597a47dafccdc35",
+          "sha256": "94b9eeca63a95ee251fc168b165ae90341e5d4d57c31163823b3be18f27b870c",
+          "bytes": 10598
+        },
+        {
+          "role": "base",
+          "path": "src/aggregation.rs",
+          "gitOid": "d096afe18871907e0383888000bd5d6bd495d08a",
+          "sha256": "865feb4f3e0408d0c7b8616a35d0016fa52c13804d4d3ff25daddeac035d0f4d",
+          "bytes": 33067
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation.rs",
+          "gitOid": "722bfea20183f541e61be284f6ff6c05f824c03d",
+          "sha256": "a42d183f712ce858b38182b7807a65ab34ce0eaec1892ee23d19037682fc2535",
+          "bytes": 1838
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation/float.rs",
+          "gitOid": "93a64f48cf0f19c0f8f59be0e99b148ed4bbad75",
+          "sha256": "02c07f1b076550b5b44a12b1f2eeceb05ade8a19412e6deb0d3b9a75db35dc5e",
+          "bytes": 4470
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation/float_tests.rs",
+          "gitOid": "28c8b1555e2b006522a84fcb55963d97fa13729d",
+          "sha256": "8dbe2c7ac675ed9d7f9550f06fd384905cad485ee407199a55fdf2981e42e7ad",
+          "bytes": 5603
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation/integer.rs",
+          "gitOid": "c98740cc2e627efb0d29ec7276f8dcd42e5e5f9f",
+          "sha256": "02b88249b95bf8e299ee7d3fd501a1059cb5c439c7e999420ce0251b248a8849",
+          "bytes": 3984
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation/integer_tests.rs",
+          "gitOid": "1668d374623e5c1be113886bc5d98c4c61cf7def",
+          "sha256": "b343b7f6caf9f3bddf5ccb2297d5b0c0f6677e53166bcd6d15b37e7cde16aa13",
+          "bytes": 3961
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation/variance.rs",
+          "gitOid": "1fe32f57895d7503e40bb71cf754ef830e1deeda",
+          "sha256": "f640bac87d3c87030e4d8857edaa88488fb395afe2bec88ada6b3afdd92d8c50",
+          "bytes": 3278
+        },
+        {
+          "role": "head",
+          "path": "src/aggregation/variance_tests.rs",
+          "gitOid": "de015f19a51798d7c570d30cddc27443080a0895",
+          "sha256": "57545fbe886eb427919b91ef3aff53d79a7b644f0173439f24cea3042e33f39c",
+          "bytes": 3824
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/api_f64.rs",
+          "gitOid": "266777590da32add8e897e418772bc7fd9371d34",
+          "sha256": "9cb4b911fecfea70c2d7573970fdf9f485aee0b8326f5efa53e8ea464b99736d",
+          "bytes": 3835
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/api_f64.rs",
+          "gitOid": "6939f01fd90358cf4c477fc19bca554c4f1a2c09",
+          "sha256": "3096dc27a85bf79ef1f55e9b628941c03b86285193925b3b6f5108ec0956858d",
+          "bytes": 5011
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/api_f64_stats.rs",
+          "gitOid": "4701ae2fa56517b9612d2197c8b030041ad6cad4",
+          "sha256": "a65ecb377cf27459ae3b1d08ff27e5dfc54ebaa1eb7f6e6478b5cec0d50c126e",
+          "bytes": 5555
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/api_f64_stats.rs",
+          "gitOid": "adcd34a84fc52802a929171f536a58fe6035615c",
+          "sha256": "9983c996316bb5d65a8f086d2ab370118787c72275cbe8602daaad309e77389c",
+          "bytes": 8143
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/api_f64_stats_tests.rs",
+          "gitOid": "e7f8845990b0fa390b00946ca8cc050e916b5e39",
+          "sha256": "4de6b3fce4da1294969b873e87ae33e8b9881e6eb9ff98c701802d76d0573f41",
+          "bytes": 3347
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/api_i64.rs",
+          "gitOid": "3f0fd83b96380dd2e2ee33dc2115e4767a587572",
+          "sha256": "a85bb59554e43a7dd7a4e9995fd7c327922d4c00b768817efd43b48dd92704e3",
+          "bytes": 7112
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/api_i64.rs",
+          "gitOid": "33ad57a23f294612debd2f1bde808d7be8204c7e",
+          "sha256": "d28e551e9707ab66c2ee229570844376b97f2644a7097b2844f1ea8223d04123",
+          "bytes": 8346
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/mod.rs",
+          "gitOid": "a02999cdef0cef0a5e4ba0d54d300861114bd7c4",
+          "sha256": "e13d74618428912fe06081aa2dff1a3a40551ac03e74bcf1003fcdafea52965b",
+          "bytes": 841
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/mod.rs",
+          "gitOid": "211ffdcbe38fe281e1c842437cff8591218593f5",
+          "sha256": "dab3057a35ba60393e95ddf2a83b45e01ea7730d104a4cfdfca0cb5546d3f1a6",
+          "bytes": 1062
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/profile.rs",
+          "gitOid": "20f77c1f17b7fe35a048fcb453a7b428670b4f12",
+          "sha256": "a608a979368512612b8105b3f01907febbe0a99e713d56ce3f2e408822ff0290",
+          "bytes": 8142
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/profile.rs",
+          "gitOid": "b7a169ddb97f3b30572a23d804fd2afabd353fdd",
+          "sha256": "dc8b6346049b132524b4a9d33dc9f0d5eb9ca3596d6e8eecf76d9397eb49e28d",
+          "bytes": 8130
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/result.rs",
+          "gitOid": "e3382f875634d9ba5887ca82098f040aadf6c3d4",
+          "sha256": "518c972e17db23c2bade4a6f80bbcd20cb1b366010c713200e707623b35a0731",
+          "bytes": 630
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/result.rs",
+          "gitOid": "49c37675d314660ee128286c650b021f8093f7eb",
+          "sha256": "f60d0035ce05e167deaf414922ef670fdafbdaed69ae55309bb02f4522b8aeae",
+          "bytes": 1559
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/routing.rs",
+          "gitOid": "e88cc14c6f906d8da46451c8489f27e625da0d24",
+          "sha256": "b5953040c41d304ef461c109cddb3961313ca523ef505ae84efb6e8eeeda2adb",
+          "bytes": 1350
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/routing.rs",
+          "gitOid": "72e3053dd64ef450c1cf18e18508fa73a4c7a7f4",
+          "sha256": "a7a23eb465839fb81b1f1d54f216246b0bb6056164a9322544a582a4f2433e10",
+          "bytes": 4465
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/routing_median.rs",
+          "gitOid": "f863879f23b864096ad1285991a48b8d93f487e7",
+          "sha256": "0ed9b1b3529013719381b1f30433703f0e8df5f00b75ae90845b09c9062e1730",
+          "bytes": 6548
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/routing_median_estimates.rs",
+          "gitOid": "e18e51990f781ac28fd2df59f19ef5a48c8bd836",
+          "sha256": "d5e860191532d654193c44625123742b8c63cec5f7f0ffc6dcf720c3723e5169",
+          "bytes": 4848
+        },
+        {
+          "role": "base",
+          "path": "src/groupby/routing_tests.rs",
+          "gitOid": "9c6f9195359ea61b28626b0c287b543456dc6f87",
+          "sha256": "86580cd2868c73cd38a1a136c5fa3940fd81fe3b8bf7c6a2f27202d20cf0a565",
+          "bytes": 6864
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/routing_tests.rs",
+          "gitOid": "2ffbe870291ab5ef0f564a3e5074e8b708c2dbeb",
+          "sha256": "5e70d62e349c4636ea02feea584b12c794819552b424d323787a623b4ebc1b25",
+          "bytes": 12447
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/sorted_median.rs",
+          "gitOid": "45c77467f63759d1f1d55890a8573379bb72ceb3",
+          "sha256": "039aa356d0a3c7238ede790ecc2cefdd9a2e725720ef85b2842fcf3b20096006",
+          "bytes": 7059
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/sorted_median_dense.rs",
+          "gitOid": "dd6384e693dfb71b399732334f65e517048ece01",
+          "sha256": "aad64d6ed7db6ee5e341ca79fa2ec7b003047128a567dae251613aece627b847",
+          "bytes": 5183
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/sorted_median_hooks.rs",
+          "gitOid": "551db1e02d73e34bd656dc30dbc1ab30b3f8554e",
+          "sha256": "e232ad3cc3cac311b8928c636a53277c29a819ac6383be7b7620559624444e34",
+          "bytes": 1211
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/sorted_median_sparse.rs",
+          "gitOid": "4efae39e0ecb704afc01745353e05562f2ecee58",
+          "sha256": "1e9cfc6eb94e466e7930e11f9ed528a862a0bb54166d6cb81cf63abf23d20910",
+          "bytes": 4518
+        },
+        {
+          "role": "head",
+          "path": "src/groupby/sorted_median_tests.rs",
+          "gitOid": "6a4128d8c57d4ebc7553972620c80acf5413712c",
+          "sha256": "fd8112c7a70c171265c5dedb6200d466fa2bcb56afd94c117dffbe03bcaa1f1d",
+          "bytes": 11213
+        },
+        {
+          "role": "head",
+          "path": "src/median.rs",
+          "gitOid": "5e32b294175739926be5dd0ecd58548adbd827c7",
+          "sha256": "8b92d5465b3a7bb0ba9c9469f202ea0368f2c2e4771560348f9783efc6d7064d",
+          "bytes": 6640
+        },
+        {
+          "role": "base",
+          "path": "src/python_wrappers/convert.rs",
+          "gitOid": "ef870df315aa7eb844fc532581c6172d54747694",
+          "sha256": "234ae7c808b0c1fcad1813c16d608471f02c34cbf5e95b69e49b6ee47d5c44f5",
+          "bytes": 10145
+        },
+        {
+          "role": "head",
+          "path": "src/python_wrappers/convert.rs",
+          "gitOid": "d834d857b357355d2cc10d1084d2628d62e439b7",
+          "sha256": "8fd7929b3a5b783afe91f41fca7741b49f5195cf693d5c29c7e0aef1d5635884",
+          "bytes": 10999
+        },
+        {
+          "role": "head",
+          "path": "src/python_wrappers/convert_tests.rs",
+          "gitOid": "deded378c7a90314076ba1bbc58b0c2c45d813f1",
+          "sha256": "4f7ea6c006dcb903f7330594f3347538d6811ed240446fff54c1e74ac135f3d0",
+          "bytes": 2797
+        },
+        {
+          "role": "base",
+          "path": "src/python_wrappers/mod.rs",
+          "gitOid": "c79d2152e0efe8f0e5dbec63ffd74e8b9b6739d4",
+          "sha256": "7a424bbf082c47ef899e37b07eb62e02e4dcea3287fe95b49b7018ffb6d18815",
+          "bytes": 117
+        },
+        {
+          "role": "head",
+          "path": "src/python_wrappers/mod.rs",
+          "gitOid": "326d16d373b4b9869d344a2b9434d21b973d27e3",
+          "sha256": "75425b5ddf070ac1927bb08a50db6bcf00cb094f8a558c41c6eced73add100d2",
+          "bytes": 150
+        },
+        {
+          "role": "base",
+          "path": "src/python_wrappers/register.rs",
+          "gitOid": "4d0a651d7d001d07f737d20c11a9f514776eb7c4",
+          "sha256": "0a353d78371637d3c340b8b57e815ad609805719eb1063e222fed8647865e4d7",
+          "bytes": 6563
+        },
+        {
+          "role": "head",
+          "path": "src/python_wrappers/register.rs",
+          "gitOid": "a82eff96baae8379b8c2b630b49f9a872f5335b0",
+          "sha256": "c776c42febe540f4e12ad481779f93221fd8e86255f7767689ce7952ed283a7e",
+          "bytes": 6606
+        },
+        {
+          "role": "base",
+          "path": "src/python_wrappers/single/sorted_f64.rs",
+          "gitOid": "24f10bbe93e3562161ebe997fc4b2577edb026d1",
+          "sha256": "f9167f933c93809aeed7cf61b91f61e2ee633654ebd2495fa519a8f5d0242465",
+          "bytes": 5351
+        },
+        {
+          "role": "head",
+          "path": "src/python_wrappers/single/sorted_f64.rs",
+          "gitOid": "8adc904bff61c15c3af067fef0caf3538c7eef32",
+          "sha256": "6beb3fa6d39cf1ae89a2ca4c837d40c09967e5a15f5ec56f189cb156a26cd3ee",
+          "bytes": 6189
+        },
+        {
+          "role": "base",
+          "path": "tests/benchmark/_report_output_helpers.py",
+          "gitOid": "cbc7e23732ea1ed3259b07d0a4096b94bdde7b8e",
+          "sha256": "881710bb95bac679859e7187490e9a130cd53ebea2d2be4bb6244aa505f90a55",
+          "bytes": 3531
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/_report_output_helpers.py",
+          "gitOid": "a707575454b7a206794a51cf9b6b04753c738076",
+          "sha256": "f76c85a9a3cab1a7da35b3aab188be2ad34f36096ef258aa314129ea7da9c84e",
+          "bytes": 3614
+        },
+        {
+          "role": "base",
+          "path": "tests/benchmark/test_cli_contract.py",
+          "gitOid": "7e74a7fec1b9d2d5a0fec33fe53f9022c551a24c",
+          "sha256": "15e81b00ad7740aa100a2743a1a2947da04a419458fc0e4eb54266d672247d9e",
+          "bytes": 10217
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/test_cli_contract.py",
+          "gitOid": "929393487754a89f36ee62707ce9f3771c1d4705",
+          "sha256": "8b383f128be2205ae5410d9778259e30b4304c7077a644f9e707cd621a7361ef",
+          "bytes": 8130
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/test_generate_docs_contract.py",
+          "gitOid": "8f046114e2b64ec6ecd8017ac4db912782bf62de",
+          "sha256": "1e0e3bf8a23689a9029bce4e347a48350722f1f14eda977e4d72bc5e9e080a5a",
+          "bytes": 4259
+        },
+        {
+          "role": "base",
+          "path": "tests/benchmark/test_profile_json.py",
+          "gitOid": "91f0c9f8b64e46f968cb92047ab00b6fb54926f6",
+          "sha256": "0df985a54e4409f3560d0b33e4b52172c76e0d27d8966ae96e6c889671ed3dc2",
+          "bytes": 8227
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/test_profile_json.py",
+          "gitOid": "7109c1065966489e27f6081b082854b6aab585ed",
+          "sha256": "f69853818cbe82d15e44f877e818912afb2f79ae0edb272a277bed6a42e1e317",
+          "bytes": 7210
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/test_profile_json_evidence.py",
+          "gitOid": "731d42eb82006f4c77f680fde178655852eae2a7",
+          "sha256": "e461613b3868b7096bfb5ffc5a51eb69f3b66edc57abddf18b7a2ccd09be21b6",
+          "bytes": 3377
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/test_profile_json_payload.py",
+          "gitOid": "97d645a8258e035538598a6b0d3d1451901ba0e0",
+          "sha256": "ad8668e2f63bb8d08f4f569193fb3fe028e32a7a408307249ae7f7c8fcb29878",
+          "bytes": 5413
+        },
+        {
+          "role": "base",
+          "path": "tests/benchmark/test_report_output_stats.py",
+          "gitOid": "2b55bfc3bde17702234ea06a5e031def25573288",
+          "sha256": "a0214e2664dd9fd25686011bed07660403e3e651bed00bd57eb2eda0a415374d",
+          "bytes": 1147
+        },
+        {
+          "role": "head",
+          "path": "tests/benchmark/test_report_output_stats.py",
+          "gitOid": "25add6f1a218c6e72360d57b3d5044f7ffdea6bc",
+          "sha256": "e4f56ffcd32b66132cc325f376305c1374bdfdb80d4a44f7136535ba5f4c3464",
+          "bytes": 2574
+        },
+        {
+          "role": "base",
+          "path": "tests/conftest.py",
+          "gitOid": "31fa9e6f70c7dfc0e44b14261072bb440e7e2f25",
+          "sha256": "e6ad0cc7b0e7784739c938a69d0501155092dd353728763f8767a758d90253f9",
+          "bytes": 6334
+        },
+        {
+          "role": "head",
+          "path": "tests/conftest.py",
+          "gitOid": "bc0ac8a320ebc2c1bb5601aa7177d4d4e5908d7a",
+          "sha256": "5999cae7252585f6e36525fb5ed399198db2f84a8d87b6bffb71836222eddd5e",
+          "bytes": 6541
+        },
+        {
+          "role": "base",
+          "path": "tests/edge_cases/test_median_dispatch_contracts.py",
+          "gitOid": "1755ab55a53088bdf09497a3526b069e841494e4",
+          "sha256": "84c0fedaf6c64f168dd538cc52794a4ed42fc06313009ac6a638849882e4d9bf",
+          "bytes": 5561
+        },
+        {
+          "role": "head",
+          "path": "tests/edge_cases/test_median_dispatch_contracts.py",
+          "gitOid": "891bd07b0d9f4ef1afc85cd9b0ae834545ce9b26",
+          "sha256": "f60c970d7c6a24a7e6150a1f9b59f016210151c498e06ef55268bbbb72be539f",
+          "bytes": 6986
+        },
+        {
+          "role": "base",
+          "path": "tests/edge_cases/test_median_rollback_contracts.py",
+          "gitOid": "bdad65a1aaf053bd6f931cc76900e20bbe092168",
+          "sha256": "735117c34fd4c23ed9ec14f295c65d754f666826dca18f5a352196353b3b5e74",
+          "bytes": 4569
+        },
+        {
+          "role": "head",
+          "path": "tests/edge_cases/test_median_rollback_contracts.py",
+          "gitOid": "7143a789919d9c7262a197fab0ce2fd9229f2869",
+          "sha256": "51fb2fc0ed1f9e130cba93325896dbfbb31281d41e57c1fb77684731ec45884b",
+          "bytes": 6015
+        },
+        {
+          "role": "base",
+          "path": "tests/groupby/test_single_median.py",
+          "gitOid": "8e61a42fdd907e852a20ceea0cc58913d52873eb",
+          "sha256": "e33adc85280e4ea9b4b74f561e43f8dc8e916f9b16e2eab8aa32ad8fe43dd2fb",
+          "bytes": 3559
+        },
+        {
+          "role": "head",
+          "path": "tests/groupby/test_single_median.py",
+          "gitOid": "50b6994053958cf87f1242ad02a10d2da7b2b40f",
+          "sha256": "2eb962e2504e8f4804775e8fac8865ffa60f522aaec2763011b0cad0c2c91173",
+          "bytes": 4863
+        },
+        {
+          "role": "base",
+          "path": "tests/rust_stub_exports/_helpers.py",
+          "gitOid": "29c8ade1f778cb5cbb871fa8ad0a500b06b51e15",
+          "sha256": "67291967513dc81603950ce5b5a98a1fe0ab75afd23dee810a3218fa60c95429",
+          "bytes": 8247
+        },
+        {
+          "role": "head",
+          "path": "tests/rust_stub_exports/_helpers.py",
+          "gitOid": "222c6ab7e118738de5d8d2457f4ead15dd138f59",
+          "sha256": "8bb3e1084a245ea7428da01165486648cf3a1e379efc079e0ebd1d106756034e",
+          "bytes": 8325
+        },
+        {
+          "role": "base",
+          "path": "tests/rust_stub_exports/test_export_surface.py",
+          "gitOid": "0ef6c494a09a2f6e95eab4bb46f230f2fc97109d",
+          "sha256": "09608e435c713b6310bcbed2e41605de88d41fc83fdec59a298fc2825f73cade",
+          "bytes": 2070
+        },
+        {
+          "role": "head",
+          "path": "tests/rust_stub_exports/test_export_surface.py",
+          "gitOid": "601ec2a707fe730992e9053e3f32b6c700b718e5",
+          "sha256": "4ce89cbeeda41854a45ec4e9949bea994b946d0f7ffc0c7b5c2a5aecec3f6693",
+          "bytes": 2475
+        }
+      ]
+    }
+  ]
+}

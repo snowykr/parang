@@ -1,5 +1,7 @@
 import type { ProviderRequest } from "./types.js";
 
+export const MAX_PROVIDER_READ_BYTES = 262_144;
+
 export function toolDeclaration(request: ProviderRequest): object | undefined {
   if (request.tool === undefined) return undefined;
   return {
@@ -20,7 +22,7 @@ export function toolDeclaration(request: ProviderRequest): object | undefined {
             limit: { type: "integer", minimum: 1, maximum: 100, description: "list only" },
             entryId: { type: "string", description: "read only" },
             offset: { type: "integer", minimum: 0, description: "read only" },
-            length: { type: "integer", minimum: 1, maximum: 8192, description: "read only" },
+            length: { type: "integer", minimum: 1, maximum: MAX_PROVIDER_READ_BYTES, description: "read only" },
             query: { type: "string", maxLength: 512, description: "search only" },
             maxResults: { type: "integer", minimum: 1, maximum: 20, description: "search only" },
           },

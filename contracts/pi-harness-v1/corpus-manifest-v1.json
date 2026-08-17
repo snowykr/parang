@@ -9,13 +9,21 @@
       "baseOid": "96e0772fadfe7a9c302c35c4814277438a46f513",
       "headOid": "e526b2709e9813569dc95a67198826fcfad1c3db",
       "capture": {
-        "command": "git diff --no-ext-diff --binary 96e0772fadfe7a9c302c35c4814277438a46f513 e526b2709e9813569dc95a67198826fcfad1c3db",
         "sha256": "f4984fa6d610aa1fc519163597b9cf938989b3bee09c34540974dcc5e5f5a250",
         "bytes": 739375,
         "lines": 12919,
         "changedPaths": 107,
         "additions": 12273,
         "deletions": 0
+      },
+      "bundle": {
+        "sealedEntries": 107,
+        "sealedBytes": 708049,
+        "sealedEntriesSha256": "907aaf387b983f768c366e85f3e6613825267f09789a75fe9e4d2b1e2c4f70f3"
+      },
+      "coverageFixture": {
+        "path": "fixtures/corpus-coverage-v1.json",
+        "sha256": "4238e3e9b28c57b695843803f31c24504024d37540eccb0fa774a1662caa1993"
       }
     },
     {
@@ -25,16 +33,24 @@
       "baseOid": "e0c3b24888704ddbd9bb7905d8dd31dcd4e2e866",
       "headOid": "47c20a076430e99cdce91c04d1a36c6df434fbb3",
       "capture": {
-        "patchBytes": 256797,
-        "diffLines": 7687,
+        "sha256": "603e91f36e5d9a57f58f9c31bf9b5bcb66f41244aa2c5e8031c78b0ea650fceb",
+        "bytes": 257110,
+        "lines": 7687,
         "changedPaths": 52,
         "additions": 4524,
-        "deletions": 2154,
-        "sealedBundleEntries": 94,
-        "sealedBundleBytes": 863780
+        "deletions": 2154
+      },
+      "bundle": {
+        "sealedEntries": 84,
+        "sealedBytes": 554410,
+        "sealedEntriesSha256": "0ee410dea69938fdbcfdaeb25619839954734d33dcc670be7c3537645ca5797f"
+      },
+      "coverageFixture": {
+        "path": "fixtures/corpus-coverage-v1.json",
+        "sha256": "4238e3e9b28c57b695843803f31c24504024d37540eccb0fa774a1662caa1993"
       }
     }
   ],
   "ordering": "corpusId-utf8-ascending",
-  "authority": "phase-0-fixture-only"
+  "authority": "runtime-deployable-v1"
 }

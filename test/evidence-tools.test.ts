@@ -29,6 +29,15 @@ test("BundleTool search rejects corrupt authorized bytes without returning match
   expect(tool.transcript().calls).toHaveLength(1);
 });
 
+test("BundleTool search bounds queries by UTF-8 bytes", () => {
+  const tool = toolWith(new TextEncoder().encode("é"));
+  expect(tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "search", args: { query: "é".repeat(256), maxResults: 1 } })).toMatchObject({ status: "ok" });
+  expect(tool.call({ tool: "parang_bundle_read", callIndex: 1, op: "search", args: { query: "é".repeat(257), maxResults: 1 } })).toMatchObject({
+    status: "error",
+    error: { code: "INVALID_ARGUMENT" },
+  });
+});
+
 test("BundleTool construction rejects a descriptor for a different bundle root", () => {
   const bytes = new TextEncoder().encode("needle");
   expect(() => toolWith(bytes)).not.toThrow();

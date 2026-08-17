@@ -47,13 +47,17 @@ interface RouteDependencies {
 
 async function invoke<T>(
   routeId: "Challenger1" | "Challenger2" | "Synthesizer",
-  prompt: string,
+  buildPrompt: () => Promise<string>,
   outputValidator: OutputValidator<T>,
   dependencies: RouteDependencies,
   sessionId?: string,
 ): Promise<RouteAttemptOutcome<T>> {
   const budget = dependencies.budget;
   const exhausted = () => budget !== undefined && (budget.signal.aborted || budget.now() >= budget.deadlineMs || budget.remainingRouteAttempts <= 0);
+  if (exhausted()) return { kind: "exhausted", attempts: [] };
+  if (!await dependencies.isCurrent()) return { kind: "cancelled", attempts: [] };
+  if (exhausted()) return { kind: "exhausted", attempts: [] };
+  const prompt = await buildPrompt();
   if (exhausted()) return { kind: "exhausted", attempts: [] };
   if (!await dependencies.isCurrent()) return { kind: "cancelled", attempts: [] };
   if (exhausted()) return { kind: "exhausted", attempts: [] };
@@ -74,7 +78,7 @@ async function invoke<T>(
 /** Executes challengers and advisory synthesis; every route must succeed before a value may be published. */
 export async function runSynthesis(dependencies: SynthesisDependencies): Promise<SynthesisOutcome> {
   const attempts: RouteAttemptOutcome<unknown>[] = [];
-  const first = await invoke("Challenger1", await dependencies.challengerOnePrompt(dependencies.primary), (output): ChallengerOneEnvelope => {
+  const first = await invoke("Challenger1", () => dependencies.challengerOnePrompt(dependencies.primary), (output): ChallengerOneEnvelope => {
     const envelope = parseEnvelope(output, dependencies.expectedOutput);
     if (envelope.kind !== "challenger1" || envelope.payload.kind !== "challenger1") {
       throw new ProviderOutputValidationError("provider output must be a Challenger1 result");
@@ -95,7 +99,7 @@ export async function runSynthesis(dependencies: SynthesisDependencies): Promise
     const candidateId = finding.id;
     const prompt = promptByCandidate.get(candidateId);
     if (prompt === undefined) throw new ProviderOutputValidationError("Challenger2 prompts must exactly match accepted missed findings");
-    const result = await invoke("Challenger2", prompt, (output): ChallengerTwoEnvelope => {
+    const result = await invoke("Challenger2", () => Promise.resolve(prompt), (output): ChallengerTwoEnvelope => {
       const envelope = parseEnvelope(output, dependencies.expectedOutput);
       if (envelope.kind !== "challenger2" || envelope.payload.kind !== "challenger2" || envelope.payload.result.candidateId !== candidateId) {
         throw new ProviderOutputValidationError(`provider output must confirm missed finding ${candidateId}`);
@@ -107,7 +111,7 @@ export async function runSynthesis(dependencies: SynthesisDependencies): Promise
     if (result.kind === "exhausted") return { kind: "exhausted", routeId: "Challenger2", attempts };
     challengerTwo.push(result.output.payload);
   }
-  const synthesis = await invoke("Synthesizer", await dependencies.synthesizerPrompt(challengerOne, challengerTwo), (output): SynthesizerEnvelope => {
+  const synthesis = await invoke("Synthesizer", () => dependencies.synthesizerPrompt(challengerOne, challengerTwo), (output): SynthesizerEnvelope => {
     const envelope = parseEnvelope(output, dependencies.expectedOutput);
     if (envelope.kind !== "synthesizer" || envelope.payload.kind !== "synthesizer") {
       throw new ProviderOutputValidationError("provider output must be a Synthesizer result");

@@ -13,6 +13,7 @@ Group=parang
 WorkingDirectory=/opt/parang
 EnvironmentFile=/etc/parang/parang.env
 Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
+LoadCredential=parang-pi-harness-token
 ExecStart=/usr/bin/bun run src/cli/bin.ts daemon
 Restart=on-failure
 RestartSec=5s

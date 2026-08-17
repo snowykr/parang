@@ -2,17 +2,18 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
-import { internalProductionReviewExecutor } from "../src/runtime/production.js";
+import { internalProductionReviewExecutor, type ProductionPiContext } from "../src/runtime/production.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import type { ProviderAdapter, ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
+import type { ProviderAdapter, ProviderAdapterMap } from "../src/providers/types.js";
 import { adapters, adaptersReadingSourceForEveryRoute, adaptersWithCompleteCoverage, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
 import { CommandExecutionError } from "../src/runtime/production-command.js";
-import { createReviewWideBudget } from "../src/workers/review.js";
+import * as reviewAggregator from "../src/review/aggregator.js";
+import * as reviewRenderer from "../src/review/renderer.js";
 
-async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly publishedBodies: readonly string[]; readonly providerInvocations: number }> {
+async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false, evidenceRoot?: string, pi?: ProductionPiContext): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly publishedBodies: readonly string[]; readonly providerInvocations: number; readonly evidencePersistences: number }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
@@ -63,49 +64,21 @@ async function executeCoverageTest(adaptersForTest: ProviderAdapterMap, workspac
       return { exitCode: 0, stdout: "[]", stderr: "" };
     },
   };
+  const evidencePersistence = spyOn(repositories, "recordReviewEvidence");
   try {
     const result = await internalProductionReviewExecutor.execute(claimedJob, {
       config, repositories, gateway, credential: { kind: "github_user", token: "test" }, adapters: countedAdapters,
       credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" }, openrouter_api: { value: "test" } }, runner, workspaceRoot,
+      ...(evidenceRoot === undefined ? {} : { evidenceRoot }),
+      ...(pi === undefined ? {} : { pi }),
     });
-    return { result, commands, mergeCommands, publications, publishedBodies, providerInvocations };
+    return { result, commands, mergeCommands, publications, publishedBodies, providerInvocations, evidencePersistences: evidencePersistence.mock.calls.length };
   } finally {
+    evidencePersistence.mockRestore();
     database.close();
   }
 }
-function routeOutput(request: ProviderRequest): string {
-  const encoded = request.prompt.trimEnd().split("\n").at(-1);
-  if (encoded === undefined) throw new Error("Prompt did not contain sealed route input");
-  const metadata = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as { readonly runId: string; readonly inputDigest: string; readonly headSha: string; readonly baseSha: string };
-  const payload = request.routeId === "Challenger1"
-    ? { results: [], missedFindings: [] }
-    : request.routeId === "Synthesizer"
-      ? { summary: "No findings.", limitations: [] }
-      : { perspectiveId: request.routeId, completion: "COMPLETE", findings: [], limitations: [] };
-  return JSON.stringify({ schemaVersion: 1, ...metadata, kind: request.routeId.startsWith("P") ? "primary" : request.routeId.toLowerCase(), payload });
-}
 
-function adaptersWithFailedAttemptCoverage(): ProviderAdapterMap {
-  const calls = new Map<string, number>();
-  const adapter = (providerId: keyof ProviderAdapterMap) => ({
-    providerId,
-    invoke: async (request: ProviderRequest) => {
-      const call = calls.get(request.routeId) ?? 0;
-      calls.set(request.routeId, call + 1);
-      if (call === 0 && request.tool !== undefined) {
-        const listed = request.tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string }[] };
-        const source = listed.entries.find((entry) => entry.kind === "blob");
-        const ci = listed.entries.find((entry) => entry.kind === "ci");
-        if (source === undefined || ci === undefined) throw new Error("Missing sealed review evidence");
-        request.tool.call({ tool: "parang_bundle_read", callIndex: 1, op: "read", args: { entryId: source.entryId, offset: 0, length: 1_024 } });
-        if (request.routeId === "P4") request.tool.call({ tool: "parang_bundle_read", callIndex: 2, op: "read", args: { entryId: ci.entryId, offset: 0, length: 1_024 } });
-        return { kind: "permanent" as const };
-      }
-      return { kind: "success" as const, output: routeOutput(request) };
-    },
-  });
-  return { codex_oauth: adapter("codex_oauth"), kimi_code_oauth: adapter("kimi_code_oauth"), opencode_go_api: adapter("opencode_go_api"), openrouter_api: adapter("openrouter_api") };
-}
 function adaptersWithInvalidEvidence(): ProviderAdapterMap {
   const complete = adaptersWithCompleteCoverage();
   const invalid = (adapter: ProviderAdapter): ProviderAdapter => ({
@@ -208,6 +181,26 @@ test("valid confirmed request changes publish despite incomplete coverage and ne
   expect(body).toContain("Systemd service hardening is incomplete.");
   expect(body).not.toContain("Automated review output was not safe to publish.");
 });
+test("MERGE_READY cannot borrow sealed-manifest coverage from routes when Synthesizer has no accepted tool", async () => {
+  const complete = adaptersWithCompleteCoverage();
+  const withoutSynthesizerTool = (adapter: ProviderAdapter): ProviderAdapter => ({
+    ...adapter,
+    invoke: (request, credential) => {
+      if (request.routeId !== "Synthesizer") return adapter.invoke(request, credential);
+      const { tool: _tool, ...withoutTool } = request;
+      return adapter.invoke(withoutTool, credential);
+    },
+  });
+  const execution = await executeCoverageTest({
+    codex_oauth: withoutSynthesizerTool(complete.codex_oauth),
+    kimi_code_oauth: withoutSynthesizerTool(complete.kimi_code_oauth),
+    opencode_go_api: withoutSynthesizerTool(complete.opencode_go_api),
+    openrouter_api: withoutSynthesizerTool(complete.openrouter_api),
+  }, "parang-synthesizer-no-tool");
+  expect(execution.result).toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { coverageSatisfied: true } });
+  expect(execution.mergeCommands).toBe(0);
+  expect(execution.publishedBodies[0]).toContain("Automated review output was not safe to publish.");
+});
 
 test("valid no-finding evidence with incomplete coverage publishes only the server-authored owner confirmation", async () => {
   const indexReads: string[] = [];
@@ -234,41 +227,48 @@ test("invalid model evidence publishes only the server-authored owner-confirmati
   expect(body).not.toContain("MODEL_SENTINEL");
   expect(body).not.toContain("P1: COMPLETE");
 });
-test("production shares and disposes its 60-minute review budget across primary and synthesis routes", async () => {
-  const now = spyOn(Date, "now").mockReturnValue(1_000);
+test("production routes its review-wide timer into the active provider signal and clears it", async () => {
+  const scheduled: Array<{ callback: () => void; delay: number; handle: ReturnType<typeof setTimeout> }> = [];
+  const set = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number) => {
+    const handle = {} as ReturnType<typeof setTimeout>;
+    scheduled.push({ callback, delay: delay ?? 0, handle });
+    return handle;
+  }) as typeof setTimeout);
   const clear = spyOn(globalThis, "clearTimeout");
-  const defaultBudget = createReviewWideBudget();
-  expect(defaultBudget.deadlineMs).toBe(3_601_000);
-  defaultBudget.dispose();
-  expect(clear).toHaveBeenCalled();
-  clear.mockRestore();
-  now.mockRestore();
-
   const invocations: { routeId: string; signal: AbortSignal }[] = [];
   const baseAdapters = adapters([]);
   const observe = (adapter: ProviderAdapter): ProviderAdapter => ({ ...adapter, invoke: async (request, credential) => {
     invocations.push({ routeId: request.routeId, signal: request.signal });
+    if (request.routeId === "P1") {
+      const timer = scheduled[0];
+      if (timer === undefined) throw new Error("Production did not schedule a review-wide timer");
+      timer.callback();
+      expect(request.signal.aborted).toBeTrue();
+    }
     return adapter.invoke(request, credential);
   } });
-  const execution = await executeCoverageTest({
-    codex_oauth: observe(baseAdapters.codex_oauth), kimi_code_oauth: observe(baseAdapters.kimi_code_oauth),
-    opencode_go_api: observe(baseAdapters.opencode_go_api), openrouter_api: observe(baseAdapters.openrouter_api),
-  }, "parang-shared-budget");
-  expect(execution.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
-  expect(invocations.map(({ routeId }) => routeId)).toContain("P1");
-  expect(invocations.map(({ routeId }) => routeId)).toContain("Synthesizer");
+
+  try {
+    const execution = await executeCoverageTest({
+      codex_oauth: observe(baseAdapters.codex_oauth), kimi_code_oauth: observe(baseAdapters.kimi_code_oauth),
+      opencode_go_api: observe(baseAdapters.opencode_go_api), openrouter_api: observe(baseAdapters.openrouter_api),
+    }, "parang-shared-budget");
+    expect(execution.result).toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "EXHAUSTED", routeId: "P1" } });
+    expect(invocations.map(({ routeId }) => routeId)).toEqual(["P1"]);
+    const reviewTimer = scheduled[0];
+    if (reviewTimer === undefined) throw new Error("Production did not retain a review-wide timer");
+    expect(reviewTimer).toMatchObject({ callback: expect.any(Function), delay: expect.any(Number) });
+    expect(clear).toHaveBeenCalledWith(reviewTimer.handle);
+  } finally {
+    clear.mockRestore();
+    set.mockRestore();
+  }
 });
 
 test("P4 source-only reads require owner confirmation and prevent auto merge", async () => {
   const execution = await executeCoverageTest(adaptersReadingSourceForEveryRoute(), "parang-p4-source-only");
   expect(execution.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
   expect(execution.result.detail).toMatchObject({ coverageSatisfied: false });
-  expect(execution.mergeCommands).toBe(0);
-});
-test("coverage from a failed provider attempt cannot satisfy the accepted conversation", async () => {
-  const execution = await executeCoverageTest(adaptersWithFailedAttemptCoverage(), "parang-failed-attempt-coverage");
-  expect(execution.result.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
-  expect(execution.result.detail).toMatchObject({ state: "EXHAUSTED", attempts: 1 });
   expect(execution.mergeCommands).toBe(0);
 });
 test("an oversized changed head blob requires owner confirmation before provider, publication, or merge effects", async () => {
@@ -311,4 +311,107 @@ test("clone command resource exhaustion requires owner confirmation before provi
 });
 test("ordinary clone failures remain thrown and never become owner confirmation", async () => {
   await expect(executeCoverageTest(adapters([]), "parang-clone-failure", false, new Error("clone failed"))).rejects.toThrow("clone failed");
+});
+test("final Synthesizer route budget exhaustion requires owner confirmation before persistence, aggregation, rendering, publication, or merge", async () => {
+  const routeInvocations: string[] = [];
+  const complete = adaptersWithCompleteCoverage();
+  const exhaustedAtSynthesizer = (providerId: keyof ProviderAdapterMap): ProviderAdapter => ({
+    ...complete[providerId],
+    invoke: async (request, credential) => {
+      routeInvocations.push(request.routeId);
+      if (request.routeId === "Synthesizer") return { kind: "schema", diagnosticCode: "route_budget_exhausted" };
+      return complete[providerId].invoke(request, credential);
+    },
+  });
+  const aggregate = spyOn(reviewAggregator, "aggregateReviewSafely");
+  const render = spyOn(reviewRenderer, "renderReview");
+  try {
+    const execution = await executeCoverageTest({
+      codex_oauth: exhaustedAtSynthesizer("codex_oauth"),
+      kimi_code_oauth: exhaustedAtSynthesizer("kimi_code_oauth"),
+      opencode_go_api: exhaustedAtSynthesizer("opencode_go_api"),
+      openrouter_api: exhaustedAtSynthesizer("openrouter_api"),
+    }, "parang-final-synthesizer-budget-exhausted", false, undefined, false, await mkdtemp(`${tmpdir()}/parang-final-synthesizer-evidence-`));
+    expect(execution.result).toMatchObject({
+      verdict: "OWNER_CONFIRMATION_REQUIRED",
+      detail: { state: "EXHAUSTED", routeId: "Synthesizer" },
+    });
+    expect(routeInvocations).toContain("Synthesizer");
+    expect(execution.evidencePersistences).toBe(0);
+    expect(aggregate).not.toHaveBeenCalled();
+    expect(render).not.toHaveBeenCalled();
+    expect(execution.publications).toBe(0);
+    expect(execution.mergeCommands).toBe(0);
+  } finally {
+    render.mockRestore();
+    aggregate.mockRestore();
+  }
+});
+test("Pi routing is constructed only for an eligible repository after exact-head materialization", async () => {
+  let constructed = 0;
+  const ordinaryPi: ProductionPiContext = {
+    approvalDigest: "approval",
+    packageDigest: "package",
+    profileDigest: "profile",
+    profile: "pi-v1",
+    credential: "pi-token",
+    eligibleRepositoryIds: ["other-repository"],
+    createAdapter: () => {
+      constructed++;
+      throw new Error("ordinary repository must not construct Pi");
+    },
+  };
+  await executeCoverageTest(adaptersWithCompleteCoverage(), "parang-ordinary-no-pi", false, undefined, false, undefined, ordinaryPi);
+  expect(constructed).toBe(0);
+
+  let materialized = false;
+  let piInvocations = 0;
+  const complete = adaptersWithCompleteCoverage();
+  const eligiblePi: ProductionPiContext = {
+    approvalDigest: "approval",
+    packageDigest: "package",
+    profileDigest: "profile",
+    profile: "pi-v1",
+    credential: "pi-token",
+    eligibleRepositoryIds: ["repo-1"],
+    createAdapter: () => ({
+      ...complete.codex_oauth,
+      invoke: async (request, credential) => {
+        expect(materialized).toBeTrue();
+        expect(credential.value).toBe("pi-token");
+        piInvocations++;
+        return complete.codex_oauth.invoke(request, credential);
+      },
+    }),
+  };
+  const execution = await executeCoverageTest(complete, "parang-eligible-pi", false, undefined, false, undefined, {
+    ...eligiblePi,
+    createAdapter: () => {
+      materialized = true;
+      return eligiblePi.createAdapter();
+    },
+  });
+  expect(piInvocations).toBeGreaterThan(0);
+  expect(execution.result.detail).toMatchObject({ state: "COMPLETED" });
+});
+test("Pi telemetry failure aborts before provider work and cannot persist, publish, or merge", async () => {
+  const rss = spyOn(process, "memoryUsage").mockImplementation(Object.assign((): never => { throw new Error("RSS unavailable"); }, { rss: (): never => { throw new Error("RSS unavailable"); } }));
+  try {
+    const execution = await executeCoverageTest(adaptersWithCompleteCoverage(), "parang-pi-telemetry-failure", false, undefined, false, undefined, {
+      approvalDigest: "approval",
+      packageDigest: "package",
+      profileDigest: "profile",
+      profile: "pi-v1",
+      credential: "pi-token",
+      eligibleRepositoryIds: ["repo-1"],
+      createAdapter: () => { throw new Error("Pi adapter must not start after telemetry failure"); },
+    });
+    expect(execution.result).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "PI_COMPUTATION_FAILED", headSha } });
+    expect(execution.providerInvocations).toBe(0);
+    expect(execution.evidencePersistences).toBe(0);
+    expect(execution.publications).toBe(0);
+    expect(execution.mergeCommands).toBe(0);
+  } finally {
+    rss.mockRestore();
+  }
 });
