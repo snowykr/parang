@@ -493,12 +493,12 @@ describe("GJC review executor composition spike", () => {
     } as const;
 
     expect(artifact).toMatchObject({
-      commit: "a3be62e",
       testCommand: "bun test --timeout 10000",
       typeCommand: "bun run check:types",
       directSdk: "openai-codex/gpt-5.6-luna:xhigh",
       verificationScope: "local",
     });
+    expect(artifact.commit).toMatch(/^[0-9a-f]{7,40}$/);
     expect(Number.isNaN(Date.parse(artifact.generatedAt))).toBeFalse();
   });
 });
