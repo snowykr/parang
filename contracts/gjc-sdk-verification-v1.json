@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "kind": "gjc-sdk-local-verification-v1",
-  "reviewedCommit": "a3be62e",
+  "reviewedCommit": "961db38",
   "reviewedBaseCommit": "a3be62e",
   "sourceHash": "sha256:5184a1397a3a4b4eb52fc039defcebfe3158a7cde722bf8f8a2c0e2c8d06f0ee",
   "sourceHashBasis": {

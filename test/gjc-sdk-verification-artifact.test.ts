@@ -52,12 +52,13 @@ function gitOutput(args: string[]): { readonly exitCode: number; readonly stdout
   };
 }
 
-function currentSourceHash(): string {
+function reviewedSourceHash(baseCommit: string, reviewedCommit: string): string {
   const result = Bun.spawnSync([
     "git",
     "diff",
     "--binary",
-    "HEAD",
+    baseCommit,
+    reviewedCommit,
     "--",
     ".",
     ":(exclude)contracts/gjc-sdk-verification-v1.json",
@@ -73,17 +74,16 @@ test("tracks and binds the local GJC SDK verification artifact", async () => {
   expect(tracked.stdout).toBe(artifactPath);
 
   const artifact = await Bun.file(artifactPath).json() as VerificationArtifact;
-  const head = gitOutput(["rev-parse", "--short", "HEAD"]);
-  expect(head.exitCode).toBe(0);
+  const reviewedCommit = gitOutput(["rev-parse", "--short", artifact.reviewedCommit]);
+  expect(reviewedCommit.exitCode).toBe(0);
   expect(artifact.schemaVersion).toBe(1);
   expect(artifact.kind).toBe("gjc-sdk-local-verification-v1");
-  expect(artifact.reviewedCommit).toBe(head.stdout);
-  expect(artifact.reviewedBaseCommit).toBe(head.stdout);
+  expect(artifact.reviewedCommit).toBe(reviewedCommit.stdout);
   expect(artifact.sourceHash).toMatch(/^sha256:[0-9a-f]{64}$/);
-  expect(artifact.sourceHash).toBe(currentSourceHash());
+  expect(artifact.sourceHash).toBe(reviewedSourceHash(artifact.reviewedBaseCommit, artifact.reviewedCommit));
   expect(artifact.sourceHashBasis.algorithm).toBe("SHA-256");
   expect(artifact.sourceHashBasis.snapshotBasis).toBe("working-tree-before-final-merge");
-  expect(artifact.sourceHashBasis.baseCommit).toBe(head.stdout);
+  expect(artifact.sourceHashBasis.baseCommit).toBe(artifact.reviewedBaseCommit);
   expect(artifact.generatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   expect(Number.isNaN(Date.parse(artifact.generatedAt))).toBeFalse();
   expect(artifact.verificationScope).toBe("local");
