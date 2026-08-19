@@ -1,4 +1,6 @@
 export const REVIEW_POLICY_VERSION = "review-policy-v6" as const;
+/** Host-owned execution binding for the direct low-level GJC route/result contract. */
+export const GJC_REVIEW_EXECUTION_POLICY_VERSION = "gjc-direct-lunamaxxing-v1" as const;
 export const CONFIRMED_CONFIDENCE = 0.8 as const;
 export const PARANG_FOOTER = "[repo owner's parang agent 🔹]" as const;
 
@@ -21,12 +23,10 @@ export const PERSPECTIVES_V1: readonly PerspectiveV1[] = Object.freeze([
   { id: "P5", name: "Context/Compatibility/Platform", scope: "callsites, history, linked records, migrations, docs, generated and bundled outputs, package, install, and platform" },
 ]);
 
-export const PROVIDERS = ["codex_oauth", "kimi_code_oauth", "opencode_go_api", "openrouter_api"] as const;
-export type Provider = (typeof PROVIDERS)[number];
 export type Reasoning = "low" | "medium" | "high" | "xhigh";
 export type RouteId = PerspectiveV1["id"] | "Challenger1" | "Challenger2" | "Synthesizer";
-/** Ordered runtime execution routes; the provider runtime derives its table from this source. */
-export const DEFAULT_PROVIDER_ROUTE_IDS_V1 = Object.freeze([
+/** Ordered direct GJC execution routes. */
+export const GJC_ROUTE_IDS_V1 = Object.freeze([
   "P1",
   "P2",
   "P3",
@@ -37,28 +37,46 @@ export const DEFAULT_PROVIDER_ROUTE_IDS_V1 = Object.freeze([
   "Synthesizer",
 ] as const satisfies readonly RouteId[]);
 
-export interface ProviderTargetV1 {
-  readonly provider: Provider;
-  readonly model: string;
+/** Maximum UTF-8 output bytes accepted from a GJC route. */
+export const GJC_MAX_OUTPUT_BYTES_V1 = 8_388_608 as const;
+export const GJC_SDK_PACKAGE_V1 = "@gajae-code/agent-core" as const;
+export const GJC_SDK_VERSION_V1 = "0.14.0" as const;
+export const GJC_SDK_BUILD_V1 = `${GJC_SDK_PACKAGE_V1}@${GJC_SDK_VERSION_V1}` as const;
+/** Source bundled profile name for the pinned direct executor equivalent. */
+export const GJC_MODEL_PRESET_V1 = "lunamaxxing" as const;
+/** Exact low-level model and reasoning selection used by the direct executor. */
+export const GJC_DIRECT_LUNAMAXXING_SELECTOR_V1 = "openai-codex/gpt-5.6-luna:xhigh" as const;
+/** The direct executor mirrors only the bundled profile's executor selection. */
+export const GJC_LUNAMAXXING_EQUIVALENCE_V1 = Object.freeze({
+  profile: GJC_MODEL_PRESET_V1,
+  role: "executor",
+  selector: GJC_DIRECT_LUNAMAXXING_SELECTOR_V1,
+  rationale: "Direct low-level Agent execution uses the bundled LunaMaxxing executor selection without activating the high-level SDK session profile.",
+});
+/** SHA-256 of the pinned review policy identifier, used as the prompt-policy binding. */
+export const GJC_PROMPT_POLICY_DIGEST_V1 = "ffd44105f03157bb46470ed39dea690a47cf788e84f83954e5ca4e401133410b" as const;
+
+export type GjcRouteSpecV1 = Readonly<{
+  readonly routeId: RouteId;
+  readonly modelId: string;
   readonly reasoning: Reasoning;
-}
-export interface RouteContractV1 {
-  readonly primary: ProviderTargetV1;
-  readonly fallbacks: readonly ProviderTargetV1[];
-}
+  readonly sdkPackage: typeof GJC_SDK_PACKAGE_V1;
+  readonly sdkVersion: typeof GJC_SDK_VERSION_V1;
+  readonly sdkBuild: typeof GJC_SDK_BUILD_V1;
+  readonly promptPolicyDigest: typeof GJC_PROMPT_POLICY_DIGEST_V1;
+  readonly maxOutputBytes: typeof GJC_MAX_OUTPUT_BYTES_V1;
+}>;
 
-const frozenRoute = (primary: ProviderTargetV1, ...fallbacks: readonly ProviderTargetV1[]): RouteContractV1 =>
-  Object.freeze({ primary: Object.freeze(primary), fallbacks: Object.freeze(fallbacks.map((fallback) => Object.freeze(fallback))) });
-
-export const DEFAULT_PROVIDER_ROUTES_V1: Readonly<Record<RouteId, RouteContractV1>> = Object.freeze({
-  P1: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-luna", reasoning: "high" }, { provider: "openrouter_api", model: "anthropic/claude-sonnet-4", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
-  P2: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-terra", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }),
-  P3: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-terra", reasoning: "xhigh" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "high" }),
-  P4: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-luna", reasoning: "low" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "medium" }),
-  P5: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-terra", reasoning: "low" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "openrouter_api", model: "anthropic/claude-sonnet-4", reasoning: "medium" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
-  Challenger1: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-terra", reasoning: "xhigh" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }),
-  Challenger2: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-terra", reasoning: "xhigh" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "high" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "high" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "high" }),
-  Synthesizer: frozenRoute({ provider: "codex_oauth", model: "gpt-5.6-sol", reasoning: "low" }, { provider: "openrouter_api", model: "openai/gpt-5", reasoning: "medium" }, { provider: "kimi_code_oauth", model: "kimi-k2", reasoning: "medium" }, { provider: "opencode_go_api", model: "gpt-5-codex", reasoning: "medium" }),
+/** Closed route bindings used by the host-owned GJC execution path. */
+export const GJC_ROUTE_SPECS_V1: Readonly<Record<RouteId, GjcRouteSpecV1>> = Object.freeze({
+  P1: Object.freeze({ routeId: "P1", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  P2: Object.freeze({ routeId: "P2", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  P3: Object.freeze({ routeId: "P3", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  P4: Object.freeze({ routeId: "P4", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  P5: Object.freeze({ routeId: "P5", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  Challenger1: Object.freeze({ routeId: "Challenger1", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  Challenger2: Object.freeze({ routeId: "Challenger2", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
+  Synthesizer: Object.freeze({ routeId: "Synthesizer", modelId: "openai-codex/gpt-5.6-luna", reasoning: "xhigh", sdkPackage: GJC_SDK_PACKAGE_V1, sdkVersion: GJC_SDK_VERSION_V1, sdkBuild: GJC_SDK_BUILD_V1, promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1, maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1 }),
 });
 
 export type Completion = "COMPLETE" | "INCONCLUSIVE";

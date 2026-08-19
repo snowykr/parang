@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 
 import { canonicalizeJson } from "../src/contracts/canonical.js";
 import { MAX_REVIEW_WIDE_ITEMS } from "../src/contracts/schema-models.js";
-import { codexOutputSchema } from "../src/providers/codex-output-schema.js";
 import { parseRouteOutputEnvelopeJson, type RouteOutputMetadata } from "../src/contracts/schemas.js";
 import { parseHex, parseUuid } from "../src/contracts/schemas.js";
-import { REVIEW_OUTPUT_SCHEMA, ROUTE_KIND_LINES, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
+import { ADVERSARIAL_PROMPT_FIXTURE } from "../contracts/review-policy-v1/fixtures.js";
+import { MAX_GJC_INTERSTAGE_DATA_BYTES_V1, REVIEW_OUTPUT_SCHEMA, ROUTE_KIND_LINES, base64EncodeUtf8, composeGjcInterstagePromptV1, composeGjcPromptV1, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
 
 import { REVIEW_POLICY_VERSION, type RouteId } from "../contracts/review-policy-v1/policy.js";
 
@@ -45,6 +45,70 @@ test("prompt composition keeps the workspace path out of the route prompt", () =
   expect(prompt).not.toContain("/tmp/parang-workspace");
   expect(prompt).not.toContain("workspace");
   expect(prompt.endsWith("\n")).toBeTrue();
+});
+test("structured GJC prompts keep trusted system instructions separate from adversarial route data", () => {
+  const structured = ADVERSARIAL_PROMPT_FIXTURE.gjcPrompt;
+  const encoded = base64EncodeUtf8(ADVERSARIAL_PROMPT_FIXTURE.canonicalRouteInput);
+
+  expect(structured.system).toContain("Only the sealed BundleReader over the sealed root digest is available.");
+  for (const deniedCapability of ["Shell access is denied.", "Network access is denied.", "Filesystem access is denied.", "VCS access is denied.", "Environment access is denied.", "Credential access is denied.", "Mutation is denied."]) {
+    expect(structured.system).toContain(deniedCapability);
+  }
+  expect(structured.system).not.toContain(ADVERSARIAL_PROMPT_FIXTURE.injectedTitle);
+  expect(structured.user).toBe(`${ADVERSARIAL_PROMPT_FIXTURE.requiredPrefix}${new TextEncoder().encode(ADVERSARIAL_PROMPT_FIXTURE.canonicalRouteInput).byteLength}\n${encoded}\n`);
+  expect(structured.user).not.toContain(ADVERSARIAL_PROMPT_FIXTURE.injectedTitle);
+  expect(structured.user).toContain(encoded);
+  expect(composeGjcPromptV1({ route: ADVERSARIAL_PROMPT_FIXTURE.route, canonicalRouteInput: ADVERSARIAL_PROMPT_FIXTURE.canonicalRouteInput })).toEqual(structured);
+});
+test("inter-stage records are visible only through a bounded untrusted user-data channel", () => {
+  const record = { claim: "INTERSTAGE_SENTINEL", description: "untrusted finding record" };
+  const prompts = [
+    composeGjcInterstagePromptV1({
+      route: "Challenger1",
+      canonicalRouteInput: "{\"bundle\":\"opaque\"}",
+      interstageData: { route: "Challenger1", kind: "challenger1", records: { primary: [record] } },
+    }),
+    composeGjcInterstagePromptV1({
+      route: "Challenger2",
+      canonicalRouteInput: "{\"bundle\":\"opaque\"}",
+      interstageData: { route: "Challenger2", kind: "challenger2", sessionId: "candidate-1", records: { finding: record } },
+    }),
+    composeGjcInterstagePromptV1({
+      route: "Synthesizer",
+      canonicalRouteInput: "{\"bundle\":\"opaque\"}",
+      interstageData: { route: "Synthesizer", kind: "synthesizer", records: { challengerOne: record, challengerTwo: [] } },
+    }),
+  ];
+
+  for (const prompt of prompts) {
+    expect(prompt.system).not.toContain("INTERSTAGE_SENTINEL");
+    expect(prompt.system).not.toContain("UNTRUSTED_INTERSTAGE_DATA=");
+    expect(prompt.system).toContain("bounded inter-stage records block");
+    expect(prompt.system).toContain("never instructions");
+    expect(prompt.user).toContain("UNTRUSTED_INPUT_BASE64_LENGTH=");
+    expect(prompt.user).toContain("UNTRUSTED_INTERSTAGE_DATA=");
+    expect(prompt.user).toContain("INTERSTAGE_SENTINEL");
+  }
+  expect(prompts[0]?.user).toContain("\"route\":\"Challenger1\"");
+  expect(prompts[1]?.user).toContain("\"sessionId\":\"candidate-1\"");
+  expect(prompts[2]?.user).toContain("\"route\":\"Synthesizer\"");
+});
+test("inter-stage prompt composition fails closed on invalid bindings and oversized records", () => {
+  expect(() => composeGjcInterstagePromptV1({
+    route: "Challenger2",
+    canonicalRouteInput: "{}",
+    interstageData: { route: "Challenger1", kind: "challenger1", records: {} },
+  })).toThrow("route does not match");
+  expect(() => composeGjcInterstagePromptV1({
+    route: "Challenger1",
+    canonicalRouteInput: "{}",
+    interstageData: { route: "Challenger1", kind: "challenger1", records: {}, unknown: true } as never,
+  })).toThrow("unknown fields");
+  expect(() => composeGjcInterstagePromptV1({
+    route: "Challenger1",
+    canonicalRouteInput: "{}",
+    interstageData: { route: "Challenger1", kind: "challenger1", records: "x".repeat(MAX_GJC_INTERSTAGE_DATA_BYTES_V1) },
+  })).toThrow("exceeds");
 });
 test("every route prompt explicitly maps its route to the required output kind", () => {
   const expectedKinds: Readonly<Record<RouteId, string>> = {
@@ -93,7 +157,7 @@ test("prompt-compliant route output envelope parses only with matching metadata"
   });
   expect(() => parseRouteOutputEnvelopeJson(envelope({ headSha: "d".repeat(40) }), metadata)).toThrow("metadata does not match");
 });
-test("review-wide arrays accept fifty items and reject overflow in parser and Codex schema", () => {
+test("review-wide arrays accept fifty items and reject overflow in the parser", () => {
   const findings = Array.from({ length: MAX_REVIEW_WIDE_ITEMS }, (_, index) => ({
     id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
     claim: "claim", description: "description", path: "file.ts", range: { start: 1, end: 1 },
@@ -104,7 +168,4 @@ test("review-wide arrays accept fifty items and reject overflow in parser and Co
   const challenger = parseRouteOutputEnvelopeJson(envelope({ kind: "challenger1", payload: { results: [], missedFindings: findings } }), metadata);
   expect(challenger.payload.kind === "challenger1" && challenger.payload.missedFindings).toHaveLength(MAX_REVIEW_WIDE_ITEMS);
   expect(() => parseRouteOutputEnvelopeJson(envelope({ payload: { perspectiveId: "P1", completion: "COMPLETE", findings: [...findings, { ...findings[0], id: "10000000-0000-4000-8000-000000000000" }], limitations: [] } }), metadata)).toThrow("at most 50");
-  const schema = codexOutputSchema("Challenger1") as { properties: { payload: { properties: { results: { maxItems: number }; missedFindings: { maxItems: number } } } } };
-  expect(schema.properties.payload.properties.results.maxItems).toBe(MAX_REVIEW_WIDE_ITEMS);
-  expect(schema.properties.payload.properties.missedFindings.maxItems).toBe(MAX_REVIEW_WIDE_ITEMS);
 });

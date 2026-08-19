@@ -1,11 +1,8 @@
-import type { PiRuntimeContext } from "../cli/daemon/run.js";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
-import { createHttpAdapters } from "../providers/http-adapters.js";
-import { createPiCodexAdapter } from "../providers/pi-adapter.js";
-import type { ProviderAdapterMap, ProviderCredentials } from "../providers/types.js";
+import type { GjcReviewExecutorAdapter } from "../providers/gjc-review-executor.js";
 import type { ReviewJob, Repositories, Verdict } from "../storage/repositories.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
@@ -20,38 +17,15 @@ export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.
 export { persistEvidence } from "./production-evidence.js";
 export { internalProductionReviewExecutor } from "./production-executor.js";
 export interface ProductionReviewExecutor { execute(job: ReviewJob, context: ProductionReviewContext): Promise<{ readonly verdict: Verdict; readonly detail: JsonValue }>; }
-export interface ProductionPiContext {
-  readonly approvalDigest: string;
-  readonly packageDigest: string;
-  readonly profileDigest: string;
-  readonly profile: "pi-v1";
-  readonly credential: string;
-  readonly eligibleRepositoryIds: readonly string[];
-  readonly createAdapter: () => import("../providers/types.js").ProviderAdapter;
-}
 export interface ProductionReviewContext {
   readonly config: ParangConfig; readonly repositories: Repositories; readonly gateway: GhGateway;
-  readonly credential: GitHubUserCredential; readonly adapters: ProviderAdapterMap; readonly credentials: ProviderCredentials;
-  readonly runner: CommandRunner; readonly workspaceRoot: string; readonly evidenceRoot?: string;
-  readonly pi?: ProductionPiContext;
+  readonly credential: GitHubUserCredential; readonly runner: CommandRunner; readonly workspaceRoot: string; readonly evidenceRoot?: string;
+  /** Test seam; production leaves this unset and creates the authenticated SDK executor. */
+  readonly executor?: GjcReviewExecutorAdapter;
 }
 export interface ProductionRuntimeOptions {
   readonly config: ParangConfig; readonly repositories: Repositories; readonly runner?: CommandRunner;
-  readonly environment?: Readonly<Record<string, string | undefined>>; readonly pi?: PiRuntimeContext;
-}
-const providerEnvironment: Readonly<Record<keyof ProviderCredentials, string>> = { codex_oauth: "PARANG_CODEX_OAUTH_TOKEN", kimi_code_oauth: "PARANG_KIMI_CODE_OAUTH_TOKEN", opencode_go_api: "PARANG_OPENCODE_GO_API_TOKEN", openrouter_api: "PARANG_OPENROUTER_API_TOKEN" };
-export function configuredProviderCredentials(environment: Readonly<Record<string, string | undefined>>): ProviderCredentials {
-  const credentials: ProviderCredentials = {};
-  const accountId = environment.PARANG_CODEX_ACCOUNT_ID?.trim();
-  for (const [provider, name] of Object.entries(providerEnvironment) as [keyof ProviderCredentials, string][]) {
-    const value = environment[name]?.trim();
-    if (value === undefined || value === "") continue;
-    credentials[provider] = provider === "codex_oauth" && accountId !== undefined && accountId !== ""
-      ? { value, accountId }
-      : { value };
-  }
-  if (Object.keys(credentials).length === 0) throw new Error("At least one provider credential must be set");
-  return credentials;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Creates the only daemon runtime permitted in production: authenticated GitHub and frozen internal review routes are mandatory. */
@@ -59,20 +33,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const environment = options.environment ?? process.env;
   const host = githubHost(options.config.providers.github?.apiUrl);
   const credential: GitHubUserCredential = { kind: "github_user", token: required(environment, "PARANG_GITHUB_USER_TOKEN"), ...(environment.PARANG_GITHUB_USER_LOGIN === undefined ? {} : { login: environment.PARANG_GITHUB_USER_LOGIN }), ...(host === undefined ? {} : { host }) };
-  const credentials = configuredProviderCredentials(environment);
   const runner = options.runner ?? bunCommandRunner;
   const gateway = createGhGateway(credential, runner, environment);
   await gateway.verifyUser(credential.login);
-  const pi = options.pi === undefined ? undefined : Object.freeze({
-    approvalDigest: options.pi.approvalDigest,
-    packageDigest: options.pi.packageDigest,
-    profileDigest: options.pi.profileDigest,
-    profile: options.pi.profile,
-    credential: options.pi.credential,
-    eligibleRepositoryIds: Object.freeze([...options.pi.eligibleRepositoryIds]),
-    createAdapter: createPiCodexAdapter,
-  });
-  const context: ProductionReviewContext = { config: options.config, repositories: options.repositories, gateway, credential, adapters: createHttpAdapters(), credentials, runner, workspaceRoot: required(environment, "PARANG_WORKSPACE_ROOT"), evidenceRoot: required(environment, "PARANG_EVIDENCE_ROOT"), ...(pi === undefined ? {} : { pi }) };
+  const context: ProductionReviewContext = { config: options.config, repositories: options.repositories, gateway, credential, runner, workspaceRoot: required(environment, "PARANG_WORKSPACE_ROOT"), evidenceRoot: required(environment, "PARANG_EVIDENCE_ROOT") };
   const refreshCi = async (repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> => {
     if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
     const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });

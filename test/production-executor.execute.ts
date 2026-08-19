@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { internalProductionReviewExecutor } from "../src/runtime/production.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRunner } from "../src/github-user/types.js";
+import type { GjcReviewExecutorAdapter, GjcReviewExecutorRequest } from "../src/providers/gjc-review-executor.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { adaptersWithCompleteCoverage, baseSha, config, headSha, job, populateCheckout } from "./production-executor.fixture.js";
+import { reviewExecutorWithCompleteCoverage, baseSha, config, headSha, job, populateCheckout } from "./production-executor.fixture.js";
 
 type Guard = {
   readonly checks?: readonly { readonly name: string; readonly state: string; readonly bucket: string; readonly link: null; readonly workflow: null }[];
@@ -51,6 +52,12 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
     if (command.args[0] === "diff") return { exitCode: 0, stdout: "diff --git a/reviewed.ts b/reviewed.ts\n", stderr: "" };
     return { exitCode: 0, stdout: "", stderr: "" };
   };
+  const reviewExecutor = reviewExecutorWithCompleteCoverage();
+  const executor: GjcReviewExecutorAdapter = {
+    invoke: async (request: GjcReviewExecutorRequest) => {
+      return reviewExecutor.invoke(request);
+    },
+  };
   try {
     const result = await internalProductionReviewExecutor.execute(job, {
       config: { ...config, repositories: [{ ...config.repositories[0]!, mergeMode }] }, repositories,
@@ -83,8 +90,8 @@ export async function executeProduction(mergeMode: "auto" | "review_only", pullR
           return { exitCode: 0, stdout: "[]", stderr: "" };
         },
       },
-      credential: { kind: "github_user", token: "test" }, adapters: adaptersWithCompleteCoverage(),
-      credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" } }, runner, workspaceRoot,
+      credential: { kind: "github_user", token: "test" }, executor,
+      runner, workspaceRoot,
     });
     return { result, merges, mergeArgs, publishedBodies };
   } finally {

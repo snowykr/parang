@@ -1,10 +1,10 @@
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { ConfigError, githubApiHost } from "../config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../config/types.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { bunCommandRunner } from "../runtime/production.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -52,7 +52,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const githubHost = configuredGitHubHost(options.config);
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
-    reviewConfigId: repository.reviewConfigId ?? sha256Hex(canonicalizeJson({ repository, providers: options.config.providers } as unknown as JsonValue)),
+    reviewConfigId: policyReviewConfigId(repository, options.config.providers),
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
     if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {

@@ -13,7 +13,9 @@ Group=parang
 WorkingDirectory=/opt/parang
 EnvironmentFile=/etc/parang/parang.env
 Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
-LoadCredential=parang-pi-harness-token
+# Keep direct GJC credentials in the service-owned state tree; ProtectHome=yes
+# intentionally prevents fallback to an operator's home-directory auth store.
+Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent
 ExecStart=/usr/bin/bun run src/cli/bin.ts daemon
 Restart=on-failure
 RestartSec=5s
@@ -26,6 +28,7 @@ OOMPolicy=stop
 UMask=0077
 StateDirectory=parang
 StateDirectoryMode=0700
+ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes

@@ -5,10 +5,6 @@
 # wins after seeding.
 # The runtime processes queued pull requests automatically after exact-head CI passes.
 # Auto and review_only are runtime policies; polling cadence is an operational worker setting.
-#
-pi_harness_approval_manifest = "/opt/parang/contracts/pi-harness-v1/runtime-authority-manifest-v1.json"
-pi_harness_profile = "pi-v1"
-
 [providers.github]
 apiUrl = "https://api.github.com"
 
@@ -23,8 +19,6 @@ name = "example-repository"
 defaultBranch = "main"
 enabled = true
 mergeMode = "auto"
-piHarnessEnabled = false
-# piHarnessProfile = "pi-v1"
 
 # Disabled repositories remain configured but are not polled.
 [[repositories]]
@@ -36,5 +30,3 @@ name = "review-only"
 defaultBranch = "main"
 enabled = false
 mergeMode = "review_only"
-piHarnessEnabled = false
-# piHarnessProfile = "pi-v1"

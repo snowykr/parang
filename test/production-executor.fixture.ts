@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 
 import type { ParangConfig } from "../src/config/types.js";
-import type { ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
+import type { GjcReviewExecutorAdapter, GjcReviewExecutorRequest } from "../src/providers/gjc-review-executor.js";
 import type { ReviewJob } from "../src/storage/repositories.js";
 
 export const headSha = "a".repeat(40);
@@ -24,14 +24,16 @@ export const config: ParangConfig = {
 };
 
 function routeInput(prompt: string): { readonly runId: string; readonly inputDigest: string; readonly headSha: string; readonly baseSha: string } {
-  const encoded = prompt.trimEnd().split("\n").at(-1);
+  const lines = prompt.split("\n");
+  const marker = lines.findIndex((line) => line.startsWith("UNTRUSTED_INPUT_BASE64_LENGTH="));
+  const encoded = marker < 0 ? undefined : lines[marker + 1];
   if (encoded === undefined) throw new Error("Prompt did not contain sealed route input");
   const decoded = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as { readonly runId: string; readonly inputDigest: string; readonly headSha: string; readonly baseSha: string };
   return { runId: decoded.runId, inputDigest: decoded.inputDigest, headSha: decoded.headSha, baseSha: decoded.baseSha };
 }
 
-function output(request: ProviderRequest): string {
-  const metadata = routeInput(request.prompt);
+function output(request: GjcReviewExecutorRequest): string {
+  const metadata = routeInput(request.prompt.user);
   const payload = request.routeId === "Challenger1"
     ? { results: [], missedFindings: [] }
     : request.routeId === "Synthesizer"
@@ -41,24 +43,17 @@ function output(request: ProviderRequest): string {
   return JSON.stringify({ schemaVersion: 1, ...metadata, kind, payload });
 }
 
-function adapterMap(invoke: (request: ProviderRequest) => Promise<void>): ProviderAdapterMap {
-  const adapter = (providerId: keyof ProviderAdapterMap) => ({
-    providerId,
-    invoke: async (request: ProviderRequest) => {
-      await invoke(request);
-      return { kind: "success" as const, output: output(request) };
-    },
-  });
+function createReviewExecutor(invoke: (request: GjcReviewExecutorRequest) => Promise<void>): GjcReviewExecutorAdapter {
   return {
-    codex_oauth: adapter("codex_oauth"),
-    kimi_code_oauth: adapter("kimi_code_oauth"),
-    opencode_go_api: adapter("opencode_go_api"),
-    openrouter_api: adapter("openrouter_api"),
+    invoke: async (request) => {
+      await invoke(request);
+      return { kind: "success", output: output(request) };
+    },
   };
 }
 
-export function adapters(indexReads: string[]): ProviderAdapterMap {
-  return adapterMap(async (request) => {
+export function reviewExecutor(indexReads: string[]): GjcReviewExecutorAdapter {
+  return createReviewExecutor(async (request) => {
     if (request.routeId !== "P1" || request.tool === undefined) return;
     const listed = request.tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string }[] };
     const index = listed.entries.find((entry) => entry.kind === "callsite_index");
@@ -68,8 +63,8 @@ export function adapters(indexReads: string[]): ProviderAdapterMap {
   });
 }
 
-export function adaptersReadingSourceForEveryRoute(): ProviderAdapterMap {
-  return adapterMap(async (request) => {
+export function reviewExecutorReadingSourceForEveryRoute(): GjcReviewExecutorAdapter {
+  return createReviewExecutor(async (request) => {
     if (request.tool === undefined) return;
     const listed = request.tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string }[] };
     const source = listed.entries.find((entry) => entry.kind === "blob");
@@ -78,8 +73,8 @@ export function adaptersReadingSourceForEveryRoute(): ProviderAdapterMap {
   });
 }
 
-export function adaptersWithCompleteCoverage(): ProviderAdapterMap {
-  return adapterMap(async (request) => {
+export function reviewExecutorWithCompleteCoverage(): GjcReviewExecutorAdapter {
+  return createReviewExecutor(async (request) => {
     if (request.tool === undefined) return;
     const listed = request.tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "list", args: { cursor: null, limit: 20 } }) as { entries: readonly { entryId: string; kind: string; size: number }[] };
     const required = listed.entries.filter((entry) => entry.kind === "blob" || entry.kind === "diff" || entry.kind === "manifest");

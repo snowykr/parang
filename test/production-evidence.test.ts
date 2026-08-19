@@ -1,15 +1,53 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createBundleV1, parseChangedPathManifestV1 } from "../src/contracts/bundle.js";
+import { buildGjcReviewReceiptV1, routeSpecFor } from "../src/contracts/gjc-review-result.js";
 import { parseReviewInputV1, reviewInputDigest } from "../src/contracts/review-input.js";
+import { parseHex } from "../src/contracts/schema-primitives.js";
 import { parseReviewInput, parseTimestamp, parseUuid } from "../src/contracts/schemas.js";
 import { BundleTool, type BundleReaderDescriptorV1 } from "../src/review/bundle-tool.js";
-import { EvidenceMaterializationError, MAX_CHANGED_PATHS, ModelEvidenceValidationError, hasCompleteChangedPathEvidence, materializeExactHeadBundle, modelEvidenceIsValid } from "../src/runtime/production-evidence.js";
+import { EvidenceMaterializationError, MAX_CHANGED_PATHS, ModelEvidenceValidationError, hasCompleteChangedPathEvidence, materializeExactHeadBundle, modelEvidenceIsValid, persistEvidence, type GjcAcceptedTranscriptV1 } from "../src/runtime/production-evidence.js";
 
 const runId = parseUuid("11111111-1111-4111-8111-111111111111");
 const requestedAt = parseTimestamp("2026-01-01T00:00:00.000Z");
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
+
+function receiptFixture() {
+  const inputBase = {
+    schemaVersion: 1 as const,
+    ...parseReviewInput({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha, baseSha, requestedAt, perspectives: ["P1"] }),
+    reviewPolicyId: "c".repeat(64),
+    reviewConfigId: "d".repeat(64),
+    untrustedPullRequestText: { title: "(untitled)", body: "", commitMessages: [] },
+  };
+  const input = parseReviewInputV1({ ...inputBase, inputDigest: reviewInputDigest(inputBase as never) });
+  const bundle = createBundleV1(input.inputDigest, [{ kind: "blob", bytes: new TextEncoder().encode("sealed") }], parseTimestamp("2027-01-01T00:00:00.000Z"));
+  const sealed = { ...bundle, changedPaths: [], pathEntries: new Map(), ciEntryId: bundle.bundle.entries[0]!.entryId } as never;
+  const readerId = parseUuid("22222222-2222-4222-8222-222222222222");
+  const calls = [{ callIndex: 0, op: "read", argsDigest: "e".repeat(64), status: "ok", resultEntryIds: [], rawBytes: 1 }] as const;
+  const transcriptPreimage = { readerId, inputDigest: input.inputDigest, rootDigest: bundle.bundle.rootDigest, calls };
+  const transcript = { ...transcriptPreimage, coverageDigest: parseHex(sha256Hex(canonicalizeJson(transcriptPreimage)), 64, 64) } as const;
+  const rawCoverageDigest = parseHex(sha256Hex(canonicalizeJson({ calls })), 64, 64);
+  const normalizedCoverageDigest = parseHex(sha256Hex(canonicalizeJson({ calls: [{ op: "read", status: "ok", resultEntryIds: [], rawBytes: 1 }] })), 64, 64);
+  const routeSpec = routeSpecFor("P1");
+  const receipt = buildGjcReviewReceiptV1({
+    resultId: parseUuid("33333333-3333-4333-8333-333333333333"),
+    routeId: "P1",
+    snapshot: { runId, inputDigest: input.inputDigest, rootDigest: bundle.bundle.rootDigest, headSha: input.headSha, baseSha: input.baseSha, reviewPolicyId: input.reviewPolicyId!, reviewConfigId: input.reviewConfigId! },
+    routeSpec,
+    promptDigest: parseHex("f".repeat(64), 64, 64),
+    execution: { sessionId: "P1:P1", agentId: "agent", modelId: routeSpec.modelId, sdkBuild: routeSpec.sdkBuild, startedAt: 1, finishedAt: 2, terminal: "completed", retry: 0 },
+    audit: { readerId, transcriptDigest: transcript.coverageDigest, rawCoverageDigest, counters: { toolCalls: 1, requestBytes: 1, rawReadBytes: 1, resultBytes: 1, outputBytes: 1 } },
+    normalizedCoverageDigest,
+    payload: { kind: "primary", perspectiveId: "P1", completion: "COMPLETE", findings: [], limitations: [] },
+  });
+  return { input, sealed, receipt, transcript: { receiptId: receipt.result.resultId, transcript } as GjcAcceptedTranscriptV1 };
+}
 
 test("model evidence failures downgrade safely without masking implementation errors", () => {
   expect(modelEvidenceIsValid(() => {
@@ -188,4 +226,29 @@ test("CI and branch-protection evidence are separately sealed and readable only 
 
   expect(tool.call({ tool: "parang_bundle_read", callIndex: 0, op: "read", args: { entryId: ciEntry.entryId, offset: 0, length: ci.byteLength } })).toMatchObject({ status: "ok", entryId: ciEntry.entryId });
   expect(tool.call({ tool: "parang_bundle_read", callIndex: 1, op: "read", args: { entryId: protectionEntry.entryId, offset: 0, length: protection.byteLength } })).toMatchObject({ status: "ok", entryId: protectionEntry.entryId });
+});
+
+test("accepted transcripts are canonical, digest-bound, and batch validated before receipt writes", async () => {
+  const fixture = receiptFixture();
+  const root = await mkdtemp(join(tmpdir(), "parang-transcript-evidence-"));
+  try {
+    await persistEvidence(root, { runId, attempt: 1 }, fixture.sealed, fixture.input, {}, [fixture.receipt], [fixture.transcript]);
+    const directory = join(root, "runs", runId, "attempts", "1");
+    const transcriptPath = join(directory, "receipts", "transcripts", `${fixture.receipt.result.resultId}.json`);
+    const transcriptBytes = await readFile(transcriptPath);
+    expect(JSON.parse(transcriptBytes.toString("utf8"))).toMatchObject({ readerId: fixture.receipt.result.audit.readerId, calls: [{ callIndex: 0, argsDigest: "e".repeat(64) }] });
+    const manifestName = (await readdir(join(directory, "receipts"))).find((name) => name.startsWith("manifest-"));
+    if (manifestName === undefined) throw new Error("Expected immutable receipt manifest");
+    expect(JSON.parse(await readFile(join(directory, "receipts", manifestName), "utf8"))).toEqual([expect.objectContaining({ routeId: "P1", transcriptPath: `receipts/transcripts/${fixture.receipt.result.resultId}.json`, transcriptDigest: fixture.receipt.result.audit.transcriptDigest, rawCoverageDigest: fixture.receipt.result.audit.rawCoverageDigest, normalizedCoverageDigest: fixture.receipt.logical.normalizedCoverageDigest })]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+  const invalidRoot = await mkdtemp(join(tmpdir(), "parang-transcript-batch-"));
+  try {
+    const otherReceiptId = parseUuid("44444444-4444-4444-8444-444444444444");
+    await expect(persistEvidence(invalidRoot, { runId, attempt: 1 }, fixture.sealed, fixture.input, {}, [fixture.receipt, { ...fixture.receipt, result: { ...fixture.receipt.result, resultId: otherReceiptId } } as never], [fixture.transcript, { ...fixture.transcript, receiptId: otherReceiptId }])).rejects.toThrow();
+    expect(await readdir(join(invalidRoot, "runs", runId, "attempts", "1", "receipts"))).not.toContain(`${fixture.receipt.result.resultId}.json`);
+  } finally {
+    await rm(invalidRoot, { recursive: true, force: true });
+  }
 });

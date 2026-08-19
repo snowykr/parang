@@ -25,7 +25,8 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "0.81.1",
-    "@earendil-works/pi-ai": "0.81.1"
+    "@gajae-code/agent-core": "0.14.0",
+    "@gajae-code/ai": "0.14.0",
+    "@gajae-code/coding-agent": "0.14.0"
   }
 }

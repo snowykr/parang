@@ -246,8 +246,27 @@ test("ambiguous and throwing exact-head merge attempts remain durable across res
 });
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
+  const service = await Bun.file("systemd/parang.service").text();
   expect(environment).toContain("PARANG_DATABASE_PATH=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
+  expect(environment).toContain("direct GJC SDK obtains");
+  expect(environment).toContain("authenticated LunaMaxxing credential/session");
+  expect(environment).toContain("GJC-managed auth store");
+  expect(environment).toContain("ProtectHome=yes");
+  expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
+  expect(service).toContain("ProtectHome=yes");
+  expect(service).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
+  expect(service).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
+  expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
+  const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
+  expect(documentedNames).toEqual([
+    "PARANG_DATABASE_PATH",
+    "PARANG_WORKSPACE_ROOT",
+    "PARANG_EVIDENCE_ROOT",
+    "PARANG_GITHUB_WEBHOOK_URL",
+    "PARANG_GITHUB_WEBHOOK_SECRET",
+    "PARANG_GITHUB_USER_TOKEN",
+  ]);
 });

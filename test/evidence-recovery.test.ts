@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -44,5 +44,26 @@ test("recovered attempts retain prior evidence and append result evidence under 
     expect(await readFile(join(root, "runs", runOne, "attempts", "1", "results", `${resultOne}.json`), "utf8")).toContain("before crash");
     expect(await readFile(join(root, "runs", runOne, "attempts", "1", "results", `${resultTwo}.json`), "utf8")).toContain("same attempt append");
     expect(await readFile(join(root, "runs", runTwo, "attempts", "2", "results", `${resultTwo}.json`), "utf8")).toContain("after restart");
+  });
+});
+
+test("evidence persistence rejects absolute, dot-segment, and malformed run IDs", async () => {
+  await withEvidenceRoot(async (root) => {
+    for (const runId of ["/tmp/parang-escape", "../parang-escape", "not-a-uuid"]) {
+      await expect(persistEvidence(root, { runId, attempt: 1 }, sealed, input, { resultId: resultOne } as never)).rejects.toThrow("uuid");
+    }
+  });
+});
+
+test("evidence persistence rejects run directories redirected outside the evidence root", async () => {
+  await withEvidenceRoot(async (root) => {
+    const outside = await mkdtemp(join(tmpdir(), "parang-evidence-outside-"));
+    try {
+      await mkdir(join(root, "runs"), { recursive: true });
+      await symlink(outside, join(root, "runs", runOne));
+      await expect(persistEvidence(root, { runId: runOne, attempt: 1 }, sealed, input, { resultId: resultOne } as never)).rejects.toThrow("escapes evidence root");
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 });

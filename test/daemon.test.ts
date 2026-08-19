@@ -1,197 +1,86 @@
-import { expect, spyOn, test } from "bun:test";
-import { DEFAULT_PROVIDER_ROUTES_V1 } from "../contracts/review-policy-v1/policy.js";
-import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, reconcileSeededRepositoryPolicies, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
-import { ConfigError, parseConfig } from "../src/config/load.js";
-import { configuredProviderCredentials, createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
+import { expect, test } from "bun:test";
+import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { parseConfig } from "../src/config/load.js";
+import { createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ParangConfig } from "../src/config/types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto" as const, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
-const piDigests = { approvalDigest: "a".repeat(64), packageDigest: "b".repeat(64), profileDigest: "c".repeat(64) };
-test("Pi selectors accept only their exact names and pi-v1 value", () => {
-  const base = { providers: {}, repositories: [] };
-  expect(parseConfig({ ...base, pi_harness_approval_manifest: "/approval.json", pi_harness_profile: "pi-v1" })).toMatchObject({
-    piHarnessApprovalManifest: "/approval.json",
-    piHarnessProfile: "pi-v1",
-  });
-  expect(() => parseConfig({ ...base, piHarnessApprovalManifest: "/approval.json" })).toThrow(new ConfigError("config.piHarnessApprovalManifest: is not supported"));
-  expect(() => parseConfig({ ...base, pi_harness_profile: "pi-v2" })).toThrow(new ConfigError('config.pi_harness_profile: must be "pi-v1"'));
-});
-
-test("empty Pi candidates reconcile stale policy identity without Pi artifact or credential I/O", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, reviewConfigId: "d".repeat(64), webhookId: 19 });
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
-    const before = database.sqlite.query(
-      "SELECT enabled, merge_mode, webhook_id FROM repositories WHERE id = ?",
-    ).get(repository.id);
-    const jobBefore = database.sqlite.query("SELECT state, review_config_id FROM review_jobs WHERE repository_id = ?").get(repository.id);
-    const config: ParangConfig = { providers: {}, repositories: [repository] };
-    seedRepositoryPolicies(config, repositories);
-    let artifactLoads = 0;
-    let credentialLoads = 0;
-
-    expect(await reconcileSeededRepositoryPolicies(config, repositories, [], {
-      loadArtifact: async () => { artifactLoads += 1; },
-      loadCredential: async () => { credentialLoads += 1; },
-    })).toEqual([]);
-
-    expect(artifactLoads).toBe(0);
-    expect(credentialLoads).toBe(0);
-    expect(repositories.listRepositories()[0]).toMatchObject({
+test("daemon configuration rejects removed Pi selectors", () => {
+  expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" }))
+    .toThrow("config.pi_harness_profile: is not supported");
+  expect(() => parseConfig({
+    providers: { github: {} },
+    repositories: [{
       id: repository.id,
-      enabled: true,
-      mergeMode: "auto",
-      webhookId: 19,
-    });
-    expect(database.sqlite.query("SELECT enabled, merge_mode, webhook_id FROM repositories WHERE id = ?").get(repository.id)).toEqual(before);
-    expect(database.sqlite.query("SELECT state, review_config_id FROM review_jobs WHERE repository_id = ?").get(repository.id)).toEqual(jobBefore);
-  } finally {
-    database.close();
-  }
+      provider: repository.provider,
+      externalId: repository.externalId,
+      owner: repository.owner,
+      name: repository.name,
+      defaultBranch: repository.defaultBranch,
+      enabled: repository.enabled,
+      mergeMode: repository.mergeMode,
+      piHarnessEnabled: false,
+    }],
+  })).toThrow("repositories[0].piHarnessEnabled: is not supported");
 });
 
-test("mixed Pi candidates project per-repository policy and defer credential I/O until durable eligibility", async () => {
+test("daemon policy identity binds the direct GJC execution contract", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const ordinary = { ...repository, id: "ordinary", externalId: "456", name: "ordinary", reviewConfigId: "e".repeat(64) };
-    repositories.upsertRepository({ ...repository, reviewConfigId: "d".repeat(64) });
-    repositories.upsertRepository(ordinary);
-    const config: ParangConfig = {
-      providers: {},
-      repositories: [{ ...repository, piHarnessEnabled: true, piHarnessProfile: "pi-v1" }, ordinary],
-      piHarnessApprovalManifest: "/unused/by-injected-test-digest",
-      piHarnessProfile: "pi-v1",
-    };
+    const configured = {
+      id: repository.id,
+      provider: repository.provider,
+      externalId: repository.externalId,
+      owner: repository.owner,
+      name: repository.name,
+      defaultBranch: repository.defaultBranch,
+      enabled: repository.enabled,
+      mergeMode: repository.mergeMode,
+    } as const;
+    const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured] };
     seedRepositoryPolicies(config, repositories);
-    const calls: string[] = [];
+    expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured, config.providers));
+    expect(policyReviewConfigId(configured, config.providers)).not.toBe(policyReviewConfigId(configured, {}));
+  } finally {
+    database.close();
+  }
+});
 
-    const eligible = await reconcileSeededRepositoryPolicies(config, repositories, [{ repositoryId: repository.id, ...piDigests }], {
-      loadArtifact: async (candidates) => { calls.push(`artifact:${candidates.map((candidate) => candidate.repositoryId).join(",")}`); },
-      loadCredential: async (candidates) => { calls.push(`credential:${candidates.map((candidate) => candidate.repositoryId).join(",")}`); },
+test("daemon startup reconciles a stale repository policy identity without changing lifecycle state", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = {
+      id: repository.id,
+      provider: repository.provider,
+      externalId: repository.externalId,
+      owner: repository.owner,
+      name: repository.name,
+      defaultBranch: repository.defaultBranch,
+      enabled: true,
+      mergeMode: "auto" as const,
+    };
+    const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured] };
+    repositories.upsertRepository({ ...configured, reviewConfigId: "0".repeat(64), webhookUrl: "https://parang.example/hook", webhookId: 42 });
+
+    seedRepositoryPolicies(config, repositories);
+
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      reviewConfigId: policyReviewConfigId(configured, config.providers),
+      webhookUrl: "https://parang.example/hook",
+      webhookId: 42,
     });
-
-    expect(eligible).toEqual([{ repositoryId: repository.id, ...piDigests }]);
-    expect(calls).toEqual(["artifact:repo-1", "credential:repo-1"]);
-    const durable = new Map(repositories.listRepositories().map((value) => [value.id, value]));
-    expect(durable.get(repository.id)?.reviewConfigId).not.toBe("d".repeat(64));
-    expect(durable.get(ordinary.id)?.reviewConfigId).not.toBe("e".repeat(64));
-    expect(durable.get(repository.id)?.reviewConfigId).not.toBe(durable.get(ordinary.id)?.reviewConfigId);
-  } finally {
-    database.close();
-  }
-});
-test("Pi eligibility fails closed when policy reconciliation loses its compare-and-swap", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, reviewConfigId: "d".repeat(64) });
-    const config: ParangConfig = {
-      providers: {},
-      repositories: [{ ...repository, piHarnessEnabled: true, piHarnessProfile: "pi-v1" }],
-      piHarnessApprovalManifest: "/unused/by-injected-test-digest",
-      piHarnessProfile: "pi-v1",
-    };
-    const reconcile = spyOn(repositories, "reconcileRepositoryPolicy").mockReturnValue(false);
-    let credentialLoads = 0;
-    try {
-      expect(await reconcileSeededRepositoryPolicies(config, repositories, [{ repositoryId: repository.id, ...piDigests }], {
-        loadCredential: async () => { credentialLoads += 1; },
-      })).toEqual([]);
-    } finally {
-      reconcile.mockRestore();
-    }
-    expect(credentialLoads).toBe(0);
-    expect(repositories.getEnabledRepository(repository.id)?.reviewConfigId).toBe("d".repeat(64));
-  } finally {
-    database.close();
-  }
-});
-test("Pi eligibility rejects same-ID durable repositories with a different configured identity", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, name: "renamed", reviewConfigId: "d".repeat(64) });
-    const config: ParangConfig = {
-      providers: {},
-      repositories: [{ ...repository, piHarnessEnabled: true, piHarnessProfile: "pi-v1" }],
-      piHarnessApprovalManifest: "/unused/by-injected-test-digest",
-      piHarnessProfile: "pi-v1",
-    };
-    let artifactLoads = 0;
-    let credentialLoads = 0;
-    expect(await reconcileSeededRepositoryPolicies(config, repositories, [{ repositoryId: repository.id, ...piDigests }], {
-      loadArtifact: async () => { artifactLoads += 1; },
-      loadCredential: async () => { credentialLoads += 1; },
-    })).toEqual([]);
-    expect({ artifactLoads, credentialLoads }).toEqual({ artifactLoads: 0, credentialLoads: 0 });
-    expect(repositories.listRepositories()[0]).toMatchObject({ id: repository.id, name: "renamed", reviewConfigId: expect.any(String) });
   } finally {
     database.close();
   }
 });
 
-test("Pi eligibility rejects a durable enabled repository after configuration disables it", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, reviewConfigId: "d".repeat(64) });
-    const config: ParangConfig = {
-      providers: {},
-      repositories: [{ ...repository, enabled: false, piHarnessEnabled: true, piHarnessProfile: "pi-v1" }],
-      piHarnessApprovalManifest: "/unused/by-injected-test-digest",
-      piHarnessProfile: "pi-v1",
-    };
-    let artifactLoads = 0;
-    expect(await reconcileSeededRepositoryPolicies(config, repositories, [{ repositoryId: repository.id, ...piDigests }], {
-      loadArtifact: async () => { artifactLoads += 1; },
-    })).toEqual([]);
-    expect(artifactLoads).toBe(0);
-    expect(repositories.getEnabledRepository(repository.id)).toBeDefined();
-  } finally {
-    database.close();
-  }
-});
 const baseSha = "b".repeat(40);
-test("production provider credentials attach a trimmed Codex account ID only to configured Codex OAuth", () => {
-  expect(configuredProviderCredentials({
-    PARANG_CODEX_OAUTH_TOKEN: " codex-token ",
-    PARANG_CODEX_ACCOUNT_ID: " account-id ",
-    PARANG_KIMI_CODE_OAUTH_TOKEN: "kimi-token",
-  })).toEqual({
-    codex_oauth: { value: "codex-token", accountId: "account-id" },
-    kimi_code_oauth: { value: "kimi-token" },
-  });
-  expect(configuredProviderCredentials({
-    PARANG_CODEX_OAUTH_TOKEN: "codex-token",
-    PARANG_CODEX_ACCOUNT_ID: " \t\n",
-  })).toEqual({ codex_oauth: { value: "codex-token" } });
-  expect(configuredProviderCredentials({
-    PARANG_KIMI_CODE_OAUTH_TOKEN: "kimi-token",
-    PARANG_CODEX_ACCOUNT_ID: "account-id",
-  })).toEqual({ kimi_code_oauth: { value: "kimi-token" } });
-});
-test("Codex policy assigns the 5.6 model family by review role", () => {
-  expect(Object.fromEntries(Object.entries(DEFAULT_PROVIDER_ROUTES_V1).map(([route, config]) => [
-    route,
-    { model: config.primary.model, reasoning: config.primary.reasoning },
-  ]))).toEqual({
-    P1: { model: "gpt-5.6-luna", reasoning: "high" },
-    P2: { model: "gpt-5.6-terra", reasoning: "high" },
-    P3: { model: "gpt-5.6-terra", reasoning: "xhigh" },
-    P4: { model: "gpt-5.6-luna", reasoning: "low" },
-    P5: { model: "gpt-5.6-terra", reasoning: "low" },
-    Challenger1: { model: "gpt-5.6-terra", reasoning: "xhigh" },
-    Challenger2: { model: "gpt-5.6-terra", reasoning: "xhigh" },
-    Synthesizer: { model: "gpt-5.6-sol", reasoning: "low" },
-  });
-});
-
 test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -294,7 +183,7 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
     const runtime = {
       refreshCi: async () => {
         attempts += 1;
-        if (attempts === 1) throw new Error("transient provider failure");
+        if (attempts === 1) throw new Error("transient review failure");
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
       },
       executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
@@ -302,7 +191,7 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
     };
     const webhook = { deliveryId: "delivery-retry", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
 
-    await expect(dispatchDaemonWebhook(repositories, config, runtime, webhook)).rejects.toThrow("transient provider failure");
+    await expect(dispatchDaemonWebhook(repositories, config, runtime, webhook)).rejects.toThrow("transient review failure");
     await dispatchDaemonWebhook(repositories, config, runtime, webhook);
 
     expect(attempts).toBe(2);
@@ -512,7 +401,6 @@ test("production refresh persists a closed exact head without querying checks", 
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
-        PARANG_CODEX_OAUTH_TOKEN: "codex",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
         PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
       },
@@ -543,7 +431,6 @@ test("production runtime requires no external executor environment and uses the 
     const config: ParangConfig = { providers: { github: {} }, repositories: [repository] };
     const environment = {
       PARANG_GITHUB_USER_TOKEN: "user-token",
-      PARANG_CODEX_OAUTH_TOKEN: "codex",
       PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
       PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
     };
@@ -565,24 +452,16 @@ test("production runtime requires no external executor environment and uses the 
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
-        PARANG_CODEX_OAUTH_TOKEN: " \t",
-        PARANG_KIMI_CODE_OAUTH_TOKEN: "\n",
-        PARANG_OPENCODE_GO_API_TOKEN: "  ",
-        PARANG_OPENROUTER_API_TOKEN: "\r\n",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
         PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
       },
       runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
-    })).rejects.toThrow("At least one provider credential must be set");
+    })).resolves.toMatchObject({ executeReview: expect.any(Function) });
     await expect(createProductionRuntime({
       config,
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
-        PARANG_CODEX_OAUTH_TOKEN: " \t",
-        PARANG_KIMI_CODE_OAUTH_TOKEN: "\n",
-        PARANG_OPENCODE_GO_API_TOKEN: "opencode",
-        PARANG_OPENROUTER_API_TOKEN: "\r\n",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
         PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
       },
@@ -597,13 +476,6 @@ test("production runtime requires no external executor environment and uses the 
         credential: { kind: "github_user", token: "user-token" },
         runner: async () => { throw new Error("must not auto-merge a stale head"); },
         workspaceRoot: "/tmp/parang-production-test",
-        credentials: {},
-        adapters: {
-          codex_oauth: { providerId: "codex_oauth", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
-          kimi_code_oauth: { providerId: "kimi_code_oauth", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
-          opencode_go_api: { providerId: "opencode_go_api", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
-          openrouter_api: { providerId: "openrouter_api", invoke: async () => { throw new Error("must not invoke providers for a stale head"); } },
-        },
         gateway: {
           verifyUser: async () => ({ login: "owner" }),
           getPullRequest: async () => ({ number: 7, headRefOid: "b".repeat(40), baseRefOid: "c".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),

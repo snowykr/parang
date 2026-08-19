@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
 import { bunCommandRunner, githubHost } from "../src/runtime/production-command.js";
-import { loadPiHarnessApproval } from "../src/cli/daemon/run.js";
 
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({
@@ -157,63 +156,35 @@ test("configuration accepts a per-repository review-only merge mode", () => {
     }],
   })).toThrow(new ConfigError('repositories[0].mergeMode: must be "auto" or "review_only"'));
 });
-test("shipped Pi deployment authority is closed and bootstrappable", async () => {
+test("configuration rejects removed Pi keys as unknown", () => {
+  const base = { providers: {}, repositories: [] };
+  expect(() => parseConfig({ ...base, pi_harness_approval_manifest: "/approval.json" }))
+    .toThrow(new ConfigError("config.pi_harness_approval_manifest: is not supported"));
+  expect(() => parseConfig({ ...base, pi_harness_profile: "pi-v1" }))
+    .toThrow(new ConfigError("config.pi_harness_profile: is not supported"));
+  expect(() => parseConfig({
+    providers: { github: {} },
+    repositories: [{
+      id: "acme/widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget",
+      defaultBranch: "main", enabled: true, piHarnessEnabled: false,
+    }],
+  })).toThrow(new ConfigError("repositories[0].piHarnessEnabled: is not supported"));
+  expect(() => loadConfigText(`
+pi_harness_profile = "pi-v1"
+
+[providers.github]
+`)).toThrow(new ConfigError("config.pi_harness_profile: is not supported"));
+});
+
+test("shipped configuration example is Pi-free", async () => {
   const [example, service] = await Promise.all([
     readFile("config/parang.example.toml", "utf8"),
     readFile("systemd/parang.service", "utf8"),
   ]);
+  expect(example.toLowerCase()).not.toContain("pi_");
+  expect(example.toLowerCase()).not.toContain("piharness");
+  expect(service).not.toContain("parang-pi-harness-token");
   const config = loadConfigText(example);
-  const manifestPath = "contracts/pi-harness-v1/runtime-authority-manifest-v1.json";
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
-    readonly authority: string;
-    readonly approvedArtifacts: readonly { readonly path: string }[];
-  };
-
-  expect(config.piHarnessApprovalManifest).toBe("/opt/parang/contracts/pi-harness-v1/runtime-authority-manifest-v1.json");
-  expect(config.piHarnessProfile).toBe("pi-v1");
   expect(config.repositories).toHaveLength(2);
-  expect(config.repositories.every((repository) => repository.piHarnessEnabled === false)).toBe(true);
-  expect(service).toContain("LoadCredential=parang-pi-harness-token");
-  expect(manifest.authority).toBe("runtime-deployable-v1");
-  expect(manifest.approvedArtifacts.map((artifact) => artifact.path)).toEqual([
-    "package-lock-v1.json",
-    "pi-closure-v1.bun.lock",
-    "pi-profile-v1.json",
-    "corpus-manifest-v1.json",
-  ]);
-  for (const artifact of manifest.approvedArtifacts) {
-    expect(artifact.path).not.toContain("..");
-    expect(artifact.path).not.toContain(".gjc");
-    expect(artifact.path).not.toContain("test");
-    expect(artifact.path).not.toContain("fixture");
-  }
-  await expect(loadPiHarnessApproval(manifestPath)).resolves.toMatchObject({
-    packageDigest: expect.any(String),
-    profileDigest: expect.any(String),
-    approvalDigest: expect.any(String),
-  });
-  await expect(loadPiHarnessApproval("contracts/pi-harness-v1/approval-manifest-v1.json"))
-    .rejects.toThrow("is not a runtime-deployable pi-v1 approval manifest");
-});
-
-test("runtime Pi authority rejects any non-exact artifact set before artifact I/O", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "parang-pi-authority-"));
-  const artifact = (path: string) => ({ path, sha256: "a".repeat(64) });
-  const manifest = {
-    schemaVersion: "pi-harness-approval-manifest-v1",
-    profile: "pi-v1",
-    authority: "runtime-deployable-v1",
-  };
-  try {
-    for (const artifacts of [
-      ["package-lock-v1.json", "pi-closure-v1.bun.lock", "pi-profile-v1.json", "corpus-manifest-v1.json", "extra.json"],
-      ["package-lock-v1.json", "pi-closure-v1.bun.lock", "pi-profile-v1.json", "../corpus-manifest-v1.json"],
-    ]) {
-      const path = join(directory, `${artifacts.length}-${artifacts.at(-1)}.json`.replaceAll("/", "_"));
-      await writeFile(path, JSON.stringify({ ...manifest, approvedArtifacts: artifacts.map(artifact) }));
-      await expect(loadPiHarnessApproval(path)).rejects.toThrow("must approve the exact runtime Pi artifact set");
-    }
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  expect(config.repositories.every((repository) => !Object.hasOwn(repository, "piHarnessEnabled"))).toBe(true);
 });

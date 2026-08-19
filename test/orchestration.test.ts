@@ -2,12 +2,8 @@ import { expect, test } from "bun:test";
 
 import { mergeReview } from "../src/workers/merge.js";
 import { publishReview } from "../src/workers/publication.js";
-import { runReview } from "../src/workers/review.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRequest } from "../src/github-user/types.js";
-import type { ProviderAdapterMap, ProviderRequest } from "../src/providers/types.js";
-import { parseHex, parseUuid, type RouteOutputMetadata } from "../src/contracts/schemas.js";
-import type { ProviderTool } from "../src/providers/types.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
@@ -15,83 +11,6 @@ import { runOneReview } from "../src/workers/scheduler.js";
 
 const headSha = "a".repeat(40);
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
-const reasoning = { P1: "high", P2: "high", P3: "high", P4: "medium", P5: "medium" } as const;
-const outputMetadata: RouteOutputMetadata = {
-  runId: parseUuid("11111111-1111-4111-8111-111111111111"),
-  inputDigest: parseHex("b".repeat(64), 64, 64),
-  headSha: parseHex(headSha, 40, 40),
-  baseSha: parseHex("c".repeat(40), 40, 40),
-};
-const noOpTool: ProviderTool = {
-  name: "parang_bundle_read",
-  call: () => ({ status: "ok" }),
-  transcriptDigest: () => "d".repeat(64),
-  transcript: () => ({ calls: [] }),
-};
-
-function primaryOutput(routeId: keyof typeof reasoning): string {
-  return JSON.stringify({ schemaVersion: 1, ...outputMetadata, kind: "primary", payload: { perspectiveId: routeId, completion: "COMPLETE", findings: [], limitations: [] } });
-}
-
-function successfulAdapters(calls: string[]): ProviderAdapterMap {
-  const adapter = (providerId: keyof ProviderAdapterMap) => ({ providerId, invoke: async (request: ProviderRequest) => {
-    calls.push(`${request.routeId}:${providerId}:${request.reasoning}:${request.prompt}`);
-    expect(request.prompt).not.toContain("/tmp/parang-workspace");
-    return { kind: "success" as const, output: primaryOutput(request.routeId as keyof typeof reasoning) };
-  } });
-  return {
-    codex_oauth: adapter("codex_oauth"), kimi_code_oauth: adapter("kimi_code_oauth"),
-    opencode_go_api: adapter("opencode_go_api"), openrouter_api: adapter("openrouter_api"),
-  };
-}
-
-test("a non-current CI/head produces zero review side effects", async () => {
-  const calls: string[] = [];
-  const outcome = await runReview({
-    adapters: successfulAdapters(calls), credentials: { codex_oauth: { value: "test" } },
-    isCurrent: async () => false,
-    cloneAndBuildPrompt: async () => { calls.push("clone"); return "unexpected"; },
-    expectedOutput: outputMetadata,
-    toolForRoute: () => noOpTool,
-  });
-
-  expect(outcome).toEqual({ kind: "stale", attempts: [] });
-  expect(calls).toEqual([]);
-});
-test("an exhausted shared review budget invokes no route or prompt builder", async () => {
-  const calls: string[] = [];
-  const budget = { deadlineMs: Date.now() + 60_000, remainingRouteAttempts: 0, signal: new AbortController().signal, now: Date.now, dispose: () => {} };
-  const outcome = await runReview({
-    adapters: successfulAdapters(calls), credentials: { codex_oauth: { value: "test" } },
-    isCurrent: async () => true, cloneAndBuildPrompt: async () => { calls.push("build"); return "unexpected"; },
-    expectedOutput: outputMetadata, toolForRoute: () => noOpTool, budget,
-  });
-  expect(outcome).toEqual({ kind: "exhausted", routeId: "P1", attempts: [] });
-  expect(calls).toEqual([]);
-});
-
-test("passed current head reviews primary perspectives serially with each route's policy reasoning", async () => {
-  const calls: string[] = [];
-  const outcome = await runReview({
-    adapters: successfulAdapters(calls), credentials: { codex_oauth: { value: "test" }, kimi_code_oauth: { value: "test" }, opencode_go_api: { value: "test" } },
-    isCurrent: async () => true,
-    cloneAndBuildPrompt: async (routeId) => { calls.push(`build:${routeId}`); return `prompt-${routeId}`; },
-    expectedOutput: outputMetadata,
-    toolForRoute: () => noOpTool,
-  });
-
-  expect(outcome.kind).toBe("completed");
-  if (outcome.kind !== "completed") throw new Error("Expected completed review");
-  expect([...outcome.results.keys()]).toEqual(["P1", "P2", "P3", "P4", "P5"]);
-  expect(calls).toEqual([
-    "build:P1", "P1:codex_oauth:high:prompt-P1",
-    "build:P2", "P2:codex_oauth:high:prompt-P2",
-    "build:P3", "P3:codex_oauth:xhigh:prompt-P3",
-    "build:P4", "P4:codex_oauth:low:prompt-P4",
-    "build:P5", "P5:codex_oauth:low:prompt-P5",
-  ]);
-});
-
 test("a stale head prevents publication and merge before either GitHub mutation", async () => {
   const repositoryCalls: string[] = [];
   const repositories = {
@@ -173,18 +92,18 @@ test("transient review failures retry twice before becoming terminal", async () 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
     const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })!;
-    const failureMessage = `transient provider failure\n${"x".repeat(2_000)}`;
+    const failureMessage = `transient review failure\n${"x".repeat(2_000)}`;
     const fail = async () => { throw new Error(failureMessage); };
 
-    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
+    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient review failure");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(0);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(0);
-    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
+    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient review failure");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(0);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(0);
-    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient provider failure");
+    await expect(runOneReview(repositories, fail)).rejects.toThrow("transient review failure");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("FAILED");
     const audit = database.sqlite.query<{ detail_json: string }, []>("SELECT detail_json FROM audit_log WHERE event_type = 'review.failed'").get();
     const outbox = database.sqlite.query<{ topic: string; payload_json: string }, []>("SELECT topic, payload_json FROM outbox WHERE topic = 'review.failed'").get();
