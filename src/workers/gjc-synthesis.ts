@@ -21,7 +21,7 @@ type SynthesizerEnvelope = RouteOutputEnvelope & Readonly<{ payload: Synthesizer
 export type GjcSynthesisAttempt = Readonly<{
   readonly routeId: GjcSynthesisRouteId;
   readonly modelId: string;
-  readonly kind: "success" | "cancelled" | "exhausted";
+  readonly kind: "success" | "cancelled" | "transient" | "exhausted";
   readonly diagnosticCode?: ReviewDiagnosticCode | "output_binding_invalid";
 }>;
 
@@ -34,6 +34,8 @@ export type GjcSynthesisOutcome =
       readonly attempts: readonly GjcSynthesisAttempt[];
     }
   | { readonly kind: "stale"; readonly attempts: readonly GjcSynthesisAttempt[] }
+  /** Direct SDK transport/auth failures remain retryable; production must not turn them into a terminal verdict. */
+  | { readonly kind: "transient"; readonly routeId: GjcSynthesisRouteId; readonly attempts: readonly GjcSynthesisAttempt[] }
   | { readonly kind: "exhausted"; readonly routeId: GjcSynthesisRouteId; readonly attempts: readonly GjcSynthesisAttempt[] };
 
 export interface GjcSynthesisDependencies {
@@ -127,7 +129,7 @@ export async function runGjcSynthesis(dependencies: GjcSynthesisDependencies): P
     buildPrompt: () => Promise<GjcPromptV1>,
     validate: (output: string) => T | undefined,
     sessionId?: string,
-  ): Promise<{ readonly outcome: "success" | "cancelled" | "exhausted"; readonly output?: T; readonly attempt: GjcSynthesisAttempt }> => {
+  ): Promise<{ readonly outcome: "success" | "cancelled" | "transient" | "exhausted"; readonly output?: T; readonly attempt: GjcSynthesisAttempt }> => {
     const routeSpec = routeSpecFor(routeId);
     if (budget !== undefined && isReviewWideBudgetExhausted(budget)) {
       return { outcome: "exhausted", attempt: { routeId, modelId: routeSpec.modelId, kind: "exhausted" } };
@@ -179,11 +181,14 @@ export async function runGjcSynthesis(dependencies: GjcSynthesisDependencies): P
       ? { routeId, modelId: routeSpec.modelId, kind: "success" }
       : response.kind === "cancelled" || response.kind === "success"
         ? { routeId, modelId: routeSpec.modelId, kind: "cancelled" }
+        : response.kind === "transient"
+          ? { routeId, modelId: routeSpec.modelId, kind: "transient", ...(response.diagnosticCode === undefined ? {} : { diagnosticCode: response.diagnosticCode }) }
         : { routeId, modelId: routeSpec.modelId, kind: "exhausted", ...(response.diagnosticCode === undefined ? {} : { diagnosticCode: response.diagnosticCode }) };
 
     const fresh = await dependencies.isCurrent();
     if (budget !== undefined && isReviewWideBudgetExpired(budget)) return { outcome: "exhausted", attempt };
     if (!fresh || response.kind === "cancelled") return { outcome: "cancelled", attempt };
+    if (response.kind === "transient") return { outcome: "transient", attempt };
     if (response.kind !== "success") return { outcome: "exhausted", attempt };
     if (!acceptedSuccess) return { outcome: "cancelled", attempt };
     const bytes = outputBytes(response.output);
@@ -207,6 +212,7 @@ export async function runGjcSynthesis(dependencies: GjcSynthesisDependencies): P
   );
   attempts.push(first.attempt);
   if (first.outcome === "cancelled") return { kind: "stale", attempts };
+  if (first.outcome === "transient") return { kind: "transient", routeId: "Challenger1", attempts };
   if (first.outcome === "exhausted") return { kind: "exhausted", routeId: "Challenger1", attempts };
   const challengerOne = first.output!.payload;
 
@@ -251,6 +257,7 @@ export async function runGjcSynthesis(dependencies: GjcSynthesisDependencies): P
     );
     attempts.push(result.attempt);
     if (result.outcome === "cancelled") return { kind: "stale", attempts };
+    if (result.outcome === "transient") return { kind: "transient", routeId: "Challenger2", attempts };
     if (result.outcome === "exhausted") return { kind: "exhausted", routeId: "Challenger2", attempts };
     challengerTwo.push(result.output!.payload);
   }
@@ -265,6 +272,7 @@ export async function runGjcSynthesis(dependencies: GjcSynthesisDependencies): P
   );
   attempts.push(synthesis.attempt);
   if (synthesis.outcome === "cancelled") return { kind: "stale", attempts };
+  if (synthesis.outcome === "transient") return { kind: "transient", routeId: "Synthesizer", attempts };
   if (synthesis.outcome === "exhausted") return { kind: "exhausted", routeId: "Synthesizer", attempts };
   return { kind: "completed", value: synthesis.output!.payload, challengerOne, challengerTwo: Object.freeze(challengerTwo), attempts };
 }

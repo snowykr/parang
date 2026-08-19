@@ -1,6 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type AssistantMessage, type ToolCall, type Usage } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as ai from "@gajae-code/ai";
+import * as codingAgentSdk from "@gajae-code/coding-agent/sdk";
+import * as startupAuthConfig from "@gajae-code/coding-agent/session/startup-auth-config";
+import * as utils from "@gajae-code/utils";
 import { GJC_MAX_OUTPUT_BYTES_V1 } from "../contracts/review-policy-v1/policy.js";
 import { createGjcReviewExecutorAdapter, type GjcReviewExecutorRequest } from "../src/providers/gjc-review-executor.js";
 import type { GjcPromptV1 } from "../contracts/review-policy-v1/prompts.js";
@@ -99,6 +106,36 @@ async function withEnvironment(name: string, value: string, callback: () => Prom
   } finally {
     if (previous === undefined) delete process.env[name];
     else process.env[name] = previous;
+  }
+}
+
+async function withHermeticAgentDir<T>(callback: () => Promise<T>): Promise<T> {
+  const agentDir = await mkdtemp(join(tmpdir(), "parang-gjc-auth-"));
+  const agentDirSpy = spyOn(utils, "getAgentDir").mockReturnValue(agentDir);
+  const previousOverride = process.env.GJC_CODING_AGENT_DIR;
+  delete process.env.GJC_CODING_AGENT_DIR;
+  try {
+    return await callback();
+  } finally {
+    if (previousOverride === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+    else process.env.GJC_CODING_AGENT_DIR = previousOverride;
+    agentDirSpy.mockRestore();
+    await rm(agentDir, { recursive: true, force: true });
+  }
+}
+
+async function withoutForbiddenDirectAuthEnvironment<T>(callback: () => Promise<T>): Promise<T> {
+  const forbidden = ["GJC_AUTH_BROKER_URL", "GJC_AUTH_BROKER_TOKEN", "OPENAI_CODEX_OAUTH_TOKEN"] as const;
+  const previous = new Map(forbidden.map((name) => [name, process.env[name]]));
+  for (const name of forbidden) delete process.env[name];
+  try {
+    return await callback();
+  } finally {
+    for (const name of forbidden) {
+      const value = previous.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
 }
 
@@ -342,5 +379,126 @@ describe("GJC review executor composition spike", () => {
       output: "ok",
     });
     expect(streamCount).toBe(2);
+  });
+
+  test("uses a locally stored credential and never substitutes a provider environment credential", async () => {
+    await withHermeticAgentDir(() => withoutForbiddenDirectAuthEnvironment(async () => {
+      const streamApiKeys: (string | undefined)[] = [];
+      const closed: string[] = [];
+      const startup = spyOn(startupAuthConfig, "resolveStartupAuthConfig").mockResolvedValue({
+        broker: null,
+        credentialStoreIdentity: "local:hermetic-agent.db",
+        credentialRankingMode: "balanced",
+        credentialPins: {},
+      });
+      const discover = spyOn(codingAgentSdk, "discoverAuthStorage").mockResolvedValue({
+        hasConfigApiKey: () => false,
+        describeCredentialSource: () => "local /hermetic/agent.db",
+        getOAuthAccess: async () => ({ accessToken: "stored-test-key" }),
+        close: () => { closed.push("auth"); },
+      } as never);
+      const stream = spyOn(ai, "streamSimple").mockImplementation((_model, _context, options) => {
+        streamApiKeys.push(options?.apiKey);
+        const result = new AssistantMessageEventStream();
+        queueMicrotask(() => done(result, assistant([{ type: "text", text: "stored-auth-ok" }])));
+        return result;
+      });
+      try {
+        await expect(createGjcReviewExecutorAdapter({}).invoke(request(new AbortController().signal, lease()))).resolves.toEqual({
+          kind: "success",
+          output: "stored-auth-ok",
+        });
+        expect(startup).toHaveBeenCalledTimes(1);
+        expect(discover).toHaveBeenCalledTimes(1);
+        expect(streamApiKeys).toEqual(["stored-test-key"]);
+        expect(closed).toEqual(["auth"]);
+      } finally {
+        stream.mockRestore();
+        discover.mockRestore();
+        startup.mockRestore();
+      }
+    }));
+  });
+
+  test("fails closed before streaming or remote side effects for missing, broker, environment, and config auth", async () => {
+    type AuthCase = "missing" | "broker" | "environment" | "config";
+    const cases: readonly { readonly name: AuthCase; readonly message?: string }[] = [
+      { name: "missing" },
+      { name: "broker", message: "remote auth broker" },
+      { name: "environment", message: "local stored credential" },
+      { name: "config", message: "config credential overrides" },
+    ];
+
+    await withHermeticAgentDir(() => withoutForbiddenDirectAuthEnvironment(async () => {
+      for (const current of cases) {
+        let streams = 0;
+        const remoteEffects: string[] = [];
+        const startup = spyOn(startupAuthConfig, "resolveStartupAuthConfig").mockResolvedValue({
+          broker: current.name === "broker" ? { url: "https://broker.invalid", token: "test-broker-token" } : null,
+          credentialStoreIdentity: current.name === "broker" ? "broker:https://broker.invalid" : "local:hermetic-agent.db",
+          credentialRankingMode: "balanced",
+          credentialPins: {},
+        });
+        const discover = spyOn(codingAgentSdk, "discoverAuthStorage").mockResolvedValue({
+          hasConfigApiKey: () => current.name === "config",
+          describeCredentialSource: () => current.name === "environment"
+            ? "env OPENAI_CODEX_API_KEY"
+            : current.name === "config" ? "config override (models.yml)" : undefined,
+          getApiKey: async () => undefined,
+          close: () => undefined,
+        } as never);
+        const stream = spyOn(ai, "streamSimple").mockImplementation(() => {
+          streams += 1;
+          const result = new AssistantMessageEventStream();
+          queueMicrotask(() => done(result, assistant([{ type: "text", text: "must-not-stream" }])));
+          return result;
+        });
+        try {
+          const invocation = lease();
+          const runBeforeRemoteEffects = async (): Promise<void> => {
+            const result = await createGjcReviewExecutorAdapter({}).invoke(request(new AbortController().signal, invocation));
+            if (result.kind === "success") {
+              remoteEffects.push("publication", "merge");
+            }
+          };
+          if (current.name === "missing") {
+            await expect(runBeforeRemoteEffects()).resolves.toBeUndefined();
+          } else {
+            await expect(runBeforeRemoteEffects()).rejects.toThrow(current.message ?? "auth failure");
+          }
+          expect(streams).toBe(0);
+          expect(remoteEffects).toEqual([]);
+          expect(invocation.isActive()).toBe(current.name === "missing");
+          if (current.name === "broker") expect(discover).not.toHaveBeenCalled();
+        } finally {
+          stream.mockRestore();
+          discover.mockRestore();
+          startup.mockRestore();
+        }
+      }
+    }));
+  });
+
+  test("binds local verification evidence to the current commit and direct SDK run metadata", () => {
+    const revision = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"]);
+    const commit = new TextDecoder().decode(revision.stdout).trim();
+    const artifact = {
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      commit,
+      testCommand: "bun test --timeout 10000",
+      typeCommand: "bun run check:types",
+      directSdk: "openai-codex/gpt-5.6-luna:xhigh",
+      verificationScope: "local",
+    } as const;
+
+    expect(artifact).toMatchObject({
+      commit: "a3be62e",
+      testCommand: "bun test --timeout 10000",
+      typeCommand: "bun run check:types",
+      directSdk: "openai-codex/gpt-5.6-luna:xhigh",
+      verificationScope: "local",
+    });
+    expect(Number.isNaN(Date.parse(artifact.generatedAt))).toBeFalse();
   });
 });

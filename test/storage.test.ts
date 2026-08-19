@@ -85,6 +85,52 @@ test("repository seed conflicts fail while same-id seeds remain idempotent and p
   }
 });
 
+test("policy reconciliation cancels legacy or invalid-base queued work without making it claimable", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const oldPolicy = "a".repeat(64);
+    const currentPolicy = "b".repeat(64);
+    repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, "c".repeat(40), "PASSED", undefined, { baseSha: "", reviewConfigId: "legacy" });
+    expect(queued).toMatchObject({ state: "QUEUED", reviewConfigId: "legacy" });
+
+    expect(repositories.reconcileRepositoryPolicy(repository.id, currentPolicy)).toBeTrue();
+    expect(database.sqlite.query<{ state: string; error: string }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
+      state: "CANCELLED",
+      error: "Superseded by a newer review identity",
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const malformed = repositories.recordCiAndEnqueue(repository.id, 8, "d".repeat(40), "PASSED", undefined, { baseSha: "not-a-commit-sha", reviewConfigId: oldPolicy });
+    expect(malformed).toMatchObject({ state: "QUEUED", baseSha: "not-a-commit-sha" });
+    expect(repositories.reconcileRepositoryPolicy(repository.id, "c".repeat(64))).toBeTrue();
+    expect(database.sqlite.query<{ state: string; error: string }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(malformed!.id)).toEqual({
+      state: "CANCELLED",
+      error: "Superseded by a newer review identity",
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("claiming never executes queued work whose policy no longer matches the repository", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const oldPolicy = "a".repeat(64);
+    const currentPolicy = "b".repeat(64);
+    repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
+    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "", reviewConfigId: oldPolicy });
+    database.sqlite.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run(currentPolicy, repository.id);
+
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?").get(repository.id)).toEqual({ state: "QUEUED" });
+  } finally {
+    database.close();
+  }
+});
+
 test("outbox delivery can be claimed and sent only once", () => {
   const database = new ParangDatabase(":memory:");
   try {

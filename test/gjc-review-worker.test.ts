@@ -144,3 +144,23 @@ test("honors the shared review-wide route budget", async () => {
     budget.dispose();
   }
 });
+
+test("preserves transient direct SDK failures as retryable route outcomes", async () => {
+  const result = await runGjcPrimaryReview(dependencies({
+    invoke: async () => ({ kind: "transient", diagnosticCode: "response_failed" }),
+  }));
+
+  expect(result).toMatchObject({
+    kind: "transient",
+    routeId: "P1",
+    attempts: [{ routeId: "P1", kind: "transient", diagnosticCode: "response_failed" }],
+  });
+});
+
+test("converts a thrown direct transport failure into a transient route outcome", async () => {
+  const result = await runGjcPrimaryReview(dependencies({
+    invoke: async () => { throw new Error("transport unavailable"); },
+  }));
+
+  expect(result).toMatchObject({ kind: "transient", routeId: "P1", attempts: [{ kind: "transient", diagnosticCode: "response_failed" }] });
+});

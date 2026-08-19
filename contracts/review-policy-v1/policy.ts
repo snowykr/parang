@@ -1,4 +1,6 @@
-export const REVIEW_POLICY_VERSION = "review-policy-v6" as const;
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../../src/contracts/canonical.js";
+import { GJC_PROMPT_POLICY_BINDING_V1, GJC_PROMPT_POLICY_DIGEST_V1 } from "./prompts.js";
+
 /** Host-owned execution binding for the direct low-level GJC route/result contract. */
 export const GJC_REVIEW_EXECUTION_POLICY_VERSION = "gjc-direct-lunamaxxing-v1" as const;
 export const CONFIRMED_CONFIDENCE = 0.8 as const;
@@ -53,8 +55,8 @@ export const GJC_LUNAMAXXING_EQUIVALENCE_V1 = Object.freeze({
   selector: GJC_DIRECT_LUNAMAXXING_SELECTOR_V1,
   rationale: "Direct low-level Agent execution uses the bundled LunaMaxxing executor selection without activating the high-level SDK session profile.",
 });
-/** SHA-256 of the pinned review policy identifier, used as the prompt-policy binding. */
-export const GJC_PROMPT_POLICY_DIGEST_V1 = "ffd44105f03157bb46470ed39dea690a47cf788e84f83954e5ca4e401133410b" as const;
+/** Derived from the canonical prompt policy; never hand-maintain this digest. */
+export { GJC_PROMPT_POLICY_BINDING_V1, GJC_PROMPT_POLICY_DIGEST_V1 };
 
 export type GjcRouteSpecV1 = Readonly<{
   readonly routeId: RouteId;
@@ -84,6 +86,48 @@ export type ChallengeDisposition = "CONFIRM" | "REJECT" | "DUPLICATE" | "CHANGE_
 export const CHALLENGER1_CONTRACT = "Exactly one CONFIRM, REJECT, DUPLICATE, or CHANGE_PRIORITY disposition per candidate; search for missed findings even with zero candidates." as const;
 export const CHALLENGER2_CONTRACT = "Exactly one disposition per supplied missed finding; return no missed findings and perform no third discovery pass." as const;
 export const SYNTHESIZER_CONTRACT = "Map supplied primary and challenge records only, preserve provenance, flatten duplicates, record conflicts, and emit an advisory outcome only." as const;
+
+/**
+ * Canonical full binding for the host-owned GJC review contract. This is the
+ * shared source of truth for policy identity, sealed policy evidence, and the
+ * prompt digest carried by every route specification. Keep derived IDs tied
+ * to this representation instead of maintaining parallel version literals.
+ */
+export const GJC_POLICY_BINDING_V1 = Object.freeze({
+  schemaVersion: 1,
+  review: Object.freeze({
+    confirmedConfidence: CONFIRMED_CONFIDENCE,
+    footer: PARANG_FOOTER,
+    priorities: PRIORITIES,
+    perspectives: PERSPECTIVES_V1,
+    verdicts: VERDICTS,
+    challenger1Contract: CHALLENGER1_CONTRACT,
+    challenger2Contract: CHALLENGER2_CONTRACT,
+    synthesizerContract: SYNTHESIZER_CONTRACT,
+  }),
+  prompts: GJC_PROMPT_POLICY_BINDING_V1,
+  execution: Object.freeze({
+    version: GJC_REVIEW_EXECUTION_POLICY_VERSION,
+    routeIds: GJC_ROUTE_IDS_V1,
+    routes: GJC_ROUTE_SPECS_V1,
+    maxOutputBytes: GJC_MAX_OUTPUT_BYTES_V1,
+    sdkPackage: GJC_SDK_PACKAGE_V1,
+    sdkVersion: GJC_SDK_VERSION_V1,
+    sdkBuild: GJC_SDK_BUILD_V1,
+    modelPreset: GJC_MODEL_PRESET_V1,
+    directExecutorSelector: GJC_DIRECT_LUNAMAXXING_SELECTOR_V1,
+    lunamaxxingEquivalence: GJC_LUNAMAXXING_EQUIVALENCE_V1,
+    promptPolicyDigest: GJC_PROMPT_POLICY_DIGEST_V1,
+  }),
+});
+
+/** SHA-256 of the complete effective GJC review policy representation. */
+export const GJC_POLICY_BINDING_DIGEST_V1 = sha256Hex(canonicalizeJson(GJC_POLICY_BINDING_V1 as unknown as JsonValue));
+
+/** Rotated policy version whose value changes with every effective policy change. */
+export const REVIEW_POLICY_VERSION = `review-policy-v7-${GJC_POLICY_BINDING_DIGEST_V1}`;
+/** Review-input/sealed-evidence policy ID derived exactly as the runtime binds it. */
+export const REVIEW_POLICY_ID_V1 = sha256Hex(REVIEW_POLICY_VERSION);
 
 export interface VerdictInputsV1 {
   readonly invalidOrIncomplete: boolean;

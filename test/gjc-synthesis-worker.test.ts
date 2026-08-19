@@ -320,3 +320,15 @@ test("rejects a subsequent route after the full 57 route capacity is admitted", 
     budget.dispose();
   }
 });
+
+test("preserves transient direct SDK failures as retryable synthesis outcomes", async () => {
+  const result = await runGjcSynthesis(dependencies({
+    invoke: async () => ({ kind: "transient", diagnosticCode: "response_failed" }),
+  }));
+
+  expect(result).toMatchObject({
+    kind: "transient",
+    routeId: "Challenger1",
+    attempts: [{ routeId: "Challenger1", kind: "transient", diagnosticCode: "response_failed" }],
+  });
+});

@@ -5,7 +5,7 @@ import type { ChangedPathManifestEntryV1 } from "../contracts/bundle.js";
 import type { ChallengerOneOutput, ChallengerTwoOutput, PrimaryPerspectiveOutput, ReviewModelOutput } from "../contracts/schema-models.js";
 import { parseUuid, type Hex, type RouteOutputMetadata, type Verdict } from "../contracts/schemas.js";
 import { buildGjcReviewReceiptV1, routeSpecFor, type GjcReviewReceiptV1 } from "../contracts/gjc-review-result.js";
-import type { SealedEvidenceTool } from "../review/types.js";
+import type { ReviewDiagnosticCode, SealedEvidenceTool } from "../review/types.js";
 import type { RepositoryConfig } from "../config/types.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
 import type { HeadPullRequestRef, MergeMethod } from "../github-user/types.js";
@@ -32,11 +32,41 @@ function isStaleHeadError(error: unknown): error is StaleHeadError { return erro
 function isCommandResourceExhaustion(error: unknown): boolean { return error instanceof CommandExecutionError || (error instanceof Error && /^(Command timed out|Command (stdout|stderr) exceeded output limit)$/.test(error.message)); }
 function firstMergeMethod(methods: readonly MergeMethod[]): MergeMethod { const method = methods[0]; if (!method) throw new Error("GitHub repository has no enabled merge method"); return method; }
 function detail(value: Record<string, JsonValue>): JsonValue { return value; }
-type DirectRoute = "P1" | "P2" | "P3" | "P4" | "P5" | "Challenger1" | "Challenger2" | "Synthesizer";
+export type DirectRoute = "P1" | "P2" | "P3" | "P4" | "P5" | "Challenger1" | "Challenger2" | "Synthesizer";
 type ToolCounters = { requestBytes: number; resultBytes: number };
 type RouteExecution = Readonly<{ startedAt: number; finishedAt: number; outputBytes: number; agentId: string }>;
 const DIRECT_AGENT_ID = "@gajae-code/coding-agent";
 const encoder = new TextEncoder();
+
+export type GjcRetryablePhase = "direct_sdk" | "evidence_persistence" | "evidence_recording";
+export type GjcReviewDiagnosticCode = ReviewDiagnosticCode | "output_binding_invalid";
+
+/** A direct review or immutable evidence operation failed and must not complete its job. */
+export class GjcReviewRetryableError extends Error {
+  readonly retryable = true as const;
+
+  constructor(
+    readonly phase: GjcRetryablePhase,
+    message: string,
+    readonly routeId?: DirectRoute,
+    readonly diagnosticCode?: GjcReviewDiagnosticCode,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "GjcReviewRetryableError";
+  }
+}
+
+function retryableFailure(
+  phase: GjcRetryablePhase,
+  message: string,
+  error: unknown,
+  routeId?: DirectRoute,
+  diagnosticCode?: GjcReviewDiagnosticCode,
+): GjcReviewRetryableError {
+  const cause = error instanceof Error ? error.message : String(error);
+  return new GjcReviewRetryableError(phase, `${message}: ${cause}`, routeId, diagnosticCode, { cause: error });
+}
 
 function serializedBytes(value: unknown): number {
   const serialized = JSON.stringify(value);
@@ -302,6 +332,10 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             toolForRoute: trackedToolForRoute,
             budget,
           });
+          if (primary.kind === "transient") {
+            const attempt = primary.attempts.at(-1);
+            throw retryableFailure("direct_sdk", `Direct GJC route ${primary.routeId} failed transiently`, new Error(attempt?.diagnosticCode ?? "response_failed"), primary.routeId, attempt?.diagnosticCode === undefined ? undefined : attempt.diagnosticCode);
+          }
           if (primary.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: primary.kind.toUpperCase(), routeId: primary.kind === "exhausted" ? primary.routeId : null, attempts: primary.attempts.length }) };
           const synthesis = await runGjcSynthesis({
             executor: recordingExecutor,
@@ -330,6 +364,10 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             toolForRoute: trackedToolForRoute,
             budget,
           });
+          if (synthesis.kind === "transient") {
+            const attempt = synthesis.attempts.at(-1);
+            throw retryableFailure("direct_sdk", `Direct GJC route ${synthesis.routeId} failed transiently`, new Error(attempt?.diagnosticCode ?? "response_failed"), synthesis.routeId, attempt?.diagnosticCode === undefined ? undefined : attempt.diagnosticCode);
+          }
           if (synthesis.kind !== "completed") return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: synthesis.kind.toUpperCase(), routeId: synthesis.kind === "exhausted" ? synthesis.routeId : null, attempts: synthesis.attempts.length }) };
           const primaryAttempts = primary.attempts;
           const synthesisAttempts = synthesis.attempts;
@@ -390,8 +428,8 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
             return buildReceipt("Challenger2", candidateId, challenge, directTool("Challenger2", candidateId));
           });
           synthesizerReceipt = buildReceipt("Synthesizer", undefined, synthesis.value, directTool("Synthesizer"));
-        } catch {
-          return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "AUDIT_RECEIPT_FAILED", headSha: job.headSha }) };
+        } catch (error) {
+          throw retryableFailure("evidence_recording", "GJC immutable review receipt recording failed", error);
         }
         const receipts = [...primaryReceipts, challengerOneReceipt, ...challengerTwoReceipts, synthesizerReceipt];
         const acceptedTranscripts: readonly GjcAcceptedTranscriptV1[] = [
@@ -446,11 +484,17 @@ export const internalProductionReviewExecutor: ProductionReviewExecutor = {
         if (!await current()) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
         try {
           await persistEvidence(context.evidenceRoot, evidenceAttempt, sealed, reviewInput, retainedResults, receipts, acceptedTranscripts);
-        } catch {
-          return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "EVIDENCE_PERSISTENCE_FAILED", headSha: job.headSha }) };
+        } catch (error) {
+          throw retryableFailure("evidence_persistence", "GJC immutable evidence persistence failed", error);
         }
         if (!await current()) return { verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: detail({ state: "STALE_REVIEW_IDENTITY", headSha: job.headSha }) };
-        if (context.evidenceRoot !== undefined) context.repositories.recordReviewEvidence(evidenceAttempt.runId);
+        if (context.evidenceRoot !== undefined) {
+          try {
+            context.repositories.recordReviewEvidence(evidenceAttempt.runId);
+          } catch (error) {
+            throw retryableFailure("evidence_recording", "GJC immutable evidence recording failed", error);
+          }
+        }
         const evidenceDigest = sha256Hex(canonicalizeJson({ bundle, primary: [...primary.results.values()], challengerOne: synthesis.challengerOne, challengerTwo: synthesis.challengerTwo } as JsonValue));
         const { result: aggregate, valid: aggregateValid } = aggregateReviewSafely([...primary.results.values()], synthesis.challengerOne, new Map(synthesis.challengerTwo.map((challenge) => [challenge.result.candidateId, challenge.result])));
         evidenceValid &&= aggregateValid;

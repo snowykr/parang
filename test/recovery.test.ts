@@ -247,6 +247,7 @@ test("ambiguous and throwing exact-head merge attempts remain durable across res
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
+  const packageManifest = await Bun.file("package.json").json() as { readonly dependencies?: Readonly<Record<string, string>> };
   expect(environment).toContain("PARANG_DATABASE_PATH=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
@@ -259,7 +260,16 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).toContain("ProtectHome=yes");
   expect(service).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
   expect(service).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
+  expect(service).toContain("discoverAuthStorage");
+  expect(service).toContain("resolveStartupAuthConfig");
+  expect(service).toContain("openai-codex");
+  expect(service).toContain("modelId: 'gpt-5.6-luna'");
+  expect(service).toContain("getOAuthAccess('openai-codex'");
+  expect(service).toContain("oauth.accessToken.length === 0");
+  expect(service).not.toContain("getApiKey('openai-codex'");
+  expect(service).toContain("ReadWritePaths=/var/lib/parang /var/lib/parang/gjc-agent /run/parang");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
+  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.14.0");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",
@@ -269,4 +279,11 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
   ]);
+});
+
+test("systemd readiness accepts only stored OpenAI-Codex OAuth access", async () => {
+  const service = await Bun.file("systemd/parang.service").text();
+  expect(service).toContain("const oauth = await authStorage.getOAuthAccess('openai-codex'");
+  expect(service).toContain("oauth === undefined || oauth.accessToken.length === 0");
+  expect(service).not.toContain("authStorage.getApiKey('openai-codex'");
 });

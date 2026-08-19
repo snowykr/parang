@@ -38,17 +38,51 @@ export class RepositoryLifecycle {
           input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
     });
   }
-  /** Replaces only a repository's policy identity; lifecycle data remains durable. */
+  /** Replaces policy identity and rotates stale queued review work without changing repository lifecycle state. */
   reconcileRepositoryPolicy(id: string, reviewConfigId: string): boolean {
     return this.database.transaction(() => {
-      const current = this.database.sqlite.query<{ review_config_id: string | null; updated_at: string }, [string]>(
-        "SELECT review_config_id, updated_at FROM repositories WHERE id = ?",
+      const current = this.database.sqlite.query<{ review_config_id: string | null; updated_at: string; enabled: number }, [string]>(
+        "SELECT review_config_id, updated_at, enabled FROM repositories WHERE id = ?",
       ).get(id);
       if (current === null) return false;
       if (current.review_config_id === reviewConfigId) return false;
+      const timestamp = now();
+      const staleQueued = this.database.sqlite.query<{
+        id: string;
+        pull_request_number: number;
+        head_sha: string;
+        base_sha: string;
+        review_config_id: string;
+        ci_snapshot_id: string;
+      }, [string, string]>(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id
+        FROM review_jobs AS jobs
+        JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id
+        WHERE jobs.repository_id = ? AND jobs.state = 'QUEUED' AND jobs.review_config_id != ?
+          AND authorization.status = 'PASSED'
+          AND NOT EXISTS (
+            SELECT 1 FROM ci_snapshots AS newer
+            WHERE newer.repository_id = authorization.repository_id
+              AND newer.pull_request_number = authorization.pull_request_number
+              AND newer.rowid > authorization.rowid
+          )`).all(id, reviewConfigId);
+      this.database.sqlite.query(`UPDATE review_jobs
+        SET state = 'CANCELLED', finished_at = ?, error = 'Superseded by a newer review identity',
+          heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+        WHERE repository_id = ? AND state = 'QUEUED' AND review_config_id != ?`)
+        .run(timestamp, id, reviewConfigId);
+      for (const stale of staleQueued) {
+        if (current.enabled !== 1) continue;
+        if (stale.review_config_id === "legacy" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stale.base_sha)) continue;
+        const replacement = this.database.sqlite.query<{ id: string }, [string, number, string, string, string]>(
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
+        ).get(id, stale.pull_request_number, stale.head_sha, stale.base_sha, reviewConfigId);
+        if (replacement !== null && replacement !== undefined) continue;
+        this.database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)")
+          .run(randomUUID(), id, stale.pull_request_number, stale.head_sha, stale.base_sha, reviewConfigId, stale.ci_snapshot_id, timestamp);
+      }
       return this.database.sqlite.query(
         "UPDATE repositories SET review_config_id = ?, updated_at = ? WHERE id = ? AND review_config_id IS ? AND updated_at = ?",
-      ).run(reviewConfigId, now(), id, current.review_config_id, current.updated_at).changes === 1;
+      ).run(reviewConfigId, timestamp, id, current.review_config_id, current.updated_at).changes === 1;
     });
   }
   private assertRepositoryIdentity(input: RepositoryInput): void {

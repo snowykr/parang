@@ -81,6 +81,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
 });
 
 const baseSha = "b".repeat(40);
+const reviewIdentity = { baseSha, reviewConfigId: repository.reviewConfigId };
 test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -91,7 +92,7 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     const runtime = {
       refreshCi: async (...args: unknown[]) => {
         refreshCalls.push(args);
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const };
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, ...reviewIdentity };
       },
       executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
     };
@@ -157,7 +158,7 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
     const runtime = {
       refreshCi: async () => {
         calls.push("refresh");
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const };
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, ...reviewIdentity };
       },
       executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
     };
@@ -208,7 +209,7 @@ test("PENDING webhook observation schedules no review until a PASSED observation
     const config: ParangConfig = { providers: {}, repositories: [repository] };
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
     const runtime = {
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED" }),
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED", ...reviewIdentity }),
       executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
@@ -226,15 +227,15 @@ test("daemon periodically refreshes a PASSED exact head while its review remains
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
     let refreshes = 0;
     let executions = 0;
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     let releaseExecution!: () => void;
     const executionHeld = new Promise<void>((resolve) => { releaseExecution = resolve; });
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => {
         refreshes += 1;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity };
       },
       executeReview: async () => {
         executions += 1;
@@ -315,7 +316,7 @@ test("daemon periodically discovers newly enabled repositories without duplicati
         addedRefreshes += 1;
         if (addedRefreshes > 1) return undefined;
         addedRefreshed();
-        return { repositoryId: configured.id, pullRequestNumber, headSha: observedHeadSha, status: "PASSED" as const };
+        return { repositoryId: configured.id, pullRequestNumber, headSha: observedHeadSha, status: "PASSED" as const, ...reviewIdentity };
       },
       executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
       reconciliationIntervalMs: 5,
@@ -517,7 +518,7 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     expect(queued).not.toBeNull();
 
     let heartbeatCalls = 0;
@@ -568,7 +569,7 @@ test("daemon diagnoses an expired heartbeat lease without leaking from its timer
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     expect(queued).not.toBeNull();
 
     let beginExecution!: () => void;
@@ -607,7 +608,7 @@ test("daemon diagnoses a live-claim heartbeat failure without throwing from its 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
 
     let heartbeatCalls = 0;
     const heartbeatReviewJob = repositories.heartbeatReviewJob.bind(repositories);
@@ -651,7 +652,7 @@ test("policy-relevant pull-request reviews explicitly requeue a completed exact-
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const complete = (): void => {
-      const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+      const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       const claimed = job && repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected claimed review");
       repositories.completeReviewJob(claimed.id, claimed.claimToken, "MERGE_READY", {});

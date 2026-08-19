@@ -290,11 +290,12 @@ async function invokeGjc(streamFn: StreamFn | undefined, request: GjcReviewExecu
       }
       authStorage = await discoverAuthStorage(agentDir, startupAuth);
       assertLocalAuthSource(authStorage, model.provider);
-      apiKey = await authStorage.getApiKey(model.provider, undefined, {
+      const oauth = await authStorage.getOAuthAccess(model.provider, undefined, {
         modelId: model.id,
         signal: request.signal,
       });
-      if (apiKey === undefined) return { kind: "transient", diagnosticCode: "response_failed" };
+      if (oauth === undefined || oauth.accessToken.length === 0) return { kind: "transient", diagnosticCode: "response_failed" };
+      apiKey = oauth.accessToken;
     }
     const directApiKey = apiKey;
     const transport: StreamFn = (candidate, context, streamOptions = {}) => {

@@ -29,6 +29,11 @@ UMask=0077
 StateDirectory=parang
 StateDirectoryMode=0700
 ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
+# Fail before opening the daemon database or provisioning GitHub webhooks when
+# the direct LunaMaxxing OAuth credential is missing, remote, API-key-only, or
+# supplied by an ambient/config API-key override. The probe uses only this
+# service-owned store.
+ExecStartPre=/usr/bin/bun -e "import { discoverAuthStorage } from '@gajae-code/coding-agent/sdk'; import { resolveStartupAuthConfig } from '@gajae-code/coding-agent/session/startup-auth-config'; const forbidden = ['GJC_AUTH_BROKER_URL', 'GJC_AUTH_BROKER_TOKEN', 'OPENAI_CODEX_OAUTH_TOKEN'].find((name) => process.env[name] !== undefined); if (forbidden !== undefined) throw new Error('forbidden direct GJC auth environment: ' + forbidden); const agentDir = process.env.GJC_CODING_AGENT_DIR; if (agentDir === undefined) throw new Error('GJC_CODING_AGENT_DIR is required'); const startupAuth = await resolveStartupAuthConfig(agentDir); if (startupAuth.broker !== null) throw new Error('direct GJC auth broker configuration is not allowed'); const authStorage = await discoverAuthStorage(agentDir, startupAuth); try { const source = authStorage.describeCredentialSource('openai-codex'); if (authStorage.hasConfigApiKey('openai-codex') || source === undefined || source.startsWith('broker ') || source === 'config override (models.yml)' || source.startsWith('env ')) throw new Error('a local stored openai-codex OAuth credential is required'); const oauth = await authStorage.getOAuthAccess('openai-codex', undefined, { modelId: 'gpt-5.6-luna' }); if (oauth === undefined || oauth.accessToken.length === 0) throw new Error('a local stored LunaMaxxing OAuth credential is required'); } finally { authStorage.close(); }"
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
@@ -54,7 +59,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-ReadWritePaths=/var/lib/parang /run/parang
+ReadWritePaths=/var/lib/parang /var/lib/parang/gjc-agent /run/parang
 
 [Install]
 WantedBy=multi-user.target

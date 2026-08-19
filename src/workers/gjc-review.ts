@@ -12,13 +12,15 @@ type PrimaryEnvelope = RouteOutputEnvelope & Readonly<{ payload: PrimaryPerspect
 export type GjcPrimaryReviewAttempt = Readonly<{
   readonly routeId: GjcPrimaryRouteId;
   readonly modelId: string;
-  readonly kind: "success" | "cancelled" | "exhausted";
+  readonly kind: "success" | "cancelled" | "transient" | "exhausted";
   readonly diagnosticCode?: ReviewDiagnosticCode | "output_binding_invalid";
 }>;
 
 export type GjcPrimaryReviewOutcome =
   | { readonly kind: "completed"; readonly results: ReadonlyMap<GjcPrimaryRouteId, PrimaryPerspectiveOutput>; readonly attempts: readonly GjcPrimaryReviewAttempt[] }
   | { readonly kind: "stale"; readonly attempts: readonly GjcPrimaryReviewAttempt[] }
+  /** Direct SDK transport/auth failures remain retryable; production must not turn them into a terminal verdict. */
+  | { readonly kind: "transient"; readonly routeId: GjcPrimaryRouteId; readonly attempts: readonly GjcPrimaryReviewAttempt[] }
   | { readonly kind: "exhausted"; readonly routeId: GjcPrimaryRouteId; readonly attempts: readonly GjcPrimaryReviewAttempt[] };
 
 export interface GjcPrimaryReviewDependencies {
@@ -140,12 +142,15 @@ export async function runGjcPrimaryReview(dependencies: GjcPrimaryReviewDependen
       ? { routeId, modelId: routeSpec.modelId, kind: "success" }
       : response.kind === "cancelled" || response.kind === "success"
         ? { routeId, modelId: routeSpec.modelId, kind: "cancelled" }
+        : response.kind === "transient"
+          ? { routeId, modelId: routeSpec.modelId, kind: "transient", ...(response.diagnosticCode === undefined ? {} : { diagnosticCode: response.diagnosticCode }) }
         : { routeId, modelId: routeSpec.modelId, kind: "exhausted", ...(response.diagnosticCode === undefined ? {} : { diagnosticCode: response.diagnosticCode }) };
     attempts.push(attempt);
 
     const fresh = await dependencies.isCurrent();
     if (budget !== undefined && isReviewWideBudgetExpired(budget)) return { kind: "exhausted", routeId, attempts };
     if (!fresh || response.kind === "cancelled") return { kind: "stale", attempts };
+    if (response.kind === "transient") return { kind: "transient", routeId, attempts };
     if (response.kind !== "success") return { kind: "exhausted", routeId, attempts };
     if (!acceptedSuccess) return { kind: "stale", attempts };
     if (outputBytes(response.output) > routeSpec.maxOutputBytes) {

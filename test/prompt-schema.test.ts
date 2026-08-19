@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 
-import { canonicalizeJson } from "../src/contracts/canonical.js";
+import { canonicalJsonSha256, canonicalizeJson, type JsonValue } from "../src/contracts/canonical.js";
 import { MAX_REVIEW_WIDE_ITEMS } from "../src/contracts/schema-models.js";
 import { parseRouteOutputEnvelopeJson, type RouteOutputMetadata } from "../src/contracts/schemas.js";
 import { parseHex, parseUuid } from "../src/contracts/schemas.js";
 import { ADVERSARIAL_PROMPT_FIXTURE } from "../contracts/review-policy-v1/fixtures.js";
-import { MAX_GJC_INTERSTAGE_DATA_BYTES_V1, REVIEW_OUTPUT_SCHEMA, ROUTE_KIND_LINES, base64EncodeUtf8, composeGjcInterstagePromptV1, composeGjcPromptV1, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
+import { GJC_PROMPT_POLICY_BINDING_V1, GJC_PROMPT_POLICY_DIGEST_V1, MAX_GJC_INTERSTAGE_DATA_BYTES_V1, REVIEW_OUTPUT_SCHEMA, ROUTE_KIND_LINES, base64EncodeUtf8, composeGjcInterstagePromptV1, composeGjcPromptV1, composePromptV1 } from "../contracts/review-policy-v1/prompts.js";
 
 import { REVIEW_POLICY_VERSION, type RouteId } from "../contracts/review-policy-v1/policy.js";
 
@@ -45,6 +45,17 @@ test("prompt composition keeps the workspace path out of the route prompt", () =
   expect(prompt).not.toContain("/tmp/parang-workspace");
   expect(prompt).not.toContain("workspace");
   expect(prompt.endsWith("\n")).toBeTrue();
+});
+test("prompt policy digest is derived from the complete trusted prompt/output representation", () => {
+  expect(GJC_PROMPT_POLICY_DIGEST_V1).toBe(canonicalJsonSha256(GJC_PROMPT_POLICY_BINDING_V1 as unknown as JsonValue));
+
+  const changedSystem = canonicalJsonSha256({ ...GJC_PROMPT_POLICY_BINDING_V1, systemPrefix: `${GJC_PROMPT_POLICY_BINDING_V1.systemPrefix} changed` } as unknown as JsonValue);
+  const changedRoute = canonicalJsonSha256({ ...GJC_PROMPT_POLICY_BINDING_V1, routeBodies: { ...GJC_PROMPT_POLICY_BINDING_V1.routeBodies, P1: `${GJC_PROMPT_POLICY_BINDING_V1.routeBodies.P1} changed` } } as unknown as JsonValue);
+  const changedOutput = canonicalJsonSha256({ ...GJC_PROMPT_POLICY_BINDING_V1, outputSchema: `${GJC_PROMPT_POLICY_BINDING_V1.outputSchema} changed` } as unknown as JsonValue);
+
+  expect(changedSystem).not.toBe(GJC_PROMPT_POLICY_DIGEST_V1);
+  expect(changedRoute).not.toBe(GJC_PROMPT_POLICY_DIGEST_V1);
+  expect(changedOutput).not.toBe(GJC_PROMPT_POLICY_DIGEST_V1);
 });
 test("structured GJC prompts keep trusted system instructions separate from adversarial route data", () => {
   const structured = ADVERSARIAL_PROMPT_FIXTURE.gjcPrompt;
@@ -122,7 +133,7 @@ test("every route prompt explicitly maps its route to the required output kind",
     Synthesizer: "synthesizer",
   };
 
-  expect(REVIEW_POLICY_VERSION).toBe("review-policy-v6");
+  expect(REVIEW_POLICY_VERSION).toMatch(/^review-policy-v7-[0-9a-f]{64}$/);
   for (const [route, kind] of Object.entries(expectedKinds) as [RouteId, string][]) {
     expect(ROUTE_KIND_LINES[route]).toBe(`TRUSTED ROUTE KIND: ${route} uses kind "${kind}".`);
     expect(composePromptV1({ route, canonicalRouteInput: "{}" })).toContain(ROUTE_KIND_LINES[route]);

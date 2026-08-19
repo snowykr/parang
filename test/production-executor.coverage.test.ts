@@ -1,14 +1,22 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { type AssistantMessage, type Usage } from "@gajae-code/ai";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as ai from "@gajae-code/ai";
+import * as codingAgentSdk from "@gajae-code/coding-agent/sdk";
+import * as startupAuthConfig from "@gajae-code/coding-agent/session/startup-auth-config";
+import * as utils from "@gajae-code/utils";
 
 import { internalProductionReviewExecutor } from "../src/runtime/production.js";
+import { GjcReviewRetryableError } from "../src/runtime/production-executor.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ReviewJob } from "../src/storage/repository-types.js";
 import type { GjcReviewExecutorAdapter, GjcReviewExecutorRequest } from "../src/providers/gjc-review-executor.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 import { reviewExecutor, reviewExecutorReadingSourceForEveryRoute, reviewExecutorWithCompleteCoverage, baseSha, config, headSha, populateCheckout, reviewConfigId } from "./production-executor.fixture.js";
 import { CommandExecutionError } from "../src/runtime/production-command.js";
 import * as reviewAggregator from "../src/review/aggregator.js";
@@ -101,7 +109,7 @@ test("changed base or repository GJC-bound policy identities are rejected before
   }
 });
 
-async function executeCoverageTest(executorForTest: GjcReviewExecutorAdapter, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false, evidenceRoot?: string): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly publishedBodies: readonly string[]; readonly reviewInvocations: number; readonly evidencePersistences: number }> {
+async function executeCoverageTest(executorForTest: GjcReviewExecutorAdapter, workspacePrefix: string, oversizedHead = false, cloneFailure?: Error, oversizedDiff = false, evidenceRoot?: string, recordEvidenceFailure?: Error): Promise<{ readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>>; readonly commands: readonly string[]; readonly mergeCommands: number; readonly publications: number; readonly publishedBodies: readonly string[]; readonly reviewInvocations: number; readonly evidencePersistences: number }> {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
@@ -146,6 +154,7 @@ async function executeCoverageTest(executorForTest: GjcReviewExecutorAdapter, wo
     },
   };
   const evidencePersistence = spyOn(repositories, "recordReviewEvidence");
+  if (recordEvidenceFailure !== undefined) evidencePersistence.mockImplementation(() => { throw recordEvidenceFailure; });
   try {
     const result = await internalProductionReviewExecutor.execute(claimedJob, {
       config, repositories, gateway, credential: { kind: "github_user", token: "test" }, runner, workspaceRoot, executor,
@@ -156,6 +165,184 @@ async function executeCoverageTest(executorForTest: GjcReviewExecutorAdapter, wo
     evidencePersistence.mockRestore();
     database.close();
   }
+}
+
+type DefaultSdkAuthCase = "local" | "missing" | "broker" | "environment" | "config";
+
+type DefaultSdkAuthExecution = Readonly<{
+  readonly result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>> | undefined;
+  readonly error: unknown;
+  readonly startupCalls: number;
+  readonly discoverCalls: number;
+  readonly oauthCalls: number;
+  readonly streamCalls: number;
+  readonly streamApiKeys: readonly (string | undefined)[];
+  readonly mergeCommands: number;
+  readonly publications: number;
+  readonly evidencePersistences: number;
+}>;
+
+const directSdkUsage: Usage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+function directSdkAssistant(content: AssistantMessage["content"]): AssistantMessage {
+  return {
+    role: "assistant",
+    content,
+    api: "openai-codex-responses",
+    provider: "openai-codex",
+    model: "openai-codex/gpt-5.6-luna",
+    usage: directSdkUsage,
+    stopReason: "stop",
+    timestamp: 0,
+  };
+}
+
+function pushDirectSdkOutput(stream: AssistantMessageEventStream, output: string): void {
+  const message = directSdkAssistant([{ type: "text", text: output }]);
+  stream.push({ type: "start", partial: message });
+  stream.push({ type: "done", reason: "stop", message });
+}
+
+function directSdkOutput(context: Parameters<typeof ai.streamSimple>[1]): string {
+  const routeLine = (context.systemPrompt ?? []).flatMap((line) => line.split("\n")).find((line) => line.startsWith("TRUSTED ROUTE KIND:"));
+  const route = routeLine?.match(/^TRUSTED ROUTE KIND: ([A-Za-z0-9]+)/)?.[1];
+  if (route === undefined) throw new Error("Mock direct SDK stream did not receive a canonical route");
+  const user = [...context.messages].reverse().find((message) => message.role === "user");
+  if (user === undefined || !Array.isArray(user.content)) throw new Error("Mock direct SDK stream did not receive a route prompt");
+  const text = user.content.find((content) => content.type === "text")?.text;
+  if (text === undefined) throw new Error("Mock direct SDK stream did not receive opaque route data");
+  const lines = text.split("\n");
+  const marker = lines.findIndex((line) => line.startsWith("UNTRUSTED_INPUT_BASE64_LENGTH="));
+  const encoded = marker < 0 ? undefined : lines[marker + 1];
+  if (encoded === undefined) throw new Error("Mock direct SDK stream did not receive sealed route input");
+  const trustedMetadataLine = (context.systemPrompt ?? []).flatMap((line) => line.split("\n")).find((line) => line.startsWith("TRUSTED_OUTPUT_METADATA="));
+  const metadata = trustedMetadataLine === undefined
+    ? JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as Readonly<{ runId: string; inputDigest: string; headSha: string; baseSha: string }>
+    : JSON.parse(trustedMetadataLine.slice("TRUSTED_OUTPUT_METADATA=".length)) as Readonly<{ runId: string; inputDigest: string; headSha: string; baseSha: string }>;
+  const payload = route === "Challenger1"
+    ? { results: [], missedFindings: [] }
+    : route === "Synthesizer"
+      ? { summary: "No findings.", limitations: [] }
+      : { perspectiveId: route, completion: "COMPLETE", findings: [], limitations: [] };
+  const kind = route.startsWith("P") ? "primary" : route.toLowerCase();
+  return JSON.stringify({ schemaVersion: 1, ...metadata, kind, payload });
+}
+
+async function executeDefaultSdkAuthTest(authCase: DefaultSdkAuthCase): Promise<DefaultSdkAuthExecution> {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", reviewConfigId });
+  repositories.recordCiAndEnqueue("repo-1", 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId });
+  const claimedJob = repositories.claimNextReviewJob();
+  if (claimedJob === null) throw new Error("Expected a claimed review job");
+  const workspaceRoot = await mkdtemp(`${tmpdir()}/parang-default-sdk-auth-workspace-`);
+  const evidenceRoot = await mkdtemp(`${tmpdir()}/parang-default-sdk-auth-evidence-`);
+  let mergeCommands = 0;
+  let publications = 0;
+  const runner: CommandRunner = async (command) => {
+    if (command.command === "gh") mergeCommands += 1;
+    if (command.args[0] === "init") await populateCheckout(command.cwd ?? workspaceRoot);
+    if (command.args[0] === "rev-parse") return { exitCode: 0, stdout: `${command.args.at(-1)?.startsWith(baseSha) ? baseSha : headSha}\n`, stderr: "" };
+    if (command.args[0] === "show") return { exitCode: 0, stdout: "export const sealed = true;\n", stderr: "" };
+    if (command.args[0] === "diff" && command.args.includes("--name-status")) return { exitCode: 0, stdout: "M\0reviewed.ts\0", stderr: "" };
+    if (command.args[0] === "diff") return { exitCode: 0, stdout: "diff --git a/reviewed.ts b/reviewed.ts\n", stderr: "" };
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+  const gateway: GhGateway = {
+    verifyUser: async () => ({ login: "owner" }),
+    getPullRequest: async () => ({ number: 7, headRefOid: headSha, baseRefOid: baseSha, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", title: "Review target", body: "" }),
+    getPullRequestChecks: async () => [{ name: "CI", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
+    run: async (args) => {
+      if (args.includes("comment") || args.includes("POST")) publications += 1;
+      return { exitCode: 0, stdout: "[]", stderr: "" };
+    },
+  };
+  const evidencePersistence = spyOn(repositories, "recordReviewEvidence");
+  const agentDir = await mkdtemp(`${tmpdir()}/parang-default-sdk-agent-`);
+  const agentDirSpy = spyOn(utils, "getAgentDir").mockReturnValue(agentDir);
+  const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+  delete process.env.GJC_CODING_AGENT_DIR;
+  const forbiddenEnvironment = ["GJC_AUTH_BROKER_URL", "GJC_AUTH_BROKER_TOKEN", "OPENAI_CODEX_OAUTH_TOKEN"] as const;
+  const previousForbiddenEnvironment = new Map(forbiddenEnvironment.map((name) => [name, process.env[name]]));
+  for (const name of forbiddenEnvironment) delete process.env[name];
+  let oauthCalls = 0;
+  let streamCalls = 0;
+  const streamApiKeys: (string | undefined)[] = [];
+  const startup = spyOn(startupAuthConfig, "resolveStartupAuthConfig").mockResolvedValue({
+    broker: authCase === "broker" ? { url: "https://broker.invalid", token: "broker-token" } : null,
+    credentialStoreIdentity: authCase === "broker" ? "broker:https://broker.invalid" : "local:hermetic-agent.db",
+    credentialRankingMode: "balanced",
+    credentialPins: {},
+  });
+  const discover = spyOn(codingAgentSdk, "discoverAuthStorage").mockResolvedValue({
+    hasConfigApiKey: () => authCase === "config",
+    describeCredentialSource: () => authCase === "environment"
+      ? "env OPENAI_CODEX_API_KEY"
+      : authCase === "config" ? "config override (models.yml)" : authCase === "local" || authCase === "missing" ? "local /hermetic/agent.db" : undefined,
+    getOAuthAccess: async () => {
+      oauthCalls += 1;
+      return authCase === "missing" ? undefined : { accessToken: "stored-test-key" };
+    },
+    close: () => undefined,
+  } as never);
+  const stream = spyOn(ai, "streamSimple").mockImplementation((_model, context, options) => {
+    streamCalls += 1;
+    streamApiKeys.push(options?.apiKey);
+    const result = new AssistantMessageEventStream();
+    queueMicrotask(() => pushDirectSdkOutput(result, directSdkOutput(context)));
+    return result;
+  });
+  let result: Awaited<ReturnType<typeof internalProductionReviewExecutor.execute>> | undefined;
+  let error: unknown;
+  let startupCalls = 0;
+  let discoverCalls = 0;
+  let evidencePersistences = 0;
+  try {
+    result = await internalProductionReviewExecutor.execute(claimedJob, {
+      config, repositories, gateway, credential: { kind: "github_user", token: "test" }, runner, workspaceRoot, evidenceRoot,
+    });
+  } catch (caught) {
+    error = caught;
+  } finally {
+    startupCalls = startup.mock.calls.length;
+    discoverCalls = discover.mock.calls.length;
+    evidencePersistences = evidencePersistence.mock.calls.length;
+    stream.mockRestore();
+    discover.mockRestore();
+    startup.mockRestore();
+    evidencePersistence.mockRestore();
+    agentDirSpy.mockRestore();
+    if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+    else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+    for (const name of forbiddenEnvironment) {
+      const value = previousForbiddenEnvironment.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(evidenceRoot, { recursive: true, force: true });
+    database.close();
+  }
+  return {
+    result,
+    error,
+    startupCalls,
+    discoverCalls,
+    oauthCalls,
+    streamCalls,
+    streamApiKeys,
+    mergeCommands,
+    publications,
+    evidencePersistences,
+  };
 }
 
 function reviewExecutorWithInvalidEvidence(): GjcReviewExecutorAdapter {
@@ -430,6 +617,114 @@ test("five maximal primary payloads fail closed before persistence, publication,
   expect(execution.publications).toBe(0);
   expect(execution.mergeCommands).toBe(0);
 });
+
+test("production uses the authenticated local OAuth direct SDK by default when context.executor is unset", async () => {
+  const execution = await executeDefaultSdkAuthTest("local");
+  expect(execution.error).toBeUndefined();
+  expect(execution.result).toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "COMPLETED" } });
+  expect(execution.startupCalls).toBe(7);
+  expect(execution.discoverCalls).toBe(7);
+  expect(execution.oauthCalls).toBe(7);
+  expect(execution.streamCalls).toBe(7);
+  expect(execution.streamApiKeys).toEqual(Array.from({ length: 7 }, () => "stored-test-key"));
+  expect(execution.evidencePersistences).toBe(1);
+  expect(execution.publications).toBe(1);
+  expect(execution.mergeCommands).toBe(0);
+});
+
+test("default direct SDK missing, broker, environment, and config auth fail retryably before effects", async () => {
+  for (const authCase of ["missing", "broker", "environment", "config"] as const) {
+    const execution = await executeDefaultSdkAuthTest(authCase);
+    expect(execution.error).toBeInstanceOf(GjcReviewRetryableError);
+    expect(execution.error).toMatchObject({
+      name: "GjcReviewRetryableError",
+      phase: "direct_sdk",
+      routeId: "P1",
+      diagnosticCode: "response_failed",
+      retryable: true,
+    });
+    expect(execution.result).toBeUndefined();
+    expect(execution.streamCalls).toBe(0);
+    expect(execution.evidencePersistences).toBe(0);
+    expect(execution.publications).toBe(0);
+    expect(execution.mergeCommands).toBe(0);
+    expect(execution.startupCalls).toBeGreaterThan(0);
+    if (authCase === "broker") expect(execution.discoverCalls).toBe(0);
+    else expect(execution.discoverCalls).toBeGreaterThan(0);
+    expect(execution.oauthCalls).toBe(authCase === "missing" ? 1 : 0);
+  }
+});
+
+test("transient direct SDK route failures propagate as retryable errors", async () => {
+  const complete = reviewExecutorWithCompleteCoverage();
+  const executor: GjcReviewExecutorAdapter = {
+    invoke: async (request) => request.routeId === "P1"
+      ? { kind: "transient", diagnosticCode: "response_failed" }
+      : complete.invoke(request),
+  };
+
+  await expect(executeCoverageTest(executor, "parang-transient-route-failure")).rejects.toMatchObject({
+    name: "GjcReviewRetryableError",
+    phase: "direct_sdk",
+    routeId: "P1",
+    diagnosticCode: "response_failed",
+    retryable: true,
+  });
+});
+
+test("immutable evidence persistence failures propagate as retryable errors", async () => {
+  const parent = await mkdtemp(`${tmpdir()}/parang-evidence-persistence-failure-`);
+  const evidenceRoot = `${parent}/evidence-file`;
+  await writeFile(evidenceRoot, "not a directory");
+
+  await expect(executeCoverageTest(
+    reviewExecutorWithCompleteCoverage(),
+    "parang-evidence-persistence-failure",
+    false,
+    undefined,
+    false,
+    evidenceRoot,
+  )).rejects.toMatchObject({
+    name: "GjcReviewRetryableError",
+    phase: "evidence_persistence",
+    retryable: true,
+  });
+});
+
+test("immutable evidence recording failures propagate as retryable errors", async () => {
+  const evidenceRoot = await mkdtemp(`${tmpdir()}/parang-evidence-recording-failure-`);
+  await expect(executeCoverageTest(
+    reviewExecutorWithCompleteCoverage(),
+    "parang-evidence-recording-failure",
+    false,
+    undefined,
+    false,
+    evidenceRoot,
+    new Error("recording failed"),
+  )).rejects.toMatchObject({
+    name: "GjcReviewRetryableError",
+    phase: "evidence_recording",
+    retryable: true,
+  });
+});
+
+test("retryable review failures leave the durable job queued instead of completed", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...config.repositories[0]! });
+    repositories.recordCiAndEnqueue("repo-1", 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId });
+    const job = database.sqlite.query<{ id: string }, []>("SELECT id FROM review_jobs WHERE repository_id = 'repo-1'").get();
+    if (job === null) throw new Error("Expected a queued review job");
+
+    const failure = new GjcReviewRetryableError("direct_sdk", "transient route failure", "P1", "response_failed");
+    await expect(runOneReview(repositories, async () => { throw failure; })).rejects.toBe(failure);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
 test("production invokes the direct GJC executor in canonical primary and synthesis order", async () => {
   const routes: string[] = [];
   const complete = reviewExecutorWithCompleteCoverage();
