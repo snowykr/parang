@@ -1,0 +1,268 @@
+import { expect, test } from "bun:test";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
+import { createProductionRuntime } from "../src/runtime/production.js";
+import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
+import { runGjcReviewController, type GjcLaneLauncher } from "../src/runtime/gjc-review-controller.js";
+import { sha256Hex } from "../src/contracts/canonical.js";
+
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { reconcileStartup } from "../src/workers/reconciler.js";
+import { cancelControllerReview } from "../src/cli/daemon/run.js";
+import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+
+const head = "a".repeat(40);
+const base = "b".repeat(40);
+const configId = "c".repeat(64);
+const repository = { id: "repo-1", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: configId };
+const config = { providers: {}, repositories: [repository], gjc: { preset: "lunamaxxing" } };
+
+function snapshot(generation = "1") {
+  return createReviewFactSnapshotV1({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha: head, baseSha: base, reviewPolicyId: "d".repeat(64), reviewConfigId: configId, generation, manifest: [], diff: new Uint8Array(), files: new Map(), ciSummary: { passed: true }, prMetadata: { state: "OPEN" } });
+}
+
+function result(input: Parameters<GjcLaneLauncher>[0], output: string) {
+  const sdkSessionId = `sdk-session-${input.allocationId}`;
+  const sdkTaskId = `sdk-task-${input.allocationId}`;
+  input.onAgentRunStarted(sdkSessionId, sdkTaskId);
+  return { protocolSessionNonce: input.protocolSessionNonce, protocolLaneNonce: input.protocolLaneNonce, sdkSessionId, sdkTaskId, result: { schemaVersion: 1 as const, allocationId: input.allocationId, generation: input.snapshot.generation, lane: input.lane, status: "COMPLETE" as const, snapshotDigest: input.snapshot.digest, output, outputDigest: sha256Hex(output), findings: [], limitations: [], coverage: `coverage ${input.lane}` } };
+}
+
+function authoritativeLauncher(): GjcLaneLauncher {
+  return async (input) => {
+    const output = JSON.stringify({ lane: input.lane, evidence: "strict artifact" });
+    return result(input, output);
+  };
+}
+
+function fakeSessionFactory(invoked: { value: number }, malformed = false, mismatchedEvidence = false): any {
+  return async (options: any) => ({ session: {
+    sessionId: "sdk-controller", subscribe: () => () => undefined, dispose: async () => undefined,
+    prompt: async (_text: string, promptOptions: { toolChoice?: { name?: string } }) => {
+      const name = promptOptions.toolChoice?.name;
+      const tool = options.customTools.find((candidate: any) => candidate.name === name);
+      if (!tool || !name) throw new Error(`missing controller tool ${name ?? "unknown"}`);
+      invoked.value += 1;
+      if (name === "parang_synthesis_submit") {
+        const artifacts = await options.customTools.find((candidate: any) => candidate.name === "parang_lane_artifacts").execute({});
+        const value = JSON.parse(artifacts.content[0].text);
+        await tool.execute(malformed ? {} : { schemaVersion: 1, decision: "APPROVED", reason: "All lanes completed.", findings: [], limitations: [], coverage: { A1: "coverage A1", A2: "coverage A2", A3: "coverage A3", A4: "coverage A4", A5: "coverage A5" }, evidenceDigest: mismatchedEvidence ? "0".repeat(64) : value.evidenceDigest });
+      } else await tool.execute({});
+    },
+  } });
+}
+
+function gateway(reviews: Array<Record<string, unknown>>): GhGateway {
+  const pr = { number: 7, headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
+  return {
+    verifyUser: async () => ({ login: "parang-bot" }), getPullRequest: async () => pr,
+    getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
+    preflightFormalReview: async () => undefined,
+    run: async (args) => {
+      if (args.includes("GET")) return { exitCode: 0, stdout: JSON.stringify(reviews), stderr: "" };
+      const body = String(args.find((value) => value.startsWith("body=")) ?? "").slice(5);
+      const commitId = String(args.find((value) => value.startsWith("commit_id=")) ?? "").slice(10);
+      reviews.push({ state: "APPROVED", body, commit_id: commitId, user: { login: "parang-bot" } });
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+}
+
+test("production ingress queues an exact head and ships one formal controller review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const ingress = new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, actor: "owner", headSha: head, baseSha: base, presetId: "lunamaxxing", pullRequestUrl: "https://github.com/acme/widget/pull/7" }) }, queue: (intent) => { repositories.recordCiAndEnqueue(intent.repositoryId, intent.pullRequestNumber, intent.headSha, "PASSED", undefined, { baseSha: intent.baseSha, reviewConfigId: configId }); } });
+    expect(await ingress.dispatch({ source: "manual", dedupeKey: "request-1", repositoryId: repository.id, pullRequestNumber: 7, actor: "owner", presetId: "lunamaxxing", pullRequestUrl: "https://github.com/acme/widget/pull/7" })).toBe("accepted");
+    const abandoned = repositories.claimNextReviewJob();
+    expect(abandoned).not.toBeNull();
+    expect(reconcileStartup({ repositories }).recoveredReviewJobs).toBe(1);
+    const job = repositories.claimNextReviewJob();
+    expect(job).not.toBeNull();
+    await runtime.executeReview(job!);
+    expect(invoked.value).toBe(0);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({ state: "APPROVED", commit_id: head });
+    expect(String(reviews[0]!.body)).toContain("<!-- parang:review:");
+    const terminalSession = repositories.reviewControllerStatus().find((session) => session.state === "SUCCEEDED");
+    if (!terminalSession) throw new Error("expected succeeded controller session");
+    const jobStateBeforeTerminalCancel = database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state;
+    const runStateBeforeTerminalCancel = database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1").get(job!.id)?.state;
+    expect(cancelControllerReview(repositories, runtime, terminalSession.sessionId)).toBe("terminal");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state).toBe(jobStateBeforeTerminalCancel);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1").get(job!.id)?.state).toBe(runStateBeforeTerminalCancel);
+  } finally { database.close(); }
+});
+
+test("a post-bind lane failure records FAILED and retries once with a fresh allocation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let failed = false;
+    const registry = new PrometheusMetrics();
+    const metrics = new ControlPlaneMetrics(registry);
+    const launcher: GjcLaneLauncher = async (input) => {
+      if (input.lane === "A1" && !failed) {
+        failed = true;
+        input.onAgentRunStarted(`sdk-session-${input.allocationId}`, `sdk-task-${input.allocationId}`);
+        throw new Error("worker disconnected after identity binding");
+      }
+      return authoritativeLauncher()(input);
+    };
+    await runGjcReviewController({
+      stores: repositories,
+      generation: { repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: base, presetId: "lunamaxxing", generation: 1 },
+      controllerTaskId: "retry-bound-lane",
+      preset: "lunamaxxing",
+      cwd: "/worktree",
+      agentDir: "/agent",
+      snapshot: snapshot(),
+      launchLane: launcher,
+      sessionFactory: fakeSessionFactory({ value: 0 }),
+      metrics,
+    });
+    const attempts = database.sqlite.query<{ attempt: number; state: string; lease_token: string | null; error: string | null }, []>(
+      "SELECT attempt, state, lease_token, error FROM review_lane_allocations WHERE lane = 'A1' ORDER BY attempt",
+    ).all();
+    expect(attempts).toEqual([
+      { attempt: 1, state: "FAILED", lease_token: null, error: "Error: worker disconnected after identity binding" },
+      { attempt: 2, state: "SUCCEEDED", lease_token: null, error: null },
+    ]);
+    expect(registry.render()).toContain('parang_lane_allocations_total{state="failed"} 1');
+    expect(registry.render()).toContain("parang_lane_retries_total 1");
+  } finally { database.close(); }
+});
+
+test("AbortError terminally cancels a production job without retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+
+    let laneStarted!: () => void;
+    const started = new Promise<void>((resolve) => { laneStarted = resolve; });
+    const blockingLauncher: GjcLaneLauncher = async (input) => {
+      laneStarted();
+      await new Promise<never>((_, reject) => input.signal.addEventListener("abort", () => reject(input.signal.reason), { once: true }));
+      throw new Error("unreachable");
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway([]), launchLane: blockingLauncher, sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
+    const claimed = repositories.claimNextReviewJob()!;
+    const execution = runtime.executeReview(claimed);
+    await started;
+    const activeSession = repositories.reviewControllerStatus().find((session) => session.state === "ADMITTED");
+    if (!activeSession || !runtime.abortReviewSession) throw new Error("production runtime must expose active-session cancellation");
+    expect(cancelControllerReview(repositories, runtime, activeSession.sessionId)).toBe("cancelled");
+    await expect(execution).rejects.toMatchObject({ name: "AbortError", message: "cancelled_by_chat" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state).toBe("CANCELLED");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1").get(queued.id)?.state).toBe("CANCELLED");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally { database.close(); }
+});
+
+test("a stale pre-controller head rolls over once to a stable latest head under the current CI policy", async () => {
+  const nextHead = "d".repeat(40);
+  for (const [requirePassedCi, check, expectedJobs] of [
+    [true, { name: "required", state: "FAILURE", bucket: "fail", link: null, workflow: null }, 1],
+    [false, { name: "required", state: "FAILURE", bucket: "fail", link: null, workflow: null }, 2],
+    [true, { name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }, 2],
+  ] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const policyRepository = { ...repository, requirePassedCi };
+      repositories.upsertRepository(policyRepository);
+      const api: GhGateway = {
+        verifyUser: async () => ({ login: "parang-bot" }),
+        getPullRequest: async () => ({ number: 7, headRefOid: nextHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+        getPullRequestChecks: async () => [check],
+        run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
+      };
+      const runtime = await createProductionRuntime({ config: { ...config, repositories: [policyRepository] }, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+        gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+      } });
+      const old = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
+      const claimed = repositories.claimNextReviewJob()!;
+      await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+      repositories.cancelReviewJob(old.id, claimed.claimToken!, "Review job became stale before controller execution.");
+      expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
+      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(old.id)?.state).toBe("CANCELLED");
+      if (expectedJobs === 2) {
+        expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
+      }
+      await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+      expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
+    } finally { database.close(); }
+  }
+});
+
+test("a head that changes while rollover checks are observed is not queued", async () => {
+  const intermediateHead = "d".repeat(40);
+  const finalHead = "e".repeat(40);
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let pullReads = 0;
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "parang-bot" }),
+      getPullRequest: async () => ({ number: 7, headRefOid: ++pullReads < 3 ? intermediateHead : finalHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
+      run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const claimed = repositories.claimNextReviewJob()!;
+    await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(1);
+  } finally { database.close(); }
+});
+
+test("a head change immediately before formal POST publishes nothing stale and queues the latest head", async () => {
+  const nextHead = "d".repeat(40);
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let pullReads = 0;
+    let posts = 0;
+    const reviews: Array<Record<string, unknown>> = [];
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "parang-bot" }),
+      getPullRequest: async () => ({ number: 7, headRefOid: ++pullReads >= 7 ? nextHead : head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
+      preflightFormalReview: async () => undefined,
+      run: async (args) => {
+        if (args.includes("POST")) posts++;
+        return { exitCode: 0, stdout: args.includes("GET") ? JSON.stringify(reviews) : "{}", stderr: "" };
+      },
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const claimed = repositories.claimNextReviewJob()!;
+    await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+    expect(posts).toBe(0);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
+  } finally { database.close(); }
+});

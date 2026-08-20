@@ -21,7 +21,6 @@ export interface OpenPullRequest { readonly number: number; readonly headSha: st
 export interface RepositoryPreflight {
   readonly login: string;
   readonly defaultBranch: string;
-  readonly mergeMethods: readonly ("SQUASH" | "MERGE" | "REBASE")[];
   readonly requiredChecks: readonly string[];
 }
 export interface GitHubWebhook { readonly id: number; readonly active: boolean; readonly url: string; readonly events: readonly string[]; }
@@ -32,10 +31,11 @@ export interface GhGateway {
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
   getPullRequestCommitMessages?(pr: PullRequestRef): Promise<readonly string[]>;
-  preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string; mergeMode?: "auto" | "review_only" }>, expectedLogin?: string): Promise<RepositoryPreflight>;
+  preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string }>, expectedLogin?: string): Promise<RepositoryPreflight>;
   createPullRequestWebhook?(repository: Readonly<{ owner: string; name: string }>, url: string, secret: string): Promise<GitHubWebhook>;
   removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
   getExactHeadObservations?(pr: PullRequestRef, headSha: string): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
+  preflightFormalReview?(pr: PullRequestRef): Promise<void>;
   run(args: readonly string[]): Promise<CommandResult>;
 }
 
@@ -77,6 +77,15 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     getPullRequestChecks: (pr) => getPullRequestChecks(run, pr),
     getPullRequestReviews: (pr) => getPullRequestReviews(run, pr),
     getPullRequestCommitMessages: (pr) => getPullRequestCommitMessages(run, pr),
+    async preflightFormalReview(pr): Promise<void> {
+      assertPullRequestRef(pr);
+      await gateway.verifyUser();
+      const repository = object(parseJson((await run(["api", `repos/${repositorySlug(pr)}`, "--method", "GET"])).stdout));
+      const permissions = object(repository.permissions);
+      if (permissions.admin !== true && permissions.maintain !== true && permissions.push !== true) {
+        throw new Error("GitHub USER credential lacks pull-request review permission");
+      }
+    },
     preflightRepository: (repository, expectedLogin) => preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
     createPullRequestWebhook: (repository, url, secret) => createPullRequestWebhook(run, runner, env, repository, url, secret),
     listOpenPullRequests: (repository) => listOpenPullRequests(run, repository),

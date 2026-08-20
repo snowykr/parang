@@ -1,10 +1,10 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import { resolveGjcPreset } from "../config/gjc-preset.js";
 import {
-  GJC_POLICY_BINDING_DIGEST_V1,
-  GJC_POLICY_BINDING_V1,
-  REVIEW_POLICY_ID_V1,
-  REVIEW_POLICY_VERSION,
-} from "../../contracts/review-policy-v1/policy.js";
+  controllerPolicyBindingV1,
+  controllerPolicyDigestV1,
+  REVIEW_CONTROLLER_PROTOCOL_V1,
+} from "../../contracts/review-controller-v1/contract.js";
 
 export interface PolicyRepositoryIdentityV1 {
   readonly id: string;
@@ -14,16 +14,22 @@ export interface PolicyRepositoryIdentityV1 {
   readonly name: string;
   readonly defaultBranch: string;
   readonly enabled?: boolean;
-  readonly mergeMode?: "auto" | "review_only";
+  readonly requirePassedCi?: boolean;
 }
 
 export interface PolicyProviderIdentityV1 {
   readonly github?: Readonly<{ readonly apiUrl?: string }>;
 }
 
-/** Computes the durable review identity with GitHub config and the canonical GJC policy binding. */
-export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, providers: PolicyProviderIdentityV1 = {}): string {
+/** Computes the durable identity from repository configuration and controller policy. */
+export function policyReviewConfigId(
+  repository: PolicyRepositoryIdentityV1,
+  providers: PolicyProviderIdentityV1 = {},
+  preset: string | undefined = undefined,
+): string {
   const providerConfig = providers.github === undefined ? {} : { github: providers.github };
+  const effectivePreset = resolveGjcPreset(preset);
+  const policyBinding = controllerPolicyBindingV1(effectivePreset);
   return sha256Hex(canonicalizeJson({
     repository: {
       id: repository.id,
@@ -33,14 +39,14 @@ export function policyReviewConfigId(repository: PolicyRepositoryIdentityV1, pro
       name: repository.name,
       defaultBranch: repository.defaultBranch,
       enabled: repository.enabled !== false,
-      mergeMode: repository.mergeMode ?? "auto",
+      requirePassedCi: repository.requirePassedCi !== false,
     },
     providers: providerConfig,
-    executionPolicy: {
-      policyBinding: GJC_POLICY_BINDING_V1,
-      policyBindingDigest: GJC_POLICY_BINDING_DIGEST_V1,
-      reviewPolicyId: REVIEW_POLICY_ID_V1,
-      reviewPolicyVersion: REVIEW_POLICY_VERSION,
+    controllerPolicy: {
+      protocol: REVIEW_CONTROLLER_PROTOCOL_V1,
+      effectivePreset,
+      policyBinding,
+      policyBindingDigest: controllerPolicyDigestV1(effectivePreset),
     },
   } as unknown as JsonValue));
 }

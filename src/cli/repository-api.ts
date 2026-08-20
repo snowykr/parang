@@ -1,16 +1,21 @@
 import { ConfigError, githubApiHost } from "../config/load.js";
-import type { ParangConfig, RepositoryConfig } from "../config/types.js";
+import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { bunCommandRunner } from "../runtime/production.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { policyReviewConfigId } from "./policy-identity.js";
+import { manualGitHubReviewIntent } from "../ingress/github.js";
+import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
+import { passed } from "../runtime/production-command.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
   remove(id: string): Promise<boolean> | boolean;
   list(): Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   status(id?: string): Promise<unknown> | unknown;
+  requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
+  cancelReview?(sessionId: string): Promise<boolean> | boolean;
 }
 
 export interface ProductionRepositoryCliOptions {
@@ -31,7 +36,8 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     name: repository.name,
     defaultBranch: repository.defaultBranch,
     enabled: repository.enabled ?? true,
-    mergeMode: repository.mergeMode ?? "auto",
+    requirePassedCi: requiresPassedCi(repository),
+
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
   };
 }
@@ -52,13 +58,43 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const githubHost = configuredGitHubHost(options.config);
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
-    reviewConfigId: policyReviewConfigId(repository, options.config.providers),
+    reviewConfigId: policyReviewConfigId(repository, options.config.providers, options.config.gjc?.preset),
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
     if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {
       throw new ConfigError("PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set for repo add");
     }
     return { url: options.webhookUrl, secret: options.webhookSecret };
+  };
+  const requestReview = async (pullRequestUrl: string): Promise<unknown> => {
+    const targets = options.repositories.listRepositories().map((repository) => ({
+      id: repository.id, externalId: repository.externalId, reviewConfigId: repository.reviewConfigId ?? "",
+      ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
+      enabled: repository.enabled !== false,
+    }));
+    const intent = manualGitHubReviewIntent(pullRequestUrl, "cli", targets);
+    const dispatcher = new ReviewIngressDispatcher({
+      repositories: options.repositories,
+      resolver: {
+        async resolve(request) {
+          const repository = options.repositories.getEnabledRepository(request.repositoryId);
+          if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
+          const pullRequest = await options.gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
+          if (pullRequest.state !== "OPEN" || pullRequest.isDraft) return undefined;
+          const checks = await options.gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
+          if (requiresPassedCi(repository) && !passed(checks)) return undefined;
+          const status = passed(checks) ? "PASSED" as const : checks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" as const : "PENDING" as const;
+          const observation = {
+            repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, headSha: pullRequest.headRefOid,
+            baseSha: pullRequest.baseRefOid, reviewConfigId: repository.reviewConfigId, status,
+          };
+          options.repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
+          return { repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, actor: request.actor, headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid, presetId: repository.reviewConfigId, pullRequestUrl: request.pullRequestUrl };
+        },
+      },
+      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }); },
+    });
+    return { review: await dispatcher.dispatch(intent) };
   };
   return {
     async add(repository): Promise<void> {
@@ -90,7 +126,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       return options.repositories.removeRepository(id) || !options.repositories.getEnabledRepository(id);
     },
     list(): readonly RepositoryConfig[] { return options.repositories.listRepositories().map(policy); },
-    status(id?: string): unknown { return options.repositories.repositoryStatus(id); },
+    status(id?: string): unknown {
+      return { repositories: options.repositories.repositoryStatus(id), controller: options.repositories.reviewControllerStatus(id) };
+    },
+    requestReview,
+    cancelReview(sessionId: string): boolean { return options.repositories.cancelReviewSession(sessionId, "cancelled_by_cli"); },
   };
 }
 

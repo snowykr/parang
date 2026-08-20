@@ -2,9 +2,265 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import type { ActionReservation, AmbiguousActionReservation, OutboxMessage, StartupReconciliation } from "./repository-types.js";
+import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
+
+const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 
 export class Repositories extends RepositoryWork {
+  nextReviewGeneration(identity: Omit<ReviewGeneration, "generation">): number {
+    const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
+      "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
+    ).get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId);
+    return (row?.generation ?? 0) + 1;
+  }
+
+  /** Persists the SDK-issued controller identity before it can perform work. */
+  admitControllerSession(generation: ReviewGeneration, sessionId: string, taskId: string): void {
+    if (!sessionId || !taskId) throw new TypeError("controller identity and task are required");
+    this.database.transaction(() => {
+      const timestamp = now();
+      const existing = this.database.sqlite.query<{ id: string; task_id: string | null }, [string, number, string, string, string, number]>(
+        "SELECT id, task_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+      ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation);
+      if (existing && (existing.id !== sessionId || existing.task_id !== taskId)) throw new Error("review generation is already bound to another controller identity");
+      if (!existing) this.database.sqlite.query(
+        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+      ).run(sessionId, generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation, taskId, timestamp, timestamp);
+    });
+  }
+
+  /** Records the SDK-issued controller identity as audit data, never protocol authority. */
+  recordControllerSdkInternalSession(sessionId: string, sdkInternalSessionId: string): void {
+    if (!sdkInternalSessionId) throw new TypeError("controller SDK internal session identity is required");
+    const result = this.database.sqlite.query(
+      "UPDATE review_sessions SET sdk_internal_session_id = ?, updated_at = ? WHERE id = ? AND state = 'ADMITTED'",
+    ).run(sdkInternalSessionId, now(), sessionId);
+    if (result.changes !== 1) throw new Error(`Controller session ${sessionId} cannot record SDK internal session audit`);
+  }
+
+  /** Atomically creates one generation/session task binding and one lane attempt. */
+  admitLaneAllocation(request: LaneAllocationRequest): LaneAllocation | null {
+    return this.database.transaction(() => {
+      if (!REVIEW_LANES.has(request.lane)) throw new TypeError("lane admission is limited to A1-A5");
+      if (!request.protocolSessionNonce || !request.protocolLaneNonce || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) {
+        throw new TypeError("lane admission requires reserved protocol authority nonces and an immutable snapshot digest");
+      }
+      const timestamp = now();
+      const existing = this.database.sqlite.query<{ id: string; task_id: string | null; state: string }, [string, number, string, string, string, number]>(
+        "SELECT id, task_id, state FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+      ).get(request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation);
+      const sessionId = existing?.id ?? request.sessionId;
+      if (existing && existing.task_id !== request.taskId) throw new Error(`Review session ${sessionId} is already bound to another task`);
+      if (existing?.state === "CANCELLED") return null;
+      if (!existing) {
+        this.database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)")
+          .run(sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation, request.taskId, timestamp, timestamp);
+      }
+      const present = this.database.sqlite.query<{ id: string }, [string, number, string, number]>(
+        "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
+      ).get(sessionId, request.generation, request.lane, request.attempt);
+      if (present) return null;
+      const id = randomUUID();
+      const leaseToken = randomUUID();
+      this.database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, sessionId, request.generation, request.lane, request.attempt, request.maxAttempts, request.protocolSessionNonce, request.protocolLaneNonce, request.snapshotDigest, leaseToken, leaseExpiry(request.leaseMs ?? DEFAULT_LEASE_MS), timestamp, timestamp);
+      this.recordLaneEvent(id, "allocated", { attempt: request.attempt, maxAttempts: request.maxAttempts, snapshotDigest: request.snapshotDigest });
+      return { id, sessionId, generation: request.generation, lane: request.lane, attempt: request.attempt, maxAttempts: request.maxAttempts, state: "ALLOCATED", leaseToken, protocolSessionNonce: request.protocolSessionNonce, protocolLaneNonce: request.protocolLaneNonce, snapshotDigest: request.snapshotDigest };
+    });
+  }
+
+  bindLaneProtocolNonces(allocationId: string, leaseToken: string, protocolSessionNonce: string, protocolLaneNonce: string): void {
+    const result = this.database.sqlite.query("UPDATE review_lane_allocations SET protocol_session_nonce = ?, protocol_lane_nonce = ?, state = 'RUNNING', updated_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ?")
+      .run(protocolSessionNonce, protocolLaneNonce, now(), allocationId, leaseToken, now(), protocolSessionNonce, protocolLaneNonce);
+    if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot bind protocol authority nonces`);
+    this.recordLaneEvent(allocationId, "protocol_nonces_bound", { protocolSessionNonce, protocolLaneNonce });
+  }
+
+  /** The first child identity frame atomically binds the SDK lifecycle pair. */
+  bindLaneSdkIdentity(allocationId: string, leaseToken: string, sdkSessionId: string, sdkTaskId: string): void {
+    if (!sdkSessionId || !sdkTaskId) throw new TypeError("SDK session and task identities are required");
+    const result = this.database.sqlite.query(
+      "UPDATE review_lane_allocations SET sdk_session_id = ?, sdk_task_id = ?, state = 'RUNNING', updated_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ? AND sdk_session_id IS NULL AND sdk_task_id IS NULL",
+    ).run(sdkSessionId, sdkTaskId, now(), allocationId, leaseToken, now());
+    if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot bind SDK lifecycle identity`);
+    this.recordLaneEvent(allocationId, "sdk_identity_bound", { sdkSessionId, sdkTaskId });
+  }
+
+  heartbeatLaneAllocation(allocationId: string, leaseToken: string, leaseMs = DEFAULT_LEASE_MS): void {
+    const result = this.database.sqlite.query(
+      "UPDATE review_lane_allocations SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND lease_token = ? AND state IN ('ALLOCATED', 'RUNNING') AND lease_expires_at > ?",
+    ).run(leaseExpiry(leaseMs), now(), allocationId, leaseToken, now());
+    if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} heartbeat failed`);
+  }
+
+  /** Records a terminal child event; its identity is mandatory and must be the prebound identity. */
+  recordLaneTerminal(allocationId: string, leaseToken: string, state: Extract<ReviewLaneState, "SUCCEEDED" | "FAILED" | "CANCELLED">, detail: JsonValue, error: string | undefined, protocolSessionNonce: string, protocolLaneNonce: string, sdkSessionId: string, sdkTaskId: string): void {
+    const timestamp = now();
+    if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId) throw new TypeError("protocol and SDK identities are required for terminal events");
+    const query = this.database.sqlite.query("UPDATE review_lane_allocations SET state = ?, terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?");
+    const result = query.run(state, canonicalizeJson(detail), error ?? null, timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId);
+    if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot transition to ${state}`);
+    this.recordLaneEvent(allocationId, state.toLowerCase(), detail);
+  }
+
+  /** A launcher failure consumes an unstarted reservation without accepting any child identity. */
+  failLaneLaunch(allocationId: string, leaseToken: string, detail: JsonValue, error: string): void {
+    const timestamp = now();
+    const result = this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ?")
+      .run(canonicalizeJson(detail), error, timestamp, timestamp, allocationId, leaseToken, timestamp);
+    if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot record launch failure`);
+    this.recordLaneEvent(allocationId, "launch_failed", detail);
+  }
+
+  /** A bound child failed before it emitted its terminal artifact. */
+  failBoundLane(allocationId: string, leaseToken: string, detail: JsonValue, error: string, protocolSessionNonce: string, protocolLaneNonce: string, sdkSessionId: string, sdkTaskId: string): void {
+    const timestamp = now();
+    if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId) throw new TypeError("protocol and SDK identities are required for bound failure");
+    const result = this.database.sqlite.query(
+      "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?",
+    ).run(canonicalizeJson(detail), error, timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId);
+    if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot record bound failure`);
+    this.recordLaneEvent(allocationId, "bound_failed", detail);
+  }
+
+  /** Consumes one failed attempt and allocates its next attempt only while its finite budget remains. */
+  consumeLaneRetry(allocationId: string, nextLeaseMs = DEFAULT_LEASE_MS): LaneAllocation | null {
+    return this.database.transaction(() => {
+      const prior = this.database.sqlite.query<{ session_id: string; generation: number; lane: string; attempt: number; max_attempts: number; state: string; snapshot_digest: string }, [string]>(
+        "SELECT session_id, generation, lane, attempt, max_attempts, state, snapshot_digest FROM review_lane_allocations WHERE id = ?",
+      ).get(allocationId);
+      if (!prior || prior.state !== "FAILED" || prior.attempt >= prior.max_attempts) return null;
+      const nextAttempt = prior.attempt + 1;
+      const existing = this.database.sqlite.query<{ id: string }, [string, number, string, number]>(
+        "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
+      ).get(prior.session_id, prior.generation, prior.lane, nextAttempt);
+      if (existing) return null;
+      const timestamp = now();
+      const id = randomUUID();
+      const leaseToken = randomUUID();
+      const protocolSessionNonce = randomUUID();
+      const protocolLaneNonce = randomUUID();
+      this.database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, prior.session_id, prior.generation, prior.lane, nextAttempt, prior.max_attempts, protocolSessionNonce, protocolLaneNonce, prior.snapshot_digest, leaseToken, leaseExpiry(nextLeaseMs), timestamp, timestamp);
+      this.recordLaneEvent(id, "allocated", { attempt: nextAttempt, retryOf: allocationId });
+      return { id, sessionId: prior.session_id, generation: prior.generation, lane: prior.lane, attempt: nextAttempt, maxAttempts: prior.max_attempts, state: "ALLOCATED", leaseToken, protocolSessionNonce, protocolLaneNonce, snapshotDigest: prior.snapshot_digest };
+    });
+  }
+
+  allCurrentLanesSucceeded(sessionId: string, generation: number): boolean {
+    const result = this.database.sqlite.query<{ lanes: number; incomplete: number }, [string, number]>(
+      `SELECT COUNT(*) AS lanes,
+        SUM(CASE WHEN current.state = 'SUCCEEDED' THEN 0 ELSE 1 END) AS incomplete
+       FROM review_lane_allocations AS current
+       WHERE current.session_id = ? AND current.generation = ?
+         AND current.attempt = (SELECT MAX(newer.attempt) FROM review_lane_allocations AS newer WHERE newer.session_id = current.session_id AND newer.generation = current.generation AND newer.lane = current.lane)`,
+    ).get(sessionId, generation);
+    return result?.lanes === 5 && result?.incomplete === 0;
+  }
+
+  acceptSynthesis(sessionId: string, generation: number, synthesis: JsonValue): boolean {
+    return this.database.transaction(() => {
+      if (!this.allCurrentLanesSucceeded(sessionId, generation)) return false;
+      const timestamp = now();
+      return this.database.sqlite.query("UPDATE review_sessions SET state = 'SUCCEEDED', synthesis_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')")
+        .run(canonicalizeJson(synthesis), timestamp, timestamp, sessionId, generation).changes === 1;
+    });
+  }
+
+  cancelReviewGeneration(generation: ReviewGeneration, reason: string): boolean {
+    return this.database.transaction(() => {
+      const session = this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
+        "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+      ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation);
+      if (!session) return false;
+      const timestamp = now();
+      this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')")
+        .run(reason, timestamp, timestamp, session.id, generation.generation);
+      return this.database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')")
+        .run(reason, timestamp, timestamp, session.id).changes === 1;
+    });
+  }
+
+  acceptReviewIngress(source: string, dedupeKey: string, payloadHash: string, sessionId?: string): boolean {
+    return this.database.transaction(() => {
+      const existing = this.database.sqlite.query<{ payload_hash: string }, [string, string]>(
+        "SELECT payload_hash FROM review_ingress WHERE source = ? AND dedupe_key = ?",
+      ).get(source, dedupeKey);
+      if (existing) {
+        if (existing.payload_hash !== payloadHash) throw new Error(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
+        return false;
+      }
+      this.database.sqlite.query("INSERT INTO review_ingress (id, source, dedupe_key, payload_hash, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(randomUUID(), source, dedupeKey, payloadHash, sessionId ?? null, now());
+      return true;
+    });
+  }
+
+  /** Atomically deduplicates ingress before admitting its durable controller work. */
+  admitReviewIngress<T>(source: string, dedupeKey: string, payloadHash: string, admit: () => T): T | undefined {
+    return this.database.transaction(() => {
+      if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) return undefined;
+      return admit();
+    });
+  }
+
+  reviewControllerStatus(repositoryId?: string): readonly {
+    readonly sessionId: string;
+    readonly repositoryId: string;
+    readonly pullRequestNumber: number;
+    readonly headSha: string;
+    readonly baseSha: string;
+    readonly presetId: string;
+    readonly generation: number;
+    readonly state: string;
+    readonly lanes: readonly { readonly lane: "A1" | "A2" | "A3" | "A4" | "A5"; readonly attempt: number; readonly maxAttempts: number; readonly state: string; readonly terminal: boolean }[];
+  }[] {
+    const sessions = this.database.sqlite.query<{
+      id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number; state: string;
+    }, [string | null, string | null]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, state FROM review_sessions WHERE (? IS NULL OR repository_id = ?) ORDER BY updated_at DESC, id DESC").all(repositoryId ?? null, repositoryId ?? null);
+    const lanes = this.database.sqlite.query<{ lane: string; attempt: number; max_attempts: number; state: string }, [string]>(
+      "SELECT lane, attempt, max_attempts, state FROM review_lane_allocations WHERE session_id = ? ORDER BY lane, attempt",
+    );
+    return sessions.map((session) => ({
+      sessionId: session.id, repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number,
+      headSha: session.head_sha, baseSha: session.base_sha, presetId: session.preset_id,
+      generation: session.generation, state: session.state,
+      lanes: (["A1", "A2", "A3", "A4", "A5"] as const).map((lane) => {
+        const attempts = lanes.all(session.id).filter((candidate) => candidate.lane === lane);
+        const current = attempts.at(-1);
+        return current === undefined
+          ? { lane, attempt: 0, maxAttempts: 0, state: "PENDING", terminal: false }
+          : { lane, attempt: current.attempt, maxAttempts: current.max_attempts, state: current.state, terminal: current.state === "SUCCEEDED" || current.state === "FAILED" || current.state === "CANCELLED" };
+      }),
+    }));
+  }
+
+  cancelReviewSession(sessionId: string, reason: string): boolean {
+    return this.database.transaction(() => {
+      const session = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number }, [string]>(
+        "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+      ).get(sessionId);
+      if (!session) return false;
+      const cancelled = this.cancelReviewGeneration({
+        repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number, headSha: session.head_sha,
+        baseSha: session.base_sha, presetId: session.preset_id, generation: session.generation,
+      }, reason);
+      if (!cancelled) return false;
+      this.database.sqlite.query(
+        "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('QUEUED', 'RUNNING'))",
+      ).run(now(), reason, session.repository_id, session.pull_request_number, session.head_sha, session.base_sha);
+      this.database.sqlite.query(
+        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('QUEUED', 'RUNNING')",
+      ).run(now(), reason, session.repository_id, session.pull_request_number, session.head_sha, session.base_sha);
+      return cancelled;
+    });
+  }
+
+  private recordLaneEvent(allocationId: string, eventType: string, detail: JsonValue): void {
+    this.database.sqlite.query("INSERT INTO review_lane_events (id, lane_allocation_id, event_type, detail_json, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(randomUUID(), allocationId, eventType, canonicalizeJson(detail), now());
+  }
+
   reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS): ActionReservation | null {
     return this.database.transaction(() => {
       const timestamp = now();
@@ -154,16 +410,7 @@ export class Repositories extends RepositoryWork {
       .run(randomUUID(), repositoryId, eventType, subject, canonicalizeJson(detail), now());
   }
 
-  reconcileMergeAction(repositoryId: string, pullRequestNumber: number, headSha: string, state: string, outcome: string): void {
-    this.database.transaction(() => {
-      const transitioned = this.database.sqlite.query("UPDATE action_reservations SET state = 'COMPLETED', completed_at = ?, heartbeat_at = NULL, lease_expires_at = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = 'merge' AND state = 'AMBIGUOUS'")
-        .run(now(), repositoryId, pullRequestNumber, headSha).changes;
-      if (transitioned !== 1) return;
-      const reconciliationKey = `merge:${repositoryId}:${pullRequestNumber}:${headSha}`;
-      this.database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(reconciliation_key) DO NOTHING")
-        .run(randomUUID(), repositoryId, "merge_reconciled", `${pullRequestNumber}:${headSha}`, canonicalizeJson({ state, outcome }), now(), reconciliationKey);
-    });
-  }
+
   /** Reclaims all in-flight work after a process restart, including legacy NULL leases. */
   reconcileStartup(at = now()): StartupReconciliation {
     return this.reconcileLeases(at, true);
@@ -176,6 +423,8 @@ export class Repositories extends RepositoryWork {
     return this.database.transaction(() => {
       const leaseCondition = recoverAll ? "1 = 1" : "lease_expires_at IS NULL OR lease_expires_at <= ?";
       const leaseParameters = recoverAll ? [] : [at];
+      const webhookLeaseCondition = recoverAll ? "1 = 1" : "claim_expires_at IS NULL OR claim_expires_at <= ?";
+      const webhookLeaseParameters = recoverAll ? [] : [at];
       const jobError = "Worker lease expired during recovery";
       this.database.sqlite.query(`UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`)
         .run(at, jobError, ...leaseParameters);
@@ -184,10 +433,32 @@ export class Repositories extends RepositoryWork {
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite.query(`UPDATE outbox SET state = 'PENDING', last_error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE state = 'DISPATCHING' AND (${leaseCondition})`)
         .run(outboxError, ...leaseParameters).changes;
+      const recoveredWebhookDeliveries = this.database.sqlite.query(`UPDATE webhook_deliveries
+        SET state = 'RECORDED', claimed_at = NULL, claim_expires_at = NULL, claim_token = NULL
+        WHERE state = 'CLAIMED' AND (${webhookLeaseCondition})`)
+        .run(...webhookLeaseParameters).changes;
       const reservationCondition = recoverAll ? "state = 'RESERVED'" : `state = 'RESERVED' AND (${leaseCondition})`;
       const ambiguousActions = this.database.sqlite.query(`UPDATE action_reservations SET state = 'AMBIGUOUS', heartbeat_at = NULL, lease_expires_at = NULL WHERE ${reservationCondition}`)
         .run(...leaseParameters).changes;
-      return { recoveredReviewJobs, recoveredOutboxMessages, ambiguousActions };
+      const laneCondition = recoverAll ? "1 = 1" : "lease_expires_at IS NULL OR lease_expires_at <= ?";
+      const reapedLaneAllocations = this.database.sqlite.query(`UPDATE review_lane_allocations
+        SET state = 'FAILED', error = 'Controller lane lease expired during recovery',
+          lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ?
+        WHERE state IN ('ALLOCATED', 'RUNNING') AND (${laneCondition})`)
+        .run(at, at, ...leaseParameters).changes;
+      const sessionCondition = recoverAll ? "1 = 1" : `EXISTS (
+        SELECT 1 FROM review_lane_allocations AS allocation
+        WHERE allocation.session_id = review_sessions.id
+          AND allocation.state = 'FAILED'
+          AND allocation.finished_at = ?
+          AND allocation.error = 'Controller lane lease expired during recovery'
+      )`;
+      const cancelledReviewSessions = this.database.sqlite.query(`UPDATE review_sessions
+        SET state = 'CANCELLED', cancellation_reason = 'Controller session reaped during recovery',
+          updated_at = ?, finished_at = ?
+        WHERE state IN ('ADMITTED', 'SYNTHESIZING') AND (${sessionCondition})`)
+        .run(...(recoverAll ? [at, at] : [at, at, at])).changes;
+      return { recoveredReviewJobs, recoveredOutboxMessages, recoveredWebhookDeliveries, reapedLaneAllocations, cancelledReviewSessions, ambiguousActions };
     });
   }
 

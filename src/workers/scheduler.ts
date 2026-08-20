@@ -4,6 +4,18 @@ import type { Repositories } from "../storage/repositories.js";
 export interface ScheduledWork {
   readonly review: ReviewJob | null;
 }
+export interface ReviewExecution {
+  readonly verdict: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
+  readonly detail: import("../contracts/canonical.js").JsonValue;
+  /** A stale exact-head publication cancels rather than falsely completing the job. */
+  readonly completion?: "complete" | "cancel";
+}
+
+function isCancellation(error: unknown): boolean {
+  return error instanceof DOMException
+    ? error.name === "AbortError"
+    : error instanceof Error && error.name === "AbortError";
+}
 
 /** Claims at most one durable review job; callers may safely poll this from many workers. */
 export function claimScheduledWork(repositories: Repositories): ScheduledWork {
@@ -13,7 +25,7 @@ export function claimScheduledWork(repositories: Repositories): ScheduledWork {
 /** Runs a single claimed review with durable terminal state on success or failure. */
 export async function runOneReview(
   repositories: Repositories,
-  execute: (job: ReviewJob) => Promise<{ readonly verdict: "OWNER_CONFIRMATION_REQUIRED" | "REQUEST_CHANGES" | "MERGE_READY"; readonly detail: import("../contracts/canonical.js").JsonValue }>,
+  execute: (job: ReviewJob) => Promise<ReviewExecution>,
 ): Promise<boolean> {
   const job = repositories.claimNextReviewJob();
   if (!job) return false;
@@ -25,10 +37,17 @@ export async function runOneReview(
   }
   try {
     const result = await execute(job);
-    if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
+    if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+      if (result.completion === "cancel") repositories.cancelReviewJob(job.id, job.claimToken, "Formal review publication became stale");
+      else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
+    }
   } catch (error) {
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
+    if (isCancellation(error)) {
+      repositories.cancelReviewJob(job.id, job.claimToken, message || "Review generation cancelled");
+      return true;
+    }
     repositories.retryReviewJob(job.id, job.claimToken, message);
     throw error;
   }

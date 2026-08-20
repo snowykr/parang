@@ -1,17 +1,16 @@
 import { expect, test } from "bun:test";
 
-import { mergeReview } from "../src/workers/merge.js";
 import { publishReview } from "../src/workers/publication.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
-import type { CommandRequest } from "../src/github-user/types.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
 const headSha = "a".repeat(40);
+const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
-test("a stale head prevents publication and merge before either GitHub mutation", async () => {
+test("a stale head prevents formal-review publication before GitHub mutation", async () => {
   const repositoryCalls: string[] = [];
   const repositories = {
     reserveAction: () => { repositoryCalls.push("reserve"); return true; },
@@ -23,13 +22,8 @@ test("a stale head prevents publication and merge before either GitHub mutation"
     verifyUser: async () => ({ login: "owner" }), getPullRequest: async () => { throw new Error("must not read PR"); },
     getPullRequestChecks: async () => { throw new Error("must not read checks"); }, run: async () => { throw new Error("must not publish"); },
   };
-  let mergeCalls = 0;
-  const runner = async (_request: CommandRequest) => { mergeCalls += 1; return { exitCode: 0, stdout: "", stderr: "" }; };
-
-  expect(await publishReview("REQUEST_CHANGES", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, body: "body" })).toEqual({ kind: "stale" });
-  expect(await mergeReview({ repositories, repositoryId: "repo", credential: { kind: "github_user", token: "test" }, runner, pr, method: "SQUASH", reviewOnly: false, canMergeCurrentHead: async () => false })).toEqual({ kind: "stale" });
+  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, body: "body" })).toEqual({ kind: "stale" });
   expect(repositoryCalls).toEqual([]);
-  expect(mergeCalls).toBe(0);
 });
 test("publication rechecks the exact head after reservation before mutating GitHub", async () => {
   const calls: string[] = [];
@@ -48,11 +42,11 @@ test("publication rechecks the exact head after reservation before mutating GitH
   };
   let checks = 0;
 
-  expect(await publishReview("MERGE_READY", {
-    repositories, repositoryId: "repo", gateway, pr, body: "body\n<!-- parang:test:MERGE_READY -->",
+  expect(await publishReview("APPROVED", {
+    repositories, repositoryId: "repo", gateway, pr, body: "body\n<!-- parang:test:APPROVED -->",
     isCurrent: async () => ++checks === 1,
   })).toEqual({ kind: "stale" });
-  expect(calls).toEqual(["reserve", "heartbeat", "release"]);
+  expect(calls).toEqual(["reserve", "release"]);
 });
 test("CI polling persists PENDING before scheduling exactly one PASSED current-head review", () => {
   const database = new ParangDatabase(":memory:");
@@ -62,9 +56,9 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
 
     expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PENDING" })).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
-    const scheduled = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" });
+    const scheduled = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity });
     expect(scheduled).toMatchObject({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, state: "QUEUED" });
-    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })?.id).toBe(scheduled?.id);
+    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })?.id).toBe(scheduled?.id);
   } finally {
     database.close();
   }
@@ -74,7 +68,7 @@ test("a stale-head terminal verdict completes its durable job without a retry", 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
-    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })!;
+    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })!;
 
     expect(await runOneReview(repositories, async () => ({
       verdict: "OWNER_CONFIRMATION_REQUIRED",
@@ -91,7 +85,7 @@ test("transient review failures retry twice before becoming terminal", async () 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
-    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })!;
+    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })!;
     const failureMessage = `transient review failure\n${"x".repeat(2_000)}`;
     const fail = async () => { throw new Error(failureMessage); };
 
@@ -116,9 +110,22 @@ test("transient review failures retry twice before becoming terminal", async () 
     expect(auditPayload?.error).not.toMatch(/[\u0000-\u001F\u007F]/);
     expect({ topic: outbox?.topic, payload: outboxPayload }).toEqual({ topic: "review.failed", payload: auditPayload });
     expect(await runOneReview(repositories, fail)).toBeFalse();
-    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED" })?.state).toBe("FAILED");
+    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })?.state).toBe("FAILED");
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(1);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(1);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+test("aborted review generation becomes terminally cancelled without retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
+    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })!;
+    await expect(runOneReview(repositories, async () => { throw new DOMException("cancelled", "AbortError"); })).resolves.toBeTrue();
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("CANCELLED");
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -130,7 +137,7 @@ test("CI observations retain the exact-head source artifact before scheduling", 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
     const sourceUrl = "https://ci.example.test/runs/42";
-    processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", sourceUrl });
+    processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", sourceUrl, ...reviewIdentity });
 
     expect(database.sqlite.query<{ head_sha: string; source_url: string | null }, [string, number]>(
       "SELECT head_sha, source_url FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?",

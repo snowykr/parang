@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 18;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS review_runs (
   state TEXT NOT NULL CHECK (state IN ('RUNNING', 'COMPLETED', 'FAILED')),
   started_at TEXT NOT NULL,
   finished_at TEXT,
-  verdict TEXT CHECK (verdict IN ('OWNER_CONFIRMATION_REQUIRED', 'REQUEST_CHANGES', 'MERGE_READY')),
+  verdict TEXT CHECK (verdict IN ('OWNER_CONFIRMATION_REQUIRED', 'CHANGES_REQUESTED', 'APPROVED')),
   detail_json TEXT,
   error TEXT,
   UNIQUE(job_id, attempt)
@@ -172,24 +172,19 @@ CREATE TABLE review_jobs (
   lease_expires_at TEXT,
   UNIQUE(repository_id, pull_request_number, head_sha, base_sha, review_config_id)
 );
-INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, finished_at, error, heartbeat_at, lease_expires_at)
-  SELECT id, repository_id, pull_request_number, head_sha, '', 'legacy', state, requested_at, started_at, finished_at, error, heartbeat_at, lease_expires_at
-  FROM review_jobs_v4;
 ALTER TABLE review_runs RENAME TO review_runs_v4;
 CREATE TABLE review_runs (
   id TEXT PRIMARY KEY,
   job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE CASCADE,
   attempt INTEGER NOT NULL CHECK (attempt > 0),
-  state TEXT NOT NULL CHECK (state IN ('RUNNING', 'COMPLETED', 'FAILED')),
+  state TEXT NOT NULL CHECK (state IN ('RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED')),
   started_at TEXT NOT NULL,
   finished_at TEXT,
-  verdict TEXT CHECK (verdict IN ('OWNER_CONFIRMATION_REQUIRED', 'REQUEST_CHANGES', 'MERGE_READY')),
+  verdict TEXT CHECK (verdict IN ('OWNER_CONFIRMATION_REQUIRED', 'CHANGES_REQUESTED', 'APPROVED')),
   detail_json TEXT,
   error TEXT,
   UNIQUE(job_id, attempt)
 );
-INSERT INTO review_runs (id, job_id, attempt, state, started_at, finished_at, verdict, detail_json, error)
-  SELECT id, job_id, attempt, state, started_at, finished_at, verdict, detail_json, error FROM review_runs_v4;
 DROP TABLE review_runs_v4;
 DROP TABLE review_jobs_v4;
 CREATE INDEX review_jobs_claimable ON review_jobs(state, requested_at);
@@ -198,7 +193,6 @@ CREATE INDEX review_jobs_claimable ON review_jobs(state, requested_at);
   {
     version: 6,
     sql: `
-ALTER TABLE repositories ADD COLUMN merge_mode TEXT NOT NULL DEFAULT 'auto' CHECK (merge_mode IN ('auto', 'review_only'));
 ALTER TABLE repositories ADD COLUMN review_config_id TEXT;
 ALTER TABLE repositories ADD COLUMN github_host TEXT;
 ALTER TABLE repositories ADD COLUMN webhook_url TEXT;
@@ -243,4 +237,174 @@ ALTER TABLE repositories ADD COLUMN webhook_id INTEGER CHECK (webhook_id IS NULL
   },
   { version: 10, sql: "ALTER TABLE action_reservations ADD COLUMN claim_token TEXT;" },
   { version: 11, sql: "ALTER TABLE action_reservations ADD COLUMN detail_json TEXT;" },
+  {
+    version: 12,
+    sql: `
+CREATE TABLE review_sessions (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  preset_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  task_id TEXT UNIQUE,
+  state TEXT NOT NULL CHECK (state IN ('ADMITTED', 'SYNTHESIZING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+  cancellation_reason TEXT,
+  synthesis_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT,
+  UNIQUE(repository_id, pull_request_number, head_sha, base_sha, preset_id, generation)
+);
+CREATE INDEX review_sessions_recovery ON review_sessions(state, updated_at);
+
+CREATE TABLE review_lane_allocations (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  lane TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  max_attempts INTEGER NOT NULL CHECK (max_attempts > 0 AND max_attempts <= 100),
+  state TEXT NOT NULL CHECK (state IN ('ALLOCATED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+  sdk_session_id TEXT,
+  sdk_lane_id TEXT,
+  lease_token TEXT,
+  lease_expires_at TEXT,
+  terminal_json TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT,
+  UNIQUE(session_id, generation, lane, attempt),
+  UNIQUE(sdk_session_id, sdk_lane_id)
+);
+CREATE INDEX review_lane_allocations_recovery ON review_lane_allocations(state, lease_expires_at);
+CREATE INDEX review_lane_allocations_current ON review_lane_allocations(session_id, generation, lane, attempt DESC);
+
+CREATE TABLE review_lane_events (
+  id TEXT PRIMARY KEY,
+  lane_allocation_id TEXT NOT NULL REFERENCES review_lane_allocations(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX review_lane_events_lane_time ON review_lane_events(lane_allocation_id, created_at, id);
+
+CREATE TABLE review_ingress (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  session_id TEXT REFERENCES review_sessions(id) ON DELETE SET NULL,
+  received_at TEXT NOT NULL,
+  UNIQUE(source, dedupe_key)
+);
+CREATE INDEX review_ingress_session ON review_ingress(session_id, received_at);
+
+INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at)
+  SELECT lower(hex(randomblob(16))), repository_id, 'review.cancelled', id,
+    '{"reason":"direct_executor_removed"}', CURRENT_TIMESTAMP
+  FROM review_jobs WHERE state IN ('QUEUED', 'RUNNING');
+UPDATE review_runs
+  SET state = 'FAILED', finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+      error = 'direct_executor_removed'
+  WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state IN ('QUEUED', 'RUNNING'));
+UPDATE review_jobs
+  SET state = 'CANCELLED', finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+      error = 'direct_executor_removed', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+  WHERE state IN ('QUEUED', 'RUNNING');
+`,
+  },
+  {
+    version: 13,
+    sql: `
+ALTER TABLE review_lane_allocations ADD COLUMN expected_sdk_session_id TEXT;
+ALTER TABLE review_lane_allocations ADD COLUMN expected_sdk_lane_id TEXT;
+ALTER TABLE review_lane_allocations ADD COLUMN snapshot_digest TEXT;
+UPDATE review_lane_allocations SET expected_sdk_session_id = sdk_session_id, expected_sdk_lane_id = sdk_lane_id, snapshot_digest = '' WHERE expected_sdk_session_id IS NULL;
+CREATE UNIQUE INDEX review_lane_allocations_expected_identity ON review_lane_allocations(expected_sdk_session_id, expected_sdk_lane_id);
+`,
+  },
+  {
+    version: 14,
+    sql: `
+DROP TABLE review_lane_events;
+ALTER TABLE review_lane_allocations RENAME TO review_lane_allocations_v13;
+CREATE TABLE review_lane_allocations (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  lane TEXT NOT NULL CHECK (lane IN ('A1', 'A2', 'A3', 'A4', 'A5')),
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  max_attempts INTEGER NOT NULL CHECK (max_attempts > 0 AND max_attempts <= 100),
+  state TEXT NOT NULL CHECK (state IN ('ALLOCATED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+  lease_token TEXT, lease_expires_at TEXT,
+  terminal_json TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
+  protocol_session_nonce TEXT NOT NULL, protocol_lane_nonce TEXT NOT NULL, snapshot_digest TEXT NOT NULL,
+  UNIQUE(session_id, generation, lane, attempt),
+  UNIQUE(protocol_session_nonce, protocol_lane_nonce)
+);
+INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, lease_token, lease_expires_at, terminal_json, error, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest)
+  SELECT id, session_id, generation, lane, attempt, max_attempts, state, lease_token, lease_expires_at, terminal_json, error, created_at, updated_at, finished_at,
+    expected_sdk_session_id, expected_sdk_lane_id, snapshot_digest
+  FROM review_lane_allocations_v13
+  WHERE expected_sdk_session_id IS NOT NULL
+    AND expected_sdk_lane_id IS NOT NULL
+    AND snapshot_digest IS NOT NULL
+    AND length(snapshot_digest) > 0;
+DROP TABLE review_lane_allocations_v13;
+CREATE INDEX review_lane_allocations_recovery ON review_lane_allocations(state, lease_expires_at);
+CREATE INDEX review_lane_allocations_current ON review_lane_allocations(session_id, generation, lane, attempt DESC);
+CREATE TABLE review_lane_events (
+  id TEXT PRIMARY KEY,
+  lane_allocation_id TEXT NOT NULL REFERENCES review_lane_allocations(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX review_lane_events_lane_time ON review_lane_events(lane_allocation_id, created_at, id);
+`,
+  },
+  {
+    version: 15,
+    sql: `
+ALTER TABLE review_runs RENAME TO review_runs_v14;
+CREATE TABLE review_runs (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE CASCADE,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  state TEXT NOT NULL CHECK (state IN ('RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED')),
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  verdict TEXT CHECK (verdict IN ('OWNER_CONFIRMATION_REQUIRED', 'CHANGES_REQUESTED', 'APPROVED')),
+  detail_json TEXT,
+  error TEXT,
+  evidence_persisted_at TEXT,
+  UNIQUE(job_id, attempt)
+);
+INSERT INTO review_runs (id, job_id, attempt, state, started_at, finished_at, verdict, detail_json, error, evidence_persisted_at)
+  SELECT id, job_id, attempt, state, started_at, finished_at, verdict,
+    detail_json, error, evidence_persisted_at
+  FROM review_runs_v14
+  WHERE verdict IS NULL OR verdict IN ('OWNER_CONFIRMATION_REQUIRED', 'CHANGES_REQUESTED', 'APPROVED');
+DROP TABLE review_runs_v14;
+`,
+  },
+  {
+    version: 16,
+    sql: "ALTER TABLE review_sessions ADD COLUMN sdk_internal_session_id TEXT;",
+  },
+  {
+    version: 17,
+    sql: `
+ALTER TABLE review_lane_allocations ADD COLUMN sdk_session_id TEXT;
+ALTER TABLE review_lane_allocations ADD COLUMN sdk_task_id TEXT;
+CREATE UNIQUE INDEX review_lane_allocations_sdk_identity ON review_lane_allocations(sdk_session_id, sdk_task_id);
+`,
+  },
+  {
+    version: 18,
+    sql: "ALTER TABLE repositories ADD COLUMN require_passed_ci INTEGER NOT NULL DEFAULT 1 CHECK (require_passed_ci IN (0, 1));",
+  },
 ];

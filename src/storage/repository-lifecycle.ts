@@ -16,14 +16,14 @@ export class RepositoryLifecycle {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
       const timestamp = now();
-      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
-        default_branch = excluded.default_branch, enabled = excluded.enabled, merge_mode = excluded.merge_mode,
+        default_branch = excluded.default_branch, enabled = excluded.enabled, require_passed_ci = excluded.require_passed_ci,
         review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = excluded.webhook_url, webhook_id = excluded.webhook_id,
         updated_at = excluded.updated_at`)
-        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
-          input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi),
+          input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
     });
   }
   /** Seeds TOML policy without overriding lifecycle changes already durable in SQLite. */
@@ -31,11 +31,11 @@ export class RepositoryLifecycle {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
       const timestamp = now();
-      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO NOTHING`)
-        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled),
-          input.mergeMode ?? "auto", input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi),
+          input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
     });
   }
   /** Replaces policy identity and rotates stale queued review work without changing repository lifecycle state. */
@@ -72,7 +72,7 @@ export class RepositoryLifecycle {
         .run(timestamp, id, reviewConfigId);
       for (const stale of staleQueued) {
         if (current.enabled !== 1) continue;
-        if (stale.review_config_id === "legacy" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stale.base_sha)) continue;
+        if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stale.base_sha)) continue;
         const replacement = this.database.sqlite.query<{ id: string }, [string, number, string, string, string]>(
           "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
         ).get(id, stale.pull_request_number, stale.head_sha, stale.base_sha, reviewConfigId);
@@ -95,12 +95,12 @@ export class RepositoryLifecycle {
   }
   listRepositories(): readonly RepositoryInput[] {
     const rows = this.database.sqlite.query<{
-      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number;
-      merge_mode: "auto" | "review_only"; review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null;
-    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, merge_mode, review_config_id, github_host, webhook_url, webhook_id FROM repositories ORDER BY id").all();
+      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number; require_passed_ci: number;
+      review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null;
+    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, github_host, webhook_url, webhook_id FROM repositories ORDER BY id").all();
     return rows.map((row) => ({
       id: row.id, provider: row.provider, externalId: row.external_id, owner: row.owner, name: row.name,
-      defaultBranch: row.default_branch, enabled: row.enabled === 1, mergeMode: row.merge_mode,
+      defaultBranch: row.default_branch, enabled: row.enabled === 1, requirePassedCi: row.require_passed_ci === 1,
       ...(row.review_config_id === null ? {} : { reviewConfigId: row.review_config_id }),
       ...(row.github_host === null ? {} : { githubHost: row.github_host }),
       ...(row.webhook_url === null ? {} : { webhookUrl: row.webhook_url }),

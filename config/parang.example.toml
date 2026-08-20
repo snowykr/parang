@@ -4,9 +4,20 @@
 # Repository entries are first-run bootstrap defaults; durable CLI lifecycle state
 # wins after seeding.
 # The runtime processes queued pull requests automatically after exact-head CI passes.
-# Auto and review_only are runtime policies; polling cadence is an operational worker setting.
+# Formal reviews are published only after exact-head CI passes.
+# Omit [gjc] to use the service default preset ("lunamaxxing"). Set gjc.preset
+# only to an exact profile name already present in the service-owned GJC agent
+# directory. A blank or unknown name fails daemon startup before the database,
+# webhook provisioning, or claim processing begins.
+# Operate one daemon per durable database. On restart, recovery reaps abandoned
+# controller lanes, replays only current exact-head work, and observes ambiguous
+# publication attempts before it permits another action.
 [providers.github]
 apiUrl = "https://api.github.com"
+
+# Optional override. Do not copy this table merely to retain the default.
+# [gjc]
+# preset = "your-service-profile"
 
 # Add one [[repositories]] table for every repository Parang should poll.
 # externalId is the GitHub webhook repository.full_name, exactly owner/name (not the numeric repository id).
@@ -18,7 +29,8 @@ owner = "example-owner"
 name = "example-repository"
 defaultBranch = "main"
 enabled = true
-mergeMode = "auto"
+# Default true. Set false to review an exact open non-draft PR before checks pass.
+requirePassedCi = true
 
 # Disabled repositories remain configured but are not polled.
 [[repositories]]
@@ -29,4 +41,18 @@ owner = "example-owner"
 name = "review-only"
 defaultBranch = "main"
 enabled = false
-mergeMode = "review_only"
+requirePassedCi = true
+
+# Chat ingress is optional and accepts only `review <PR URL>`, `status [id]`,
+# and `cancel <id>`. The daemon exposes fixed signed endpoints
+# /ingress/discord and /ingress/slack; credentials stay in
+# /etc/parang/parang.env, never here.
+[ingress.discord]
+guildId = "discord-guild-id"
+channelId = "discord-channel-id"
+actorId = "discord-user-id"
+
+[ingress.slack]
+workspaceId = "slack-workspace-id"
+channelId = "slack-channel-id"
+actorId = "slack-user-id"

@@ -1,11 +1,9 @@
 export const VERDICTS = [
-  "OWNER_CONFIRMATION_REQUIRED",
-  "REQUEST_CHANGES",
-  "MERGE_READY",
+  "CHANGES_REQUESTED",
+  "APPROVED",
 ] as const;
 
 export type Verdict = (typeof VERDICTS)[number];
-export type MergeMethod = "SQUASH" | "MERGE" | "REBASE";
 
 export interface RepositoryRef {
   readonly owner: string;
@@ -56,7 +54,6 @@ export interface CommandResult {
 
 export type CommandRunner = (request: CommandRequest) => Promise<CommandResult>;
 
-export const PARANG_FOOTER = "[repo owner's parang agent 🔹]";
 export function selectGitHubUserCredential(
   credentials: readonly GitHubUserCredential[],
 ): GitHubUserCredential {
@@ -89,18 +86,7 @@ export function assertHeadSha(headSha: string): void {
   if (!gitCommitSha.test(headSha)) throw new TypeError("Head SHA must be a lowercase 40- or 64-character Git commit ID");
 }
 
-export function assertMergeMethod(method: MergeMethod): void {
-  if (method !== "SQUASH" && method !== "MERGE" && method !== "REBASE") {
-    throw new TypeError("Merge method must be SQUASH, MERGE, or REBASE");
-  }
-}
-
 export function repositorySlug(repository: RepositoryRef): string {
   assertRepositoryRef(repository);
   return `${repository.owner}/${repository.repo}`;
-}
-
-export function renderParangBody(body: string): string {
-  if (body.endsWith(PARANG_FOOTER)) return body;
-  return body.length === 0 ? PARANG_FOOTER : `${body}\n\n${PARANG_FOOTER}`;
 }

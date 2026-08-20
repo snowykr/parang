@@ -11,7 +11,7 @@ import {
 } from "../src/providers/gjc-review-broker-protocol.js";
 
 const challenge = Uint8Array.from({ length: 32 }, (_, index) => index);
-const role = "P3" as const;
+const role = "A3" as const;
 const system = "You are the host-provided review system prompt.";
 const user = "Review only the sealed bundle and preserve the assigned role.";
 
@@ -75,7 +75,7 @@ describe("GJC review broker FD-3 protocol composition spike", () => {
     broker.acceptChallengeResponse(
       encodeGjcReviewBrokerFrame({ type: "challenge_response", seq: 1, response: challengeMessage.challenge }),
     );
-    const otherRole = createGjcReviewBrokerSessionInit({ role: "P2", system, user });
+    const otherRole = createGjcReviewBrokerSessionInit({ role: "A2", system, user });
 
     expect(() => broker.acceptSessionInit(encodeGjcReviewBrokerFrame(otherRole))).toThrowError(
       expect.objectContaining({ diagnosticCode: "role_mismatch" }),
@@ -95,6 +95,18 @@ describe("GJC review broker FD-3 protocol composition spike", () => {
     expect(broker.handshakeState).toBe("failed");
   });
 
+  test("binds the opening frame to the host allocation, generation, and immutable snapshot", () => {
+    const authorityBinding = { allocationId: "allocation-1", generation: "7", snapshotDigest: "a".repeat(64) };
+    const broker = new GjcReviewBrokerHost({ challenge, role, system, user, authorityBinding });
+    const challengeMessage = decodeGjcReviewBrokerFrame(broker.challengeFrame);
+    if (challengeMessage.type !== "challenge") throw new Error("test challenge was not emitted");
+    broker.acceptChallengeResponse(encodeGjcReviewBrokerFrame({ type: "challenge_response", seq: 1, response: challengeMessage.challenge }));
+    const init = createGjcReviewBrokerSessionInit({ role, system, user, authorityBinding: { ...authorityBinding, generation: "foreign" } });
+    expect(() => broker.acceptSessionInit(encodeGjcReviewBrokerFrame(init))).toThrowError(
+      expect.objectContaining({ diagnosticCode: "authority_binding_mismatch" }),
+    );
+  });
+
   test("fails closed for malformed UTF-8, closed-object violations, and oversize session_init frames", () => {
     expect(() => decodeGjcReviewBrokerFrame(Uint8Array.from([0, 0, 0, 1, 0xff]))).toThrowError(
       expect.objectContaining({ diagnosticCode: "utf8_invalid" }),
@@ -104,14 +116,14 @@ describe("GJC review broker FD-3 protocol composition spike", () => {
     expect(() => decodeGjcReviewBrokerFrame(oversizedDeclared)).toThrowError(
       expect.objectContaining({ diagnosticCode: "frame_oversized" }),
     );
-    const openObject = new TextEncoder().encode('{"type":"challenge","seq":0,"challenge":"' + "00".repeat(32) + '","extra":true}');
+    const openObject = new TextEncoder().encode(`{"type":"challenge","seq":0,"challenge":"${"00".repeat(32)}","extra":true}`);
     const openFrame = new Uint8Array(4 + openObject.byteLength);
     new DataView(openFrame.buffer).setUint32(0, openObject.byteLength, false);
     openFrame.set(openObject, 4);
     expect(() => decodeGjcReviewBrokerFrame(openFrame)).toThrowError(
       expect.objectContaining({ diagnosticCode: "message_invalid" }),
     );
-    const duplicateObject = new TextEncoder().encode('{"type":"challenge","seq":0,"challenge":"' + "00".repeat(32) + '","challenge":"' + "11".repeat(32) + '"}');
+    const duplicateObject = new TextEncoder().encode(`{"type":"challenge","seq":0,"challenge":"${"00".repeat(32)}","challenge":"${"11".repeat(32)}"}`);
     const duplicateFrame = new Uint8Array(4 + duplicateObject.byteLength);
     new DataView(duplicateFrame.buffer).setUint32(0, duplicateObject.byteLength, false);
     duplicateFrame.set(duplicateObject, 4);

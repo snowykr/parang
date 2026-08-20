@@ -1,8 +1,3 @@
-import type { Verdict } from "../contracts/schemas.js";
-import type { FindingV1 } from "./aggregator.js";
-
-export const PARANG_FOOTER = "[repo owner's parang agent 🔹]";
-const REVIEW_BODY_BUDGET = 65_000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -13,106 +8,126 @@ export interface CiFailureRenderInput {
   readonly evidenceDigest: string;
   readonly marker: string;
 }
-export interface RenderPerspective { readonly id: "P1" | "P2" | "P3" | "P4" | "P5"; readonly completion: "COMPLETE" | "INCONCLUSIVE"; readonly limitation?: string; }
-export interface ReviewRenderInput { readonly verdict: Verdict; readonly reviewedHeadSha: string; readonly baseSha: string; readonly ci: string; readonly protection?: string; readonly summary?: string; readonly findings: readonly FindingV1[]; readonly advisories?: readonly FindingV1[]; readonly perspectives: readonly RenderPerspective[]; readonly limitations?: readonly string[]; readonly ownerQuestions?: readonly string[]; readonly failedChecks?: readonly CiFailureRenderInput["failedChecks"][number][]; readonly evidenceDigest: string; readonly marker: string; }
 
-/** Preserves text for callers while neutralizing the two trusted publication markers. */
+export interface FormalReviewRenderInput {
+  readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
+  readonly summary: string;
+  readonly findings: readonly { readonly priority: "P0" | "P1" | "P2" | "P3"; readonly text: string }[];
+  readonly verification: readonly string[];
+  readonly ciChecks?: readonly { readonly name: string; readonly state: string; readonly bucket: string; readonly link?: string | null }[];
+  readonly limitations: readonly string[];
+  readonly axisCoverage: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", string>>;
+  readonly axisVerdicts: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", "APPROVED" | "CHANGES_REQUESTED">>;
+  readonly reviewedHeadSha: string;
+  readonly baseSha: string;
+  readonly evidenceDigest: string;
+  readonly marker: string;
+}
+
 export function neutralizeUntrustedText(value: string): string {
-  return decoder.decode(encoder.encode(value)).replace(/\0/g, "�").replace(/\r\n?/g, "\n").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").split("\n").map((line) => /^(OWNER_CONFIRMATION_REQUIRED|REQUEST_CHANGES|MERGE_READY)\b/.test(line) || line.includes(PARANG_FOOTER) ? `​${line}` : line).join("\n");
+  return decoder.decode(encoder.encode(value))
+    .replace(/\0/g, "�")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\\/g, "\\\\")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/[|`[\]]/g, "\\$&");
 }
-function inert(label: string, value: string): string[] { return [`- ${label}:`, ...neutralizeUntrustedText(value).split("\n").map((line) => `    ${line}`)]; }
-function values(items: readonly string[] | undefined): string[] { return !items?.length ? ["- none"] : items.flatMap((item) => inert("text", item)); }
-function priorityRank(priority: FindingV1["priority"]): number { return Number(priority.slice(1)); }
-function ordered(findings: readonly FindingV1[] | undefined): readonly FindingV1[] {
-  return findings ? findings.map((finding, index) => ({ finding, index })).sort((a, b) => priorityRank(a.finding.priority) - priorityRank(b.finding.priority) || a.index - b.index).map(({ finding }) => finding) : [];
-}
-function findingLines(findings: readonly FindingV1[] | undefined): string[] {
-  const items = ordered(findings);
-  if (!items.length) return ["- none"];
-  return items.flatMap((finding) => [
-    `- ${finding.priority} finding (confidence ${finding.confidence.toFixed(3)})`,
-    ...inert("Claim", finding.claim).map((line) => `  ${line}`), ...inert("Description", finding.description).map((line) => `  ${line}`),
-    ...inert("Location", `${finding.path}:${finding.range.start}-${finding.range.end}`).map((line) => `  ${line}`), ...inert("Evidence", finding.evidence.join("\n")).map((line) => `  ${line}`),
-    ...inert("Impact", finding.impact).map((line) => `  ${line}`), ...inert("Required fix", finding.requiredFix).map((line) => `  ${line}`),
-  ]);
-}
-function section(title: string, body: readonly string[]): string[] { return [`## ${title}`, ...body]; }
-function bytes(value: string): number { return encoder.encode(value).byteLength; }
-function utf8Prefix(value: string, limit: number): string {
-  const normalized = decoder.decode(encoder.encode(value));
-  let used = 0;
-  let end = 0;
-  for (const character of normalized) {
-    const point = character.codePointAt(0)!;
-    const size = point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
-    if (used + size > limit) break;
-    used += size;
-    end += character.length;
-  }
-  return normalized.slice(0, end);
-}
-function bounded(value: string): string { return utf8Prefix(value, 512); }
-function ciFailureLines(checks: readonly CiFailureRenderInput["failedChecks"][number][]): string[] {
-  return checks.slice(0, 25).flatMap((check) => [
-    "- failed required check",
-    ...inert("name", bounded(check.name)).map((line) => `  ${line}`),
-    ...inert("state", bounded(check.state)).map((line) => `  ${line}`),
-    ...inert("bucket", bounded(check.bucket)).map((line) => `  ${line}`),
-    ...(check.link === undefined ? [] : inert("link", bounded(check.link)).map((line) => `  ${line}`)),
-  ]);
-}
-function fixedSuffix(input: ReviewRenderInput): string[] {
-  return ["", ...section("Evidence Digest", [`- ${input.evidenceDigest.toLowerCase()}`]), "", `<!-- parang:${input.marker} -->`, PARANG_FOOTER];
-}
-const truncationNotice = ["", "## Rendering Notice", "- Renderer notice: model-controlled content was truncated or omitted to fit the GitHub byte limit."];
 
-/** Renders the fixed publication order; every model-controlled value is an indented literal block. */
-export function renderReview(input: ReviewRenderInput): string {
+function assertFormalInput(input: Pick<FormalReviewRenderInput, "reviewedHeadSha" | "baseSha" | "evidenceDigest" | "marker">): void {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(input.reviewedHeadSha) || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(input.baseSha)) throw new TypeError("rendered review requires full head and base SHAs");
   if (!/^[0-9a-f]{64}$/i.test(input.evidenceDigest)) throw new TypeError("rendered review requires a SHA-256 evidence digest");
   if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(input.marker)) throw new TypeError("rendered review requires a safe marker");
-  const output = [input.verdict, "", ...section("Head / Base", [`- head: ${input.reviewedHeadSha.toLowerCase()}`, `- base: ${input.baseSha.toLowerCase()}`])];
-  const suffix = fixedSuffix(input);
-  const reserve = bytes(`\n${[...truncationNotice, ...suffix].join("\n")}`);
-  let truncated = false;
-  const append = (line: string): boolean => {
-    const separator = output.length ? "\n" : "";
-    if (bytes(output.join("\n")) + bytes(separator) + bytes(line) + reserve <= REVIEW_BODY_BUDGET) {
-      output.push(line);
-      return true;
-    }
-    return false;
+}
+
+/** Renders the sole externally visible review format; all model-derived text is neutralized and bounded. */
+export function renderFormalReview(input: FormalReviewRenderInput): string {
+  assertFormalInput(input);
+  const clean = (value: string, limit = 1_024) => {
+    const normalized = neutralizeUntrustedText(value).replace(/\n+/g, " ").trim();
+    if (!normalized) return "None.";
+    return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };
-  const appendSection = (title: string, body: readonly string[]): void => {
-    if (truncated || !append("")) { truncated = true; return; }
-    if (!append(`## ${title}`)) { output.pop(); truncated = true; return; }
-    for (const line of body) {
-      if (append(line)) continue;
-      const used = bytes(output.join("\n")) + bytes("\n") + reserve;
-      const clipped = utf8Prefix(line, REVIEW_BODY_BUDGET - used);
-      if (clipped) output.push(clipped);
-      truncated = true;
-      return;
-    }
-  };
-  appendSection("CI / Protection", [...inert("CI", input.ci), ...inert("protection", input.protection ?? "not asserted")]);
-  if (input.failedChecks) appendSection("Failed Required Checks", ciFailureLines(input.failedChecks));
-  appendSection("Summary", input.summary ? inert("Summary", input.summary) : ["- none"]);
-  appendSection("Findings", findingLines(input.findings));
-  appendSection("Advisories", findingLines(input.advisories));
-  const perspectives = input.perspectives.flatMap((item) => item.limitation ? [`- ${item.id}: ${item.completion}`, ...inert("limitation", item.limitation).map((line) => `  ${line}`)] : [`- ${item.id}: ${item.completion}`]);
-  appendSection("Perspectives", perspectives.length ? perspectives : ["- none"]);
-  appendSection("Limitations / Owner Questions", values([...(input.limitations ?? []), ...(input.ownerQuestions ?? [])]));
-  return [...output, ...(truncated ? truncationNotice : []), ...suffix].join("\n");
+  const findings = input.findings.slice(0, 50).map((finding, index) => renderFinding(finding, index + 1, clean));
+  const verification = input.verification.slice(0, 25).map((item) => `- ${clean(item, 512)}`);
+  const checks = renderCiSummary(input.ciChecks ?? [], clean);
+  const limitations = [...new Set(input.limitations.map((item) => clean(item, 512)).filter((item) => item !== "None."))].slice(0, 25).map((item) => `- ${item}`);
+  return [
+    "## Verdict", "", `**${input.verdict}**`, "",
+    "## Summary", "", clean(input.summary), "",
+    "## Findings / Required Changes", "", ...(findings.length ? findings : ["None."]), "",
+    "## CI / Verification", "",
+    `- Reviewed the exact remote head: \`${input.reviewedHeadSha.toLowerCase()}\`.`,
+    ...(checks.length ? checks : []),
+    ...(verification.length ? verification : ["- No additional verification evidence."]), "",
+    "## Axis Coverage", "", "| Axis | Verdict | Coverage |", "|---|---|---|",
+    ...(["A1", "A2", "A3", "A4", "A5"] as const).map((axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 512)} |`),
+    ...(limitations.length ? ["", "## Limitations", "", ...limitations] : []),
+    "", `<!-- parang:${input.marker} -->`,
+  ].join("\n");
+}
+
+function renderCiSummary(
+  checks: FormalReviewRenderInput["ciChecks"] extends readonly (infer T)[] | undefined ? readonly T[] : never,
+  clean: (value: string, limit?: number) => string,
+): string[] {
+  if (checks.length === 0) return [];
+  const needsHuman = checks.filter((check) => `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human"));
+  const considered = checks.filter((check) => !needsHuman.includes(check));
+  const passing = considered.filter((check) => check.bucket.toLowerCase() === "pass");
+  const failing = considered.filter((check) => check.bucket.toLowerCase() === "fail");
+  const unavailable = considered.filter((check) => !passing.includes(check) && !failing.includes(check));
+  const names = (items: readonly { readonly name: string }[], limit = 8) => items.slice(0, limit).map((check) => `\`${clean(check.name, 160)}\``).join(", ");
+  const lines = [`- CI summary: ${passing.length} passing, ${failing.length} failing, ${unavailable.length} pending/cancelled/skipped.`];
+  if (failing.length) lines.push(`- Failing checks: ${names(failing)}.`);
+  if (unavailable.length) lines.push(`- Non-successful checks without pass evidence: ${names(unavailable)}.`);
+  if (needsHuman.length) lines.push(`- Needs-human checks are non-gating and excluded from the verdict: ${names(needsHuman)}.`);
+  if (passing.length) lines.push(`- Passing evidence reviewed: ${names(passing)}.`);
+  return lines;
+}
+
+function renderFinding(
+  finding: FormalReviewRenderInput["findings"][number],
+  index: number,
+  clean: (value: string, limit?: number) => string,
+): string {
+  const parts = finding.text.split(" || ");
+  if (parts.length === 3 && /^[^\s:][^:]*:\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)*$/.test(parts[1]!)) {
+    const title = clean(parts[0]!, 256).replace(/[.\s]+$/, "") || "Finding";
+    const detail = clean(parts[2]!, 2_500).replace(/\\`/g, "`").replace(/```/g, "\\`\\`\\`");
+    return `${index}. **[${finding.priority}] ${title}.**  \n   **Reference:** \`${clean(parts[1]!, 512)}\`  \n   ${detail}`;
+  }
+  return `${index}. **[${finding.priority}]** ${clean(finding.text)}`;
+}
+
+function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
+  return ({
+    A1: "A1. Intent / Policy / Contract",
+    A2: "A2. Architecture / Correctness / Failure",
+    A3: "A3. Security / Privacy / Trust",
+    A4: "A4. Verification / Tests / CI",
+    A5: "A5. Context / Compatibility / Platform",
+  } as const)[axis];
 }
 
 /** Renders a bounded, neutralized CI failure verdict without model-generated review content. */
 export function renderCiFailureReview(input: CiFailureRenderInput): string {
-  return renderReview({
-    verdict: "REQUEST_CHANGES", reviewedHeadSha: input.reviewedHeadSha, baseSha: input.baseSha,
-    ci: "Required CI failed", summary: "Required CI must pass before code review can run.",
-    findings: [], advisories: [], perspectives: [], limitations: ["Code-review perspectives were not invoked."],
-    ownerQuestions: [], evidenceDigest: input.evidenceDigest, marker: input.marker,
-    protection: "Not evaluated because required CI has not passed.", failedChecks: input.failedChecks,
+  return renderFormalReview({
+    verdict: "CHANGES_REQUESTED",
+    summary: "Required CI has not passed; code review cannot be approved.",
+    findings: input.failedChecks.slice(0, 25).map((check) => ({
+      priority: "P1" as const,
+      text: `Required check ${check.name} reported ${check.state} (${check.bucket})${check.link === undefined ? "" : `: ${check.link}`}`,
+    })),
+    verification: ["Repository policy requires passing CI; A1-A5 review lanes were not invoked."],
+    ciChecks: input.failedChecks,
+    limitations: [],
+    axisCoverage: { A1: "Not run: CI failed.", A2: "Not run: CI failed.", A3: "Not run: CI failed.", A4: "Required CI failed.", A5: "Not run: CI failed." },
+    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "CHANGES_REQUESTED", A5: "APPROVED" },
+    reviewedHeadSha: input.reviewedHeadSha,
+    baseSha: input.baseSha,
+    evidenceDigest: input.evidenceDigest,
+    marker: input.marker,
   });
 }

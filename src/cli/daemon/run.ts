@@ -1,8 +1,15 @@
 import { ConfigError, loadConfigFile } from "../../config/load.js";
-import type { ParangConfig } from "../../config/types.js";
+import { requiresPassedCi, type ParangConfig } from "../../config/types.js";
 import { startWebhookServer } from "../../http/server.js";
-import { DiscordTransport, OutboxDispatcher, TelegramTransport, type NotificationTransport } from "../../notifications/outbox.js";
+import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
+import { ReviewIngressDispatcher, dispatchVerifiedChatEvent } from "../../ingress/dispatch.js";
+import { dispatchGitHubWebhookReview, githubPollReviewIntent, type GitHubRepositoryTarget } from "../../ingress/github.js";
+import { verifySlackEvent, verifySlackUrlChallenge } from "../../ingress/slack.js";
+import type { ExactHeadReviewRequest, ReviewIntentResolver, ReviewRequestIntent } from "../../ingress/types.js";
+import { DiscordInteractionReplyTransport, DiscordTransport, OutboxDispatcher, SlackReplyTransport, SlackTransport, TelegramTransport, type NotificationTransport } from "../../notifications/outbox.js";
 import { createProductionRuntime } from "../../runtime/production.js";
+import { createGjcHostModelTransport } from "../../runtime/gjc-host-model-transport.js";
+import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
@@ -14,27 +21,53 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = requiredEnvironment("PARANG_GITHUB_WEBHOOK_SECRET");
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
+  const agentDir = requiredEnvironment("PARANG_GJC_AGENT_DIR");
+  const prometheus = new PrometheusMetrics();
+  const metrics = new ControlPlaneMetrics(prometheus);
+  metrics.preset(config.gjc!.preset);
+  const modelTransport = runtime === undefined ? await createGjcHostModelTransport(config.gjc!.preset, agentDir) : undefined;
   const database = new ParangDatabase(databasePath);
   let databaseClosed = false;
   try {
     const repositories = new Repositories(database);
     seedRepositoryPolicies(config, repositories);
-    const daemonRuntime = runtime ?? await createProductionRuntime({ config, repositories });
+    const createdRuntime = runtime ?? await createProductionRuntime({ config, repositories, metrics, ...(modelTransport === undefined ? {} : { modelTransport }) });
+    const daemonRuntime = { ...createdRuntime, metrics };
     await provisionSeededRepositories(config, repositories, createProductionRepositoryCliApiFromEnvironment(config, repositories));
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const stopCleanup = startCleanupWorker({
       workspaceRoot: requiredEnvironment("PARANG_WORKSPACE_ROOT"),
-      evidenceRoot: requiredEnvironment("PARANG_EVIDENCE_ROOT"),
       maxAgeMs: nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000),
     }, diagnose);
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
-    const stopLifecycle = startDaemonLifecycle(repositories, daemonRuntime);
+    const ingress = createReviewIngress(repositories, daemonRuntime);
+    const stopLifecycle = startDaemonLifecycle(repositories, daemonRuntime, async (observation) => {
+      const repository = repositories.getEnabledRepository(observation.repositoryId);
+      if (!repository || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return;
+      const presetId = repository.reviewConfigId;
+      if (presetId === undefined) return;
+      await ingress.reviews.dispatch(githubPollReviewIntent({
+        repositoryId: repository.id,
+        pullRequestNumber: observation.pullRequestNumber,
+        actor: "github-poll",
+        headSha: observation.headSha,
+        baseSha: observation.baseSha,
+        presetId,
+        pullRequestUrl: `https://${repository.githubHost ?? "github.com"}/${repository.externalId}/pull/${observation.pullRequestNumber}`,
+      }));
+    });
+    const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
     const server = startWebhookServer({
       port,
       ...(process.env.PARANG_HTTP_HOST === undefined ? {} : { hostname: process.env.PARANG_HTTP_HOST }),
       secret: webhookSecret,
-      dispatch: async (webhook) => dispatchDaemonWebhook(repositories, config, daemonRuntime, webhook),
+      dispatch: async (webhook) => {
+        await dispatchDaemonWebhook(repositories, config, daemonRuntime, webhook);
+        await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
+      },
+      ...(Object.keys(adapters).length === 0 ? {} : { adapters }),
+      metrics: prometheus,
     });
     try {
       await waitForShutdown();
@@ -52,10 +85,134 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
   }
 }
 
+interface ReviewIngress {
+  readonly reviews: ReviewIngressDispatcher;
+  readonly targets: readonly GitHubRepositoryTarget[];
+}
+
+export function cancelControllerReview(repositories: Repositories, runtime: DaemonRuntime, sessionId: string): "cancelled" | "not_found" | "terminal" {
+  const review = repositories.reviewControllerStatus().find((candidate) => candidate.sessionId === sessionId);
+  if (!review) return "not_found";
+  const cancelled = repositories.cancelReviewSession(sessionId, "cancelled_by_chat");
+  if (cancelled) runtime.abortReviewSession?.(sessionId, "cancelled_by_chat");
+  return cancelled ? "cancelled" : "terminal";
+}
+
+function createReviewIngress(
+  repositories: Repositories,
+  runtime: DaemonRuntime,
+): ReviewIngress {
+  const targets: GitHubRepositoryTarget[] = repositories.listRepositories().map((repository) => ({
+    id: repository.id, externalId: repository.externalId, reviewConfigId: repository.reviewConfigId ?? "",
+    ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
+    enabled: repository.enabled !== false,
+  }));
+  const resolver: ReviewIntentResolver = {
+    async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined> {
+      const repository = repositories.getEnabledRepository(intent.repositoryId);
+      if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
+      const discovered = intent.headSha === undefined
+        ? (await runtime.discoverOpenPullRequests?.(policyRepository(repository)) ?? []).find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber)
+        : undefined;
+      const headSha = discovered?.headSha ?? intent.headSha;
+      if (headSha === undefined) return undefined;
+      const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha);
+      if (!observation || (requiresPassedCi(repository) && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return undefined;
+      repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
+      return {
+        repositoryId: repository.id, pullRequestNumber: observation.pullRequestNumber, actor: intent.actor,
+        headSha: observation.headSha, baseSha: observation.baseSha, presetId: repository.reviewConfigId,
+        pullRequestUrl: intent.pullRequestUrl,
+      };
+    },
+  };
+  return { targets, reviews: new ReviewIngressDispatcher({
+    repositories,
+    resolver,
+    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }); },
+    ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
+  }) };
+}
+
+function createChatAdapters(
+  config: ParangConfig,
+  repositories: Repositories,
+  ingress: ReviewIngress,
+  runtime: DaemonRuntime,
+): Readonly<Record<string, (request: Request) => Promise<Response>>> {
+  if (config.ingress === undefined) return {};
+  const commands = {
+    async status(id: string | undefined, _actor: string): Promise<string> {
+      const state = id === undefined ? repositories.reviewControllerStatus() : repositories.reviewControllerStatus().filter((session) => session.sessionId === id);
+      return JSON.stringify(state).slice(0, 1_000);
+    },
+    async cancel(id: string, _actor: string): Promise<"cancelled" | "not_found" | "terminal"> {
+      return cancelControllerReview(repositories, runtime, id);
+    },
+  };
+  const dispatch = (event: Parameters<typeof dispatchVerifiedChatEvent>[0]): void => {
+    void dispatchVerifiedChatEvent(event, { reviews: ingress.reviews, repositories: ingress.targets, commands })
+      .then((result) => {
+        repositories.enqueueOutbox("chat.command.result", {
+          provider: event.provider, eventId: event.eventId, channelId: event.channelId,
+          replyTarget: event.replyTarget,
+          outcome: "success", result: result.slice(0, 1_000),
+        });
+      })
+      .catch((error: unknown) => {
+        repositories.enqueueOutbox("chat.command.result", {
+          provider: event.provider, eventId: event.eventId, channelId: event.channelId,
+          replyTarget: event.replyTarget,
+          outcome: "error", result: (error instanceof Error ? error.message : String(error)).slice(0, 1_000),
+        });
+      });
+  };
+  const adapters: Record<string, (request: Request) => Promise<Response>> = {};
+  if (config.ingress.discord) {
+    const publicKey = requiredEnvironment("PARANG_DISCORD_PUBLIC_KEY");
+    adapters["/ingress/discord"] = async (request) => {
+      if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+      const body = await request.text();
+      if (verifyDiscordSignature(body, request.headers, publicKey) && jsonInteractionType(body) === 1) {
+        return Response.json({ type: 1 });
+      }
+      const event = verifyDiscordEvent(body, request.headers, { publicKey, guildId: config.ingress!.discord!.guildId, channelId: config.ingress!.discord!.channelId, actorIds: [config.ingress!.discord!.actorId] });
+      if (event === undefined) return new Response("Unauthorized", { status: 401 });
+      dispatch(event);
+      return Response.json({ type: 5 });
+    };
+  }
+  if (config.ingress.slack) {
+    const signingSecret = requiredEnvironment("PARANG_SLACK_SIGNING_SECRET");
+    adapters["/ingress/slack"] = async (request) => {
+      if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+      const body = await request.text();
+      const slack = { signingSecret, workspaceId: config.ingress!.slack!.workspaceId, channelId: config.ingress!.slack!.channelId, actorIds: [config.ingress!.slack!.actorId] };
+      const challenge = verifySlackUrlChallenge(body, request.headers, slack);
+      if (challenge !== undefined) return new Response(challenge, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+      const event = verifySlackEvent(body, request.headers, slack);
+      if (event === undefined) return new Response("Unauthorized", { status: 401 });
+      dispatch(event);
+      return new Response(null, { status: 200 });
+    };
+  }
+  return adapters;
+}
+
+function jsonInteractionType(body: string): number | undefined {
+  try {
+    const value: unknown = JSON.parse(body);
+    return value !== null && typeof value === "object" && !Array.isArray(value) && (value as { type?: unknown }).type === 1 ? 1 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
   for (const repository of config.repositories) {
-    const reviewConfigId = policyReviewConfigId(repository, config.providers);
+    const reviewConfigId = policyReviewConfigId(repository, config.providers, config.gjc?.preset);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
@@ -75,9 +232,15 @@ export async function provisionSeededRepositories(config: ParangConfig, reposito
 
 function createOutboxDispatcher(repositories: Repositories, config: ParangConfig): OutboxDispatcher | undefined {
   const notifications = config.notifications;
-  if (notifications === undefined) return undefined;
-  const transports: NotificationTransport[] = [];
+  if (notifications === undefined && config.ingress === undefined) return undefined;
+  const slackReplyToken = config.ingress?.slack === undefined ? "" : requiredEnvironment("PARANG_SLACK_BOT_TOKEN");
+  const transports: NotificationTransport[] = [new DiscordInteractionReplyTransport(), new SlackReplyTransport(slackReplyToken)];
+  if (notifications === undefined) return new OutboxDispatcher(repositories, transports);
+  // Command replies are always provider-native callback deliveries, never
+  // notifications webhooks.
+  transports.push(new DiscordInteractionReplyTransport(), new SlackReplyTransport(slackReplyToken));
   if (notifications.discordWebhookUrl !== undefined) transports.push(new DiscordTransport(notifications.discordWebhookUrl));
+  if (notifications.slackWebhookUrl !== undefined) transports.push(new SlackTransport(notifications.slackWebhookUrl));
   if (notifications.telegramBotToken !== undefined && notifications.telegramChatId !== undefined) {
     transports.push(new TelegramTransport(notifications.telegramBotToken, notifications.telegramChatId));
   }

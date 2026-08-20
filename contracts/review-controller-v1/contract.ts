@@ -1,0 +1,87 @@
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../../src/contracts/canonical.js";
+import { CONTROLLER_PROMPT_BINDING_V1, CONTROLLER_PROMPT_DIGEST_V1 } from "./prompts.js";
+
+export const REVIEW_CONTROLLER_PROTOCOL_V1 = "review-controller-v1" as const;
+export const REVIEW_LANES_V1 = ["A1", "A2", "A3", "A4", "A5"] as const;
+export type ReviewLaneV1 = (typeof REVIEW_LANES_V1)[number];
+
+export type ControllerAllocationV1 = Readonly<{
+  schemaVersion: 1;
+  allocationId: string;
+  controllerSessionId: string;
+  generation: string;
+  lane: ReviewLaneV1;
+  attempt: number;
+  retryPermitted: boolean;
+}>;
+
+export type ControllerLaneResultV1 = Readonly<{
+  schemaVersion: 1;
+  allocationId: string;
+  generation: string;
+  lane: ReviewLaneV1;
+  status: "COMPLETE" | "INCONCLUSIVE" | "FAILED" | "CANCELLED";
+  snapshotDigest: string;
+  /** Strict, bounded original completion text retained for recovery and audit. */
+  output: string;
+  outputDigest: string;
+  findings: readonly ControllerFindingV1[];
+  limitations: readonly string[];
+  coverage: string;
+}>;
+
+export type ControllerFindingV1 = Readonly<{
+  priority: "P0" | "P1" | "P2" | "P3";
+  text: string;
+}>;
+
+export type ControllerSynthesisInputV1 = Readonly<{
+  schemaVersion: 1;
+  controllerSessionId: string;
+  generation: string;
+  results: readonly ControllerLaneResultV1[];
+}>;
+
+export type ControllerSynthesisDecisionV1 = Readonly<{
+  schemaVersion: 1;
+  decision: "APPROVED" | "CHANGES_REQUESTED" | "OWNER_CONFIRMATION_REQUIRED";
+  reason: string;
+  findings: readonly ControllerFindingV1[];
+  limitations: readonly string[];
+  coverage: Readonly<Record<ReviewLaneV1, string>>;
+  axisVerdicts: Readonly<Record<ReviewLaneV1, "APPROVED" | "CHANGES_REQUESTED">>;
+  evidenceDigest: string;
+}>;
+
+export const LANE_BROKER_CAPABILITIES_V1 = Object.freeze({
+  protocol: "review-lane-read-broker-v1",
+  allowed: ["sealed_evidence_read", "repository_fact_read"] as const,
+  denied: ["command", "filesystem", "network", "environment", "credential", "mutation"] as const,
+});
+
+export const REVIEW_RENDERER_CAPABILITIES_V1 = Object.freeze({
+  protocol: "review-renderer-v1",
+  allowed: ["render_review"] as const,
+  denied: ["execute", "network", "filesystem", "environment", "credential", "mutation"] as const,
+});
+
+export function effectiveGlobalPreset(value: string | undefined): string {
+  return value ?? "lunamaxxing";
+}
+
+export function controllerPolicyBindingV1(preset: string) {
+  return Object.freeze({
+    protocol: REVIEW_CONTROLLER_PROTOCOL_V1,
+    effectivePreset: preset,
+    lanes: REVIEW_LANES_V1,
+    synthesis: "controller" as const,
+    broker: LANE_BROKER_CAPABILITIES_V1,
+    renderer: REVIEW_RENDERER_CAPABILITIES_V1,
+    prompts: CONTROLLER_PROMPT_BINDING_V1,
+    promptDigest: CONTROLLER_PROMPT_DIGEST_V1,
+  });
+}
+
+export function controllerPolicyDigestV1(preset: string): string {
+  return sha256Hex(canonicalizeJson(controllerPolicyBindingV1(preset) as JsonValue));
+}

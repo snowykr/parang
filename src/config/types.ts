@@ -13,19 +13,41 @@ export interface RepositoryConfig {
   readonly name: string;
   readonly defaultBranch: string;
   readonly enabled: boolean;
-  readonly mergeMode: "auto" | "review_only";
+  /** Whether an exact-head review requires all current PR checks to pass. */
+  readonly requirePassedCi?: boolean;
+
   /** Stable identifier for the complete review policy/configuration generation. */
   readonly reviewConfigId?: string;
 }
 
+/** CI admission is fail-closed for legacy durable records and omitted policy. */
+export function requiresPassedCi(repository: Readonly<{ requirePassedCi?: boolean }>): boolean {
+  return repository.requirePassedCi !== false;
+}
+
 export interface NotificationConfig {
   readonly discordWebhookUrl?: string;
+  readonly slackWebhookUrl?: string;
   readonly telegramBotToken?: string;
   readonly telegramChatId?: string;
+}
+
+export interface GjcConfig {
+  /** Resolved global SDK model profile; omission resolves to lunamaxxing. */
+  readonly preset: string;
+}
+
+/** Provider credentials remain environment-only; this is the non-secret allowlist. */
+export interface ChatIngressConfig {
+  readonly discord?: { readonly guildId: string; readonly channelId: string; readonly actorId: string };
+  readonly slack?: { readonly workspaceId: string; readonly channelId: string; readonly actorId: string };
 }
 
 export interface ParangConfig {
   readonly providers: Readonly<Partial<Record<ConfigProvider, ProviderConfig>>>;
   readonly repositories: readonly RepositoryConfig[];
   readonly notifications?: NotificationConfig;
+  /** Exactly one resolved global controller profile. */
+  readonly gjc?: GjcConfig;
+  readonly ingress?: ChatIngressConfig;
 }

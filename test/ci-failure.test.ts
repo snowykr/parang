@@ -1,16 +1,28 @@
 import { expect, test } from "bun:test";
 
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
-import { renderCiFailureReview } from "../src/review/renderer.js";
+import { renderCiFailureReview, renderFormalReview } from "../src/review/renderer.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import type { CiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto" as const, reviewConfigId: "c".repeat(64) };
+const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
+const dispatchPassedReview = (repositories: Repositories) => async (observation: CiObservation): Promise<void> => {
+  if (observation.baseSha === undefined || observation.reviewConfigId === undefined) return;
+  repositories.recordCiAndEnqueue(
+    observation.repositoryId,
+    observation.pullRequestNumber,
+    observation.headSha,
+    "PASSED",
+    undefined,
+    { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId },
+  );
+};
 
-test("a repeated same-head CI failure republishes only after PASSED dismissal and re-arm", async () => {
+test("a repeated same-head CI failure republishes only after PASSED re-arm", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -30,7 +42,7 @@ test("a repeated same-head CI failure republishes only after PASSED dismissal an
       }),
       executeReview: async () => { throw new Error("code review must not run for failed CI"); },
       publishCiFailure: async (observation: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string; readonly failedChecks?: readonly unknown[] }) => {
-        const actionKey = "publish-ci:REQUEST_CHANGES";
+        const actionKey = "publish-ci:CHANGES_REQUESTED";
         const reservation = repositories.reserveAction(observation.repositoryId, observation.pullRequestNumber, observation.headSha, actionKey);
         if (!reservation) return;
         published.push(observation.failedChecks);
@@ -38,7 +50,7 @@ test("a repeated same-head CI failure republishes only after PASSED dismissal an
       },
       clearCiFailure: async (observation: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }) => {
         cleared += 1;
-        expect(repositories.rearmActionReservation(observation.repositoryId, observation.pullRequestNumber, observation.headSha, "publish-ci:REQUEST_CHANGES")).toBeTrue();
+        expect(repositories.rearmActionReservation(observation.repositoryId, observation.pullRequestNumber, observation.headSha, "publish-ci:CHANGES_REQUESTED")).toBeTrue();
       },
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
@@ -48,7 +60,7 @@ test("a repeated same-head CI failure republishes only after PASSED dismissal an
     expect(published).toEqual([[{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }]]);
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed"));
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed"), dispatchPassedReview(repositories));
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?").get(repository.id)?.state).toBe("QUEUED");
     expect(cleared).toBe(1);
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("failed-3"));
@@ -57,7 +69,7 @@ test("a repeated same-head CI failure republishes only after PASSED dismissal an
       [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
     ]);
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed-again"));
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed-again"), dispatchPassedReview(repositories));
     expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
   } finally {
     database.close();
@@ -77,14 +89,14 @@ test("FAILED revokes queued and running same-head work, and a later PASSED gener
     expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeFalse();
     expect(await runOneReview(repositories, async () => {
       executions += 1;
-      return { verdict: "MERGE_READY", detail: {} };
+      return { verdict: "APPROVED", detail: {} };
     })).toBeFalse();
     expect(executions).toBe(0);
 
     repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
     expect(await runOneReview(repositories, async () => {
       executions += 1;
-      return { verdict: "MERGE_READY", detail: {} };
+      return { verdict: "APPROVED", detail: {} };
     })).toBeTrue();
     expect(executions).toBe(1);
   } finally {
@@ -103,7 +115,7 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
     ];
     const runtime = {
       refreshCi: async () => observations.shift(),
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       publishCiFailure: async () => { publications += 1; },
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
@@ -126,11 +138,13 @@ test("CI failure rendering is structured, bounded, and neutralized", () => {
     marker: `ci-failure:${headSha}`,
   });
 
-  expect(rendered).toStartWith("REQUEST_CHANGES");
-  expect(rendered).toContain("## Failed Required Checks");
+  expect(rendered).toStartWith("## Verdict\n\n**CHANGES_REQUESTED**");
+  expect(rendered).toContain("## Findings / Required Changes");
+  expect(rendered).toContain("## CI / Verification");
+  expect(rendered).toContain("| Axis | Verdict | Coverage |");
   expect(rendered).toContain("unit &lt;failure&gt;");
   expect(rendered).toContain("https://ci.example.test/run/1");
-  expect(rendered).toContain("Code-review perspectives were not invoked.");
+  expect(rendered).toContain("A1-A5 review lanes were not invoked");
 });
 test("CI failure rendering caps check count and untrusted field length", () => {
   const rendered = renderCiFailureReview({
@@ -148,4 +162,31 @@ test("CI failure rendering caps check count and untrusted field length", () => {
   expect(rendered).not.toContain("check-25");
   expect(rendered).not.toContain("<".repeat(10));
   expect(rendered.length).toBeLessThan(10_000);
+});
+
+test("formal rendering follows the reference section order and preserves only valid finding references", () => {
+  const rendered = renderFormalReview({
+    verdict: "CHANGES_REQUESTED",
+    summary: "A change is required.",
+    findings: [
+      { priority: "P1", text: "Missing validation || src/api.ts:42-44 || Validate the request before it reaches storage." },
+      { priority: "P3", text: "Legacy finding without a source <tag>" },
+    ],
+    verification: ["Policy permits pending checks."],
+    ciChecks: [{ name: "needs-human approval", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/human" }],
+    limitations: ["CI is pending for integration coverage.", "CI is pending for integration coverage."],
+    axisCoverage: { A1: "Reviewed contract.", A2: "Reviewed failures.", A3: "Reviewed trust.", A4: "Reviewed CI.", A5: "Reviewed platform." },
+    axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    reviewedHeadSha: headSha,
+    baseSha,
+    evidenceDigest: "f".repeat(64),
+    marker: `review:${headSha}`,
+  });
+
+  expect(rendered).toMatch(/^## Verdict\n\n\*\*CHANGES_REQUESTED\*\*\n\n## Summary\n[\s\S]*## Findings \/ Required Changes\n[\s\S]*## CI \/ Verification\n[\s\S]*## Axis Coverage/m);
+  expect(rendered).toContain("**[P1] Missing validation.**  \n   **Reference:** `src/api.ts:42-44`  ");
+  expect(rendered).toContain("**[P3]** Legacy finding without a source &lt;tag&gt;");
+  expect(rendered).toContain("| A2. Architecture / Correctness / Failure | CHANGES_REQUESTED | Reviewed failures. |");
+  expect(rendered).toContain("Needs-human checks are non-gating and excluded from the verdict");
+  expect(rendered.match(/CI is pending for integration coverage/g)).toHaveLength(1);
 });

@@ -34,8 +34,28 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
       await (dependencies.startDaemon ?? runDaemon)(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
       return 0;
     }
-    if (noun !== "repo" || command === undefined) return fail(io, "USAGE", "Expected daemon, config validate <path>, or repo <add|remove|list|status>");
     const api = dependencies.repositories;
+    if (noun === "review") {
+      if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
+      if (command === undefined) throw new CliUsageError("review requires exactly one pull request URL");
+      if (command === "status") {
+        if (rest.length > 1) return fail(io, "USAGE", "review status accepts zero or one repository id");
+        io.writeStdout(json({ status: await api.status(rest[0]) }));
+        return 0;
+      }
+      if (command === "cancel") {
+        const sessionId = oneArgument(rest, "review cancel requires exactly one controller session id");
+        if (!api.cancelReview) return fail(io, "UNAVAILABLE", "Review cancellation is not configured", 1);
+        if (!await api.cancelReview(sessionId)) return fail(io, "NOT_FOUND", `Review session ${sessionId} does not exist or is terminal`, 1);
+        io.writeStdout(json({ cancelled: sessionId }));
+        return 0;
+      }
+      const url = oneArgument([command, ...rest], "review requires exactly one pull request URL");
+      if (!api.requestReview) return fail(io, "UNAVAILABLE", "Manual review ingress is not configured", 1);
+      io.writeStdout(json({ review: await api.requestReview(url) }));
+      return 0;
+    }
+    if (noun !== "repo" || command === undefined) return fail(io, "USAGE", "Expected daemon, config validate <path>, review <PR URL>|status|cancel, or repo <add|remove|list|status>");
     if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
     if (command === "add") return await addRepository(rest, api, io);
     if (command === "remove") {
@@ -65,13 +85,13 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
 
 async function addRepository(arguments_: readonly string[], api: RepositoryCliApi, io: CliIo): Promise<number> {
   const values = parseFlags(arguments_);
-  const allowed = ["id", "provider", "external-id", "owner", "name", "default-branch", "enabled", "merge-mode"];
+  const allowed = ["id", "provider", "external-id", "owner", "name", "default-branch", "enabled"];
   for (const key of Object.keys(values)) if (!allowed.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
   try {
     const repository = parseRepository({
       id: required(values, "id"), provider: required(values, "provider"), externalId: required(values, "external-id"),
       owner: required(values, "owner"), name: required(values, "name"), defaultBranch: required(values, "default-branch"),
-      enabled: required(values, "enabled") === "true", mergeMode: values["merge-mode"] ?? "auto",
+      enabled: required(values, "enabled") === "true",
     });
     if (values.enabled !== "true" && values.enabled !== "false") throw new CliUsageError("--enabled must be true or false; defaults are not applied");
     await api.add(repository);

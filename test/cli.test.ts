@@ -13,7 +13,7 @@ function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
 }
 
 const repository: RepositoryConfig = {
-  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto",
+  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, requirePassedCi: true,
 };
 
 test("CLI drives repository lifecycle with JSON output through an injected API", async () => {
@@ -55,7 +55,7 @@ test("CLI refuses malformed lifecycle input without calling the repository API",
   expect(output.stdout).toEqual([]);
   expect(output.stderr.map((line) => JSON.parse(line))).toEqual([{ error: { code: "USAGE", message: "--provider is required" } }]);
 });
-test("CLI persists review_only repository lifecycle configuration", async () => {
+test("CLI persists formal-review repository lifecycle configuration", async () => {
   let added: RepositoryConfig | undefined;
   const output = fakeIo();
   const api: RepositoryCliApi = {
@@ -67,9 +67,8 @@ test("CLI persists review_only repository lifecycle configuration", async () => 
   expect(await runCli([
     "repo", "add", "--id", "widget-review", "--provider", "github", "--external-id", "acme/widget",
     "--owner", "acme", "--name", "widget", "--default-branch", "main", "--enabled", "true",
-    "--merge-mode", "review_only",
   ], { repositories: api, io: output.io })).toBe(0);
-  expect(added).toMatchObject({ id: "widget-review", mergeMode: "review_only" });
+  expect(added).toMatchObject({ id: "widget-review" });
   expect(output.stderr).toEqual([]);
 });
 test("CLI production repository lifecycle uses an injected GitHub USER runner and durable state", async () => {

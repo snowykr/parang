@@ -89,3 +89,26 @@ export class PrometheusMetrics {
     return sample;
   }
 }
+
+/**
+ * Fixed-name control-plane measurements. Labels deliberately describe only
+ * bounded operational dimensions; repository IDs, PR numbers, SHA values,
+ * delivery IDs, and SDK identities must remain in the durable audit log.
+ */
+export class ControlPlaneMetrics {
+  constructor(private readonly registry: PrometheusMetrics) {}
+
+  preset(preset: string): void { this.registry.counter("parang_preset_runs_total", "Controller runs by configured preset", { preset }); }
+  queue(depth: number): void { this.registry.gauge("parang_queue_depth", "Durable review queue depth", depth); }
+  ingress(outcome: "accepted" | "duplicate" | "stale"): void { this.registry.counter("parang_ingress_total", "Review ingress outcomes", { outcome }); }
+  session(state: "admitted" | "cancelled" | "completed" | "reaped"): void { this.registry.counter("parang_controller_sessions_total", "Controller session lifecycle events", { state }); }
+  allocation(state: "allocated" | "running" | "succeeded" | "failed" | "cancelled" | "reaped"): void { this.registry.counter("parang_lane_allocations_total", "Lane allocation lifecycle events", { state }); }
+  retry(): void { this.registry.counter("parang_lane_retries_total", "Lane retry attempts"); }
+  broker(outcome: "model_success" | "model_failure" | "fact_success" | "fact_failure"): void { this.registry.counter("parang_broker_events_total", "Broker protocol events", { outcome }); }
+  sandbox(outcome: "started" | "exited" | "cancelled" | "fault"): void { this.registry.counter("parang_sandbox_events_total", "Sandbox lifecycle events", { outcome }); }
+  synthesis(outcome: "succeeded" | "failed"): void { this.registry.counter("parang_synthesis_total", "Synthesis outcomes", { outcome }); }
+  finalObservation(status: "pending" | "passed" | "failed" | "cancelled"): void { this.registry.counter("parang_final_observations_total", "Final exact-head observations", { status }); }
+  api(operation: "refresh_ci" | "publish", outcome: "success" | "failure"): void { this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome }); }
+  reconcile(kind: "startup" | "poll", outcome: "success" | "failure"): void { this.registry.counter("parang_reconciliations_total", "Recovery reconciliations", { kind, outcome }); }
+  cleanup(outcome: "success" | "failure"): void { this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome }); }
+}

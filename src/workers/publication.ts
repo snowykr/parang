@@ -1,6 +1,6 @@
-import { findPublishedVerdict, publishRequestChanges, publishVerdict, type PublishedVerdict } from "../github-user/publisher.js";
+import { findPublishedVerdict, publishVerdict, type PublishedVerdict } from "../github-user/publisher.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
-import type { HeadPullRequestRef, PullRequestRef, Verdict } from "../github-user/types.js";
+import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import { withActionHeartbeat } from "./action-heartbeat.js";
 import type { Repositories } from "../storage/repositories.js";
 
@@ -20,7 +20,7 @@ export interface PublicationDependencies {
   readonly repositories: Repositories;
   readonly repositoryId: string;
   readonly gateway: GhGateway;
-  /** Must re-read the PR and exact-head CI, not use a cached webhook payload. */
+  /** Must re-read the PR, exact head/base, draft state, CI, and effective policy/config. */
   readonly isCurrent: () => Promise<boolean>;
   readonly pr: HeadPullRequestRef;
   readonly body: string;
@@ -42,18 +42,22 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
         if (recovered === null) throw new Error(`Action reservation ${actionKey} cannot be recovered`);
         repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, recovered.claimToken);
       }
-      return { kind: "reconciled", publication: existing };
+      return await dependencies.isCurrent() ? { kind: "reconciled", publication: existing } : { kind: "stale" };
     }
-    if (!repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) return { kind: "duplicate" };
+    if (!repositories.confirmAmbiguousActionAbsent(repositoryId, pr.number, pr.headSha, actionKey)) return { kind: "duplicate" };
     reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
     if (reservation === null) return { kind: "duplicate" };
   }
   const claimToken = reservation.claimToken;
   try {
+    if (!await dependencies.isCurrent()) {
+      repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
+      return { kind: "stale" };
+    }
     const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body);
     if (existing) {
       repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
-      return { kind: "reconciled", publication: existing };
+      return await dependencies.isCurrent() ? { kind: "reconciled", publication: existing } : { kind: "stale" };
     }
   } catch (error) {
     repositories.markActionAmbiguous(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
@@ -67,12 +71,10 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     }
     const publication = await withActionHeartbeat(
       () => repositories.heartbeatActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken),
-      async () => verdict === "REQUEST_CHANGES"
-        ? publishRequestChanges(dependencies.gateway, pr, dependencies.body)
-        : publishVerdict(dependencies.gateway, verdict, pr as PullRequestRef, dependencies.body),
+      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body),
     );
     repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
-    return { kind: "published", publication };
+    return await dependencies.isCurrent() ? { kind: "published", publication } : { kind: "stale" };
   } catch (error) {
     repositories.markActionAmbiguous(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return { kind: "ambiguous", error };

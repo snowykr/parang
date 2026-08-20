@@ -101,6 +101,18 @@ function validateTarget(options: GjcReviewSeccompInstallOptions): void {
   }
 }
 
+/** Verifies that a lane can install its own filter after bwrap has exec'd it. */
+export function preflightGjcReviewSeccompInstallation(options: GjcReviewSeccompInstallOptions = {}): void {
+  validateTarget(options);
+  try {
+    dlopen("libc.so.6", {
+      prctl: { args: ["int", "usize", "usize", "usize", "usize"], returns: "int" },
+    }).close();
+  } catch (error) {
+    fail("ffi_unavailable", `unable to load libc prctl: ${String(error)}`);
+  }
+}
+
 function makeFilterProgram(filter: Uint8Array): Uint8Array {
   const program = new Uint8Array(16);
   const view = new DataView(program.buffer);

@@ -14,6 +14,7 @@ function baselineOptions(overrides: Partial<Parameters<typeof createGjcReviewSan
   return {
     bwrapPath: Bun.which("bwrap") ?? "/usr/bin/bwrap",
     runtimePaths,
+    agentDir: "/etc/ssl",
     ipcFd: 3,
     launcher,
     ...overrides,
@@ -67,13 +68,28 @@ describe("GJC review sandbox blocking spike", () => {
     }
   });
 
-  test("invokes the baseline bwrap command with an empty environment", async () => {
+  test("invokes the baseline bwrap command with only sanitized runtime environment", async () => {
     if (process.platform !== "linux" || Bun.which("bwrap") === null) return;
 
     const result = await runBaseline(["/usr/bin/env", "-0"]);
     expect(result.exitCode, result.stderr).toBe(0);
     const environment = result.stdout.split("\0").filter((value) => value.length > 0);
-    expect(environment.sort()).toEqual(["LANG=C", "LC_ALL=C", "PATH=/usr/bin:/bin", "PWD=/tmp"]);
+    expect(environment.sort()).toEqual(["HOME=/tmp", "LANG=C", "LC_ALL=C", "PATH=/usr/bin:/bin", "PWD=/tmp", "XDG_CONFIG_HOME=/tmp/config"]);
+  });
+
+  test("does not inherit GitHub credentials into the lane", async () => {
+    if (process.platform !== "linux" || Bun.which("bwrap") === null) return;
+    const prior = process.env.GH_TOKEN;
+    process.env.GH_TOKEN = "host-only-secret";
+    try {
+      const result = await runBaseline(["/usr/bin/env", "-0"]);
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("GH_TOKEN=");
+      expect(result.stdout).not.toContain("host-only-secret");
+    } finally {
+      if (prior === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = prior;
+    }
   });
 
   test("invokes the baseline bwrap command in /tmp", async () => {
@@ -91,7 +107,7 @@ describe("GJC review sandbox blocking spike", () => {
     expect(result.exitCode, result.stderr).toBe(0);
   });
 
-  test("fails closed with a typed sandbox_violation when the profile fd is absent", async () => {
+  test("fails closed with a typed sandbox_violation when bwrap is absent", async () => {
     const options = baselineOptions({ bwrapPath: "/definitely/missing/bwrap" });
     let profileError: unknown;
     try {
@@ -100,7 +116,7 @@ describe("GJC review sandbox blocking spike", () => {
       profileError = error;
     }
     expect(profileError).toBeInstanceOf(GjcReviewSandboxError);
-    expect(profileError).toMatchObject({ diagnosticCode: "sandbox_violation", reason: "seccomp_profile_missing" });
+    expect(profileError).toMatchObject({ diagnosticCode: "sandbox_violation", reason: "bwrap_unavailable" });
 
     let spawned = false;
     await expect(
@@ -111,7 +127,7 @@ describe("GJC review sandbox blocking spike", () => {
           throw new Error("spawn must not be reached");
         },
       }),
-    ).rejects.toMatchObject({ diagnosticCode: "sandbox_violation", reason: "seccomp_profile_missing" });
+    ).rejects.toMatchObject({ diagnosticCode: "sandbox_violation", reason: "bwrap_unavailable" });
     expect(spawned).toBe(false);
   });
 
@@ -119,7 +135,7 @@ describe("GJC review sandbox blocking spike", () => {
     let bwrapError: unknown;
     try {
       preflightGjcReviewSandbox({
-        ...baselineOptions({ bwrapPath: "/definitely/missing/bwrap", seccompProfileFd: 4 }),
+        ...baselineOptions({ bwrapPath: "/definitely/missing/bwrap" }),
       });
     } catch (error) {
       bwrapError = error;
@@ -137,5 +153,17 @@ describe("GJC review sandbox blocking spike", () => {
     expect(() => createGjcReviewSandboxCommand(baselineOptions({ runtimePaths: ["/usr", "/usr/"] }))).toThrowError(
       GjcReviewSandboxError,
     );
+  });
+
+  test("does not mount an operator-home agent profile", () => {
+    const argv = createGjcReviewSandboxCommand(baselineOptions());
+    expect(argv).not.toContain("/home/operator/.gjc");
+    expect(createGjcReviewSandboxCommand(baselineOptions())).not.toContain("/etc/ssl");
+  });
+
+  test("fails closed with typed errors for absent runtime and agent mounts", () => {
+    expect(() => preflightGjcReviewSandbox(baselineOptions({
+      runtimePaths: ["/definitely/missing/runtime"],
+    }))).toThrow("required runtime mount is missing");
   });
 });

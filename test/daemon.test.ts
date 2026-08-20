@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
-import { createProductionRuntime, internalProductionReviewExecutor } from "../src/runtime/production.js";
+import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { ParangConfig } from "../src/config/types.js";
+import type { CiObservation } from "../src/workers/ci-gate.js";
 
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, mergeMode: "auto" as const, reviewConfigId: "c".repeat(64) };
+const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
 test("daemon configuration rejects removed Pi selectors", () => {
   expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" }))
@@ -22,13 +23,12 @@ test("daemon configuration rejects removed Pi selectors", () => {
       name: repository.name,
       defaultBranch: repository.defaultBranch,
       enabled: repository.enabled,
-      mergeMode: repository.mergeMode,
       piHarnessEnabled: false,
     }],
   })).toThrow("repositories[0].piHarnessEnabled: is not supported");
 });
 
-test("daemon policy identity binds the direct GJC execution contract", () => {
+test("daemon policy identity binds the controller execution contract", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -40,7 +40,6 @@ test("daemon policy identity binds the direct GJC execution contract", () => {
       name: repository.name,
       defaultBranch: repository.defaultBranch,
       enabled: repository.enabled,
-      mergeMode: repository.mergeMode,
     } as const;
     const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured] };
     seedRepositoryPolicies(config, repositories);
@@ -63,7 +62,6 @@ test("daemon startup reconciles a stale repository policy identity without chang
       name: repository.name,
       defaultBranch: repository.defaultBranch,
       enabled: true,
-      mergeMode: "auto" as const,
     };
     const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured] };
     repositories.upsertRepository({ ...configured, reviewConfigId: "0".repeat(64), webhookUrl: "https://parang.example/hook", webhookId: 42 });
@@ -82,6 +80,17 @@ test("daemon startup reconciles a stale repository policy identity without chang
 
 const baseSha = "b".repeat(40);
 const reviewIdentity = { baseSha, reviewConfigId: repository.reviewConfigId };
+const dispatchPassedReview = (repositories: Repositories) => async (observation: CiObservation): Promise<void> => {
+  if (observation.baseSha === undefined || observation.reviewConfigId === undefined) return;
+  repositories.recordCiAndEnqueue(
+    observation.repositoryId,
+    observation.pullRequestNumber,
+    observation.headSha,
+    "PASSED",
+    undefined,
+    { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId },
+  );
+};
 test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -94,12 +103,12 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
         refreshCalls.push(args);
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, ...reviewIdentity };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = { deliveryId: "delivery-1", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
 
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook, dispatchPassedReview(repositories));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook, dispatchPassedReview(repositories));
 
     expect(refreshCalls).toHaveLength(1);
     expect(refreshCalls[0]).toMatchObject([{ id: repository.id, reviewConfigId: repository.reviewConfigId }, 7, headSha]);
@@ -128,7 +137,7 @@ test("stale pull request webhooks preserve the current head's pending CI observa
 
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
       refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "MERGE_READY", detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
     }, webhook);
 
     expect(repositories.listPendingCiObservations()).toEqual([{
@@ -160,10 +169,13 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
         calls.push("refresh");
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, ...reviewIdentity };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("added"));
+    expect(database.sqlite.query<{ status: string }, [string]>(
+      "SELECT status FROM ci_snapshots WHERE repository_id = ?",
+    ).get(repository.id)).toEqual({ status: "PASSED" });
     expect(repositories.removeRepository(repository.id)).toBeTrue();
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("removed"));
 
@@ -187,7 +199,7 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
         if (attempts === 1) throw new Error("transient review failure");
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       diagnose: () => {},
     };
     const webhook = { deliveryId: "delivery-retry", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
@@ -210,13 +222,13 @@ test("PENDING webhook observation schedules no review until a PASSED observation
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
     const runtime = {
       refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED", ...reviewIdentity }),
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
 
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-pending"));
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-passed"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-passed"), dispatchPassedReview(repositories));
     expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
   } finally {
     database.close();
@@ -240,11 +252,11 @@ test("daemon periodically refreshes a PASSED exact head while its review remains
       executeReview: async () => {
         executions += 1;
         await executionHeld;
-        return { verdict: "MERGE_READY", detail: {} };
+        return { verdict: "APPROVED", detail: {} };
       },
       reconciliationIntervalMs: 5,
       reviewPollIntervalMs: 1_000,
-    });
+    }, dispatchPassedReview(repositories));
 
     await new Promise((resolve) => setTimeout(resolve, 25));
 
@@ -273,15 +285,19 @@ test("daemon startup backfills discovered open pull requests exactly once", asyn
         refreshes += 1;
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
     };
-    await startDaemonLifecycle(repositories, runtime)();
-    await startDaemonLifecycle(repositories, runtime)();
+    const stopFirst = startDaemonLifecycle(repositories, runtime);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await stopFirst();
+    const stopSecond = startDaemonLifecycle(repositories, runtime);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await stopSecond();
 
     expect(discoveries).toBe(2);
-    expect(refreshes).toBe(1);
+    expect(refreshes).toBe(3);
     expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, headSha }]);
   } finally {
     database.close();
@@ -318,10 +334,10 @@ test("daemon periodically discovers newly enabled repositories without duplicati
         addedRefreshed();
         return { repositoryId: configured.id, pullRequestNumber, headSha: observedHeadSha, status: "PASSED" as const, ...reviewIdentity };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 5,
       reviewPollIntervalMs: 60_000,
-    });
+    }, dispatchPassedReview(repositories));
     await startupDiscovery;
     repositories.upsertRepository(addedRepository);
     repositories.upsertRepository(disabledRepository);
@@ -348,14 +364,14 @@ test("tracked closed exact head is cancelled before checks and removed from poll
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     let refreshes = 0;
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => {
         refreshes += 1;
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED" as const };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
     });
@@ -378,11 +394,12 @@ test("malformed startup discovery fails closed", async () => {
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: "not-a-sha", status: "PENDING" as const }],
       refreshCi: async () => { throw new Error("malformed discovery must not refresh"); },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
     });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     await stop();
 
     expect(diagnostics).toHaveLength(1);
@@ -400,10 +417,14 @@ test("production refresh persists a closed exact head without querying checks", 
     const runtime = await createProductionRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
+      modelTransport: { preset: "lunamaxxing", async *stream() {} },
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
-        PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
+        PARANG_BWRAP_PATH: "/usr/bin/bwrap",
+        PARANG_GJC_SECCOMP_PROFILE: "/tmp/parang-gjc-seccomp",
+        PARANG_GJC_LANE_WORKER: "/tmp/parang-gjc-lane-worker",
+        PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
       runner: async ({ args }) => {
         if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
@@ -424,72 +445,6 @@ test("production refresh persists a closed exact head without querying checks", 
     database.close();
   }
 });
-test("production runtime requires no external executor environment and uses the internal stale-head terminal path", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const config: ParangConfig = { providers: { github: {} }, repositories: [repository] };
-    const environment = {
-      PARANG_GITHUB_USER_TOKEN: "user-token",
-      PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
-      PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
-    };
-    const runtime = await createProductionRuntime({
-      config,
-      repositories,
-      environment,
-      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
-    });
-
-    expect(runtime.executeReview).toBeDefined();
-    await expect(createProductionRuntime({
-      config,
-      repositories,
-      environment: { ...environment, PARANG_GITHUB_USER_TOKEN: "" },
-    })).rejects.toThrow("PARANG_GITHUB_USER_TOKEN must be set");
-    await expect(createProductionRuntime({
-      config,
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "user-token",
-        PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
-        PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
-      },
-      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
-    })).resolves.toMatchObject({ executeReview: expect.any(Function) });
-    await expect(createProductionRuntime({
-      config,
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "user-token",
-        PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
-        PARANG_EVIDENCE_ROOT: "/tmp/parang-production-evidence-test",
-      },
-      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" }),
-    })).resolves.toMatchObject({ executeReview: expect.any(Function) });
-
-    const stale = await internalProductionReviewExecutor.execute(
-      { id: "job", repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: "d".repeat(64), state: "QUEUED", requestedAt: "2026-01-01T00:00:00.000Z" },
-      {
-        config,
-        repositories,
-        credential: { kind: "github_user", token: "user-token" },
-        runner: async () => { throw new Error("must not auto-merge a stale head"); },
-        workspaceRoot: "/tmp/parang-production-test",
-        gateway: {
-          verifyUser: async () => ({ login: "owner" }),
-          getPullRequest: async () => ({ number: 7, headRefOid: "b".repeat(40), baseRefOid: "c".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
-          getPullRequestChecks: async () => [],
-          run: async () => { throw new Error("must not publish a stale head"); },
-        },
-      },
-    );
-    expect(stale).toEqual({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { state: "STALE_HEAD", headSha } });
-  } finally {
-    database.close();
-  }
-});
 test("a fresh daemon instance does not resurrect a repository removed from SQLite by stale TOML", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -504,7 +459,7 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
         refreshes += 1;
         return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
       },
-      executeReview: async () => ({ verdict: "MERGE_READY", detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
     }, { deliveryId: "stale-toml", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
 
     expect(refreshes).toBe(0);
@@ -537,7 +492,7 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
       executeReview: async () => {
         beginExecution();
         await execution;
-        return { verdict: "MERGE_READY", detail: {} };
+        return { verdict: "APPROVED", detail: {} };
       },
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
       reviewHeartbeatIntervalMs: 1,
@@ -582,7 +537,7 @@ test("daemon diagnoses an expired heartbeat lease without leaking from its timer
       executeReview: async () => {
         beginExecution();
         await execution;
-        return { verdict: "MERGE_READY", detail: {} };
+        return { verdict: "APPROVED", detail: {} };
       },
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
       reviewHeartbeatIntervalMs: 1,
@@ -627,7 +582,7 @@ test("daemon diagnoses a live-claim heartbeat failure without throwing from its 
       executeReview: async () => {
         beginExecution();
         await execution;
-        return { verdict: "MERGE_READY", detail: {} };
+        return { verdict: "APPROVED", detail: {} };
       },
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
       reviewHeartbeatIntervalMs: 1,
@@ -646,7 +601,7 @@ test("daemon diagnoses a live-claim heartbeat failure without throwing from its 
     database.close();
   }
 });
-test("policy-relevant pull-request reviews explicitly requeue a completed exact-head review once", async () => {
+test("lifecycle does not bypass normalized ingress for pull-request review requeue", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -655,21 +610,18 @@ test("policy-relevant pull-request reviews explicitly requeue a completed exact-
       const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       const claimed = job && repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected claimed review");
-      repositories.completeReviewJob(claimed.id, claimed.claimToken, "MERGE_READY", {});
+      repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
     };
-    const runtime = { refreshCi: async () => undefined, executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }) };
+    const runtime = { refreshCi: async () => undefined, executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }) };
     const review = (deliveryId: string, action: string, state: string, commit = headSha) => ({
       deliveryId, event: "pull_request_review", payload: { action, repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } }, review: { state, commit_id: commit } },
     });
     complete();
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("approved", "submitted", "approved"));
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("approved", "submitted", "approved"));
-    const approved = repositories.claimNextReviewJob();
-    expect(approved).toMatchObject({ state: "RUNNING", headSha });
-    if (!approved?.claimToken) throw new Error("expected approved requeue");
-    repositories.completeReviewJob(approved.id, approved.claimToken, "MERGE_READY", {});
+    expect(repositories.claimNextReviewJob()).toBeNull();
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("dismissed", "dismissed", "dismissed"));
-    expect(repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", headSha });
+    expect(repositories.claimNextReviewJob()).toBeNull();
     for (const event of [
       review("stale", "submitted", "approved", "c".repeat(40)),
       review("irrelevant-action", "edited", "approved"),
@@ -694,7 +646,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     let refreshes = 0;
     const runtime = {
       refreshCi: async () => { refreshes += 1; beginRefresh(); await refreshHeld; return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const }; },
-      executeReview: async () => ({ verdict: "MERGE_READY" as const, detail: {} }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       webhookClaimLeaseMs: 8,
       webhookHeartbeatIntervalMs: 1,
     };

@@ -13,13 +13,18 @@ Group=parang
 WorkingDirectory=/opt/parang
 EnvironmentFile=/etc/parang/parang.env
 Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
-# Keep direct GJC credentials in the service-owned state tree; ProtectHome=yes
+Environment=PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent
+# Keep the OAuth/API-key registry in the service-owned state tree; ProtectHome=yes
 # intentionally prevents fallback to an operator's home-directory auth store.
 Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent
+# bwrap re-binds only the deployed Bun executable and package/runtime source
+# for lanes; the controller credential directory is never mounted in a lane.
 ExecStart=/usr/bin/bun run src/cli/bin.ts daemon
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=30s
+# A graceful stop must let the controller cancel its five isolated lanes and
+# dispose the authenticated SDK session before systemd reaps the process.
+TimeoutStopSec=90s
 MemoryHigh=2G
 MemoryMax=3G
 TasksMax=256
@@ -29,11 +34,10 @@ UMask=0077
 StateDirectory=parang
 StateDirectoryMode=0700
 ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
-# Fail before opening the daemon database or provisioning GitHub webhooks when
-# the direct LunaMaxxing OAuth credential is missing, remote, API-key-only, or
-# supplied by an ambient/config API-key override. The probe uses only this
-# service-owned store.
-ExecStartPre=/usr/bin/bun -e "import { discoverAuthStorage } from '@gajae-code/coding-agent/sdk'; import { resolveStartupAuthConfig } from '@gajae-code/coding-agent/session/startup-auth-config'; const forbidden = ['GJC_AUTH_BROKER_URL', 'GJC_AUTH_BROKER_TOKEN', 'OPENAI_CODEX_OAUTH_TOKEN'].find((name) => process.env[name] !== undefined); if (forbidden !== undefined) throw new Error('forbidden direct GJC auth environment: ' + forbidden); const agentDir = process.env.GJC_CODING_AGENT_DIR; if (agentDir === undefined) throw new Error('GJC_CODING_AGENT_DIR is required'); const startupAuth = await resolveStartupAuthConfig(agentDir); if (startupAuth.broker !== null) throw new Error('direct GJC auth broker configuration is not allowed'); const authStorage = await discoverAuthStorage(agentDir, startupAuth); try { const source = authStorage.describeCredentialSource('openai-codex'); if (authStorage.hasConfigApiKey('openai-codex') || source === undefined || source.startsWith('broker ') || source === 'config override (models.yml)' || source.startsWith('env ')) throw new Error('a local stored openai-codex OAuth credential is required'); const oauth = await authStorage.getOAuthAccess('openai-codex', undefined, { modelId: 'gpt-5.6-luna' }); if (oauth === undefined || oauth.accessToken.length === 0) throw new Error('a local stored LunaMaxxing OAuth credential is required'); } finally { authStorage.close(); }"
+# Refresh the service-owned SDK registry and preflight the configured profile's
+# selected provider credential before the daemon opens its database or touches
+# webhooks. This deliberately does not hard-code an OpenAI/Codex provider.
+ExecStartPre=/usr/bin/bun -e "import { loadConfigFile } from './src/config/load.ts'; import { createGjcHostModelTransport } from './src/runtime/gjc-host-model-transport.ts'; const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH); await createGjcHostModelTransport(config.gjc.preset, process.env.GJC_CODING_AGENT_DIR);"
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
@@ -50,7 +54,8 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-RestrictNamespaces=yes
+# Lanes use bwrap --unshare-all. Keep the daemon hardened while allowing bwrap
+# to create its short-lived namespace and mount setup before lane seccomp loads.
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
@@ -59,6 +64,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=clone clone3 unshare mount umount2
 ReadWritePaths=/var/lib/parang /var/lib/parang/gjc-agent /run/parang
 
 [Install]

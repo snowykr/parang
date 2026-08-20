@@ -1,11 +1,12 @@
+import { existsSync } from "node:fs";
+
 export type GjcReviewSandboxViolation =
   | "unsupported_platform"
   | "bwrap_unavailable"
-  | "seccomp_profile_missing"
   | "invalid_ipc_fd"
-  | "invalid_seccomp_profile_fd"
   | "invalid_launcher"
   | "invalid_runtime_path"
+  | "runtime_path_missing"
   | "duplicate_runtime_path";
 
 export interface GjcSandboxOptions {
@@ -13,20 +14,25 @@ export interface GjcSandboxOptions {
   readonly runtimePaths: readonly string[];
   readonly ipcFd: number;
   readonly launcher: readonly string[];
-  /** A host-owned, already compiled seccomp program descriptor. */
-  readonly seccompProfileFd?: number;
 }
 
 export type GjcReviewSandboxOptions = GjcSandboxOptions;
 
 export interface GjcReviewSandboxRunOptions extends GjcSandboxOptions {
   readonly spawn?: GjcReviewSandboxSpawner;
+  /** Runs on the host while the isolated child is alive; it owns all FD-3 broker I/O. */
+  readonly brokerLifecycle?: (child: GjcReviewSandboxProcess) => Promise<void>;
+  readonly signal?: AbortSignal;
+  /** Host-enforced upper bound for the isolated process, including broker I/O. */
+  readonly timeoutMs?: number;
 }
 
 export interface GjcReviewSandboxResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly cancelled: boolean;
+  readonly artifact: Readonly<{ readonly stdoutBytes: number; readonly stderrBytes: number }>;
 }
 
 export type GjcReviewSandboxSpawnOptions = Bun.SpawnOptions.OptionsObject<"ignore", "pipe", "pipe">;
@@ -52,7 +58,6 @@ export class GjcReviewSandboxError extends Error {
 
 const FORBIDDEN_RUNTIME_SEGMENTS = new Set(["workspace", "workspaces", "home", "config", "evidence"]);
 const IPC_FD = 3;
-const MIN_SECCOMP_FD = 4;
 
 function violation(reason: GjcReviewSandboxViolation, message: string): never {
   throw new GjcReviewSandboxError(reason, `sandbox_violation: ${message}`);
@@ -97,22 +102,13 @@ function validateOptions(options: GjcSandboxOptions): readonly string[] {
   if (options.launcher[0].startsWith("--")) {
     violation("invalid_launcher", "launcher executable cannot be a bwrap option");
   }
-  if (options.seccompProfileFd !== undefined) {
-    if (!Number.isSafeInteger(options.seccompProfileFd) || options.seccompProfileFd < MIN_SECCOMP_FD) {
-      violation("invalid_seccomp_profile_fd", "seccompProfileFd must be descriptor 4 or higher");
-    }
-    if (options.seccompProfileFd === IPC_FD) {
-      violation("invalid_seccomp_profile_fd", "seccompProfileFd cannot share fd 3");
-    }
-  }
   return normalizedRuntimePaths(options.runtimePaths);
 }
 
 /**
  * Builds the review spike's Linux bwrap baseline. This function deliberately does
- * not require a seccomp descriptor: the argv is used for tool-independent baseline
- * inspection and direct bwrap smoke tests. `preflightGjcReviewSandbox` and
- * `runGjcReviewSandbox` require the host-owned profile before execution.
+ * installs only baseline isolation. The started worker installs its strict
+ * seccomp policy after bwrap has exec'd it.
  */
 export function createGjcReviewSandboxCommand(options: GjcSandboxOptions): string[] {
   const runtimePaths = validateOptions(options);
@@ -127,6 +123,12 @@ export function createGjcReviewSandboxCommand(options: GjcSandboxOptions): strin
     argv.push("--ro-bind", runtimePath, runtimePath);
   }
   argv.push(
+    // Keep the lane in bwrap's unshared network namespace. Model transport is
+    // host-owned; a lane must never receive direct provider network authority.
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
     "--tmpfs",
     "/tmp",
     "--chdir",
@@ -135,43 +137,45 @@ export function createGjcReviewSandboxCommand(options: GjcSandboxOptions): strin
     "PATH",
     "/usr/bin:/bin",
     "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "XDG_CONFIG_HOME",
+    "/tmp/config",
+    "--setenv",
     "LANG",
     "C",
     "--setenv",
     "LC_ALL",
     "C",
   );
-  if (options.seccompProfileFd !== undefined) {
-    argv.push("--seccomp", String(options.seccompProfileFd));
-  }
   argv.push(...options.launcher);
   return argv;
 }
 
 /**
- * Checks the non-negotiable execution prerequisites. In particular, absence of
- * the compiled profile is a typed fail-closed result, never a request to omit it.
+ * Checks the non-negotiable bwrap execution prerequisites.
  */
 export function preflightGjcReviewSandbox(options: GjcSandboxOptions): void {
-  validateOptions(options);
+  const runtimePaths = validateOptions(options);
   if (process.platform !== "linux") {
     violation("unsupported_platform", "the review sandbox requires Linux bwrap");
   }
-  if (options.seccompProfileFd === undefined) {
-    violation("seccomp_profile_missing", "the required compiled seccomp profile fd is absent");
+  for (const runtimePath of runtimePaths) {
+    if (!existsSync(runtimePath)) violation("runtime_path_missing", `required runtime mount is missing: ${runtimePath}`);
   }
   if (Bun.which(options.bwrapPath) === null) {
     violation("bwrap_unavailable", `bwrap is unavailable: ${options.bwrapPath}`);
   }
 }
 
-function spawnStdio(options: GjcSandboxOptions): NonNullable<GjcReviewSandboxSpawnOptions["stdio"]> {
-  const profileFd = options.seccompProfileFd;
-  const maxFd = Math.max(IPC_FD, profileFd ?? IPC_FD);
+function spawnStdio(_options: GjcSandboxOptions): NonNullable<GjcReviewSandboxSpawnOptions["stdio"]> {
+  const maxFd = IPC_FD;
   const stdio: Array<Bun.SpawnOptions.Readable | Bun.SpawnOptions.Writable> = ["ignore", "pipe", "pipe"];
   while (stdio.length <= maxFd) stdio.push("ignore");
-  stdio[IPC_FD] = options.ipcFd;
-  if (profileFd !== undefined) stdio[profileFd] = profileFd;
+  // FD 3 is a fresh, duplex pipe owned by the host broker.  Passing the
+  // parent's numeric descriptor would accidentally inherit ambient IPC.
+  stdio[IPC_FD] = "pipe";
   return stdio as NonNullable<GjcReviewSandboxSpawnOptions["stdio"]>;
 }
 
@@ -186,10 +190,41 @@ export async function runGjcReviewSandbox(
   const child = (spawnOverride ?? options.spawn ?? defaultSpawn)(createGjcReviewSandboxCommand(options), {
     stdio: spawnStdio(options),
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  return { exitCode, stdout, stderr };
+  let cancelled = options.signal?.aborted === true;
+  const cancel = () => {
+    cancelled = true;
+    child.kill();
+  };
+  options.signal?.addEventListener("abort", cancel, { once: true });
+  if (options.signal?.aborted === true) cancel();
+  try {
+    const lifecycle = options.brokerLifecycle === undefined ? undefined : options.brokerLifecycle(child);
+    const process = Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]).then(([stdout, stderr, exitCode]) => [stdout, stderr, exitCode] as const);
+    if (lifecycle !== undefined) {
+      const settled = await Promise.race([
+        process.then((value) => ({ kind: "process" as const, value })),
+        lifecycle.then(
+          () => ({ kind: "lifecycle" as const }),
+          (error) => {
+            child.kill();
+            return { kind: "error" as const, error };
+          },
+        ),
+      ]);
+      if (settled.kind === "error") throw settled.error;
+      if (settled.kind === "lifecycle") {
+        const [stdout, stderr, exitCode] = await process;
+        return { exitCode, stdout, stderr, cancelled, artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) }) };
+      }
+      return { exitCode: settled.value[2], stdout: settled.value[0], stderr: settled.value[1], cancelled, artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(settled.value[0]), stderrBytes: Buffer.byteLength(settled.value[1]) }) };
+    }
+    const [stdout, stderr, exitCode] = await process;
+    return { exitCode, stdout, stderr, cancelled, artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) }) };
+  } finally {
+    options.signal?.removeEventListener("abort", cancel);
+  }
 }

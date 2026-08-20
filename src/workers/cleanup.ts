@@ -5,14 +5,12 @@ import { cleanupWorkspace } from "../workspace/cleanup.js";
 
 export interface StaleArtifactCleanupOptions {
   readonly workspaceRoot: string;
-  readonly evidenceRoot: string;
   readonly maxAgeMs: number;
   readonly now?: () => Date;
 }
 
 export interface StaleArtifactCleanupResult {
   readonly workspacesRemoved: number;
-  readonly evidenceRemoved: number;
 }
 
 function rootedDirectory(path: string, label: string): string {
@@ -43,15 +41,10 @@ async function removeStaleChildren(root: string, cutoff: number): Promise<number
   return removed;
 }
 
-/** Removes stale immediate workspace and evidence children while refusing any root-relative escape. */
+/** Removes stale immediate workspace children while refusing any root-relative escape. */
 export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions): Promise<StaleArtifactCleanupResult> {
   if (!Number.isFinite(options.maxAgeMs) || options.maxAgeMs < 0) throw new TypeError("maxAgeMs must be a finite non-negative number");
   const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
-  const evidenceRoot = rootedDirectory(options.evidenceRoot, "evidenceRoot");
   const cutoff = (options.now ?? (() => new Date()))().getTime() - options.maxAgeMs;
-  const [workspacesRemoved, evidenceRemoved] = await Promise.all([
-    removeStaleChildren(workspaceRoot, cutoff),
-    removeStaleChildren(evidenceRoot, cutoff),
-  ]);
-  return { workspacesRemoved, evidenceRemoved };
+  return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff) };
 }

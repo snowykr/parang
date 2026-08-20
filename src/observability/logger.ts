@@ -13,12 +13,13 @@ export interface LogSink {
 }
 
 const SECRET_KEY = /(?:token|secret|password|authorization|api[_-]?key|webhook)/i;
+const SECRET_VALUE = /\b(?:Bearer\s+)?(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+)\b/gi;
 const redact = (value: unknown, key?: string): unknown => {
   if (key !== undefined && SECRET_KEY.test(key)) return "[REDACTED]";
   if (Array.isArray(value)) return value.map((item) => redact(item));
-  if (value instanceof Error) return { name: value.name, message: value.message };
+  if (value instanceof Error) return { name: value.name, message: value.message.replace(SECRET_VALUE, "[REDACTED]") };
   if (typeof value === "object" && value !== null) return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, redact(item, name)]));
-  return value;
+  return typeof value === "string" ? value.replace(SECRET_VALUE, "[REDACTED]") : value;
 };
 
 export class StructuredLogger {

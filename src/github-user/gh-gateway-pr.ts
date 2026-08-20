@@ -4,10 +4,10 @@ import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestRev
 import { GhApiError } from "./gh-gateway-repository.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
-function isNoRequiredChecksYet(error: GhApiError): boolean {
+function isNoChecksYet(error: GhApiError): boolean {
   return error.exitCode === 1
     && error.stdout.trim().length === 0
-    && /^no required checks reported on the '[^\r\n']+' branch$/i.test(error.stderr.trim());
+    && /^no (?:required )?checks reported on the '[^\r\n']+' branch$/i.test(error.stderr.trim());
 }
 export async function listOpenPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
   const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(repository)}/pulls?state=open&per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh open pull requests JSON must be a slurped array");
@@ -64,9 +64,9 @@ export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promis
   assertPullRequestRef(pr);
   let output: string;
   try {
-    output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--required", "--json", "name,state,bucket,link,workflow"])).stdout;
+    output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--json", "name,state,bucket,link,workflow"])).stdout;
   } catch (error) {
-    if (!(error instanceof GhApiError) || (error.exitCode !== 8 && !isNoRequiredChecksYet(error))) throw error;
+    if (!(error instanceof GhApiError) || (error.exitCode !== 8 && !isNoChecksYet(error))) throw error;
     output = error.exitCode === 8 ? error.stdout : "[]";
   }
   const values = parseJson(output);

@@ -1,7 +1,8 @@
-import type { ConfigProvider, NotificationConfig, ParangConfig, ProviderConfig, RepositoryConfig } from "./types.js";
+import type { ChatIngressConfig, ConfigProvider, NotificationConfig, ParangConfig, ProviderConfig, RepositoryConfig } from "./types.js";
+import { resolveGjcPreset } from "./gjc-preset.js";
 
 const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
-const SECRET_KEYS = new Set(["token", "discordWebhookUrl", "telegramBotToken"]);
+const SECRET_KEYS = new Set(["token", "discordWebhookUrl", "slackWebhookUrl", "telegramBotToken", "signingSecret", "publicKey"]);
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -57,13 +58,13 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
-  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "mergeMode"], path);
+  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "requirePassedCi"], path);
   const provider = stringAt(value, "provider", path);
   if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
   const enabled = value.enabled;
   if (typeof enabled !== "boolean") format(`${path}.enabled`, "must be a boolean; defaults are not applied");
-  const mergeMode = value.mergeMode;
-  if (mergeMode !== undefined && mergeMode !== "auto" && mergeMode !== "review_only") format(`${path}.mergeMode`, 'must be "auto" or "review_only"');
+  const requirePassedCi = value.requirePassedCi;
+  if (requirePassedCi !== undefined && typeof requirePassedCi !== "boolean") format(`${path}.requirePassedCi`, "must be a boolean");
   const owner = stringAt(value, "owner", path);
   const name = stringAt(value, "name", path);
   const externalId = stringAt(value, "externalId", path);
@@ -76,32 +77,61 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
     name,
     defaultBranch: stringAt(value, "defaultBranch", path),
     enabled,
-    mergeMode: mergeMode ?? "auto",
+    requirePassedCi: requirePassedCi !== false,
   };
 }
 
 function parseNotifications(value: unknown): NotificationConfig {
   if (!isRecord(value)) format("notifications", "must be an object");
-  noUnknownKeys(value, ["discordWebhookUrl", "telegramBotToken", "telegramChatId"], "notifications");
+  noUnknownKeys(value, ["discordWebhookUrl", "slackWebhookUrl", "telegramBotToken", "telegramChatId"], "notifications");
   const discordWebhookUrl = optionalStringAt(value, "discordWebhookUrl", "notifications");
+  const slackWebhookUrl = optionalStringAt(value, "slackWebhookUrl", "notifications");
   const telegramBotToken = optionalStringAt(value, "telegramBotToken", "notifications");
   const telegramChatId = optionalStringAt(value, "telegramChatId", "notifications");
   if ((telegramBotToken === undefined) !== (telegramChatId === undefined)) format("notifications", "telegramBotToken and telegramChatId must be supplied together");
-  if (discordWebhookUrl === undefined && telegramBotToken === undefined) format("notifications", "must configure at least one notification target");
+  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined && telegramBotToken === undefined) format("notifications", "must configure at least one notification target");
   if (telegramBotToken !== undefined && telegramChatId !== undefined) {
     return {
       ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
+      ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }),
       telegramBotToken,
       telegramChatId,
     };
   }
-  if (discordWebhookUrl === undefined) format("notifications", "must configure at least one notification target");
-  return { discordWebhookUrl };
+  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined) format("notifications", "must configure at least one notification target");
+  return { ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }), ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }) };
+}
+
+function parseGjc(value: unknown): { readonly preset: string } {
+  if (value === undefined) return { preset: resolveGjcPreset(undefined) };
+  if (!isRecord(value)) format("gjc", "must be an object");
+  noUnknownKeys(value, ["preset"], "gjc");
+  try {
+    return { preset: resolveGjcPreset(value.preset) };
+  } catch (error) {
+    format("gjc.preset", error instanceof Error ? error.message : "is invalid");
+  }
+}
+function parseChatTarget(value: unknown, path: string, workspace: string): { readonly [key: string]: string } {
+  if (!isRecord(value)) format(path, "must be an object");
+  noUnknownKeys(value, [workspace, "channelId", "actorId"], path);
+  return { [workspace]: stringAt(value, workspace, path), channelId: stringAt(value, "channelId", path), actorId: stringAt(value, "actorId", path) };
+}
+function parseIngress(value: unknown): ChatIngressConfig {
+  if (!isRecord(value)) format("ingress", "must be an object");
+  noUnknownKeys(value, ["discord", "slack"], "ingress");
+  if (value.discord === undefined && value.slack === undefined) format("ingress", "must configure at least one provider");
+  const discord = value.discord === undefined ? undefined : parseChatTarget(value.discord, "ingress.discord", "guildId");
+  const slack = value.slack === undefined ? undefined : parseChatTarget(value.slack, "ingress.slack", "workspaceId");
+  return {
+    ...(discord === undefined ? {} : { discord: { guildId: discord.guildId!, channelId: discord.channelId!, actorId: discord.actorId! } }),
+    ...(slack === undefined ? {} : { slack: { workspaceId: slack.workspaceId!, channelId: slack.channelId!, actorId: slack.actorId! } }),
+  };
 }
 
 export function parseConfig(value: unknown): ParangConfig {
   if (!isRecord(value)) format("config", "must be an object");
-  noUnknownKeys(value, ["providers", "repositories", "notifications"], "config");
+  noUnknownKeys(value, ["providers", "repositories", "notifications", "gjc", "ingress"], "config");
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
@@ -121,10 +151,14 @@ export function parseConfig(value: unknown): ParangConfig {
     if (!providers[repository.provider]) format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
   }
   const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
+  const gjc = parseGjc(value.gjc);
+  const ingress = value.ingress === undefined ? undefined : parseIngress(value.ingress);
   return {
     providers,
     repositories,
+    gjc,
     ...(notifications === undefined ? {} : { notifications }),
+    ...(ingress === undefined ? {} : { ingress }),
   };
 }
 

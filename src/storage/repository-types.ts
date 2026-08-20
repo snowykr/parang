@@ -2,7 +2,7 @@
 export type Provider = "github";
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
-export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "REQUEST_CHANGES" | "MERGE_READY";
+export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
 
 export interface RepositoryInput {
   readonly id: string;
@@ -12,7 +12,8 @@ export interface RepositoryInput {
   readonly name: string;
   readonly defaultBranch: string;
   readonly enabled?: boolean;
-  readonly mergeMode?: "auto" | "review_only";
+  readonly requirePassedCi?: boolean;
+
   readonly reviewConfigId?: string;
   readonly githubHost?: string;
   readonly webhookUrl?: string;
@@ -43,6 +44,12 @@ export interface ActionReservation {
 export interface StartupReconciliation {
   readonly recoveredReviewJobs: number;
   readonly recoveredOutboxMessages: number;
+  /** Claimed deliveries made available for an idempotent replay. */
+  readonly recoveredWebhookDeliveries?: number;
+  /** Controller-owned lanes made terminal because their owning process is gone. */
+  readonly reapedLaneAllocations?: number;
+  /** Incomplete controller sessions cancelled with their lanes. */
+  readonly cancelledReviewSessions?: number;
   readonly ambiguousActions: number;
 }
 export interface AmbiguousActionReservation {
@@ -59,6 +66,43 @@ export interface PendingCiObservation {
 export interface ReviewIdentity {
   readonly baseSha: string;
   readonly reviewConfigId: string;
+}
+
+export type ReviewSessionState = "ADMITTED" | "SYNTHESIZING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
+export type ReviewLaneState = "ALLOCATED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
+export interface ReviewGeneration {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly presetId: string;
+  readonly generation: number;
+}
+export interface LaneAllocationRequest extends ReviewGeneration {
+  readonly sessionId: string;
+  readonly taskId: string;
+  readonly lane: string;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  /** Host-reserved identities; child output may only confirm these values. */
+  readonly protocolSessionNonce: string;
+  readonly protocolLaneNonce: string;
+  /** Digest of the immutable exact-head facts authorized for this attempt. */
+  readonly snapshotDigest: string;
+  readonly leaseMs?: number;
+}
+export interface LaneAllocation {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly lane: string;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly state: ReviewLaneState;
+  readonly leaseToken: string;
+  readonly protocolSessionNonce: string;
+  readonly protocolLaneNonce: string;
+  readonly snapshotDigest: string;
 }
 
 

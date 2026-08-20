@@ -1,0 +1,106 @@
+import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
+import { sha256Hex } from "../../src/contracts/canonical.js";
+
+const lanes = new Set<string>(REVIEW_LANES_V1);
+const statuses = new Set(["COMPLETE", "INCONCLUSIVE", "FAILED", "CANCELLED"]);
+const decisions = new Set(["OWNER_CONFIRMATION_REQUIRED", "CHANGES_REQUESTED", "APPROVED"]);
+const priorities = new Set(["P0", "P1", "P2", "P3"]);
+const axisVerdicts = new Set(["APPROVED", "CHANGES_REQUESTED"]);
+type RecordValue = Record<string, unknown>;
+
+function object(value: unknown, path: string, fields: readonly string[]): RecordValue {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TypeError(`${path} must be an object`);
+  const result = value as RecordValue;
+  for (const key of Object.keys(result)) if (!fields.includes(key)) throw new TypeError(`${path}.${key} is not supported`);
+  return result;
+}
+function text(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.length === 0) throw new TypeError(`${path} must be a non-empty string`);
+  return value;
+}
+function lane(value: unknown, path: string): ReviewLaneV1 {
+  if (typeof value !== "string" || !lanes.has(value)) throw new TypeError(`${path} must be one of A1, A2, A3, A4, A5`);
+  return value as ReviewLaneV1;
+}
+function version(value: unknown, path: string): 1 {
+  if (value !== 1) throw new TypeError(`${path} must be 1`);
+  return 1;
+}
+
+export function parseControllerAllocationV1(value: unknown): ControllerAllocationV1 {
+  const source = object(value, "allocation", ["schemaVersion", "allocationId", "controllerSessionId", "generation", "lane", "attempt", "retryPermitted"]);
+  const attempt = source.attempt;
+  if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) throw new TypeError("allocation.attempt must be a positive safe integer");
+  if (typeof source.retryPermitted !== "boolean") throw new TypeError("allocation.retryPermitted must be a boolean");
+  return Object.freeze({ schemaVersion: version(source.schemaVersion, "allocation.schemaVersion"), allocationId: text(source.allocationId, "allocation.allocationId"), controllerSessionId: text(source.controllerSessionId, "allocation.controllerSessionId"), generation: text(source.generation, "allocation.generation"), lane: lane(source.lane, "allocation.lane"), attempt, retryPermitted: source.retryPermitted });
+}
+
+export function parseControllerLaneResultV1(value: unknown): ControllerLaneResultV1 {
+  const source = object(value, "result", ["schemaVersion", "allocationId", "generation", "lane", "status", "snapshotDigest", "output", "outputDigest", "findings", "limitations", "coverage"]);
+  if (typeof source.status !== "string" || !statuses.has(source.status)) throw new TypeError("result.status is invalid");
+  if (!Array.isArray(source.findings) || !Array.isArray(source.limitations)) throw new TypeError("result findings and limitations must be arrays");
+  const findings = source.findings.map((value, index) => {
+    const finding = object(value, `result.findings[${index}]`, ["priority", "text"]);
+    if (typeof finding.priority !== "string" || !priorities.has(finding.priority)) throw new TypeError(`result.findings[${index}].priority is invalid`);
+    return Object.freeze({ priority: finding.priority as "P0" | "P1" | "P2" | "P3", text: text(finding.text, `result.findings[${index}].text`) });
+  });
+  const limitations = source.limitations.map((entry, index) => text(entry, `result.limitations[${index}]`));
+  const output = text(source.output, "result.output");
+  const outputDigest = text(source.outputDigest, "result.outputDigest");
+  if (!/^[0-9a-f]{64}$/i.test(outputDigest) || sha256Hex(output) !== outputDigest) throw new TypeError("result.outputDigest does not match result.output");
+  return Object.freeze({
+    schemaVersion: version(source.schemaVersion, "result.schemaVersion"),
+    allocationId: text(source.allocationId, "result.allocationId"),
+    generation: text(source.generation, "result.generation"),
+    lane: lane(source.lane, "result.lane"),
+    status: source.status as ControllerLaneResultV1["status"],
+    snapshotDigest: text(source.snapshotDigest, "result.snapshotDigest"),
+    output,
+    outputDigest,
+    findings: Object.freeze(findings),
+    limitations: Object.freeze(limitations),
+    coverage: text(source.coverage, "result.coverage"),
+  });
+}
+
+export function parseControllerSynthesisInputV1(value: unknown): ControllerSynthesisInputV1 {
+  const source = object(value, "synthesisInput", ["schemaVersion", "controllerSessionId", "generation", "results"]);
+  if (!Array.isArray(source.results) || source.results.length !== REVIEW_LANES_V1.length) throw new TypeError("synthesisInput.results must contain exactly A1 through A5 results");
+  const results = source.results.map(parseControllerLaneResultV1);
+  if (new Set(results.map((result) => result.lane)).size !== REVIEW_LANES_V1.length) throw new TypeError("synthesisInput.results must contain one result per lane");
+  return Object.freeze({ schemaVersion: version(source.schemaVersion, "synthesisInput.schemaVersion"), controllerSessionId: text(source.controllerSessionId, "synthesisInput.controllerSessionId"), generation: text(source.generation, "synthesisInput.generation"), results: Object.freeze(results) });
+}
+
+export function parseControllerSynthesisDecisionV1(value: unknown): ControllerSynthesisDecisionV1 {
+  const source = object(value, "synthesisDecision", ["schemaVersion", "decision", "reason", "findings", "limitations", "coverage", "axisVerdicts", "evidenceDigest"]);
+  if (typeof source.decision !== "string" || !decisions.has(source.decision)) throw new TypeError("synthesisDecision.decision is invalid");
+  if (!Array.isArray(source.findings) || !Array.isArray(source.limitations)) throw new TypeError("synthesisDecision findings and limitations must be arrays");
+  const findings = source.findings.map((value, index) => {
+    const finding = object(value, `synthesisDecision.findings[${index}]`, ["priority", "text"]);
+    if (typeof finding.priority !== "string" || !priorities.has(finding.priority)) throw new TypeError(`synthesisDecision.findings[${index}].priority is invalid`);
+    return Object.freeze({ priority: finding.priority as "P0" | "P1" | "P2" | "P3", text: text(finding.text, `synthesisDecision.findings[${index}].text`) });
+  });
+  const limitations = source.limitations.map((entry, index) => text(entry, `synthesisDecision.limitations[${index}]`));
+  const coverageSource = object(source.coverage, "synthesisDecision.coverage", REVIEW_LANES_V1);
+  const coverage = Object.fromEntries(REVIEW_LANES_V1.map((laneId) => [laneId, text(coverageSource[laneId], `synthesisDecision.coverage.${laneId}`)])) as Record<ReviewLaneV1, string>;
+  const verdictSource = object(source.axisVerdicts, "synthesisDecision.axisVerdicts", REVIEW_LANES_V1);
+  const parsedAxisVerdicts = Object.fromEntries(REVIEW_LANES_V1.map((laneId) => {
+    const verdict = verdictSource[laneId];
+    if (typeof verdict !== "string" || !axisVerdicts.has(verdict)) throw new TypeError(`synthesisDecision.axisVerdicts.${laneId} is invalid`);
+    return [laneId, verdict as "APPROVED" | "CHANGES_REQUESTED"];
+  })) as Record<ReviewLaneV1, "APPROVED" | "CHANGES_REQUESTED">;
+  return Object.freeze({
+    schemaVersion: version(source.schemaVersion, "synthesisDecision.schemaVersion"),
+    decision: source.decision as ControllerSynthesisDecisionV1["decision"],
+    reason: text(source.reason, "synthesisDecision.reason"),
+    findings: Object.freeze(findings),
+    limitations: Object.freeze(limitations),
+    coverage: Object.freeze(coverage),
+    axisVerdicts: Object.freeze(parsedAxisVerdicts),
+    evidenceDigest: (() => {
+      const digest = text(source.evidenceDigest, "synthesisDecision.evidenceDigest");
+      if (!/^[0-9a-f]{64}$/i.test(digest)) throw new TypeError("synthesisDecision.evidenceDigest must be a SHA-256 digest");
+      return digest.toLowerCase();
+    })(),
+  });
+}

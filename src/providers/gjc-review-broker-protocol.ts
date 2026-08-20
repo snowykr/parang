@@ -16,14 +16,11 @@ export const MAX_SESSION_INIT_FRAME_BYTES = GJC_REVIEW_BROKER_MAX_SESSION_INIT_F
 export const CHALLENGE_BYTES = GJC_REVIEW_BROKER_CHALLENGE_BYTES;
 
 export const GJC_REVIEW_BROKER_ROLES = Object.freeze([
-  "P1",
-  "P2",
-  "P3",
-  "P4",
-  "P5",
-  "Challenger1",
-  "Challenger2",
-  "Synthesizer",
+  "A1",
+  "A2",
+  "A3",
+  "A4",
+  "A5",
 ] as const);
 export type GjcReviewBrokerRole = (typeof GJC_REVIEW_BROKER_ROLES)[number];
 
@@ -39,6 +36,7 @@ export type GjcReviewBrokerDiagnosticCode =
   | "challenge_replayed"
   | "prompt_digest_mismatch"
   | "role_mismatch"
+  | "authority_binding_mismatch"
   | "handshake_state_invalid"
   | "lease_closed";
 
@@ -75,6 +73,9 @@ export type GjcReviewBrokerSessionInit = Readonly<{
   readonly user: string;
   /** Lowercase SHA-256 over the canonical { role, system, user } tuple. */
   readonly promptDigest: string;
+  readonly allocationId?: string;
+  readonly generation?: string;
+  readonly snapshotDigest?: string;
 }>;
 
 export type GjcReviewBrokerSessionReady = Readonly<{
@@ -104,11 +105,18 @@ export interface GjcReviewBrokerSessionInitInput {
   readonly system: string;
   readonly user: string;
   readonly seq?: 2;
+  readonly authorityBinding?: GjcReviewBrokerAuthorityBinding;
 }
 
 export interface GjcReviewBrokerHostOptions extends GjcReviewBrokerSessionInitInput {
   /** A fixed challenge is a deterministic test seam; production callers use fresh random bytes. */
   readonly challenge?: Uint8Array;
+}
+
+export interface GjcReviewBrokerAuthorityBinding {
+  readonly allocationId: string;
+  readonly generation: string;
+  readonly snapshotDigest: string;
 }
 
 export interface GjcReviewBrokerHandshakeResult {
@@ -203,6 +211,10 @@ export const promptDigest = computeGjcReviewPromptDigest;
 export function createGjcReviewBrokerSessionInit(input: GjcReviewBrokerSessionInitInput): GjcReviewBrokerSessionInit {
   if (input.seq !== undefined && input.seq !== 2) protocolError("sequence_invalid", "session_init.seq must be 2");
   const promptDigest = computeGjcReviewPromptDigest(input.role, input.system, input.user);
+  const binding = input.authorityBinding;
+  if (binding !== undefined && (!binding.allocationId || !binding.generation || !digestPattern.test(binding.snapshotDigest))) {
+    protocolError("authority_binding_mismatch", "authority binding is invalid");
+  }
   return Object.freeze({
     type: "session_init" as const,
     seq: 2 as const,
@@ -210,6 +222,7 @@ export function createGjcReviewBrokerSessionInit(input: GjcReviewBrokerSessionIn
     system: input.system,
     user: input.user,
     promptDigest,
+    ...(binding === undefined ? {} : { allocationId: binding.allocationId, generation: binding.generation, snapshotDigest: binding.snapshotDigest }),
   });
 }
 
@@ -237,7 +250,9 @@ function validateMessage(value: unknown): GjcReviewBrokerMessage {
     return Object.freeze({ type, seq: 1, response });
   }
   if (type === "session_init") {
-    exactKeys(value, ["type", "seq", "role", "system", "user", "promptDigest"], "session_init");
+    const bindingKeys = ["allocationId", "generation", "snapshotDigest"];
+    const hasBinding = bindingKeys.some((key) => Object.hasOwn(value, key));
+    exactKeys(value, hasBinding ? ["type", "seq", "role", "system", "user", "promptDigest", ...bindingKeys] : ["type", "seq", "role", "system", "user", "promptDigest"], "session_init");
     const seq = sequenceField(value, "session_init");
     if (seq !== 2) protocolError("sequence_invalid", "session_init.seq must be 2");
     const role = roleField(value, "session_init");
@@ -247,7 +262,10 @@ function validateMessage(value: unknown): GjcReviewBrokerMessage {
     if (promptDigest !== computeGjcReviewPromptDigest(role, system, user)) {
       protocolError("prompt_digest_mismatch", "session_init prompt digest does not bind its role and prompt strings");
     }
-    return Object.freeze({ type, seq: 2, role, system, user, promptDigest });
+    if (hasBinding && (!stringField(value, "allocationId", "session_init") || !stringField(value, "generation", "session_init") || !digestPattern.test(stringField(value, "snapshotDigest", "session_init")))) {
+      protocolError("authority_binding_mismatch", "session_init authority binding is invalid");
+    }
+    return Object.freeze({ type, seq: 2, role, system, user, promptDigest, ...(hasBinding ? { allocationId: value.allocationId as string, generation: value.generation as string, snapshotDigest: value.snapshotDigest as string } : {}) });
   }
   if (type === "session_ready") {
     exactKeys(value, ["type", "seq", "role", "promptDigest"], "session_ready");
@@ -521,6 +539,9 @@ export class GjcReviewBrokerHost {
     }
     if (message.promptDigest !== this.expectedSessionInit.promptDigest) {
       this.fail("prompt_digest_mismatch", "session_init prompt digest does not match host authority");
+    }
+    if (message.allocationId !== this.expectedSessionInit.allocationId || message.generation !== this.expectedSessionInit.generation || message.snapshotDigest !== this.expectedSessionInit.snapshotDigest) {
+      this.fail("authority_binding_mismatch", "session_init authority binding does not match host authority");
     }
     const ready: GjcReviewBrokerSessionReady = Object.freeze({
       type: "session_ready",

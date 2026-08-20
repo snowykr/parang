@@ -1,8 +1,13 @@
 import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions } from "./handler.js";
+import type { PrometheusMetrics } from "../observability/metrics.js";
 
 export interface WebhookServerOptions extends WebhookHandlerOptions {
   readonly port: number;
   readonly hostname?: string;
+  /** Authenticated non-GitHub ingress adapters keyed by their fixed endpoint. */
+  readonly adapters?: Readonly<Record<string, (request: Request) => Promise<Response>>>;
+  /** Service-owned metrics registry, exposed at the fixed local endpoint. */
+  readonly metrics?: PrometheusMetrics;
 }
 
 /** Starts the minimal HTTP ingress; all application behavior remains dependency-injected. */
@@ -11,7 +16,16 @@ export function startWebhookServer(options: WebhookServerOptions) {
     throw new TypeError("Webhook server port must be between 1 and 65535");
   }
   const maxRequestBodySize = options.maxBodyBytes ?? defaultMaxBodyBytes;
-  const fetch = createWebhookHandler(options);
+  const github = createWebhookHandler(options);
+  const fetch = async (request: Request): Promise<Response> => {
+    const path = new URL(request.url).pathname;
+    if (path === "/metrics" && options.metrics !== undefined) {
+      if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      return new Response(options.metrics.render(), { headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" } });
+    }
+    const adapter = options.adapters?.[path];
+    return adapter === undefined ? github(request) : adapter(request);
+  };
   return Bun.serve({
     port: options.port,
     ...(options.hostname === undefined ? {} : { hostname: options.hostname }),

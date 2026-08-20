@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { createGhGateway, githubUserEnvironment } from "../src/github-user/gh-gateway.js";
-import { mergeExactHead } from "../src/github-user/merge.js";
+import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRequest } from "../src/github-user/types.js";
-import { githubCloneUrl } from "../src/workspace/clone.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 
 test("webhooks require a valid raw-body HMAC before parsing", () => {
@@ -33,7 +31,7 @@ test("pending pull request checks are parsed from gh exit code 8 output", async 
     repo: "widget",
     number: 42,
   })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]);
-  expect(request?.args).toContain("--required");
+  expect(request?.args).not.toContain("--required");
 });
 test("no required checks reported yet are treated as an empty check list", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
@@ -175,86 +173,6 @@ test("webhook reconciliation fails closed for duplicate or malformed event subsc
     .rejects.toThrow("events must be an array of strings");
 });
 
-test("merge invokes gh with the exact head pin and no forbidden flags", async () => {
-  let request: CommandRequest | undefined;
-  const result = await mergeExactHead({ kind: "github_user", token: "test-token" }, async (input) => {
-    request = input;
-    return { exitCode: 0, stdout: "merged", stderr: "" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "SQUASH", {});
-  expect(result).toEqual({ status: "merged", stdout: "merged" });
-  expect(request?.args).toEqual(["pr", "merge", "42", "--repo", "acme/widget", "--squash", "--match-head-commit", "a".repeat(40)]);
-  expect(request?.args).not.toContain("--auto");
-  expect(request?.args).not.toContain("--delete-branch");
-  expect(request?.args).not.toContain("--admin");
-});
-test("merge returns known rejections without probing post-state", async () => {
-  let calls = 0;
-  const result = await mergeExactHead({ kind: "github_user", token: "test-token" }, async () => {
-    calls += 1;
-    return { exitCode: 1, stdout: "", stderr: "pull request is not mergeable" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "SQUASH", {});
-  expect(result).toEqual({ status: "rejected", exitCode: 1, stderr: "pull request is not mergeable" });
-  expect(calls).toBe(1);
-});
-
-test("merge treats transport failures as ambiguous without probing post-state", async () => {
-  let calls = 0;
-  const result = await mergeExactHead({ kind: "github_user", token: "test-token" }, async () => {
-    calls += 1;
-    return { exitCode: null, stdout: "", stderr: "connection reset" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "SQUASH", {});
-  expect(result).toEqual({ status: "ambiguous", exitCode: null, stdout: "", stderr: "connection reset" });
-  expect(calls).toBe(1);
-});
-
-test("merge confirms a merged exact head after an unknown failure", async () => {
-  const result = await mergeExactHead({ kind: "github_user", token: "test-token" }, async (request) => {
-    if (request.args[1] === "merge") return { exitCode: 1, stdout: "timed out", stderr: "server error" };
-    return { exitCode: 0, stdout: JSON.stringify({ state: "MERGED", headRefOid: "A".repeat(40) }), stderr: "" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "SQUASH", {});
-  expect(result).toEqual({ status: "merged", stdout: "timed out" });
-});
-
-test("merge fails closed when its post-state is malformed", async () => {
-  const result = await mergeExactHead({ kind: "github_user", token: "test-token" }, async (request) => {
-    if (request.args[1] === "merge") return { exitCode: 1, stdout: "timed out", stderr: "server error" };
-    return { exitCode: 0, stdout: "{", stderr: "" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "SQUASH", {});
-  expect(result).toEqual({ status: "ambiguous", exitCode: 0, stdout: "timed out", stderr: "" });
-});
-test("GitHub user authentication is authoritative and merge methods remain explicit", async () => {
-  const environment = githubUserEnvironment(
-    { kind: "github_user", token: "authoritative-token", login: "owner" },
-    { GH_TOKEN: "wrong-token", GITHUB_TOKEN: "wrong-token", PATH: "/bin" },
-  );
-  expect(environment).toEqual({ PATH: "/bin", GH_TOKEN: "authoritative-token" });
-
-  const gateway = createGhGateway({ kind: "github_user", token: "authoritative-token" }, async () => ({
-    exitCode: 0,
-    stdout: JSON.stringify({ login: "other-user" }),
-    stderr: "",
-  }));
-  await expect(gateway.verifyUser("owner")).rejects.toThrow("different login");
-
-  let request: CommandRequest | undefined;
-  await mergeExactHead({ kind: "github_user", token: "authoritative-token" }, async (input) => {
-    request = input;
-    return { exitCode: 0, stdout: "", stderr: "" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "REBASE");
-  expect(request?.args).toContain("--rebase");
-});
-test("GHES credentials bind clone and gh commands to the configured host", async () => {
-  const credential = { kind: "github_user" as const, token: "test-token", host: "github.example.test" };
-  expect(githubCloneUrl({ owner: "acme", repo: "widget" }, credential.host)).toBe("https://github.example.test/acme/widget.git");
-
-  let request: CommandRequest | undefined;
-  await mergeExactHead(credential, async (input) => {
-    request = input;
-    return { exitCode: 0, stdout: "", stderr: "" };
-  }, { owner: "acme", repo: "widget", number: 42, headSha: "a".repeat(40) }, "SQUASH");
-  expect(request?.env.GH_HOST).toBe("github.example.test");
-  expect(request?.args).toContain("--repo");
-});
 test("review gateway accepts the REST review shape and rejects incomplete review records", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
@@ -297,8 +215,7 @@ test("preflight permits no merge method only for review-only repositories", asyn
     throw new Error(`Unexpected gh endpoint: ${endpoint}`);
   });
   const repository = { owner: "acme", name: "widget", defaultBranch: "main" };
-  await expect(gateway.preflightRepository!({ ...repository, mergeMode: "review_only" })).resolves.toMatchObject({ mergeMethods: [] });
-  await expect(gateway.preflightRepository!({ ...repository, mergeMode: "auto" })).rejects.toThrow("no enabled merge method");
+  await expect(gateway.preflightRepository!(repository)).resolves.toMatchObject({ requiredChecks: expect.any(Array) });
 });
 test("open pull request discovery paginates and deduplicates repeated items", async () => {
   let request: CommandRequest | undefined;

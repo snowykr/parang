@@ -1,0 +1,52 @@
+export type ReviewRequestSource = "github_webhook" | "github_poll" | "manual" | "discord" | "slack";
+
+/** Closed, normalized ingress contract. It deliberately contains no controller prompt. */
+export interface ReviewRequestIntent {
+  readonly source: ReviewRequestSource;
+  readonly dedupeKey: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly actor: string;
+  /** Absent only for manual/chat requests; resolver must obtain the current exact identity. */
+  readonly headSha?: string;
+  readonly baseSha?: string;
+  readonly presetId: string;
+  readonly pullRequestUrl: string;
+}
+
+export interface ExactHeadReviewRequest {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly actor: string;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly presetId: string;
+  readonly pullRequestUrl: string;
+}
+
+export interface ReviewIntentResolver {
+  resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined>;
+}
+
+/** Must durably enqueue before returning; this is called inside the ingress transaction. */
+export type ReviewIntentQueue = (intent: ExactHeadReviewRequest) => void;
+
+/** A chat command is deliberately parsed before it reaches any controller surface. */
+export type ChatCommand =
+  | { readonly kind: "review"; readonly pullRequestUrl: string }
+  | { readonly kind: "status"; readonly id?: string }
+  | { readonly kind: "cancel"; readonly id: string };
+
+export interface VerifiedChatEvent {
+  readonly provider: "discord" | "slack";
+  readonly eventId: string;
+  readonly actor: string;
+  readonly channelId: string;
+  readonly workspaceId: string;
+  /** Verified provider-native callback authority, retained only for this reply. */
+  readonly replyTarget: Readonly<
+    | { readonly provider: "discord"; readonly applicationId: string; readonly interactionToken: string }
+    | { readonly provider: "slack"; readonly channelId: string; readonly responseUrl?: string; readonly threadTs?: string }
+  >;
+  readonly command: ChatCommand;
+}

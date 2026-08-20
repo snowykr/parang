@@ -79,12 +79,14 @@ async function sendBounded(transport: NotificationTransport, message: Notificati
 
 export interface NotificationTransport {
   readonly name: string;
+  accepts?(message: NotificationMessage): boolean;
   send(message: NotificationMessage, options?: NotificationSendOptions): Promise<void>;
 }
 
 export class DiscordTransport implements NotificationTransport {
   readonly name = "discord";
   constructor(private readonly webhookUrl: string, private readonly fetchImpl: typeof fetch = fetch) {}
+  accepts(message: NotificationMessage): boolean { return message.topic !== "chat.command.result" && (targetProvider(message) === undefined || targetProvider(message) === "discord"); }
   async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
     let response: Response;
     try {
@@ -95,10 +97,71 @@ export class DiscordTransport implements NotificationTransport {
     if (!response.ok) throw deliveryError(response, "Discord");
   }
 }
+export class SlackTransport implements NotificationTransport {
+  readonly name = "slack";
+  constructor(private readonly webhookUrl: string, private readonly fetchImpl: typeof fetch = fetch) {}
+  accepts(message: NotificationMessage): boolean { return message.topic !== "chat.command.result" && targetProvider(message) === "slack"; }
+  async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
+    const response = await this.fetchImpl(this.webhookUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: renderMessage(message) }), ...(options.signal === undefined ? {} : { signal: options.signal }) });
+    if (!response.ok) throw deliveryError(response, "Slack");
+  }
+}
+
+/** Delivers deferred Discord interaction results using the verified interaction token. */
+export class DiscordInteractionReplyTransport implements NotificationTransport {
+  readonly name = "discord-interaction-reply";
+  constructor(private readonly fetchImpl: typeof fetch = fetch) {}
+  accepts(message: NotificationMessage): boolean { return replyTarget(message)?.provider === "discord"; }
+  async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
+    const target = replyTarget(message);
+    if (!target || target.provider !== "discord") throw new NotificationDeliveryError("permanent", "Discord interaction reply target is absent");
+    const response = await this.fetchImpl(`https://discord.com/api/v10/webhooks/${encodeURIComponent(target.applicationId)}/${encodeURIComponent(target.interactionToken)}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: renderMessage(message) }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (!response.ok) throw deliveryError(response, "Discord interaction");
+  }
+}
+
+/** Delivers Slack command results through response_url or the authenticated bot API. */
+export class SlackReplyTransport implements NotificationTransport {
+  readonly name = "slack-reply";
+  constructor(private readonly botToken: string, private readonly fetchImpl: typeof fetch = fetch) {}
+  accepts(message: NotificationMessage): boolean {
+    const target = replyTarget(message);
+    return target?.provider === "slack" && (target.responseUrl !== undefined || target.channelId !== undefined);
+  }
+  async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
+    const target = replyTarget(message);
+    if (!target || target.provider !== "slack") throw new NotificationDeliveryError("permanent", "Slack reply target is absent");
+    const response = target.responseUrl === undefined
+      ? await this.fetchImpl("https://slack.com/api/chat.postMessage", {
+        method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${this.botToken}` },
+        body: JSON.stringify({ channel: target.channelId, text: renderMessage(message), ...(target.threadTs === undefined ? {} : { thread_ts: target.threadTs }) }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+      : await this.fetchImpl(target.responseUrl, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ response_type: "ephemeral", text: renderMessage(message), ...(target.threadTs === undefined ? {} : { thread_ts: target.threadTs }) }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (!response.ok) throw deliveryError(response, "Slack response");
+    if (target.responseUrl === undefined) {
+      let payload: unknown;
+      try { payload = await response.json(); } catch {
+        throw new NotificationDeliveryError("transient", "Slack chat.postMessage returned invalid JSON");
+      }
+      if (payload === null || typeof payload !== "object" || (payload as { ok?: unknown }).ok !== true) {
+        throw new NotificationDeliveryError("transient", "Slack chat.postMessage did not accept the message");
+      }
+    }
+  }
+}
 
 export class TelegramTransport implements NotificationTransport {
   readonly name = "telegram";
   constructor(private readonly botToken: string, private readonly chatId: string, private readonly fetchImpl: typeof fetch = fetch) {}
+  accepts(message: NotificationMessage): boolean { return targetProvider(message) === undefined || targetProvider(message) === "telegram"; }
   async send(message: NotificationMessage, options: NotificationSendOptions = {}): Promise<void> {
     let response: Response;
     try {
@@ -152,12 +215,16 @@ export class OutboxDispatcher {
     }
     const message: NotificationMessage = { id: claimed.id, topic: claimed.topic, payload, attempts: claimed.attempts };
     try {
+      let accepted = false;
       for (const transport of this.transports) {
+        if (transport.accepts !== undefined && !transport.accepts(message)) continue;
+        accepted = true;
         if (this.store.hasOutboxTransportDelivery(claimed.id, transport.name)) continue;
         this.store.heartbeatOutboxMessage(claimed.id, claimed.claimToken);
         await sendBounded(transport, message, this.timeoutMs);
         this.store.markOutboxTransportSent(claimed.id, transport.name);
       }
+      if (!accepted) throw new NotificationDeliveryError("transient", "No notification transport accepts this outbox message");
       this.store.markOutboxSent(claimed.id, claimed.claimToken);
       return { state: "sent", id: claimed.id };
     } catch (error) {
@@ -175,6 +242,20 @@ export class OutboxDispatcher {
   private retryAt(attempts: number, minimumDelayMs?: number): string {
     return new Date(this.now().getTime() + Math.max(this.retryDelayMs(attempts), minimumDelayMs ?? 0)).toISOString();
   }
+}
+function targetProvider(message: NotificationMessage): string | undefined {
+  if (message.payload === null || typeof message.payload !== "object" || Array.isArray(message.payload)) return undefined;
+  const provider = (message.payload as Record<string, unknown>).provider;
+  return typeof provider === "string" ? provider : undefined;
+}
+function replyTarget(message: NotificationMessage): { readonly provider: "discord"; readonly applicationId: string; readonly interactionToken: string } | { readonly provider: "slack"; readonly channelId: string; readonly responseUrl?: string; readonly threadTs?: string } | undefined {
+  if (message.topic !== "chat.command.result" || message.payload === null || typeof message.payload !== "object" || Array.isArray(message.payload)) return undefined;
+  const target = (message.payload as Record<string, unknown>).replyTarget;
+  if (target === null || typeof target !== "object" || Array.isArray(target)) return undefined;
+  const value = target as Record<string, unknown>;
+  if (value.provider === "discord" && typeof value.applicationId === "string" && typeof value.interactionToken === "string") return { provider: "discord", applicationId: value.applicationId, interactionToken: value.interactionToken };
+  if (value.provider === "slack" && typeof value.channelId === "string" && (value.responseUrl === undefined || typeof value.responseUrl === "string") && (value.threadTs === undefined || typeof value.threadTs === "string")) return { provider: "slack", channelId: value.channelId, ...(typeof value.responseUrl === "string" ? { responseUrl: value.responseUrl } : {}), ...(typeof value.threadTs === "string" ? { threadTs: value.threadTs } : {}) };
+  return undefined;
 }
 
 function renderMessage(message: NotificationMessage): string {

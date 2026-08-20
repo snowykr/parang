@@ -4,6 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
 import { bunCommandRunner, githubHost } from "../src/runtime/production-command.js";
+import { DEFAULT_GJC_PRESET, resolveValidatedGjcPreset } from "../src/config/gjc-preset.js";
+
+test("GJC has one global preset and rejects per-axis execution selectors", () => {
+  const base = { providers: {}, repositories: [] };
+  expect(parseConfig(base).gjc?.preset).toBe(DEFAULT_GJC_PRESET);
+  expect(parseConfig({ ...base, gjc: { preset: "alternate" } }).gjc?.preset).toBe("alternate");
+  for (const key of ["axis", "lane", "model", "provider", "reasoning", "fallback", "mergeMode"]) {
+    expect(() => parseConfig({ ...base, gjc: { [key]: "override" } }))
+      .toThrow(new ConfigError(`gjc.${key}: is not supported`));
+  }
+  expect(() => parseConfig({ ...base, gjc: { preset: "  " } })).toThrow("non-empty");
+  expect(() => resolveValidatedGjcPreset("unknown", { has: (name) => name === "alternate" })).toThrow("unavailable");
+  expect(resolveValidatedGjcPreset("alternate", { has: (name) => name === "alternate" })).toBe("alternate");
+});
 
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({
@@ -20,7 +34,15 @@ test("configuration accepts GitHub as the only provider", () => {
   });
 
   expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });
-  expect(config.repositories[0]?.mergeMode).toBe("auto");
+  expect(config.repositories[0]?.requirePassedCi).toBeTrue();
+});
+
+test("repository CI policy defaults to passed checks and accepts only booleans", () => {
+  const repository = { id: "acme/widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true };
+  expect(parseConfig({ providers: { github: {} }, repositories: [repository] }).repositories[0]?.requirePassedCi).toBeTrue();
+  expect(parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: false }] }).repositories[0]?.requirePassedCi).toBeFalse();
+  expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: "false" }] }))
+    .toThrow(new ConfigError("repositories[0].requirePassedCi: must be a boolean"));
 });
 
 test("GitHub API URLs resolve to the corresponding web host", () => {
@@ -126,8 +148,8 @@ test("configuration preserves GitHub owner/name as the repository full_name iden
 
   expect(config.repositories[0]?.externalId).toBe("acme/widget");
 });
-test("configuration accepts a per-repository review-only merge mode", () => {
-  const config = parseConfig({
+test("configuration rejects removed merge-mode configuration", () => {
+  expect(() => parseConfig({
     providers: { github: {} },
     repositories: [{
       id: "acme/widget",
@@ -139,22 +161,7 @@ test("configuration accepts a per-repository review-only merge mode", () => {
       enabled: true,
       mergeMode: "review_only",
     }],
-  });
-
-  expect(config.repositories[0]?.mergeMode).toBe("review_only");
-  expect(() => parseConfig({
-    providers: { github: {} },
-    repositories: [{
-      id: "acme/widget",
-      provider: "github",
-      externalId: "acme/widget",
-      owner: "acme",
-      name: "widget",
-      defaultBranch: "main",
-      enabled: true,
-      mergeMode: "manual",
-    }],
-  })).toThrow(new ConfigError('repositories[0].mergeMode: must be "auto" or "review_only"'));
+  })).toThrow(new ConfigError("repositories[0].mergeMode: is not supported"));
 });
 test("configuration rejects removed Pi keys as unknown", () => {
   const base = { providers: {}, repositories: [] };

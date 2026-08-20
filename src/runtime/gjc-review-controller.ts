@@ -1,0 +1,284 @@
+import { REVIEW_LANES_V1, type ControllerLaneResultV1, type ReviewLaneV1 } from "../../contracts/review-controller-v1/contract.js";
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import type { Repositories } from "../storage/repository-stores.js";
+import type { LaneAllocationRequest, ReviewGeneration } from "../storage/repository-types.js";
+import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
+import { GjcControllerEvents } from "./gjc-controller-events.js";
+import { createGjcControllerSession, type GjcControllerSessionFactory } from "./gjc-controller-session.js";
+import { controllerEvidenceDigest, GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults } from "./review-controller-contract.js";
+
+import { parseControllerSynthesisDecisionV1 } from "../../contracts/review-controller-v1/schemas.js";
+import { GjcControllerCapabilities } from "./gjc-controller-capabilities.js";
+import type { ControlPlaneMetrics } from "../observability/metrics.js";
+
+export interface GjcLaneLaunch {
+  readonly protocolSessionNonce: string;
+  readonly protocolLaneNonce: string;
+  readonly sdkSessionId: string;
+  readonly sdkTaskId: string;
+  readonly result: ControllerLaneResultV1;
+}
+export type GjcLaneLauncher = (input: {
+  readonly allocationId: string;
+  readonly lane: ReviewLaneV1;
+  readonly task: string;
+  readonly preset: string;
+  readonly protocolSessionNonce: string;
+  readonly protocolLaneNonce: string;
+  readonly snapshot: ReviewFactSnapshotV1;
+  readonly signal: AbortSignal;
+  /** Called exactly once with the low-level Agent lifecycle identity pair. */
+  readonly onAgentRunStarted: (sdkSessionId: string, sdkTaskId: string) => void;
+}) => Promise<GjcLaneLaunch>;
+
+/** Durable controller orchestrator: allocation is persisted before any lane launcher executes. */
+export class GjcReviewController {
+  readonly events: GjcControllerEvents;
+  constructor(private readonly stores: Repositories, private readonly launcher: GjcLaneLauncher, private readonly maxAttempts = 2, private readonly metrics?: ControlPlaneMetrics) {
+    this.events = new GjcControllerEvents(stores);
+  }
+
+  async run(generation: ReviewGeneration, controllerSessionId: string, controllerTaskId: string, preset: string, snapshot: ReviewFactSnapshotV1, signal: AbortSignal): Promise<readonly ControllerLaneResultV1[]> {
+    if (!preset.trim()) throw new Error("controller requires an effective preset");
+    if (snapshot.generation !== String(generation.generation) || snapshot.headSha !== generation.headSha || snapshot.baseSha !== generation.baseSha) {
+      throw new Error("controller requires an exact-head snapshot for its generation");
+    }
+    const runLane = async (lane: ReviewLaneV1, task = GJC_CONTROLLER_LANE_TASKS[lane]): Promise<ControllerLaneResultV1> => {
+      let attempt = 1;
+      let failedAllocationId: string | undefined;
+      for (;;) {
+        if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("review generation cancelled");
+        const request: LaneAllocationRequest = {
+          ...generation, sessionId: controllerSessionId, taskId: controllerTaskId, lane, attempt, maxAttempts: this.maxAttempts,
+          protocolSessionNonce: randomUUID(), protocolLaneNonce: randomUUID(), snapshotDigest: snapshot.digest,
+        };
+        const allocation = attempt === 1 ? this.stores.admitLaneAllocation(request) : this.stores.consumeLaneRetry(failedAllocationId ?? "");
+        if (!allocation) throw new Error(`lane ${lane} lacks a durable host admission/retry permit`);
+        this.metrics?.allocation("allocated");
+        if (attempt > 1) this.metrics?.retry();
+        let consumed = false;
+        let boundSdkIdentity: { readonly sessionId: string; readonly taskId: string } | undefined;
+        let heartbeat: ReturnType<typeof setInterval> | undefined;
+        try {
+          this.stores.heartbeatLaneAllocation(allocation.id, allocation.leaseToken);
+          let heartbeatLost: Error | undefined;
+          heartbeat = setInterval(() => {
+            try {
+              this.stores.heartbeatLaneAllocation(allocation.id, allocation.leaseToken);
+            } catch (error) {
+              heartbeatLost = error instanceof Error ? error : new Error(String(error));
+            }
+          }, 10_000);
+          const launched = await this.launcher({
+            allocationId: allocation.id, lane, task, preset,
+            protocolSessionNonce: allocation.protocolSessionNonce, protocolLaneNonce: allocation.protocolLaneNonce, snapshot,
+            signal,
+            onAgentRunStarted: (sdkSessionId, sdkTaskId) => {
+              this.events.bind(allocation, sdkSessionId, sdkTaskId);
+              boundSdkIdentity = { sessionId: sdkSessionId, taskId: sdkTaskId };
+              this.metrics?.allocation("running");
+            },
+          });
+          if (heartbeatLost) throw heartbeatLost;
+          if (launched.result.lane !== lane || launched.result.allocationId !== allocation.id ||
+            launched.result.generation !== snapshot.generation || launched.result.snapshotDigest !== snapshot.digest) {
+            throw new Error("lane returned a foreign generation or snapshot artifact");
+          }
+          if (launched.protocolSessionNonce !== allocation.protocolSessionNonce || launched.protocolLaneNonce !== allocation.protocolLaneNonce) throw new Error("lane returned an unreserved protocol authority nonce");
+          if (!launched.sdkSessionId || !launched.sdkTaskId) throw new Error("lane returned no SDK lifecycle identity");
+          const state = launched.result.status === "COMPLETE" ? "SUCCEEDED" : launched.result.status === "CANCELLED" ? "CANCELLED" : "FAILED";
+          this.events.terminal(allocation, launched.protocolSessionNonce, launched.protocolLaneNonce, launched.sdkSessionId, launched.sdkTaskId, state, launched.result);
+          consumed = true;
+          this.metrics?.allocation(state.toLowerCase() as "succeeded" | "failed" | "cancelled");
+          if (state === "SUCCEEDED") return launched.result;
+          if (attempt >= this.maxAttempts) return launched.result;
+          failedAllocationId = allocation.id;
+          attempt += 1;
+        } catch (error) {
+          if (consumed) throw error;
+          if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("review generation cancelled");
+          if (error instanceof Error && error.name === "AbortError") {
+            if (boundSdkIdentity) {
+              this.events.terminal(allocation, allocation.protocolSessionNonce, allocation.protocolLaneNonce, boundSdkIdentity.sessionId, boundSdkIdentity.taskId, "CANCELLED", { error: String(error) });
+              this.metrics?.allocation("cancelled");
+            } else {
+              this.stores.failLaneLaunch(allocation.id, allocation.leaseToken, { error: String(error) }, String(error));
+              this.metrics?.allocation("failed");
+            }
+            throw error;
+          }
+          if (boundSdkIdentity) {
+            this.stores.failBoundLane(
+              allocation.id, allocation.leaseToken, { error: String(error) }, String(error),
+              allocation.protocolSessionNonce, allocation.protocolLaneNonce, boundSdkIdentity.sessionId, boundSdkIdentity.taskId,
+            );
+          } else {
+            this.stores.failLaneLaunch(allocation.id, allocation.leaseToken, { error: String(error) }, String(error));
+          }
+          this.metrics?.allocation("failed");
+          if (attempt >= this.maxAttempts) throw error;
+          failedAllocationId = allocation.id;
+          attempt += 1;
+        } finally {
+          if (heartbeat !== undefined) clearInterval(heartbeat);
+        }
+      }
+    };
+    // Every axis is independent. Controller synthesis is a separate SDK phase.
+    return Promise.all((["A1", "A2", "A3", "A4", "A5"] as const).map((lane) => runLane(lane)));
+  }
+}
+
+/**
+ * Production entry point. A controller session is created in the caller's verified
+ * worktree before any durable lane allocation; disposal is unconditional.
+ */
+export async function runGjcReviewController(input: {
+  readonly stores: Repositories;
+  readonly generation: ReviewGeneration;
+  readonly controllerTaskId: string;
+  readonly preset: string;
+  readonly cwd: string;
+  readonly agentDir: string;
+  readonly snapshot: ReviewFactSnapshotV1;
+  readonly launchLane: GjcLaneLauncher;
+  readonly signal?: AbortSignal;
+  readonly onSessionActive?: (sessionId: string, abort: () => void) => void;
+  readonly onSessionInactive?: (sessionId: string) => void;
+  readonly sessionFactory?: GjcControllerSessionFactory;
+  readonly metrics?: ControlPlaneMetrics;
+}): Promise<ReturnType<typeof synthesizeControllerResults>> {
+  let controllerSessionId: string | undefined;
+  let admittedLanes = false;
+  let artifactsRead = false;
+  let synthesized = false;
+  let submitted = false;
+  let decision: ReturnType<typeof synthesizeControllerResults> | undefined;
+  let laneResults: readonly ControllerLaneResultV1[] | undefined;
+  let workflow: Promise<readonly ControllerLaneResultV1[]> | undefined;
+  const controller = new GjcReviewController(input.stores, input.launchLane, 2, input.metrics);
+  const customTools = new GjcControllerCapabilities({
+    stores: input.stores,
+    generation: input.generation,
+    snapshot: input.snapshot,
+    admitLanes: async () => {
+      if (!controllerSessionId) throw new Error("controller session is not admitted");
+      if (admittedLanes) throw new Error("controller may admit lanes exactly once");
+      admittedLanes = true;
+      workflow = controller.run(input.generation, controllerSessionId, input.controllerTaskId, input.preset, input.snapshot, abortController);
+      laneResults = await workflow;
+      return {
+        generation: input.generation.generation,
+        admittedLanes: ["A1", "A2", "A3", "A4", "A5"],
+        note: "A1-A5 launch is reserved for this admitted controller workflow",
+      };
+    },
+    laneArtifacts: async () => {
+      if (!admittedLanes) throw new Error("controller must admit A1-A5 before requesting artifacts");
+      if (synthesized) throw new Error("controller must read A1-A5 artifacts before synthesis");
+      artifactsRead = true;
+      return {
+        snapshotDigest: input.snapshot.digest,
+        evidenceDigest: controllerEvidenceDigest(input.snapshot.digest, laneResults!),
+        artifacts: laneResults!.map((result) => ({
+          lane: result.lane, status: result.status, output: result.output.slice(0, 16_000),
+          outputDigest: result.outputDigest, findings: result.findings, limitations: result.limitations, coverage: result.coverage,
+        })),
+      };
+    },
+    submitSynthesis: async (candidate) => {
+      if (!admittedLanes || !artifactsRead) throw new Error("controller must admit A1-A5 and read their artifacts before synthesis");
+      if (synthesized) throw new Error("controller may synthesize exactly once");
+      try {
+        const parsed = parseControllerSynthesisDecisionV1(candidate);
+        const results = laneResults ?? await workflow!;
+        const expectedEvidenceDigest = controllerEvidenceDigest(input.snapshot.digest, results);
+        if (parsed.evidenceDigest !== expectedEvidenceDigest) throw new Error("controller synthesis evidence digest does not bind the current A1-A5 artifacts and snapshot");
+        const safety = synthesizeControllerResults(results);
+        if (parsed.decision !== safety.decision || REVIEW_LANES_V1.some((lane) => parsed.axisVerdicts[lane] !== safety.axisVerdicts[lane])) throw new Error("controller synthesis must use the deterministic lane verdicts");
+        if (!input.stores.allCurrentLanesSucceeded(controllerSessionId!, input.generation.generation)) throw new Error("synthesis rejected: lanes are not all current successes");
+        if (!input.stores.acceptSynthesis(controllerSessionId!, input.generation.generation, parsed)) throw new Error("synthesis could not be durably accepted");
+        synthesized = true;
+        decision = parsed;
+        input.metrics?.synthesis("succeeded");
+        return parsed;
+      } catch (error) {
+        input.metrics?.synthesis("failed");
+        throw error;
+      }
+    },
+    submitFormalReview: async () => {
+      if (!controllerSessionId) throw new Error("controller session is not admitted");
+      if (!synthesized || !decision) throw new Error("controller must accept synthesis before formal submission");
+      if (submitted) throw new Error("controller must submit exactly one formal review request");
+      submitted = true;
+      return decision;
+    },
+    exactHeadStatus: () => {
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: input.cwd, encoding: "utf8" }).trim();
+      if (headSha !== input.snapshot.headSha) throw new Error("worktree HEAD no longer matches the immutable snapshot");
+      return { headSha, baseSha: input.snapshot.baseSha, snapshotDigest: input.snapshot.digest, manifest: input.snapshot.manifest, ciSummary: input.snapshot.ciSummary };
+    },
+  }).definitions();
+  const session = await createGjcControllerSession({
+    cwd: input.cwd,
+    agentDir: input.agentDir,
+    preset: input.preset,
+    systemPrompt: ["You are the controller. You may inspect only host-scoped exact-head facts, repository/PR metadata, lane admission/status and artifacts. Invoke parang_lane_admission then parang_lane_artifacts. Synthesize the five artifacts yourself and invoke parang_synthesis_submit once with a closed ControllerSynthesisDecisionV1 whose evidenceDigest exactly matches the artifacts response. Then invoke parang_formal_review_submit once. The host exact-commit publisher gate owns mutation. Do not attempt child sessions."],
+    toolNames: customTools.map((tool) => tool.name),
+    customTools,
+  }, input.sessionFactory);
+  const abortController = input.signal ?? new AbortController().signal;
+  const abortSdk = () => {
+    const cancellable = session.sdk.session as unknown as { abort?: () => void };
+    cancellable.abort?.();
+  };
+  abortController.addEventListener("abort", abortSdk, { once: true });
+  try {
+    const admittedControllerSessionId = randomUUID();
+    controllerSessionId = admittedControllerSessionId;
+    input.stores.admitControllerSession(input.generation, admittedControllerSessionId, input.controllerTaskId);
+    input.metrics?.session("admitted");
+    input.onSessionActive?.(admittedControllerSessionId, () => {
+      if (input.signal instanceof AbortSignal) {
+        // The generation owner controls the shared abort domain.
+        return;
+      }
+    });
+    input.stores.recordControllerSdkInternalSession(admittedControllerSessionId, session.id);
+    const unsubscribe = session.sdk.session.subscribe((event) => {
+      const type = typeof event === "object" && event !== null && "type" in event ? String(event.type) : "unknown";
+      if (type === "tool_execution_start" || type === "tool_execution_end" || type === "task_start" || type === "task_end" || type === "session_start" || type === "agent_end") {
+        input.stores.appendAudit(input.generation.repositoryId, "controller.sdk.event", admittedControllerSessionId, { protocolSessionNonce: session.id, type });
+      }
+    });
+    try {
+    const admissionTool = customTools.find((tool) => tool.name === "parang_lane_admission");
+    const artifactsTool = customTools.find((tool) => tool.name === "parang_lane_artifacts");
+    const synthesisTool = customTools.find((tool) => tool.name === "parang_synthesis_submit");
+    const formalTool = customTools.find((tool) => tool.name === "parang_formal_review_submit");
+    if (!admissionTool || !artifactsTool || !synthesisTool || !formalTool) throw new Error("controller capability catalog is incomplete");
+    const executeHostTool = (tool: typeof admissionTool, params: Record<string, unknown> = {}) => tool.execute("parang-host", params, abortController, undefined, {} as never);
+    await executeHostTool(admissionTool);
+    const artifacts = await executeHostTool(artifactsTool);
+    const artifactText = artifacts.content.find((part) => part.type === "text")?.text;
+    if (!artifactText) throw new Error("controller artifact capability returned no synthesis input");
+    const deterministicDecision = synthesizeControllerResults(laneResults!);
+    await executeHostTool(synthesisTool, deterministicDecision as unknown as Record<string, unknown>);
+    await executeHostTool(formalTool);
+    if (!admittedLanes || !artifactsRead || !synthesized || !submitted || !decision) throw new Error("controller omitted a required closed workflow step");
+    input.metrics?.session("completed");
+    return decision;
+    } finally {
+      unsubscribe();
+    }
+  } catch (error) {
+    if (abortController.aborted) input.metrics?.session("cancelled");
+    throw error;
+  } finally {
+    if (controllerSessionId !== undefined) input.onSessionInactive?.(controllerSessionId);
+    abortController.removeEventListener("abort", abortSdk);
+    await session.dispose();
+  }
+}

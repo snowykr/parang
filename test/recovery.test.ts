@@ -5,10 +5,10 @@ import { RepositoryIdentityConflictError } from "../src/storage/repository-lifec
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
 import { startDaemonLifecycle, type DaemonRuntime, seedRepositoryPolicies } from "../src/cli/main.js";
 import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
-import { mergeReview } from "../src/workers/merge.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const head = "a".repeat(40);
+const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
 const at = "2026-01-01T00:00:00.000Z";
 
 test("startup recovers active leases while periodic recovery only reclaims expired and NULL legacy rows", () => {
@@ -16,33 +16,54 @@ test("startup recovers active leases while periodic recovery only reclaims expir
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED")!;
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity)!;
     repositories.claimNextReviewJob();
     const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
     repositories.claimNextOutboxMessage();
-    const action = repositories.reserveAction(repository.id, 7, head, "publish:MERGE_READY");
+    const action = repositories.reserveAction(repository.id, 7, head, "publish:APPROVED");
     expect(action).not.toBeNull();
     if (action === null) throw new Error("action reservation was not acquired");
     database.sqlite.query("UPDATE action_reservations SET lease_expires_at = ? WHERE repository_id = ? AND action_key = ?")
-      .run("2025-12-31T23:59:59.999Z", repository.id, "publish:MERGE_READY");
-    expect(() => repositories.heartbeatActionReservation(repository.id, 7, head, "publish:MERGE_READY", action.claimToken)).toThrow();
-    expect(() => repositories.releaseActionReservation(repository.id, 7, head, "publish:MERGE_READY", action.claimToken)).toThrow();
+      .run("2025-12-31T23:59:59.999Z", repository.id, "publish:APPROVED");
+    expect(() => repositories.heartbeatActionReservation(repository.id, 7, head, "publish:APPROVED", action.claimToken)).toThrow();
+    expect(() => repositories.releaseActionReservation(repository.id, 7, head, "publish:APPROVED", action.claimToken)).toThrow();
 
-    expect(reconcileStartup({ repositories, at })).toEqual({ recoveredReviewJobs: 1, recoveredOutboxMessages: 1, ambiguousActions: 1 });
+    expect(reconcileStartup({ repositories, at })).toEqual({
+      recoveredReviewJobs: 1,
+      recoveredOutboxMessages: 1,
+      recoveredWebhookDeliveries: 0,
+      ambiguousActions: 1,
+      reapedLaneAllocations: 0,
+      cancelledReviewSessions: 0,
+    });
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state).toBe("PENDING");
     expect(repositories.listAmbiguousActionReservations()).toHaveLength(1);
 
     const activeJob = repositories.claimNextReviewJob()!;
     const activeOutbox = repositories.claimNextOutboxMessage()!;
-    expect(reconcileExpiredLeases({ repositories, at })).toEqual({ recoveredReviewJobs: 0, recoveredOutboxMessages: 0, ambiguousActions: 0 });
+    expect(reconcileExpiredLeases({ repositories, at })).toEqual({
+      recoveredReviewJobs: 0,
+      recoveredOutboxMessages: 0,
+      recoveredWebhookDeliveries: 0,
+      ambiguousActions: 0,
+      reapedLaneAllocations: 0,
+      cancelledReviewSessions: 0,
+    });
     expect(repositories.claimNextReviewJob()).toBeNull();
     database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeJob.id);
     database.sqlite.query("UPDATE outbox SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeOutbox.id);
 
-    expect(reconcileExpiredLeases({ repositories, at })).toEqual({ recoveredReviewJobs: 1, recoveredOutboxMessages: 1, ambiguousActions: 0 });
+    expect(reconcileExpiredLeases({ repositories, at })).toEqual({
+      recoveredReviewJobs: 1,
+      recoveredOutboxMessages: 1,
+      recoveredWebhookDeliveries: 0,
+      ambiguousActions: 0,
+      reapedLaneAllocations: 0,
+      cancelledReviewSessions: 0,
+    });
     expect(repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toBe("revoked");
-    expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "MERGE_READY", {})).toThrow();
+    expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "APPROVED", {})).toThrow();
     expect(repositories.claimNextReviewJob()?.id).toBe(activeJob.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
@@ -53,7 +74,7 @@ test("fresh enabled TOML repositories are provisioned through the lifecycle API"
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config = { providers: {}, repositories: [{ ...repository, enabled: true, mergeMode: "auto" as const }] };
+    const config = { providers: {}, repositories: [{ ...repository, enabled: true }] };
     repositories.seedRepository(repository);
     const provisioned: string[] = [];
 
@@ -77,7 +98,7 @@ test("startup repository seeding surfaces conflicting local repository identitie
 
     expect(() => seedRepositoryPolicies({
       providers: {},
-      repositories: [{ ...repository, id: "repo-2", enabled: true, mergeMode: "auto" }],
+      repositories: [{ ...repository, id: "repo-2", enabled: true }],
     }, repositories)).toThrow(RepositoryIdentityConflictError);
     expect(repositories.listRepositories()).toMatchObject([repository]);
   } finally {
@@ -89,7 +110,7 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     repositories.claimNextReviewJob();
     let executeStarted = false;
     let releaseExecution!: () => void;
@@ -126,26 +147,26 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
       { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
     ]);
 
-    const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    const first = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(first).not.toBeNull();
     const completed = repositories.claimNextReviewJob();
     if (!completed?.claimToken) throw new Error("review job was not claimed");
-    repositories.completeReviewJob(completed.id, completed.claimToken, "MERGE_READY", {});
+    repositories.completeReviewJob(completed.id, completed.claimToken, "APPROVED", {});
     expect(repositories.listPendingCiObservations()).toEqual([
       { repositoryId: repository.id, pullRequestNumber: 7, headSha: head },
     ]);
 
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING");
     expect(repositories.claimNextReviewJob()).toBeNull();
-    const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(rerun?.id).toBe(first?.id);
     const pendingRerun = repositories.claimNextReviewJob();
     expect(pendingRerun?.id).toBe(first?.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
     if (!pendingRerun?.claimToken) throw new Error("pending rerun was not claimed");
-    repositories.completeReviewJob(pendingRerun.id, pendingRerun.claimToken, "MERGE_READY", {});
+    repositories.completeReviewJob(pendingRerun.id, pendingRerun.claimToken, "APPROVED", {});
     repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
-    const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(failedRerun?.id).toBe(first?.id);
     expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -158,7 +179,7 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const actionKey = "publish-ci:REQUEST_CHANGES";
+    const actionKey = "publish-ci:CHANGES_REQUESTED";
     const reservation = repositories.reserveAction(repository.id, 7, head, actionKey, { body: "CI failure marker" });
     if (!reservation) throw new Error("reservation was not acquired");
     repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
@@ -166,7 +187,14 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     expect(repositories.confirmAmbiguousActionAbsent(repository.id, 7, head, actionKey)).toBeTrue();
     expect(repositories.isActionConfirmedAbsent(repository.id, 7, head, actionKey)).toBeTrue();
     expect(repositories.actionReservationDetail(repository.id, 7, head, actionKey)).toEqual({ outcome: "CONFIRMED_ABSENT" });
-    expect(reconcileStartup({ repositories, at })).toEqual({ recoveredReviewJobs: 0, recoveredOutboxMessages: 0, ambiguousActions: 0 });
+    expect(reconcileStartup({ repositories, at })).toEqual({
+      recoveredReviewJobs: 0,
+      recoveredOutboxMessages: 0,
+      recoveredWebhookDeliveries: 0,
+      ambiguousActions: 0,
+      reapedLaneAllocations: 0,
+      cancelledReviewSessions: 0,
+    });
     expect(repositories.isActionConfirmedAbsent(repository.id, 7, head, actionKey)).toBeTrue();
   } finally {
     database.close();
@@ -177,22 +205,22 @@ test("completed review detail retains the publication body for reconciliation", 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     const job = repositories.claimNextReviewJob();
     if (!job?.claimToken) throw new Error("review job was not claimed");
-    repositories.completeReviewJob(job.id, job.claimToken, "MERGE_READY", { publicationBody: "durable review" });
+    repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", { publicationBody: "durable review" });
 
     expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({ publicationBody: "durable review" });
   } finally {
     database.close();
   }
 });
-test("lifecycle routes ambiguous publication and merge reservations to their reconcilers", async () => {
+test("lifecycle routes ambiguous formal-review reservations to their reconciler", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    for (const actionKey of ["publish:MERGE_READY", "merge"]) {
+    for (const actionKey of ["publish:APPROVED"]) {
       const reservation = repositories.reserveAction(repository.id, 7, head, actionKey);
       if (reservation === null) throw new Error(`failed to reserve ${actionKey}`);
       repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
@@ -201,9 +229,6 @@ test("lifecycle routes ambiguous publication and merge reservations to their rec
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "PENDING" }),
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} }),
-      reconcileAmbiguousMerge: async (_repository, pullRequestNumber, headSha) => {
-        reconciled.push(`${pullRequestNumber}:${headSha}`);
-      },
       reconcileAmbiguousPublication: async (_repository, pullRequestNumber, headSha, verdict, actionKey) => {
         reconciled.push(`${actionKey}:${verdict}:${pullRequestNumber}:${headSha}`);
       },
@@ -213,37 +238,12 @@ test("lifecycle routes ambiguous publication and merge reservations to their rec
     await new Promise((resolve) => setTimeout(resolve, 20));
     await stop();
 
-    expect(reconciled.sort()).toEqual([`7:${head}`, `publish:MERGE_READY:MERGE_READY:7:${head}`].sort());
+    expect(reconciled).toEqual([`publish:APPROVED:APPROVED:7:${head}`]);
   } finally {
     database.close();
   }
 });
-test("ambiguous and throwing exact-head merge attempts remain durable across restart reconciliation", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const pr = { owner: "acme", repo: "widget", number: 7, headSha: head };
-    const dependencies = {
-      repositories, repositoryId: repository.id, credential: { kind: "github_user" as const, token: "token" },
-      pr, method: "SQUASH" as const, reviewOnly: false, canMergeCurrentHead: async () => true,
-    };
-    await expect(mergeReview({ ...dependencies, runner: async () => ({ exitCode: null, stdout: "", stderr: "transport lost" }) })).resolves.toMatchObject({ kind: "ambiguous" });
-    expect(reconcileStartup({ repositories, at })).toMatchObject({ ambiguousActions: 0 });
-    expect(repositories.listAmbiguousActionReservations()).toHaveLength(1);
 
-    const secondHead = "b".repeat(40);
-    await expect(mergeReview({
-      ...dependencies,
-      pr: { ...pr, headSha: secondHead },
-      runner: async () => { throw new Error("process terminated after merge submission"); },
-    })).rejects.toThrow("process terminated");
-    expect(reconcileStartup({ repositories, at })).toMatchObject({ ambiguousActions: 0 });
-    expect(repositories.listAmbiguousActionReservations()).toHaveLength(2);
-  } finally {
-    database.close();
-  }
-});
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
@@ -252,21 +252,17 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
-  expect(environment).toContain("direct GJC SDK obtains");
-  expect(environment).toContain("authenticated LunaMaxxing credential/session");
-  expect(environment).toContain("GJC-managed auth store");
+  expect(environment).toContain("OAuth");
+  expect(environment).toContain("API keys");
+  expect(environment).toContain("service-owned GJC registry");
   expect(environment).toContain("ProtectHome=yes");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(service).toContain("ProtectHome=yes");
   expect(service).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
   expect(service).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
-  expect(service).toContain("discoverAuthStorage");
-  expect(service).toContain("resolveStartupAuthConfig");
-  expect(service).toContain("openai-codex");
-  expect(service).toContain("modelId: 'gpt-5.6-luna'");
-  expect(service).toContain("getOAuthAccess('openai-codex'");
-  expect(service).toContain("oauth.accessToken.length === 0");
-  expect(service).not.toContain("getApiKey('openai-codex'");
+  expect(service).toContain("createGjcHostModelTransport");
+  expect(service).toContain("config.gjc.preset");
+  expect(service).not.toContain("openai-codex");
   expect(service).toContain("ReadWritePaths=/var/lib/parang /var/lib/parang/gjc-agent /run/parang");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.14.0");
@@ -274,16 +270,30 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",
     "PARANG_WORKSPACE_ROOT",
-    "PARANG_EVIDENCE_ROOT",
+    "PARANG_BWRAP_PATH",
+    "PARANG_GJC_LANE_WORKER",
+    "PARANG_GJC_AGENT_DIR",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
+    "PARANG_DISCORD_PUBLIC_KEY",
+    "PARANG_SLACK_SIGNING_SECRET",
+    "PARANG_SLACK_BOT_TOKEN",
   ]);
 });
 
-test("systemd readiness accepts only stored OpenAI-Codex OAuth access", async () => {
+test("systemd readiness preflights the selected profile and provider dynamically", async () => {
   const service = await Bun.file("systemd/parang.service").text();
-  expect(service).toContain("const oauth = await authStorage.getOAuthAccess('openai-codex'");
-  expect(service).toContain("oauth === undefined || oauth.accessToken.length === 0");
-  expect(service).not.toContain("authStorage.getApiKey('openai-codex'");
+  expect(service).toContain("createGjcHostModelTransport(config.gjc.preset");
+  expect(service).not.toContain("getOAuthAccess('openai-codex'");
+  expect(service).not.toContain("getApiKey('openai-codex'");
+});
+
+test("systemd permits bwrap's unshare-all namespace setup without relaxing other hardening", async () => {
+  const service = await Bun.file("systemd/parang.service").text();
+  expect(service).not.toContain("RestrictNamespaces=yes");
+  expect(service).toContain("NoNewPrivileges=yes");
+  expect(service).toContain("ProtectSystem=strict");
+  expect(service).toContain("SystemCallFilter=@system-service");
+  expect(service).toContain("SystemCallFilter=clone clone3 unshare mount umount2");
 });

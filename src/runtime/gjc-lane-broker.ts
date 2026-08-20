@@ -1,0 +1,108 @@
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import type { GjcLaneAllocation } from "./gjc-lane-admission.js";
+
+export const GJC_REVIEW_FACT_OPERATIONS = ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata"] as const;
+export type GjcReviewFactOperation = (typeof GJC_REVIEW_FACT_OPERATIONS)[number];
+
+export type ReviewFactSnapshotV1 = Readonly<{
+  readonly schemaVersion: 1;
+  readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewPolicyId?: string;
+  readonly reviewConfigId?: string;
+  readonly generation: string;
+  readonly manifest: JsonValue;
+  readonly diff: Uint8Array;
+  readonly files: ReadonlyMap<string, Uint8Array>;
+  readonly ciSummary: JsonValue;
+  readonly prMetadata: JsonValue;
+  readonly digest: string;
+}>;
+
+export function createReviewFactSnapshotV1(input: Omit<ReviewFactSnapshotV1, "schemaVersion" | "digest">): ReviewFactSnapshotV1 {
+  if (!input.generation || input.diff.byteLength > 8_388_608 || input.files.size > 1_000) throw new TypeError("review fact snapshot exceeds authority bounds");
+  for (const [path, bytes] of input.files) {
+    if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(path) || bytes.byteLength > 8_388_608) throw new TypeError("review fact snapshot contains an invalid file path or size");
+  }
+  const digest = sha256Hex(canonicalizeJson({
+    schemaVersion: 1, repository: input.repository, pullRequestNumber: input.pullRequestNumber,
+    headSha: input.headSha, baseSha: input.baseSha, reviewPolicyId: input.reviewPolicyId ?? null,
+    reviewConfigId: input.reviewConfigId ?? null, generation: input.generation, manifest: input.manifest,
+    diff: Buffer.from(input.diff).toString("base64"),
+    files: [...input.files].sort(([a], [b]) => a.localeCompare(b)).map(([path, bytes]) => [path, Buffer.from(bytes).toString("base64")]),
+    ciSummary: input.ciSummary, prMetadata: input.prMetadata,
+  } as unknown as JsonValue));
+  return Object.freeze({ ...input, schemaVersion: 1, diff: new Uint8Array(input.diff), files: new Map([...input.files].map(([path, bytes]) => [path, new Uint8Array(bytes)])), digest });
+}
+
+export interface GjcLaneReadRequest {
+  readonly allocationId: GjcLaneAllocation["id"];
+  readonly generation: string;
+  readonly snapshotDigest: string;
+  readonly sequence: number;
+  readonly operation: GjcReviewFactOperation;
+  readonly path?: string;
+  /** Byte range for binary evidence reads; offsets and lengths are host-enforced. */
+  readonly offset?: number;
+  readonly length?: number;
+}
+
+/** Host-owned immutable fact authority. It exposes no filesystem, network, credentials, or checkout. */
+export class GjcLaneReadBroker {
+  private nextSequence = 0;
+  private responseBytes = 0;
+  constructor(
+    private readonly allocation: GjcLaneAllocation,
+    readonly snapshot: ReviewFactSnapshotV1,
+    private readonly maxResponses = 256,
+    private readonly maxResponseBytes = 16_777_216,
+    private readonly maxReadBytes = 1_000_000,
+  ) {}
+
+  read(request: GjcLaneReadRequest): JsonValue {
+    if (request.allocationId !== this.allocation.id) throw new Error("broker request has a foreign allocation identity");
+    if (request.generation !== this.allocation.generation || request.generation !== this.snapshot.generation) throw new Error("broker request has a foreign generation");
+    if (request.snapshotDigest !== this.snapshot.digest) throw new Error("broker request has a foreign snapshot");
+    if (!this.allocation.protocolLaneNonce || !this.allocation.protocolSessionNonce || this.allocation.terminal) throw new Error("broker requires a current bound allocation");
+    if (request.sequence !== this.nextSequence++ || !Number.isSafeInteger(request.sequence)) throw new Error("broker request sequence is replayed or invalid");
+    if (this.nextSequence > this.maxResponses) throw new Error("broker response budget exceeded");
+    let value: JsonValue;
+    const ranged = request.operation === "read_diff" || request.operation === "read_file";
+    if (ranged) {
+      if (!Number.isSafeInteger(request.offset) || !Number.isSafeInteger(request.length) ||
+        request.offset! < 0 || request.length! < 1 || request.length! > this.maxReadBytes) {
+        throw new Error("broker binary read requires a bounded offset and length");
+      }
+    } else if (request.offset !== undefined || request.length !== undefined) {
+      throw new Error("broker range is only valid for diff and file reads");
+    }
+    switch (request.operation) {
+      case "manifest": value = this.snapshot.manifest; break;
+      case "read_diff": value = textChunk(this.snapshot.diff, request.offset!, request.length!); break;
+      case "ci_summary": value = this.snapshot.ciSummary; break;
+      case "pr_metadata": value = this.snapshot.prMetadata; break;
+      case "read_file":
+        if (!request.path || !/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(request.path)) throw new Error("broker file path is invalid");
+        { const bytes = this.snapshot.files.get(request.path); if (!bytes) throw new Error("broker file is unavailable"); value = textChunk(bytes, request.offset!, request.length!); }
+        break;
+    }
+    const bytes = Buffer.byteLength(canonicalizeJson(value));
+    if (bytes > this.maxReadBytes || this.responseBytes + bytes > this.maxResponseBytes) throw new Error("broker response byte budget exceeded");
+    this.responseBytes += bytes;
+    return value;
+  }
+}
+
+function textChunk(bytes: Uint8Array, offset: number, length: number): JsonValue {
+  const end = Math.min(bytes.byteLength, offset + length);
+  const chunk = bytes.subarray(offset, end);
+  return {
+    encoding: "utf8",
+    offset,
+    bytesRead: chunk.byteLength,
+    eof: end >= bytes.byteLength,
+    text: new TextDecoder().decode(chunk),
+  };
+}

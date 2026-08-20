@@ -7,6 +7,7 @@ import { DeliverySecurityError, Repositories } from "../src/storage/repositories
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
+const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
 
 test("CI schedules only a passed current head and delivery recording is idempotent", () => {
   const database = new ParangDatabase(":memory:");
@@ -36,13 +37,31 @@ test("CI schedules only a passed current head and delivery recording is idempote
     expect(repositories.recordCiAndEnqueue(repository.id, 7, "old-head", "FAILED")).toBeNull();
     database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?")
       .run("2000-01-01T00:00:00.000Z", repository.id, 7, "old-head");
-    const job = repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED");
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED", undefined, reviewIdentity);
     expect(job?.state).toBe("QUEUED");
-    expect(repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED")?.id).toBe(job?.id);
+    expect(repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED", undefined, reviewIdentity)?.id).toBe(job?.id);
     repositories.recordCiSnapshot(repository.id, 7, "new-head", "PENDING");
     database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?")
       .run("2099-01-01T00:00:00.000Z", repository.id, 7, "new-head");
-    expect(repositories.enqueueReviewForPassedHead(repository.id, 7, "current-head")).toBeNull();
+    expect(repositories.enqueueReviewForPassedHead(repository.id, 7, "current-head", reviewIdentity)).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("repository CI policy persists and permits a failing exact head without revoking active work", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const head = "a".repeat(40);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, requirePassedCi: false }]);
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
+    expect(job?.state).toBe("QUEUED");
+    const running = repositories.claimNextReviewJob();
+    expect(running?.state).toBe("RUNNING");
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PENDING", undefined, reviewIdentity);
+    expect(repositories.heartbeatReviewJob(running!.id, running!.claimToken!)).toBe("renewed");
   } finally {
     database.close();
   }
@@ -85,29 +104,21 @@ test("repository seed conflicts fail while same-id seeds remain idempotent and p
   }
 });
 
-test("policy reconciliation cancels legacy or invalid-base queued work without making it claimable", () => {
+test("PASSED enqueue rejects blank, legacy, and malformed review identities without a job row", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     const oldPolicy = "a".repeat(64);
-    const currentPolicy = "b".repeat(64);
     repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, "c".repeat(40), "PASSED", undefined, { baseSha: "", reviewConfigId: "legacy" });
-    expect(queued).toMatchObject({ state: "QUEUED", reviewConfigId: "legacy" });
-
-    expect(repositories.reconcileRepositoryPolicy(repository.id, currentPolicy)).toBeTrue();
-    expect(database.sqlite.query<{ state: string; error: string }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
-      state: "CANCELLED",
-      error: "Superseded by a newer review identity",
-    });
-    expect(repositories.claimNextReviewJob()).toBeNull();
-    const malformed = repositories.recordCiAndEnqueue(repository.id, 8, "d".repeat(40), "PASSED", undefined, { baseSha: "not-a-commit-sha", reviewConfigId: oldPolicy });
-    expect(malformed).toMatchObject({ state: "QUEUED", baseSha: "not-a-commit-sha" });
-    expect(repositories.reconcileRepositoryPolicy(repository.id, "c".repeat(64))).toBeTrue();
-    expect(database.sqlite.query<{ state: string; error: string }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(malformed!.id)).toEqual({
-      state: "CANCELLED",
-      error: "Superseded by a newer review identity",
-    });
+    for (const identity of [
+      { baseSha: "", reviewConfigId: oldPolicy },
+      { baseSha: "c".repeat(40), reviewConfigId: "legacy" },
+      { baseSha: "not-a-commit-sha", reviewConfigId: oldPolicy },
+    ]) {
+      expect(() => repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, identity)).toThrow(TypeError);
+    }
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -121,7 +132,7 @@ test("claiming never executes queued work whose policy no longer matches the rep
     const oldPolicy = "a".repeat(64);
     const currentPolicy = "b".repeat(64);
     repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
-    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "", reviewConfigId: oldPolicy });
+    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "e".repeat(40), reviewConfigId: oldPolicy });
     database.sqlite.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run(currentPolicy, repository.id);
 
     expect(repositories.claimNextReviewJob()).toBeNull();

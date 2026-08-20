@@ -1,0 +1,29 @@
+import { discoverAuthStorage } from "@gajae-code/coding-agent/sdk";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { resolveModelChainWithAuth } from "@gajae-code/coding-agent/config/model-resolver";
+import { streamSimple, type Model } from "@gajae-code/ai";
+import type { JsonValue } from "../contracts/canonical.js";
+import type { GjcHostModelTransport } from "./gjc-production-lane-launcher.js";
+
+/** Resolves the configured SDK profile and host-only credential before the daemon opens storage. */
+export async function createGjcHostModelTransport(preset: string, agentDir: string): Promise<GjcHostModelTransport> {
+  const authStorage = await discoverAuthStorage(agentDir);
+  const registry = new ModelRegistry(authStorage);
+  await registry.refresh();
+  const profile = registry.getModelProfile(preset);
+  const selector = profile?.modelMapping.executor ?? profile?.modelMapping.default;
+  if (selector === undefined) throw new Error(`GJC preset ${preset} has no host model selector`);
+  const selectors = Array.isArray(selector) ? selector : [selector];
+  const resolved = await resolveModelChainWithAuth(selectors, registry, undefined, `parang:${preset}`, { aliasIntent: "preset-equivalent" });
+  if (resolved.model === undefined) throw new Error(`GJC preset ${preset} has no authenticated model`);
+  const model = resolved.model as Model;
+  const apiKey = await registry.getApiKey(model, `parang:${preset}`);
+  if (apiKey === undefined) throw new Error(`GJC host credential is unavailable for ${model.provider}`);
+  return {
+    preset,
+    async *stream(request): AsyncIterable<JsonValue> {
+      const events = streamSimple(model, request.context as never, { apiKey, maxTokens: request.maxTokens, signal: request.signal });
+      for await (const event of events) yield event as unknown as JsonValue;
+    },
+  };
+}
