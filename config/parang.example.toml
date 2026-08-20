@@ -31,6 +31,9 @@ defaultBranch = "main"
 enabled = true
 # Default true. Set false to review an exact open non-draft PR before checks pass.
 requirePassedCi = true
+# Exact names of checks that must appear once and pass. Empty requires at least
+# one observed non-needs-human check and requires every such check to pass.
+requiredCiChecks = []
 
 # Disabled repositories remain configured but are not polled.
 [[repositories]]
@@ -42,6 +45,7 @@ name = "review-only"
 defaultBranch = "main"
 enabled = false
 requirePassedCi = true
+requiredCiChecks = []
 
 # Chat ingress is optional and accepts only `review <PR URL>`, `status [id]`,
 # and `cancel <id>`. The daemon exposes fixed signed endpoints

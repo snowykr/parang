@@ -4,12 +4,14 @@ import { Repositories } from "../src/storage/repositories.js";
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
+import { ExactHeadSnapshotError } from "../src/runtime/gjc-exact-head-snapshot.js";
 import { runGjcReviewController, type GjcLaneLauncher } from "../src/runtime/gjc-review-controller.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { reconcileStartup } from "../src/workers/reconciler.js";
 import { cancelControllerReview } from "../src/cli/daemon/run.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 
 const head = "a".repeat(40);
@@ -100,6 +102,61 @@ test("production ingress queues an exact head and ships one formal controller re
     expect(cancelControllerReview(repositories, runtime, terminalSession.sessionId)).toBe("terminal");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state).toBe(jobStateBeforeTerminalCancel);
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1").get(job!.id)?.state).toBe(runStateBeforeTerminalCancel);
+  } finally { database.close(); }
+});
+
+test("an oversized exact-head snapshot completes owner-confirmation once without launching or publishing", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    let launched = 0;
+    let snapshots = 0;
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews),
+      launchLane: async () => { launched += 1; throw new Error("controller must not launch"); },
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async () => {
+        snapshots += 1;
+        throw new ExactHeadSnapshotError("Exact-head snapshot changed-path limit exceeded");
+      },
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(snapshots).toBe(1);
+    expect(launched).toBe(0);
+    expect(reviews).toEqual([]);
+    const completed = database.sqlite.query<{ state: string; verdict: string; detail_json: string }, []>("SELECT state, verdict, detail_json FROM review_runs ORDER BY attempt DESC LIMIT 1").get();
+    expect(completed?.state).toBe("COMPLETED");
+    expect(completed?.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
+    expect(JSON.parse(completed?.detail_json ?? "null")).toEqual({ reason: "Exact-head snapshot exceeds a review authority limit.", limitation: "Exact-head snapshot changed-path limit exceeded" });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
+  } finally { database.close(); }
+});
+
+test("inconclusive lanes remain lifecycle successes for synthesis but publish no formal review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const inconclusiveLauncher: GjcLaneLauncher = async (input) => {
+      const output = JSON.stringify({ lane: input.lane, evidence: "host coverage incomplete" });
+      const launched = result(input, output);
+      return { ...launched, result: { ...launched.result, status: "INCONCLUSIVE" } };
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: inconclusiveLauncher, sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
+    const execution = await runtime.executeReview(repositories.claimNextReviewJob()!);
+    expect(execution.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
+    expect(reviews).toHaveLength(0);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE state = 'SUCCEEDED'").get()?.count).toBe(5);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state).toBe("RUNNING");
   } finally { database.close(); }
 });
 

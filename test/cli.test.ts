@@ -13,7 +13,7 @@ function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
 }
 
 const repository: RepositoryConfig = {
-  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, requirePassedCi: true,
+  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, requirePassedCi: true, requiredCiChecks: [],
 };
 
 test("CLI drives repository lifecycle with JSON output through an injected API", async () => {

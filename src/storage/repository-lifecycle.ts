@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
 const bool = (value: boolean | undefined): number => value === false ? 0 : 1;
+const ciChecks = (value: readonly string[] | undefined): string => canonicalizeJson([...(value ?? [])]);
+function parseCiChecks(value: string): readonly string[] {
+  const parsed: unknown = JSON.parse(value);
+  if (!Array.isArray(parsed) || parsed.some((check) => typeof check !== "string" || check.length === 0 || check.trim() !== check) || new Set(parsed).size !== parsed.length) throw new Error("Durable repository required CI checks are invalid");
+  return parsed;
+}
 export class RepositoryIdentityConflictError extends Error {
   constructor(provider: Provider, externalId: string, existingId: string, requestedId: string) {
     super(`Repository ${provider}:${externalId} is already bound to local id ${existingId}, not ${requestedId}`);
@@ -16,13 +23,13 @@ export class RepositoryLifecycle {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
       const timestamp = now();
-      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, required_ci_checks, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
-        default_branch = excluded.default_branch, enabled = excluded.enabled, require_passed_ci = excluded.require_passed_ci,
+        default_branch = excluded.default_branch, enabled = excluded.enabled, require_passed_ci = excluded.require_passed_ci, required_ci_checks = excluded.required_ci_checks,
         review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = excluded.webhook_url, webhook_id = excluded.webhook_id,
         updated_at = excluded.updated_at`)
-        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi),
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi), ciChecks(input.requiredCiChecks),
           input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
     });
   }
@@ -31,10 +38,10 @@ export class RepositoryLifecycle {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
       const timestamp = now();
-      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, required_ci_checks, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO NOTHING`)
-        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi),
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi), ciChecks(input.requiredCiChecks),
           input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
     });
   }
@@ -95,12 +102,12 @@ export class RepositoryLifecycle {
   }
   listRepositories(): readonly RepositoryInput[] {
     const rows = this.database.sqlite.query<{
-      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number; require_passed_ci: number;
+      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number; require_passed_ci: number; required_ci_checks: string;
       review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null;
-    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, github_host, webhook_url, webhook_id FROM repositories ORDER BY id").all();
+    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, required_ci_checks, review_config_id, github_host, webhook_url, webhook_id FROM repositories ORDER BY id").all();
     return rows.map((row) => ({
       id: row.id, provider: row.provider, externalId: row.external_id, owner: row.owner, name: row.name,
-      defaultBranch: row.default_branch, enabled: row.enabled === 1, requirePassedCi: row.require_passed_ci === 1,
+      defaultBranch: row.default_branch, enabled: row.enabled === 1, requirePassedCi: row.require_passed_ci === 1, requiredCiChecks: parseCiChecks(row.required_ci_checks),
       ...(row.review_config_id === null ? {} : { reviewConfigId: row.review_config_id }),
       ...(row.github_host === null ? {} : { githubHost: row.github_host }),
       ...(row.webhook_url === null ? {} : { webhookUrl: row.webhook_url }),

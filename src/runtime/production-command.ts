@@ -102,6 +102,29 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
 }
 export function passed(checks: readonly { readonly bucket: string }[]): boolean { return checks.length > 0 && checks.every(isPassed); }
 export function isPassed(check: { readonly bucket: string }): boolean { return check.bucket === "pass" || check.bucket === "PASS"; }
+type CiCheck = Readonly<{ readonly name: string; readonly state: string; readonly bucket: string }>;
+type CiPolicy = Readonly<{ readonly requirePassedCi?: boolean; readonly requiredCiChecks?: readonly string[] }>;
+export function isNeedsHuman(check: CiCheck): boolean {
+  return `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human");
+}
+/** Proves the exact current CI policy; the gateway supplies only checks for the current PR head. */
+export function ciProofPassed(repository: CiPolicy, checks: readonly CiCheck[]): boolean {
+  const required = repository.requiredCiChecks ?? [];
+  const gating = checks.filter((check) => !isNeedsHuman(check));
+  if (required.length === 0) return gating.length > 0 && gating.every(isPassed);
+  return required.every((name) => {
+    const matches = checks.filter((check) => check.name === name);
+    return matches.length === 1 && isPassed(matches[0]!);
+  }) && gating.every(isPassed);
+}
+export function ciStatus(repository: CiPolicy, checks: readonly CiCheck[]): "PASSED" | "FAILED" | "PENDING" {
+  if (ciProofPassed(repository, checks)) return "PASSED";
+  const required = new Set(repository.requiredCiChecks ?? []);
+  const failed = (check: CiCheck): boolean => check.bucket === "fail" || check.bucket === "FAIL";
+  return checks.some((check) => !isNeedsHuman(check) && failed(check)) || checks.some((check) => required.has(check.name) && failed(check))
+    ? "FAILED"
+    : "PENDING";
+}
 export function storedReviewConfigId(repository: RepositoryConfig): string {
   if (repository.reviewConfigId === undefined || repository.reviewConfigId.length === 0) throw new TypeError(`Enabled repository ${repository.id} has no review policy`);
   return repository.reviewConfigId;

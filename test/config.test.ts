@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, githubApiHost, loadConfigText, parseConfig } from "../src/config/load.js";
-import { bunCommandRunner, githubHost } from "../src/runtime/production-command.js";
+import { bunCommandRunner, ciProofPassed, ciStatus, githubHost } from "../src/runtime/production-command.js";
 import { DEFAULT_GJC_PRESET, resolveValidatedGjcPreset } from "../src/config/gjc-preset.js";
 
 test("GJC has one global preset and rejects per-axis execution selectors", () => {
@@ -40,9 +40,26 @@ test("configuration accepts GitHub as the only provider", () => {
 test("repository CI policy defaults to passed checks and accepts only booleans", () => {
   const repository = { id: "acme/widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true };
   expect(parseConfig({ providers: { github: {} }, repositories: [repository] }).repositories[0]?.requirePassedCi).toBeTrue();
+  expect(parseConfig({ providers: { github: {} }, repositories: [repository] }).repositories[0]?.requiredCiChecks).toEqual([]);
   expect(parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: false }] }).repositories[0]?.requirePassedCi).toBeFalse();
+  expect(parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "unit"] }] }).repositories[0]?.requiredCiChecks).toEqual(["lint", "unit"]);
   expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: "false" }] }))
     .toThrow(new ConfigError("repositories[0].requirePassedCi: must be a boolean"));
+  expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "lint"] }] }))
+    .toThrow(new ConfigError("repositories[0].requiredCiChecks: must be an array of unique non-empty exact check names"));
+});
+
+test("required CI proof rejects absent or duplicate required checks while optional gating checks remain mandatory", () => {
+  const policy = { requirePassedCi: true, requiredCiChecks: ["unit"] };
+  const passing = { name: "unit", state: "SUCCESS", bucket: "pass" };
+  expect(ciProofPassed(policy, [])).toBeFalse();
+  expect(ciStatus(policy, [])).toBe("PENDING");
+  expect(ciProofPassed(policy, [passing, { name: "optional", state: "SUCCESS", bucket: "pass" }])).toBeTrue();
+  expect(ciProofPassed(policy, [passing, { name: "optional", state: "PENDING", bucket: "pending" }])).toBeFalse();
+  expect(ciStatus(policy, [passing, { name: "optional", state: "PENDING", bucket: "pending" }])).toBe("PENDING");
+  expect(ciProofPassed(policy, [passing, passing])).toBeFalse();
+  expect(ciStatus(policy, [passing, passing])).toBe("PENDING");
+  expect(ciProofPassed({ requirePassedCi: true, requiredCiChecks: [] }, [])).toBeFalse();
 });
 
 test("GitHub API URLs resolve to the corresponding web host", () => {

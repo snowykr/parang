@@ -15,6 +15,8 @@ export interface RepositoryConfig {
   readonly enabled: boolean;
   /** Whether an exact-head review requires all current PR checks to pass. */
   readonly requirePassedCi?: boolean;
+  /** Exact current check names which must each occur once and pass before review. */
+  readonly requiredCiChecks?: readonly string[];
 
   /** Stable identifier for the complete review policy/configuration generation. */
   readonly reviewConfigId?: string;

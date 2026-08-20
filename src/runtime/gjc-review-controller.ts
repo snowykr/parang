@@ -87,7 +87,7 @@ export class GjcReviewController {
           }
           if (launched.protocolSessionNonce !== allocation.protocolSessionNonce || launched.protocolLaneNonce !== allocation.protocolLaneNonce) throw new Error("lane returned an unreserved protocol authority nonce");
           if (!launched.sdkSessionId || !launched.sdkTaskId) throw new Error("lane returned no SDK lifecycle identity");
-          const state = launched.result.status === "COMPLETE" ? "SUCCEEDED" : launched.result.status === "CANCELLED" ? "CANCELLED" : "FAILED";
+          const state = launched.result.status === "COMPLETE" || launched.result.status === "INCONCLUSIVE" ? "SUCCEEDED" : launched.result.status === "CANCELLED" ? "CANCELLED" : "FAILED";
           this.events.terminal(allocation, launched.protocolSessionNonce, launched.protocolLaneNonce, launched.sdkSessionId, launched.sdkTaskId, state, launched.result);
           consumed = true;
           this.metrics?.allocation(state.toLowerCase() as "succeeded" | "failed" | "cancelled");

@@ -74,7 +74,11 @@ export async function materializeExactHeadSnapshot(input: {
     cwd: input.workspacePath,
     ...(maxStdoutBytes === undefined ? {} : { maxStdoutBytes }),
   });
-  const manifestResult = await run(input.runner, request(["diff", "--name-status", "-z", "-M", `${input.baseSha}..${input.headSha}`]));
+  const mergeBaseResult = await run(input.runner, request(["merge-base", "--", input.baseSha, input.headSha]));
+  if (mergeBaseResult.exitCode !== 0) throw new ExactHeadSnapshotError("Cannot establish merge base for exact-head snapshot");
+  const mergeBase = output(mergeBaseResult).trim();
+  if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new ExactHeadSnapshotError("Exact-head snapshot has an invalid merge base");
+  const manifestResult = await run(input.runner, request(["diff", "--name-status", "-z", "-M", `${mergeBase}..${input.headSha}`]));
   if (manifestResult.exitCode !== 0) throw new ExactHeadSnapshotError("Cannot enumerate exact-head manifest");
   const manifest = paths(output(manifestResult));
   const files = new Map<string, Uint8Array>();
@@ -89,7 +93,7 @@ export async function materializeExactHeadSnapshot(input: {
     if (totalBytes > MAX_TOTAL_FILE_BYTES) throw new ExactHeadSnapshotError("Exact-head snapshot cumulative file limit exceeded");
     files.set(change.newPath, bytes);
   }
-  const diffResult = await run(input.runner, request(["diff", "--no-ext-diff", "--binary", "-M", `${input.baseSha}..${input.headSha}`], MAX_FILE_BYTES));
+  const diffResult = await run(input.runner, request(["diff", "--no-ext-diff", "--binary", "-M", `${mergeBase}..${input.headSha}`], MAX_FILE_BYTES));
   if (diffResult.exitCode !== 0) throw new ExactHeadSnapshotError("Cannot materialize exact-head diff");
   const diff = diffResult.stdoutBytes ?? new TextEncoder().encode(diffResult.stdout);
   if (diff.byteLength > MAX_FILE_BYTES) throw new ExactHeadSnapshotError("Exact-head diff exceeds size limit");

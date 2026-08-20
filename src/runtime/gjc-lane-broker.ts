@@ -49,10 +49,24 @@ export interface GjcLaneReadRequest {
   readonly length?: number;
 }
 
+export type GjcLaneCoverageProof = Readonly<{
+  readonly manifestRead: boolean;
+  readonly prMetadataRead: boolean;
+  readonly ciSummaryRead: boolean;
+  /** Immutable response byte ranges, including overlapping reads. */
+  readonly diffRanges: readonly Readonly<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }> [];
+  readonly diffByteLength: number;
+  readonly complete: boolean;
+}>;
+
 /** Host-owned immutable fact authority. It exposes no filesystem, network, credentials, or checkout. */
 export class GjcLaneReadBroker {
   private nextSequence = 0;
   private responseBytes = 0;
+  private manifestRead = false;
+  private prMetadataRead = false;
+  private ciSummaryRead = false;
+  private readonly diffRanges: Array<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }> = [];
   constructor(
     private readonly allocation: GjcLaneAllocation,
     readonly snapshot: ReviewFactSnapshotV1,
@@ -91,8 +105,39 @@ export class GjcLaneReadBroker {
     const bytes = Buffer.byteLength(canonicalizeJson(value));
     if (bytes > this.maxReadBytes || this.responseBytes + bytes > this.maxResponseBytes) throw new Error("broker response byte budget exceeded");
     this.responseBytes += bytes;
+    if (request.operation === "manifest") this.manifestRead = true;
+    if (request.operation === "pr_metadata") this.prMetadataRead = true;
+    if (request.operation === "ci_summary") this.ciSummaryRead = true;
+    if (request.operation === "read_diff") {
+      const chunk = value as { readonly offset: number; readonly bytesRead: number; readonly eof: boolean };
+      this.diffRanges.push(Object.freeze({ offset: chunk.offset, bytesRead: chunk.bytesRead, eof: chunk.eof }));
+    }
     return value;
   }
+
+  coverageProof(): GjcLaneCoverageProof {
+    const diffRanges = Object.freeze(this.diffRanges.map((range) => Object.freeze({ ...range })));
+    const diffComplete = hasCompleteDiffCoverage(diffRanges, this.snapshot.diff.byteLength);
+    return Object.freeze({
+      manifestRead: this.manifestRead,
+      prMetadataRead: this.prMetadataRead,
+      ciSummaryRead: this.ciSummaryRead,
+      diffRanges,
+      diffByteLength: this.snapshot.diff.byteLength,
+      complete: this.manifestRead && this.prMetadataRead && this.ciSummaryRead && diffComplete,
+    });
+  }
+}
+
+function hasCompleteDiffCoverage(ranges: readonly Readonly<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }>[], byteLength: number): boolean {
+  if (byteLength === 0) return ranges.some((range) => range.offset === 0 && range.bytesRead === 0 && range.eof);
+  const ordered = [...ranges].sort((left, right) => left.offset - right.offset || right.bytesRead - left.bytesRead);
+  let coveredThrough = 0;
+  for (const range of ordered) {
+    if (range.offset > coveredThrough) return false;
+    coveredThrough = Math.max(coveredThrough, range.offset + range.bytesRead);
+  }
+  return coveredThrough === byteLength && ranges.some((range) => range.eof && range.offset + range.bytesRead === byteLength);
 }
 
 function textChunk(bytes: Uint8Array, offset: number, length: number): JsonValue {

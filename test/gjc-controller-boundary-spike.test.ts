@@ -65,4 +65,53 @@ describe("GJC controller/lane blocking boundary spike", () => {
     expect(Object.keys(broker)).not.toContain("network");
     expect(Object.keys(broker)).not.toContain("environment");
   });
+
+  test("host coverage proof rejects no core reads and diff gaps", () => {
+    const create = () => {
+      const { registry } = admitted();
+      const allocation = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+      const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new TextEncoder().encode("abcdef"), files: new Map(), ciSummary: {}, prMetadata: {} });
+      return { allocation, broker: new GjcLaneReadBroker(allocation, snapshot), snapshot };
+    };
+    const absent = create();
+    expect(absent.broker.coverageProof()).toMatchObject({ manifestRead: false, prMetadataRead: false, ciSummaryRead: false, diffRanges: [], complete: false });
+
+    const gap = create();
+    gap.broker.read({ allocationId, generation: "g1", snapshotDigest: gap.snapshot.digest, sequence: 0, operation: "manifest" });
+    gap.broker.read({ allocationId, generation: "g1", snapshotDigest: gap.snapshot.digest, sequence: 1, operation: "pr_metadata" });
+    gap.broker.read({ allocationId, generation: "g1", snapshotDigest: gap.snapshot.digest, sequence: 2, operation: "ci_summary" });
+    gap.broker.read({ allocationId, generation: "g1", snapshotDigest: gap.snapshot.digest, sequence: 3, operation: "read_diff", offset: 0, length: 2 });
+    gap.broker.read({ allocationId, generation: "g1", snapshotDigest: gap.snapshot.digest, sequence: 4, operation: "read_diff", offset: 3, length: 3 });
+    expect(gap.broker.coverageProof()).toMatchObject({ diffRanges: [{ offset: 0, bytesRead: 2, eof: false }, { offset: 3, bytesRead: 3, eof: true }], complete: false });
+  });
+
+  test("host coverage proof accepts overlapping contiguous diff reads only through exact EOF", () => {
+    const { registry } = admitted();
+    const allocation = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+    const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new TextEncoder().encode("abcdef"), files: new Map(), ciSummary: {}, prMetadata: {} });
+    const broker = new GjcLaneReadBroker(allocation, snapshot);
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "manifest" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 1, operation: "pr_metadata" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 2, operation: "ci_summary" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 3, operation: "read_diff", offset: 0, length: 4 });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 4, operation: "read_diff", offset: 3, length: 3 });
+    const proof = broker.coverageProof();
+    expect(proof.complete).toBeTrue();
+    expect(proof.diffRanges).toEqual([{ offset: 0, bytesRead: 4, eof: false }, { offset: 3, bytesRead: 3, eof: true }]);
+    expect(Object.isFrozen(proof)).toBeTrue();
+    expect(Object.isFrozen(proof.diffRanges)).toBeTrue();
+  });
+
+  test("host coverage proof requires an explicit EOF read for an empty diff", () => {
+    const { registry } = admitted();
+    const allocation = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+    const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new Uint8Array(), files: new Map(), ciSummary: {}, prMetadata: {} });
+    const broker = new GjcLaneReadBroker(allocation, snapshot);
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "manifest" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 1, operation: "pr_metadata" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 2, operation: "ci_summary" });
+    expect(broker.coverageProof().complete).toBeFalse();
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 3, operation: "read_diff", offset: 0, length: 1 });
+    expect(broker.coverageProof()).toMatchObject({ diffRanges: [{ offset: 0, bytesRead: 0, eof: true }], complete: true });
+  });
 });

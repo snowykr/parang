@@ -88,17 +88,20 @@ export async function createControllerWorktree(input: {
     await git("init", "--quiet");
     await git("remote", "add", "origin", `https://${host}/${input.repository.owner}/${input.repository.name}.git`);
     try {
-      await git("fetch", "--depth", "1", "origin", input.headSha);
+      await git("fetch", "--no-tags", "origin", input.headSha);
     } catch {
-      await git("fetch", "--depth", "1", "origin", `refs/pull/${input.pullRequestNumber}/head`);
+      await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
     }
     try {
-      await git("fetch", "--depth", "1", "origin", input.baseSha);
+      await git("fetch", "--no-tags", "origin", input.baseSha);
     } catch {
-      await git("fetch", "--depth", "1", "origin", "HEAD");
+      await git("fetch", "--no-tags", "origin", "HEAD");
     }
     if ((await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !== input.headSha.toLowerCase()) throw new Error("fetched head does not match requested exact head");
     if ((await git("rev-parse", "--verify", "--end-of-options", `${input.baseSha}^{commit}`)).toLowerCase() !== input.baseSha.toLowerCase()) throw new Error("fetched base does not match requested exact base");
+    const mergeBase = await git("merge-base", "--", input.baseSha, input.headSha);
+    if (!/^[0-9a-f]{40,64}$/i.test(mergeBase)) throw new Error("cannot establish merge base for exact commits");
+    if ((await git("rev-parse", "--verify", "--end-of-options", `${mergeBase}^{commit}`)).toLowerCase() !== mergeBase.toLowerCase()) throw new Error("merge base is not a commit");
     await git("checkout", "--detach", "--force", input.headSha);
     if ((await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !== input.headSha.toLowerCase()) throw new Error("checked out head does not match requested exact head");
     await git("remote", "set-url", "--push", "origin", "disabled://parang-read-only");

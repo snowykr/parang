@@ -7,12 +7,13 @@ import type { Repositories } from "../storage/repositories.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
 import { StructuredLogger } from "../observability/logger.js";
-import { bunCommandRunner, githubHost, passed, required, storedReviewConfigId } from "./production-command.js";
+import { bunCommandRunner, ciProofPassed, ciStatus, githubHost, isNeedsHuman, required, storedReviewConfigId } from "./production-command.js";
 import { runGjcReviewController, type GjcLaneLauncher } from "./gjc-review-controller.js";
 import { DEFAULT_GJC_PRESET } from "../config/gjc-preset.js";
 import { createProductionLaneLauncher } from "./gjc-production-lane-launcher.js";
 import type { GjcHostModelTransport } from "./gjc-production-lane-launcher.js";
-import { materializeExactHeadSnapshot } from "./gjc-exact-head-snapshot.js";
+import { ExactHeadSnapshotError, materializeExactHeadSnapshot } from "./gjc-exact-head-snapshot.js";
+import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import { controllerPolicyDigestV1, type ControllerSynthesisDecisionV1 } from "../../contracts/review-controller-v1/contract.js";
 import { publishReview } from "../workers/publication.js";
 import { renderCiFailureReview, renderFormalReview } from "../review/renderer.js";
@@ -77,15 +78,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       }
       if (observed.state !== "OPEN" || observed.isDraft) return undefined;
       options.metrics?.api("refresh_ci", "success");
-      const gatingChecks = checks.filter((check) => !isNeedsHuman(check));
       return {
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
-        status: ciPassedOrNonGating(gatingChecks) ? "PASSED" : gatingChecks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" : "PENDING",
+        status: ciStatus(repository, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
-        failedChecks: gatingChecks.filter((check) => check.bucket === "fail" || check.bucket === "FAIL").map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
+        failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
       };
     } catch (error) {
       options.metrics?.api("refresh_ci", "failure");
@@ -212,8 +212,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const reviewPolicyId = controllerPolicyDigestV1(preset);
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
-      const gatingChecks = checks.filter((check) => !isNeedsHuman(check));
-      if (repository.reviewConfigId !== reviewConfigId || pr.state !== "OPEN" || pr.isDraft || pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() || (requiresPassedCi(repository) && !ciPassedOrNonGating(gatingChecks))) {
+      if (repository.reviewConfigId !== reviewConfigId || pr.state !== "OPEN" || pr.isDraft || pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() || (requiresPassedCi(repository) && !ciProofPassed(repository, checks))) {
         if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) {
           await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
         }
@@ -231,7 +230,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         generation, headSha: job.headSha, baseSha: job.baseSha, runner, credential,
       });
       try {
-      const snapshot = await (options.seams?.materializeSnapshot ?? materializeExactHeadSnapshot)({
+      let snapshot: ReviewFactSnapshotV1;
+      try {
+      snapshot = await (options.seams?.materializeSnapshot ?? materializeExactHeadSnapshot)({
         workspacePath: worktree.path,
         runner,
         repository: { owner: repository.owner, name: repository.name },
@@ -244,6 +245,15 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         checks: checks as unknown as JsonValue,
         protection: { state: pr.state, headSha: pr.headRefOid, baseSha: pr.baseRefOid },
       });
+      } catch (error) {
+        if (isSnapshotCapacityError(error)) {
+          return {
+            verdict: "OWNER_CONFIRMATION_REQUIRED",
+            detail: { reason: "Exact-head snapshot exceeds a review authority limit.", limitation: snapshotCapacityDetail(error.message) },
+          };
+        }
+        throw error;
+      }
       let decision: ControllerSynthesisDecisionV1;
       try {
       decision = await runGjcReviewController({
@@ -282,7 +292,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       }
       const ciEvidence = requiresPassedCi(repository)
         ? "Repository policy required passing CI; every gating current check passed before synthesis."
-        : ciPassedOrNonGating(gatingChecks)
+        : ciProofPassed(repository, checks)
           ? "Repository policy did not require passing CI; every gating current check passed before synthesis."
           : "Repository policy permits review before all gating checks pass; the current non-passing checks are recorded above and do not establish that checks passed.";
       const body = decision.decision === "OWNER_CONFIRMATION_REQUIRED" ? undefined : renderFormalReview({
@@ -337,7 +347,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   };
 
   async function isCurrentPublication(
-    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "requirePassedCi">,
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "requirePassedCi" | "requiredCiChecks">,
     pullRequestNumber: number,
     headSha: string,
     baseSha: string | undefined,
@@ -355,7 +365,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (baseSha === undefined || confirmed.baseRefOid.toLowerCase() === baseSha.toLowerCase()) &&
       (reviewConfigId === undefined || options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId) &&
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId &&
-      (!requiresPassedCi(repository) || ciPassedOrNonGating(checks.filter((check) => !isNeedsHuman(check))));
+      (!requiresPassedCi(repository) || ciProofPassed(repository, checks));
   }
 
   /** Re-observes a superseding PR head before recording its CI and scheduling a fresh exact-head review. */
@@ -373,10 +383,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       confirmed.headRefOid.toLowerCase() === staleHeadSha.toLowerCase()) return;
     const currentRepository = options.repositories.getEnabledRepository(repositoryId);
     if (!currentRepository || currentRepository.provider !== "github" || !currentRepository.reviewConfigId) return;
-    const gatingChecks = checks.filter((check) => !isNeedsHuman(check));
-    const status = ciPassedOrNonGating(gatingChecks)
-      ? "PASSED"
-      : gatingChecks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" : "PENDING";
+    const status = ciStatus(currentRepository, checks);
     options.repositories.recordCiAndEnqueue(
       repositoryId,
       pullRequestNumber,
@@ -412,12 +419,11 @@ function positiveIntegerFromEnvironment(environment: Readonly<Record<string, str
   return Number(value);
 }
 
-function isNeedsHuman(check: { readonly name: string; readonly state: string; readonly bucket: string }): boolean {
-  return `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human");
+function isSnapshotCapacityError(error: unknown): error is ExactHeadSnapshotError {
+  return error instanceof ExactHeadSnapshotError && /changed-path limit exceeded|blob exceeds size limit|cumulative file limit exceeded|diff exceeds size limit/.test(error.message);
 }
-
-function ciPassedOrNonGating(checks: readonly { readonly bucket: string }[]): boolean {
-  return checks.length === 0 || passed(checks);
+function snapshotCapacityDetail(message: string): string {
+  return message.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 240);
 }
 
 function actionBody(detail: JsonValue | undefined): string {

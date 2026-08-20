@@ -7,7 +7,7 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { policyReviewConfigId } from "./policy-identity.js";
 import { manualGitHubReviewIntent } from "../ingress/github.js";
 import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
-import { passed } from "../runtime/production-command.js";
+import { ciProofPassed, ciStatus } from "../runtime/production-command.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -37,6 +37,7 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     defaultBranch: repository.defaultBranch,
     enabled: repository.enabled ?? true,
     requirePassedCi: requiresPassedCi(repository),
+    requiredCiChecks: repository.requiredCiChecks ?? [],
 
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
   };
@@ -82,8 +83,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           const pullRequest = await options.gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
           if (pullRequest.state !== "OPEN" || pullRequest.isDraft) return undefined;
           const checks = await options.gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
-          if (requiresPassedCi(repository) && !passed(checks)) return undefined;
-          const status = passed(checks) ? "PASSED" as const : checks.some((check) => check.bucket === "fail" || check.bucket === "FAIL") ? "FAILED" as const : "PENDING" as const;
+          if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
+          const status = ciStatus(repository, checks);
           const observation = {
             repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, headSha: pullRequest.headRefOid,
             baseSha: pullRequest.baseRefOid, reviewConfigId: repository.reviewConfigId, status,

@@ -58,13 +58,17 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
-  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "requirePassedCi"], path);
+  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "requirePassedCi", "requiredCiChecks"], path);
   const provider = stringAt(value, "provider", path);
   if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
   const enabled = value.enabled;
   if (typeof enabled !== "boolean") format(`${path}.enabled`, "must be a boolean; defaults are not applied");
   const requirePassedCi = value.requirePassedCi;
   if (requirePassedCi !== undefined && typeof requirePassedCi !== "boolean") format(`${path}.requirePassedCi`, "must be a boolean");
+  const requiredCiChecks = value.requiredCiChecks;
+  if (requiredCiChecks !== undefined && (!Array.isArray(requiredCiChecks) || requiredCiChecks.some((check) => typeof check !== "string" || check.length === 0 || check.trim() !== check) || new Set(requiredCiChecks).size !== requiredCiChecks.length)) {
+    format(`${path}.requiredCiChecks`, "must be an array of unique non-empty exact check names");
+  }
   const owner = stringAt(value, "owner", path);
   const name = stringAt(value, "name", path);
   const externalId = stringAt(value, "externalId", path);
@@ -78,6 +82,7 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
     defaultBranch: stringAt(value, "defaultBranch", path),
     enabled,
     requirePassedCi: requirePassedCi !== false,
+    requiredCiChecks: requiredCiChecks === undefined ? [] : requiredCiChecks as readonly string[],
   };
 }
 
@@ -233,7 +238,7 @@ function resolveTomlTable(root: UnknownRecord, parts: readonly string[], line: n
   return current;
 }
 
-function parseTomlScalar(value: string, line: number): string | boolean {
+function parseTomlScalar(value: string, line: number): string | boolean | string[] {
   if (value === "true") return true;
   if (value === "false") return false;
   if (value.startsWith('"') && value.endsWith('"')) {
@@ -242,7 +247,13 @@ function parseTomlScalar(value: string, line: number): string | boolean {
       if (typeof parsed === "string") return parsed;
     } catch { /* converted to a ConfigError below */ }
   }
-  format(`line ${line}`, "must be a quoted string or boolean");
+  if (value.startsWith("[") && value.endsWith("]")) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return parsed;
+    } catch { /* converted to a ConfigError below */ }
+  }
+  format(`line ${line}`, "must be a quoted string, boolean, or string array");
 }
 
 export function redactConfig(value: unknown): unknown {

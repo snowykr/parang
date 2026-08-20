@@ -3,6 +3,7 @@ import { access, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
+import { materializeExactHeadSnapshot } from "../src/runtime/gjc-exact-head-snapshot.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 
 async function command(command: string, args: readonly string[], cwd?: string, env?: Readonly<Record<string, string | undefined>>) {
@@ -27,10 +28,15 @@ test("concrete worktree uses exact local commits and cleanup restores readonly d
     await symlink("../../../outside", join(source, "escape-link"));
     await command("git", ["add", "."], source);
     await command("git", ["commit", "--quiet", "-m", "base"], source);
-    const base = await command("git", ["rev-parse", "HEAD"], source);
+    await command("git", ["checkout", "--quiet", "-b", "pr"], source);
     await writeFile(join(source, "review.txt"), "head\n");
     await command("git", ["commit", "--quiet", "-am", "head"], source);
     const head = await command("git", ["rev-parse", "HEAD"], source);
+    await command("git", ["checkout", "--quiet", "master"], source);
+    await writeFile(join(source, "base-only.txt"), "base advanced after branch creation\n");
+    await command("git", ["add", "base-only.txt"], source);
+    await command("git", ["commit", "--quiet", "-m", "base advanced"], source);
+    const base = await command("git", ["rev-parse", "HEAD"], source);
     await command("git", ["clone", "--bare", "--quiet", source, remote]);
 
     const runner: CommandRunner = async (request) => {
@@ -44,6 +50,16 @@ test("concrete worktree uses exact local commits and cleanup restores readonly d
     const workspace = join(root, "workspaces");
     const lease = await createControllerWorktree({ workspaceRoot: workspace, repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, generation: 1, headSha: head, baseSha: base, runner, credential: { kind: "github_user", token: "test" } });
     expect(await command("git", ["rev-parse", "HEAD"], lease.path)).toBe(head);
+    expect(await command("git", ["merge-base", base, head], lease.path)).not.toBe(base);
+    const snapshot = await materializeExactHeadSnapshot({
+      workspacePath: lease.path, runner, repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7,
+      headSha: head, baseSha: base, reviewPolicyId: "d".repeat(64), reviewConfigId: "e".repeat(64), generation: "1",
+      checks: { passed: true }, protection: { state: "OPEN" },
+    });
+    expect(snapshot.baseSha).toBe(base);
+    expect(snapshot.headSha).toBe(head);
+    expect(snapshot.manifest).toEqual([{ status: "M", oldPath: "review.txt", newPath: "review.txt" }]);
+    expect(new TextDecoder().decode(snapshot.diff)).not.toContain("base-only.txt");
     await expect(access(join(lease.path, "review.txt"), 2)).rejects.toThrow();
     expect((await lstat(join(lease.path, "review-link"))).isSymbolicLink()).toBe(true);
     expect((await lstat(join(lease.path, "escape-link"))).isSymbolicLink()).toBe(true);

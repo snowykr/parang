@@ -60,6 +60,7 @@ export function createProductionLaneLauncher(input: {
     }, input.laneTimeoutMs);
     let workerPid: number | undefined;
     let terminal: { readonly protocolSessionId: string; readonly protocolTaskId: string; readonly sdkSessionId: string; readonly sdkTaskId: string; readonly result: unknown } | undefined;
+    let hostCoverage: ReturnType<GjcLaneReadBroker["coverageProof"]> | undefined;
     try {
       input.metrics?.sandbox("started");
       const sandbox = runGjcReviewSandbox({
@@ -168,6 +169,7 @@ export function createProductionLaneLauncher(input: {
                 throw new Error("broker received an invalid lane terminal frame");
               }
               if (request.type === "lane_failed") throw new Error(`isolated lane failed: ${request.error}`);
+              hostCoverage = facts.coverageProof();
               terminal = { protocolSessionId: request.protocolSessionId, protocolTaskId: request.protocolTaskId, sdkSessionId: sdkSessionId!, sdkTaskId: sdkTaskId!, result: request.result };
               continue;
             }
@@ -271,6 +273,12 @@ export function createProductionLaneLauncher(input: {
       }
       if (terminal.protocolSessionId !== protocolSessionNonce || terminal.protocolTaskId !== protocolLaneNonce) {
         throw new Error("isolated lane worker returned an unreserved protocol authority nonce");
+      }
+      if (!hostCoverage) throw new Error("isolated lane worker returned no host coverage proof");
+      if (artifact.status === "COMPLETE" && !hostCoverage.complete) {
+        artifact.status = "INCONCLUSIVE";
+        const limitation = "Host evidence coverage is incomplete; manifest, PR metadata, CI summary, and the full diff must be read.";
+        artifact.limitations = [...artifact.limitations as unknown[], limitation].slice(-25);
       }
       input.metrics?.sandbox("exited");
       return { protocolSessionNonce: terminal.protocolSessionId, protocolLaneNonce: terminal.protocolTaskId, sdkSessionId: terminal.sdkSessionId, sdkTaskId: terminal.sdkTaskId, result: parseControllerLaneResultV1(terminal.result) };

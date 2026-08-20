@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
+import { migrations } from "../src/storage/schema.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
@@ -55,7 +57,7 @@ test("repository CI policy persists and permits a failing exact head without rev
     const repositories = new Repositories(database);
     const head = "a".repeat(40);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, requirePassedCi: false }]);
+    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, requirePassedCi: false, requiredCiChecks: [] }]);
     const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
     expect(job?.state).toBe("QUEUED");
     const running = repositories.claimNextReviewJob();
@@ -64,6 +66,39 @@ test("repository CI policy persists and permits a failing exact head without rev
     expect(repositories.heartbeatReviewJob(running!.id, running!.claimToken!)).toBe("renewed");
   } finally {
     database.close();
+  }
+});
+test("repository required CI checks persist as a durable exact-name policy", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"] });
+    expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"] }]);
+    expect(database.sqlite.query<{ required_ci_checks: string }, [string]>("SELECT required_ci_checks FROM repositories WHERE id = ?").get(repository.id))
+      .toEqual({ required_ci_checks: '["unit","lint"]' });
+  } finally {
+    database.close();
+  }
+});
+test("the contiguous required-CI-check migration defaults existing repositories safely", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-storage-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+    for (const migration of migrations.slice(0, -1)) {
+      legacy.exec(migration.sql);
+      legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, "2000-01-01T00:00:00.000Z");
+    }
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
+      .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
+    legacy.close();
+    const migrated = new ParangDatabase(path);
+    expect(new Repositories(migrated).listRepositories()[0]?.requiredCiChecks).toEqual([]);
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 19 });
+    migrated.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 test("repository identity conflicts preserve the original row and its foreign-key work", () => {

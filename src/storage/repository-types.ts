@@ -13,6 +13,7 @@ export interface RepositoryInput {
   readonly defaultBranch: string;
   readonly enabled?: boolean;
   readonly requirePassedCi?: boolean;
+  readonly requiredCiChecks?: readonly string[];
 
   readonly reviewConfigId?: string;
   readonly githubHost?: string;
