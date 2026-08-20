@@ -19,6 +19,15 @@ test("GJC has one global preset and rejects per-axis execution selectors", () =>
   expect(resolveValidatedGjcPreset("alternate", { has: (name) => name === "alternate" })).toBe("alternate");
 });
 
+test("configuration validates the concurrent review limit", () => {
+  const base = { providers: {}, repositories: [] };
+  expect(parseConfig({ ...base, maxConcurrentReviews: 5 }).maxConcurrentReviews).toBe(5);
+  expect(loadConfigText("maxConcurrentReviews = 2\nrepositories = []\n[providers.github]")).toMatchObject({ maxConcurrentReviews: 2 });
+  for (const value of [0, -1, 1.5, "3"]) {
+    expect(() => parseConfig({ ...base, maxConcurrentReviews: value })).toThrow("maxConcurrentReviews: must be a positive safe integer");
+  }
+});
+
 test("configuration accepts GitHub as the only provider", () => {
   const config = parseConfig({
     providers: { github: { apiUrl: "https://api.github.com" } },

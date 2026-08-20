@@ -55,11 +55,16 @@ function fakeSessionFactory(invoked: { value: number }, malformed = false, misma
   } });
 }
 
-function gateway(reviews: Array<Record<string, unknown>>): GhGateway {
+function gateway(
+  reviews: Array<Record<string, unknown>>,
+  priorReviews: readonly { readonly state: string; readonly commitId: string; readonly login: string; readonly submittedAt: string }[] = [],
+  reviewRequests: readonly { readonly login: string; readonly requestedAt: string }[] = [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
+): GhGateway {
   const pr = { number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
   return {
     verifyUser: async () => ({ login: "parang-bot" }), getPullRequest: async () => pr,
     listReviewRequestedPullRequests: async () => [{ number: 7, headSha: pr.headRefOid, baseSha: pr.baseRefOid }],
+    getPullRequestReviews: async () => priorReviews, getPullRequestReviewRequests: async () => reviewRequests,
     getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
     preflightFormalReview: async () => undefined,
     run: async (args) => {
@@ -103,6 +108,25 @@ test("production ingress queues an exact head and ships one formal controller re
     expect(cancelControllerReview(repositories, runtime, terminalSession.sessionId)).toBe("terminal");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state).toBe(jobStateBeforeTerminalCancel);
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1").get(job!.id)?.state).toBe(runStateBeforeTerminalCancel);
+  } finally { database.close(); }
+});
+
+test("a submitted review suppresses an older still-visible review request", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews, [{ state: "CHANGES_REQUESTED", commitId: head, login: "parang-bot", submittedAt: "2026-08-20T00:01:00Z" }]),
+      launchLane: async () => { throw new Error("already-reviewed head must not launch lanes"); },
+      createWorktree: async () => { throw new Error("already-reviewed head must not create a worktree"); },
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(reviews).toEqual([]);
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "CANCELLED" });
   } finally { database.close(); }
 });
 
@@ -248,6 +272,7 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
       const api: GhGateway = {
         verifyUser: async () => ({ login: "parang-bot" }),
         listReviewRequestedPullRequests: async () => [{ number: 7, headSha: nextHead, baseSha: base }],
+        getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
         getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: nextHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
         getPullRequestChecks: async () => [check],
         run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
@@ -281,6 +306,7 @@ test("a head that changes while rollover checks are observed is not queued", asy
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
       listReviewRequestedPullRequests: async () => [{ number: 7, headSha: finalHead, baseSha: base }],
+      getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
       getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads < 3 ? intermediateHead : finalHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
       run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
@@ -307,6 +333,7 @@ test("a head change immediately before formal POST publishes nothing stale and q
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
       listReviewRequestedPullRequests: async () => [{ number: 7, headSha: nextHead, baseSha: base }],
+      getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
       getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads >= 5 ? nextHead : head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
       preflightFormalReview: async () => undefined,

@@ -94,7 +94,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           return { repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, actor: request.actor, headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid, presetId: repository.reviewConfigId, pullRequestUrl: request.pullRequestUrl };
         },
       },
-      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }); },
+      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }, undefined, true); },
     });
     return { review: await dispatcher.dispatch(intent) };
   };

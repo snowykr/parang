@@ -89,7 +89,7 @@ export async function dispatchGitHubWebhookReview(
   return intent === undefined ? "ignored" : dispatcher.dispatch(intent);
 }
 
-export function githubPollReviewIntent(request: Omit<ReviewRequestIntent, "source" | "dedupeKey" | "headSha" | "baseSha"> & { readonly headSha: string; readonly baseSha: string }): ReviewRequestIntent {
+export function githubPollReviewIntent(request: Omit<ReviewRequestIntent, "source" | "dedupeKey" | "headSha" | "baseSha"> & { readonly headSha: string; readonly baseSha: string; readonly reviewRequestAt?: string }): ReviewRequestIntent {
   if (!sha.test(request.headSha) || !sha.test(request.baseSha) || !nonEmpty(request.actor)) throw new TypeError("Poll request must contain an actor and exact 40-character heads");
-  return { ...request, source: "github_poll" as ReviewRequestSource, dedupeKey: `${request.repositoryId}:${request.pullRequestNumber}:${request.headSha}:${request.presetId}` };
+  return { ...request, source: "github_poll" as ReviewRequestSource, dedupeKey: `${request.repositoryId}:${request.pullRequestNumber}:${request.headSha}:${request.presetId}:${request.reviewRequestAt ?? "manual"}` };
 }

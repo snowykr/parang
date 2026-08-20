@@ -115,7 +115,6 @@ export function startDaemonLifecycle(
     if (stopped || discovering || !runtime.discoverOpenPullRequests) return;
     discovering = true;
     try {
-      const existing = new Set(repositories.listPendingCiObservations().map((pending) => `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`));
       for (const stored of repositories.listEnabledRepositories()) {
         if (stopped) break;
         const repository = policyRepository(stored);
@@ -127,8 +126,6 @@ export function startDaemonLifecycle(
           unique.add(key);
         }
         for (const pending of discovered) {
-          const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
-          if (existing.has(key)) continue;
           const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha);
           if (!observation) continue;
           if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()) throw new Error("CI refresh did not return the discovered pull request's exact head");
@@ -141,7 +138,6 @@ export function startDaemonLifecycle(
           } else processCiObservation(repositories, observation);
           if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
           runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
-          existing.add(key);
         }
       }
     } catch (error) {

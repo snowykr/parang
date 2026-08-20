@@ -164,6 +164,22 @@ test("an in-progress check defers review until the exact head has no running che
   } finally { database.close(); }
 });
 
+test("a fresh review request requeues a failed review even when CI failed", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected a claimed review");
+    repositories.failReviewJob(running.id, running.claimToken, "prior publication failed");
+
+    expect(processCiObservation(repositories, {
+      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "FAILED", reviewRequestAt: "2026-08-20T00:00:00Z", baseSha, reviewConfigId: repository.reviewConfigId,
+    })).toMatchObject({ state: "QUEUED", headSha });
+  } finally { database.close(); }
+});
+
 test("CI failure rendering is structured, bounded, and neutralized", () => {
   const rendered = renderCiFailureReview({
     reviewedHeadSha: headSha,

@@ -139,7 +139,7 @@ function parseIngress(value: unknown): ChatIngressConfig {
 
 export function parseConfig(value: unknown): ParangConfig {
   if (!isRecord(value)) format("config", "must be an object");
-  noUnknownKeys(value, ["providers", "repositories", "notifications", "gjc", "ingress"], "config");
+  noUnknownKeys(value, ["providers", "repositories", "maxConcurrentReviews", "notifications", "gjc", "ingress"], "config");
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
@@ -159,11 +159,17 @@ export function parseConfig(value: unknown): ParangConfig {
     if (!providers[repository.provider]) format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
   }
   const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
+  const maxConcurrentReviews = value.maxConcurrentReviews;
+  if (maxConcurrentReviews !== undefined && (typeof maxConcurrentReviews !== "number" || !Number.isSafeInteger(maxConcurrentReviews) || maxConcurrentReviews < 1)) {
+    format("maxConcurrentReviews", "must be a positive safe integer");
+  }
+  const validMaxConcurrentReviews = maxConcurrentReviews as number | undefined;
   const gjc = parseGjc(value.gjc);
   const ingress = value.ingress === undefined ? undefined : parseIngress(value.ingress);
   return {
     providers,
     repositories,
+    ...(validMaxConcurrentReviews === undefined ? {} : { maxConcurrentReviews: validMaxConcurrentReviews }),
     gjc,
     ...(notifications === undefined ? {} : { notifications }),
     ...(ingress === undefined ? {} : { ingress }),
@@ -241,9 +247,13 @@ function resolveTomlTable(root: UnknownRecord, parts: readonly string[], line: n
   return current;
 }
 
-function parseTomlScalar(value: string, line: number): string | boolean | string[] {
+function parseTomlScalar(value: string, line: number): string | boolean | number | string[] {
   if (value === "true") return true;
   if (value === "false") return false;
+  if (/^(?:0|[1-9][0-9]*)$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
   if (value.startsWith('"') && value.endsWith('"')) {
     try {
       const parsed: unknown = JSON.parse(value);

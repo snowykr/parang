@@ -13,6 +13,8 @@ export interface CiObservation {
   readonly status: CiStatus;
   /** True only when GitHub reports an exact-head Check Run as in progress. */
   readonly running?: boolean;
+  /** Timestamp of the review-request event that admitted this exact-head review. */
+  readonly reviewRequestAt?: string;
   readonly sourceUrl?: string;
   readonly baseSha?: string;
   readonly reviewConfigId?: string;
@@ -32,5 +34,6 @@ export function processCiObservation(repositories: Repositories, observation: Ci
     observation.sourceUrl,
     identity,
     observation.running === true,
+    observation.reviewRequestAt !== undefined,
   );
 }

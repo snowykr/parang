@@ -307,7 +307,7 @@ test("daemon periodically refreshes a PASSED exact head while its review remains
     database.close();
   }
 });
-test("daemon startup backfills discovered open pull requests exactly once", async () => {
+test("daemon startup refreshes discovered pull requests on every startup", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -335,7 +335,7 @@ test("daemon startup backfills discovered open pull requests exactly once", asyn
     await stopSecond();
 
     expect(discoveries).toBe(2);
-    expect(refreshes).toBe(3);
+    expect(refreshes).toBe(4);
     expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, headSha }]);
   } finally {
     database.close();

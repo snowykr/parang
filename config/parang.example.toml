@@ -12,6 +12,9 @@
 # Operate one daemon per durable database. On restart, recovery reaps abandoned
 # controller lanes, replays only current exact-head work, and observes ambiguous
 # publication attempts before it permits another action.
+# Maximum pull-request reviews executing at once. Each review runs its five
+# analysis lanes in parallel. Set this for the host's available CPU and memory.
+maxConcurrentReviews = 3
 [providers.github]
 apiUrl = "https://api.github.com"
 

@@ -32,7 +32,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const repositories = new Repositories(database);
     seedRepositoryPolicies(config, repositories);
     const createdRuntime = runtime ?? await createProductionRuntime({ config, repositories, metrics, ...(modelTransport === undefined ? {} : { modelTransport }) });
-    const daemonRuntime = { ...createdRuntime, metrics };
+    const daemonRuntime = { ...createdRuntime, metrics, maxConcurrentReviews: config.maxConcurrentReviews ?? 3 };
     await provisionSeededRepositories(config, repositories, createProductionRepositoryCliApiFromEnvironment(config, repositories));
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const stopCleanup = startCleanupWorker({
@@ -55,6 +55,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
         baseSha: observation.baseSha,
         presetId,
         pullRequestUrl: `https://${repository.githubHost ?? "github.com"}/${repository.externalId}/pull/${observation.pullRequestNumber}`,
+        ...(observation.reviewRequestAt === undefined ? {} : { reviewRequestAt: observation.reviewRequestAt }),
       }));
     });
     const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
@@ -128,7 +129,7 @@ function createReviewIngress(
   return { targets, reviews: new ReviewIngressDispatcher({
     repositories,
     resolver,
-    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }); },
+    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }, undefined, true); },
     ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
   }) };
 }

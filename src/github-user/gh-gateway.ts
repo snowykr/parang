@@ -1,6 +1,6 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviews, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
+import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviewRequests, getPullRequestReviews, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 
 export interface GitHubUserIdentity { readonly login: string; }
@@ -18,7 +18,8 @@ export interface PullRequestData {
   readonly mergeable: string;
 }
 export interface PullRequestCheck { readonly name: string; readonly state: string; readonly bucket: string; readonly link: string | null; readonly workflow: string | null; readonly running?: boolean; }
-export interface PullRequestReview { readonly state: string; readonly commitId: string; readonly login: string; }
+export interface PullRequestReview { readonly state: string; readonly commitId: string; readonly login: string; readonly submittedAt: string; }
+export interface PullRequestReviewRequest { readonly login: string; readonly requestedAt: string; }
 export interface OpenPullRequest { readonly number: number; readonly headSha: string; readonly baseSha: string; }
 export interface RepositoryPreflight {
   readonly login: string;
@@ -32,6 +33,7 @@ export interface GhGateway {
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
+  getPullRequestReviewRequests?(pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]>;
   getPullRequestCommitMessages?(pr: PullRequestRef): Promise<readonly string[]>;
   preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string }>, expectedLogin?: string): Promise<RepositoryPreflight>;
   createPullRequestWebhook?(repository: Readonly<{ owner: string; name: string }>, url: string, secret: string): Promise<GitHubWebhook>;
@@ -78,6 +80,7 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     getPullRequest: (pr) => getPullRequest(run, pr),
     getPullRequestChecks: (pr) => getPullRequestChecks(run, pr),
     getPullRequestReviews: (pr) => getPullRequestReviews(run, pr),
+    getPullRequestReviewRequests: (pr) => getPullRequestReviewRequests(run, pr),
     getPullRequestCommitMessages: (pr) => getPullRequestCommitMessages(run, pr),
     async preflightFormalReview(pr): Promise<void> {
       assertPullRequestRef(pr);

@@ -26,7 +26,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       .run(id, repositoryId, pullRequestNumber, headSha, status, now(), sourceUrl ?? null);
     return id;
   }
-  recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false): ReviewJob | null {
+  recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false, force = false): ReviewJob | null {
     return this.database.transaction(() => {
       const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl);
       const repository = this.getEnabledRepository(repositoryId);
@@ -51,7 +51,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         !/^[0-9a-f]{64}$/i.test(identity.reviewConfigId)) {
         throw new TypeError("current base SHA and review policy identity are required");
       }
-      return this.enqueueReviewForPassedHead(repositoryId, pullRequestNumber, headSha, identity, snapshotId);
+      return this.enqueueReviewForPassedHead(repositoryId, pullRequestNumber, headSha, identity, snapshotId, force);
     });
   }
 
@@ -99,7 +99,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       return result.changes === 1 ? { ...mapJob(completed), state: "QUEUED", requestedAt } : null;
     });
   }
-  enqueueReviewForPassedHead(repositoryId: string, pullRequestNumber: number, headSha: string, identity?: ReviewIdentity, snapshotId?: string): ReviewJob | null {
+  enqueueReviewForPassedHead(repositoryId: string, pullRequestNumber: number, headSha: string, identity?: ReviewIdentity, snapshotId?: string, force = false): ReviewJob | null {
     if (!identity?.baseSha || !identity.reviewConfigId) throw new TypeError("current base SHA and review policy identity are required");
     return this.database.transaction(() => {
       const repository = this.getEnabledRepository(repositoryId);
@@ -112,11 +112,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
       ).get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
       if (existing !== null && existing !== undefined && existing.state === "RUNNING") return mapJob(existing);
-      if (existing?.state === "FAILED") return mapJob(existing);
+      if (existing?.state === "FAILED" && !force) return mapJob(existing);
       if (existing?.state === "COMPLETED") {
         const rerun = this.database.sqlite.query<{ found: number }, [string, number, string, string]>("SELECT EXISTS(SELECT 1 FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = ?1 AND snapshots.pull_request_number = ?2 AND snapshots.head_sha = ?3 AND snapshots.status != 'PASSED' AND snapshots.rowid > (SELECT authorization.rowid FROM review_jobs AS jobs JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id WHERE jobs.id = ?4)) AS found")
           .get(repositoryId, pullRequestNumber, headSha, existing.id);
-        if (rerun?.found !== 1) return mapJob(existing);
+        if (rerun?.found !== 1 && !force) return mapJob(existing);
       }
       if (existing) {
         const requestedAt = now();

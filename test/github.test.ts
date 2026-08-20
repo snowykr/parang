@@ -205,18 +205,28 @@ test("review gateway accepts the REST review shape and rejects incomplete review
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: JSON.stringify([
-      [{ id: 1, state: "APPROVED", commit_id: "a".repeat(40), user: { login: "reviewer" } }],
-      [{ id: 2, state: "APPROVED", commit_id: "b".repeat(40), user: { login: "reviewer" } }],
+      [{ id: 1, state: "APPROVED", commit_id: "a".repeat(40), submitted_at: "2026-08-20T00:00:00Z", user: { login: "reviewer" } }],
+      [{ id: 2, state: "APPROVED", commit_id: "b".repeat(40), submitted_at: "2026-08-20T00:01:00Z", user: { login: "reviewer" } }],
     ]),
     stderr: "",
   }));
   await expect(gateway.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 }))
-    .resolves.toEqual([{ state: "APPROVED", commitId: "b".repeat(40), login: "reviewer" }]);
+    .resolves.toEqual([{ state: "APPROVED", commitId: "b".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:01:00Z" }]);
 
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0, stdout: JSON.stringify([[{ id: 1, state: "APPROVED", user: { login: "reviewer" } }]]), stderr: "",
   }));
   await expect(malformed.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("commit_id");
+});
+test("review request timeline preserves reviewer and request timestamp", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify([[{ event: "review_requested", created_at: "2026-08-20T00:02:00Z", requested_reviewer: { login: "reviewer" } }, { event: "commented", created_at: "2026-08-20T00:03:00Z" }]]),
+    stderr: "",
+  }));
+
+  await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
+    .resolves.toEqual([{ login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" }]);
 });
 test("preflight accepts ruleset-only required checks when classic protection is absent", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {

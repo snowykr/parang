@@ -1,6 +1,6 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
-import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-gateway.js";
+import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview, PullRequestReviewRequest } from "./gh-gateway.js";
 import { GhApiError } from "./gh-gateway-repository.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
@@ -54,11 +54,24 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
   const effective = new Map<string, PullRequestReview & { readonly id: number }>();
   for (const entry of values) {
     const review = object(entry);
-    const current = { id: number(review.id, "id"), state: string(review.state, "state"), commitId: string(review.commit_id, "commit_id"), login: string(object(review.user).login, "user.login") };
+    const current = { id: number(review.id, "id"), state: string(review.state, "state"), commitId: string(review.commit_id, "commit_id"), login: string(object(review.user).login, "user.login"), submittedAt: string(review.submitted_at, "submitted_at") };
     const previous = effective.get(current.login.toLowerCase());
     if (previous === undefined || current.id > previous.id) effective.set(current.login.toLowerCase(), current);
   }
   return [...effective.values()].map(({ id: _id, ...review }) => review);
+}
+
+/** Returns durable review-request events, including requests made after a prior review. */
+export async function getPullRequestReviewRequests(run: Run, pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]> {
+  assertPullRequestRef(pr);
+  const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(pr)}/issues/${pr.number}/timeline?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh review-request timeline must be a slurped array");
+  return values.flatMap((entry) => {
+    const event = object(entry);
+    if (event.event !== "review_requested") return [];
+    const requested = event.requested_reviewer;
+    if (requested === null || typeof requested !== "object" || Array.isArray(requested)) return [];
+    return [{ login: string((requested as Record<string, unknown>).login, "requested_reviewer.login"), requestedAt: string(event.created_at, "created_at") }];
+  });
 }
 
 export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promise<readonly PullRequestCheck[]> {
