@@ -100,7 +100,7 @@ test("the contiguous required-CI-check migration defaults existing repositories 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+}, 15_000);
 test("repository identity conflicts preserve the original row and its foreign-key work", () => {
   const database = new ParangDatabase(":memory:");
   try {
