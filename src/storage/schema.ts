@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 20;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -410,5 +410,9 @@ CREATE UNIQUE INDEX review_lane_allocations_sdk_identity ON review_lane_allocati
   {
     version: 19,
     sql: "ALTER TABLE repositories ADD COLUMN required_ci_checks TEXT NOT NULL DEFAULT '[]';",
+  },
+  {
+    version: 20,
+    sql: "ALTER TABLE repositories ADD COLUMN comment_on_self_review INTEGER NOT NULL DEFAULT 1 CHECK (comment_on_self_review IN (0, 1));",
   },
 ];

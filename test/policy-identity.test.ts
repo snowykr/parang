@@ -15,7 +15,7 @@ test("policy identity binds effective preset, protocol, lane broker and renderer
   expect(binding).toMatchObject({ protocol: REVIEW_CONTROLLER_PROTOCOL_V1, effectivePreset: preset, lanes: ["A1", "A2", "A3", "A4", "A5"] });
   expect(binding.broker).toMatchObject({ protocol: "review-lane-read-broker-v1" });
   expect(binding.renderer).toMatchObject({ protocol: "review-renderer-v1" });
-  const expected = sha256Hex(canonicalizeJson({ repository: { ...repository, requirePassedCi: true, requiredCiChecks: [] }, providers: {}, controllerPolicy: { protocol: REVIEW_CONTROLLER_PROTOCOL_V1, effectivePreset: preset, policyBinding: binding, policyBindingDigest: controllerPolicyDigestV1(preset) } } as unknown as JsonValue));
+  const expected = sha256Hex(canonicalizeJson({ repository: { ...repository, requirePassedCi: true, requiredCiChecks: [], commentOnSelfReview: true }, providers: {}, controllerPolicy: { protocol: REVIEW_CONTROLLER_PROTOCOL_V1, effectivePreset: preset, policyBinding: binding, policyBindingDigest: controllerPolicyDigestV1(preset) } } as unknown as JsonValue));
   expect(policyReviewConfigId(repository, {}, preset)).toBe(expected);
 });
 
@@ -26,4 +26,5 @@ test("policy identity rotates for an effective global preset change", () => {
 test("policy identity rotates when passed-CI admission changes", () => {
   expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId({ ...repository, requirePassedCi: false }));
   expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId({ ...repository, requiredCiChecks: ["required"] }));
+  expect(policyReviewConfigId(repository)).not.toBe(policyReviewConfigId({ ...repository, commentOnSelfReview: false }));
 });

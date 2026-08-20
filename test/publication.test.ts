@@ -8,14 +8,87 @@ const headSha = "a".repeat(40);
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
 
-function gateway(run: GhGateway["run"]): GhGateway {
+function gateway(run: GhGateway["run"], authorLogin = "another-user"): GhGateway {
   return {
     verifyUser: async () => ({ login: "owner" }),
-    getPullRequest: async () => ({ number: pr.number, headRefOid: headSha, baseRefOid: "b".repeat(40), state: "OPEN" as const, isDraft: false, mergeable: "MERGEABLE" as const }),
+    getPullRequest: async () => ({ number: pr.number, authorLogin, headRefOid: headSha, baseRefOid: "b".repeat(40), state: "OPEN" as const, isDraft: false, mergeable: "MERGEABLE" as const }),
     getPullRequestChecks: async () => { throw new Error("unexpected"); },
     run,
   };
 }
+
+test("self-authored reviews publish the canonical reserved body as an issue comment", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "Canonical review body\n<!-- parang:self:APPROVED -->";
+    const requests: string[][] = [];
+    const api = gateway(async (args) => {
+      requests.push([...args]);
+      return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" };
+    }, "OWNER");
+
+    await expect(publishReview("APPROVED", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body,
+    })).resolves.toMatchObject({ kind: "published", publication: { publication: "pr_comment", body } });
+
+    expect(requests).toEqual([
+      ["api", "repos/acme/widget/issues/7/comments", "--method", "GET", "--paginate", "--slurp"],
+      ["api", "repos/acme/widget/issues/7/comments", "--method", "POST", "--raw-field", `body=${body}`],
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("self-authored review comments reconcile by their deterministic marker", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "Canonical review body\n<!-- parang:self:dedupe -->";
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("GET")) return { exitCode: 0, stdout: JSON.stringify([[{ body, user: { login: "owner" } }]]), stderr: "" };
+      posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    }, "owner");
+    const reservation = repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", { body });
+    if (!reservation) throw new Error("reservation must be created");
+    repositories.markActionAmbiguous(repository.id, pr.number, headSha, "publish:APPROVED", reservation.claimToken);
+
+    await expect(publishReview("APPROVED", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, commentOnSelfReview: true,
+    })).resolves.toMatchObject({ kind: "reconciled", publication: { publication: "pr_comment" } });
+    expect(posts).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("non-self and disabled self-review fallback retain formal review publication", async () => {
+  for (const [authorLogin, commentOnSelfReview] of [["another-user", true], ["owner", false]] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      const body = `Canonical review body\n<!-- parang:formal:${authorLogin} -->`;
+      const requests: string[][] = [];
+      const api = gateway(async (args) => {
+        requests.push([...args]);
+        return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" };
+      }, authorLogin);
+      await expect(publishReview("APPROVED", {
+        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, commentOnSelfReview,
+      })).resolves.toMatchObject({ kind: "published", publication: { publication: "formal_review", body } });
+      expect(requests[0]?.[1]).toBe("repos/acme/widget/pulls/7/reviews");
+      expect(requests[1]?.[1]).toBe("repos/acme/widget/pulls/7/reviews");
+    } finally {
+      database.close();
+    }
+  }
+});
 
 test("ambiguous publication remains reserved for marker reconciliation and is not republished", async () => {
   const database = new ParangDatabase(":memory:");
@@ -147,7 +220,7 @@ test("a head change after the final currentness observation prevents the formal-
     const api: GhGateway = {
       verifyUser: async () => ({ login: "owner" }),
       getPullRequest: async () => ({
-        number: pr.number,
+        number: pr.number, authorLogin: "another-user",
         headRefOid: currentHead,
         baseRefOid: "b".repeat(40),
         state: "OPEN",
@@ -163,6 +236,40 @@ test("a head change after the final currentness observation prevents the formal-
     const outcome = await publishReview("APPROVED", {
       repositories, repositoryId: repository.id, gateway: api, pr,
       body: "Review body\n<!-- parang:race:test -->",
+      isCurrent: async () => {
+        if (++observations === 3) currentHead = "c".repeat(40);
+        return true;
+      },
+    });
+    expect(outcome.kind).toBe("ambiguous");
+    expect(posts).toBe(0);
+  } finally {
+    database.close();
+  }
+});
+test("a head change before a self-review comment prevents its POST", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let currentHead = headSha;
+    let observations = 0;
+    let posts = 0;
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "owner" }),
+      getPullRequest: async () => ({
+        number: pr.number, authorLogin: "owner", headRefOid: currentHead, baseRefOid: "b".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      }),
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    };
+    const outcome = await publishReview("APPROVED", {
+      repositories, repositoryId: repository.id, gateway: api, pr,
+      body: "Canonical review body\n<!-- parang:comment-race:test -->",
+      commentOnSelfReview: true,
       isCurrent: async () => {
         if (++observations === 3) currentHead = "c".repeat(40);
         return true;

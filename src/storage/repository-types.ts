@@ -14,6 +14,7 @@ export interface RepositoryInput {
   readonly enabled?: boolean;
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
+  readonly commentOnSelfReview?: boolean;
 
   readonly reviewConfigId?: string;
   readonly githubHost?: string;

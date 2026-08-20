@@ -16,6 +16,7 @@ export interface PolicyRepositoryIdentityV1 {
   readonly enabled?: boolean;
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
+  readonly commentOnSelfReview?: boolean;
 }
 
 export interface PolicyProviderIdentityV1 {
@@ -42,6 +43,7 @@ export function policyReviewConfigId(
       enabled: repository.enabled !== false,
       requirePassedCi: repository.requirePassedCi !== false,
       requiredCiChecks: repository.requiredCiChecks ?? [],
+      commentOnSelfReview: repository.commentOnSelfReview !== false,
     },
     providers: providerConfig,
     controllerPolicy: {

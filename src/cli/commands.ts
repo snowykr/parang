@@ -85,15 +85,17 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
 
 async function addRepository(arguments_: readonly string[], api: RepositoryCliApi, io: CliIo): Promise<number> {
   const values = parseFlags(arguments_);
-  const allowed = ["id", "provider", "external-id", "owner", "name", "default-branch", "enabled"];
+  const allowed = ["id", "provider", "external-id", "owner", "name", "default-branch", "enabled", "comment-on-self-review"];
   for (const key of Object.keys(values)) if (!allowed.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
   try {
     const repository = parseRepository({
       id: required(values, "id"), provider: required(values, "provider"), externalId: required(values, "external-id"),
       owner: required(values, "owner"), name: required(values, "name"), defaultBranch: required(values, "default-branch"),
       enabled: required(values, "enabled") === "true",
+      ...(values["comment-on-self-review"] === undefined ? {} : { commentOnSelfReview: values["comment-on-self-review"] === "true" }),
     });
     if (values.enabled !== "true" && values.enabled !== "false") throw new CliUsageError("--enabled must be true or false; defaults are not applied");
+    if (values["comment-on-self-review"] !== undefined && values["comment-on-self-review"] !== "true" && values["comment-on-self-review"] !== "false") throw new CliUsageError("--comment-on-self-review must be true or false");
     await api.add(repository);
     io.writeStdout(json({ added: repository }));
     return 0;

@@ -13,7 +13,7 @@ function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
 }
 
 const repository: RepositoryConfig = {
-  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, requirePassedCi: true, requiredCiChecks: [],
+  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, requirePassedCi: true, requiredCiChecks: [], commentOnSelfReview: true,
 };
 
 test("CLI drives repository lifecycle with JSON output through an injected API", async () => {
@@ -66,9 +66,9 @@ test("CLI persists formal-review repository lifecycle configuration", async () =
   };
   expect(await runCli([
     "repo", "add", "--id", "widget-review", "--provider", "github", "--external-id", "acme/widget",
-    "--owner", "acme", "--name", "widget", "--default-branch", "main", "--enabled", "true",
+    "--owner", "acme", "--name", "widget", "--default-branch", "main", "--enabled", "true", "--comment-on-self-review", "false",
   ], { repositories: api, io: output.io })).toBe(0);
-  expect(added).toMatchObject({ id: "widget-review" });
+  expect(added).toMatchObject({ id: "widget-review", commentOnSelfReview: false });
   expect(output.stderr).toEqual([]);
 });
 test("CLI production repository lifecycle uses an injected GitHub USER runner and durable state", async () => {

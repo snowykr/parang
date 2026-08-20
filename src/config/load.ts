@@ -58,13 +58,15 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
-  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "requirePassedCi", "requiredCiChecks"], path);
+  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"], path);
   const provider = stringAt(value, "provider", path);
   if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
   const enabled = value.enabled;
   if (typeof enabled !== "boolean") format(`${path}.enabled`, "must be a boolean; defaults are not applied");
   const requirePassedCi = value.requirePassedCi;
   if (requirePassedCi !== undefined && typeof requirePassedCi !== "boolean") format(`${path}.requirePassedCi`, "must be a boolean");
+  const commentOnSelfReview = value.commentOnSelfReview;
+  if (commentOnSelfReview !== undefined && typeof commentOnSelfReview !== "boolean") format(`${path}.commentOnSelfReview`, "must be a boolean");
   const requiredCiChecks = value.requiredCiChecks;
   if (requiredCiChecks !== undefined && (!Array.isArray(requiredCiChecks) || requiredCiChecks.some((check) => typeof check !== "string" || check.length === 0 || check.trim() !== check) || new Set(requiredCiChecks).size !== requiredCiChecks.length)) {
     format(`${path}.requiredCiChecks`, "must be an array of unique non-empty exact check names");
@@ -83,6 +85,7 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
     enabled,
     requirePassedCi: requirePassedCi !== false,
     requiredCiChecks: requiredCiChecks === undefined ? [] : requiredCiChecks as readonly string[],
+    commentOnSelfReview: commentOnSelfReview !== false,
   };
 }
 

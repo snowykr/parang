@@ -38,6 +38,7 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     enabled: repository.enabled ?? true,
     requirePassedCi: requiresPassedCi(repository),
     requiredCiChecks: repository.requiredCiChecks ?? [],
+    commentOnSelfReview: repository.commentOnSelfReview !== false,
 
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
   };

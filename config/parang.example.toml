@@ -34,6 +34,8 @@ requirePassedCi = true
 # Exact names of checks that must appear once and pass. Empty requires at least
 # one observed non-needs-human check and requires every such check to pass.
 requiredCiChecks = []
+# Default true. Set false to keep self-review results out of PR comments.
+commentOnSelfReview = true
 
 # Disabled repositories remain configured but are not polled.
 [[repositories]]
@@ -46,6 +48,7 @@ defaultBranch = "main"
 enabled = false
 requirePassedCi = true
 requiredCiChecks = []
+commentOnSelfReview = true
 
 # Chat ingress is optional and accepts only `review <PR URL>`, `status [id]`,
 # and `cancel <id>`. The daemon exposes fixed signed endpoints

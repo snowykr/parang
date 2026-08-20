@@ -24,6 +24,8 @@ export interface PublicationDependencies {
   readonly isCurrent: () => Promise<boolean>;
   readonly pr: HeadPullRequestRef;
   readonly body: string;
+  /** Publish a PR comment rather than an unavailable self-review. */
+  readonly commentOnSelfReview?: boolean;
   /** Overrides verdict-scoped deduplication for a distinct publication generation. */
   readonly actionKey?: string;
 }
@@ -35,7 +37,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
   const actionKey = dependencies.actionKey ?? `publish:${verdict}`;
   let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
   if (reservation === null) {
-    const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body);
+    const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview);
     if (existing) {
       if (repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) {
         const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
@@ -54,7 +56,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
       repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
       return { kind: "stale" };
     }
-    const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body);
+    const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview);
     if (existing) {
       repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
       return await dependencies.isCurrent() ? { kind: "reconciled", publication: existing } : { kind: "stale" };
@@ -71,7 +73,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     }
     const publication = await withActionHeartbeat(
       () => repositories.heartbeatActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken),
-      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body),
+      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview),
     );
     repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return await dependencies.isCurrent() ? { kind: "published", publication } : { kind: "stale" };

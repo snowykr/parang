@@ -218,7 +218,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       reviewConfigId,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
-    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId);
+    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview);
   }
 }
 

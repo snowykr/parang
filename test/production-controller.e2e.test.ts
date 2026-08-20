@@ -56,7 +56,7 @@ function fakeSessionFactory(invoked: { value: number }, malformed = false, misma
 }
 
 function gateway(reviews: Array<Record<string, unknown>>): GhGateway {
-  const pr = { number: 7, headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
+  const pr = { number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
   return {
     verifyUser: async () => ({ login: "parang-bot" }), getPullRequest: async () => pr,
     getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
@@ -246,7 +246,7 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
       repositories.upsertRepository(policyRepository);
       const api: GhGateway = {
         verifyUser: async () => ({ login: "parang-bot" }),
-        getPullRequest: async () => ({ number: 7, headRefOid: nextHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+        getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: nextHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
         getPullRequestChecks: async () => [check],
         run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
       };
@@ -278,7 +278,7 @@ test("a head that changes while rollover checks are observed is not queued", asy
     let pullReads = 0;
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
-      getPullRequest: async () => ({ number: 7, headRefOid: ++pullReads < 3 ? intermediateHead : finalHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads < 3 ? intermediateHead : finalHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
       run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
     };
@@ -303,7 +303,7 @@ test("a head change immediately before formal POST publishes nothing stale and q
     const reviews: Array<Record<string, unknown>> = [];
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
-      getPullRequest: async () => ({ number: 7, headRefOid: ++pullReads >= 7 ? nextHead : head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads >= 7 ? nextHead : head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
       preflightFormalReview: async () => undefined,
       run: async (args) => {

@@ -33,6 +33,15 @@ test("pending pull request checks are parsed from gh exit code 8 output", async 
   })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]);
   expect(request?.args).not.toContain("--required");
 });
+test("pull request author data is required for self-review safety", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ number: 42, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40), baseRefName: "main", title: "PR", body: "", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+    stderr: "",
+  }));
+
+  await expect(gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow();
+});
 test("no required checks reported yet are treated as an empty check list", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 1,

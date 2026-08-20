@@ -33,9 +33,9 @@ export async function listOpenPullRequests(run: Run, repository: RepositoryRef):
 
 export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<PullRequestData> {
   assertPullRequestRef(pr);
-  const result = await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "number,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable"]);
+  const result = await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "number,author,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable"]);
   const value = object(parseJson(result.stdout));
-  return { number: number(value.number, "number"), headRefOid: string(value.headRefOid, "headRefOid"), baseRefOid: string(value.baseRefOid, "baseRefOid"), baseRefName: string(value.baseRefName, "baseRefName"), title: string(value.title, "title"), body: string(value.body, "body"), state: string(value.state, "state"), isDraft: boolean(value.isDraft, "isDraft"), mergeable: string(value.mergeable, "mergeable") };
+  return { number: number(value.number, "number"), authorLogin: string(object(value.author).login, "author.login"), headRefOid: string(value.headRefOid, "headRefOid"), baseRefOid: string(value.baseRefOid, "baseRefOid"), baseRefName: string(value.baseRefName, "baseRefName"), title: string(value.title, "title"), body: string(value.body, "body"), state: string(value.state, "state"), isDraft: boolean(value.isDraft, "isDraft"), mergeable: string(value.mergeable, "mergeable") };
 }
 
 export async function getPullRequestCommitMessages(run: Run, pr: PullRequestRef): Promise<readonly string[]> {

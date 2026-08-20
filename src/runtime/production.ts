@@ -129,6 +129,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       },
       pr: { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber, headSha: observation.headSha },
       body,
+      commentOnSelfReview: repository.commentOnSelfReview ?? true,
       actionKey: "publish-ci:CHANGES_REQUESTED",
     });
       options.metrics?.api("publish", "success");
@@ -177,7 +178,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (actionKey === "publish-ci:CHANGES_REQUESTED") {
         const body = actionBody(options.repositories.actionReservationDetail(repository.id, pullRequestNumber, headSha, actionKey));
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha };
-        const existing = await findPublishedVerdict(gateway, "CHANGES_REQUESTED", pr, body);
+        const existing = await findPublishedVerdict(gateway, "CHANGES_REQUESTED", pr, body, repository.commentOnSelfReview ?? true);
         if (existing) {
           options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
           const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body });
@@ -202,6 +203,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         isCurrent: () => isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET)),
         pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha },
         body,
+        commentOnSelfReview: repository.commentOnSelfReview ?? true,
         actionKey,
       });
       if (outcome.kind === "stale") {
@@ -329,6 +331,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
         body,
+        commentOnSelfReview: repository.commentOnSelfReview ?? true,
       });
       if (body !== undefined) options.metrics?.api("publish", "success");
       } catch (error) {

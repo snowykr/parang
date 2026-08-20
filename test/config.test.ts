@@ -35,6 +35,7 @@ test("configuration accepts GitHub as the only provider", () => {
 
   expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });
   expect(config.repositories[0]?.requirePassedCi).toBeTrue();
+  expect(config.repositories[0]?.commentOnSelfReview).toBeTrue();
 });
 
 test("repository CI policy defaults to passed checks and accepts only booleans", () => {
@@ -45,6 +46,9 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
   expect(parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "unit"] }] }).repositories[0]?.requiredCiChecks).toEqual(["lint", "unit"]);
   expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requirePassedCi: "false" }] }))
     .toThrow(new ConfigError("repositories[0].requirePassedCi: must be a boolean"));
+  expect(parseConfig({ providers: { github: {} }, repositories: [{ ...repository, commentOnSelfReview: false }] }).repositories[0]?.commentOnSelfReview).toBeFalse();
+  expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, commentOnSelfReview: "false" }] }))
+    .toThrow(new ConfigError("repositories[0].commentOnSelfReview: must be a boolean"));
   expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "lint"] }] }))
     .toThrow(new ConfigError("repositories[0].requiredCiChecks: must be an array of unique non-empty exact check names"));
 });

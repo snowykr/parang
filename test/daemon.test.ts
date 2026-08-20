@@ -62,6 +62,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
       name: repository.name,
       defaultBranch: repository.defaultBranch,
       enabled: true,
+      commentOnSelfReview: false,
     };
     const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured] };
     repositories.upsertRepository({ ...configured, reviewConfigId: "0".repeat(64), webhookUrl: "https://parang.example/hook", webhookId: 42 });
@@ -70,6 +71,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
 
     expect(repositories.listRepositories()[0]).toMatchObject({
       reviewConfigId: policyReviewConfigId(configured, config.providers),
+      commentOnSelfReview: false,
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
     });
@@ -435,7 +437,7 @@ test("production refresh persists a closed exact head without querying checks", 
         }
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ number: 7, headRefOid: headSha, baseRefOid: baseSha, baseRefName: "main", title: "", body: "", state: "CLOSED", isDraft: false, mergeable: "MERGEABLE" }),
+          stdout: JSON.stringify({ number: 7, headRefOid: headSha, baseRefOid: baseSha, baseRefName: "main", title: "", body: "", author: { login: "contributor" }, state: "CLOSED", isDraft: false, mergeable: "MERGEABLE" }),
           stderr: "",
         };
       },

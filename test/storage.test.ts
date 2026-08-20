@@ -57,7 +57,7 @@ test("repository CI policy persists and permits a failing exact head without rev
     const repositories = new Repositories(database);
     const head = "a".repeat(40);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, requirePassedCi: false, requiredCiChecks: [] }]);
+    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, requirePassedCi: false, requiredCiChecks: [], commentOnSelfReview: true }]);
     const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
     expect(job?.state).toBe("QUEUED");
     const running = repositories.claimNextReviewJob();
@@ -68,19 +68,19 @@ test("repository CI policy persists and permits a failing exact head without rev
     database.close();
   }
 });
-test("repository required CI checks persist as a durable exact-name policy", () => {
+test("repository review policy persists durable comment fallback configuration", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"] });
-    expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"] }]);
-    expect(database.sqlite.query<{ required_ci_checks: string }, [string]>("SELECT required_ci_checks FROM repositories WHERE id = ?").get(repository.id))
-      .toEqual({ required_ci_checks: '["unit","lint"]' });
+    repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false });
+    expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false }]);
+    expect(database.sqlite.query<{ required_ci_checks: string; comment_on_self_review: number }, [string]>("SELECT required_ci_checks, comment_on_self_review FROM repositories WHERE id = ?").get(repository.id))
+      .toEqual({ required_ci_checks: '["unit","lint"]', comment_on_self_review: 0 });
   } finally {
     database.close();
   }
 });
-test("the contiguous required-CI-check migration defaults existing repositories safely", async () => {
+test("the contiguous comment fallback migration enables existing repositories", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-storage-migration-"));
   const path = join(root, "parang.sqlite");
   try {
@@ -94,8 +94,8 @@ test("the contiguous required-CI-check migration defaults existing repositories 
       .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
     legacy.close();
     const migrated = new ParangDatabase(path);
-    expect(new Repositories(migrated).listRepositories()[0]?.requiredCiChecks).toEqual([]);
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 19 });
+    expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 20 });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });

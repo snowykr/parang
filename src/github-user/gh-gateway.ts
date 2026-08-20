@@ -6,6 +6,8 @@ import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-
 export interface GitHubUserIdentity { readonly login: string; }
 export interface PullRequestData {
   readonly number: number;
+  /** Login of the GitHub account that opened the pull request. */
+  readonly authorLogin: string;
   readonly headRefOid: string;
   readonly baseRefOid: string;
   readonly baseRefName?: string;
