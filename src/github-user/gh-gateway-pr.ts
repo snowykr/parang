@@ -1,5 +1,5 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef, type RepositoryRef } from "./types.js";
-import { boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
+import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview } from "./gh-gateway.js";
 import { GhApiError } from "./gh-gateway-repository.js";
 
@@ -9,15 +9,16 @@ function isNoChecksYet(error: GhApiError): boolean {
     && error.stdout.trim().length === 0
     && /^no (?:required )?checks reported on the '[^\r\n']+' branch$/i.test(error.stderr.trim());
 }
-export async function listOpenPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
-  const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(repository)}/pulls?state=open&per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh open pull requests JSON must be a slurped array");
+export async function listReviewRequestedPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
+  const values = parseJson((await run(["pr", "list", "--repo", repositorySlug(repository), "--state", "open", "--search", "review-requested:@me", "--limit", "1000", "--json", "number,headRefOid,baseRefOid"])).stdout);
+  if (!Array.isArray(values)) throw new Error("gh review-requested pull requests JSON must be an array");
   const pullRequests = new Map<number, OpenPullRequest>();
   for (const entry of values) {
     const pull = object(entry);
     const current = {
       number: number(pull.number, "number"),
-      headSha: string(object(pull.head).sha, "head.sha"),
-      baseSha: string(object(pull.base).sha, "base.sha"),
+      headSha: string(pull.headRefOid, "headRefOid"),
+      baseSha: string(pull.baseRefOid, "baseRefOid"),
     };
     if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
     assertHeadSha(current.headSha);
@@ -71,12 +72,19 @@ export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promis
   }
   const values = parseJson(output);
   if (!Array.isArray(values)) throw new Error("gh checks JSON must be an array");
+  const head = object(parseJson((await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "headRefOid"])).stdout));
+  const headSha = string(head.headRefOid, "headRefOid");
+  const pages = array(parseJson((await run(["api", `repos/${repositorySlug(pr)}/commits/${headSha}/check-runs?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout), "gh check-runs JSON must be a paginated array");
+  const runningNames = new Set(pages.flatMap((page) => array(object(page).check_runs, "gh check-runs page must contain an array"))
+    .filter((entry) => string(object(entry).status, "check_runs.status") === "in_progress")
+    .map((entry) => string(object(entry).name, "check_runs.name")));
   return values.map((entry) => {
     const check = object(entry);
     const link = check.link;
     const workflow = check.workflow;
     if (link !== null && typeof link !== "string") throw new Error("gh JSON field link must be a string or null");
     if (workflow !== null && typeof workflow !== "string") throw new Error("gh JSON field workflow must be a string or null");
-    return { name: string(check.name, "name"), state: string(check.state, "state"), bucket: string(check.bucket, "bucket"), link, workflow };
+    const name = string(check.name, "name");
+    return { name, state: string(check.state, "state"), bucket: string(check.bucket, "bucket"), link, workflow, running: runningNames.has(name) };
   });
 }

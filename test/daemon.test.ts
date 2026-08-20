@@ -81,6 +81,42 @@ test("daemon startup reconciles a stale repository policy identity without chang
 });
 
 const baseSha = "b".repeat(40);
+
+test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    for (const pullRequestNumber of [7, 8, 9, 10]) {
+      repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    }
+    const started: number[] = [];
+    const releases = new Map<number, () => void>();
+    const waitForStarts = async (count: number): Promise<void> => {
+      for (let attempt = 0; attempt < 50 && started.length < count; attempt += 1) await Bun.sleep(2);
+      expect(started).toHaveLength(count);
+    };
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async (job) => {
+        started.push(job.pullRequestNumber);
+        await new Promise<void>((resolve) => releases.set(job.pullRequestNumber, resolve));
+        return { verdict: "APPROVED", detail: {} };
+      },
+      maxConcurrentReviews: 3,
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await waitForStarts(3);
+    expect(new Set(started).size).toBe(3);
+    releases.get(started[0]!)!();
+    await waitForStarts(4);
+    expect(new Set(started).size).toBe(4);
+    for (const release of releases.values()) release();
+    await stop();
+  } finally { database.close(); }
+});
 const reviewIdentity = { baseSha, reviewConfigId: repository.reviewConfigId };
 const dispatchPassedReview = (repositories: Repositories) => async (observation: CiObservation): Promise<void> => {
   if (observation.baseSha === undefined || observation.reviewConfigId === undefined) return;

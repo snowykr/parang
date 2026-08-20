@@ -1,6 +1,6 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviews, listOpenPullRequests } from "./gh-gateway-pr.js";
+import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviews, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 
 export interface GitHubUserIdentity { readonly login: string; }
@@ -17,7 +17,7 @@ export interface PullRequestData {
   readonly isDraft: boolean;
   readonly mergeable: string;
 }
-export interface PullRequestCheck { readonly name: string; readonly state: string; readonly bucket: string; readonly link: string | null; readonly workflow: string | null; }
+export interface PullRequestCheck { readonly name: string; readonly state: string; readonly bucket: string; readonly link: string | null; readonly workflow: string | null; readonly running?: boolean; }
 export interface PullRequestReview { readonly state: string; readonly commitId: string; readonly login: string; }
 export interface OpenPullRequest { readonly number: number; readonly headSha: string; readonly baseSha: string; }
 export interface RepositoryPreflight {
@@ -28,7 +28,7 @@ export interface RepositoryPreflight {
 export interface GitHubWebhook { readonly id: number; readonly active: boolean; readonly url: string; readonly events: readonly string[]; }
 export interface GhGateway {
   verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity>;
-  listOpenPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
+  listReviewRequestedPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
@@ -90,7 +90,7 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     },
     preflightRepository: (repository, expectedLogin) => preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
     createPullRequestWebhook: (repository, url, secret) => createPullRequestWebhook(run, runner, env, repository, url, secret),
-    listOpenPullRequests: (repository) => listOpenPullRequests(run, repository),
+    listReviewRequestedPullRequests: (repository) => listReviewRequestedPullRequests(run, repository),
     async removePullRequestWebhooks(repository, hookId): Promise<void> {
       if (!Number.isSafeInteger(hookId) || hookId < 1) throw new TypeError("GitHub webhook ID must be a positive safe integer");
       await run(["api", `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks/${hookId}`, "--method", "DELETE"]);

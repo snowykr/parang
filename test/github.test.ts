@@ -19,6 +19,8 @@ test("pending pull request checks are parsed from gh exit code 8 output", async 
   let request: CommandRequest | undefined;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     request = input;
+    if (input.args[0] === "pr" && input.args[1] === "view") return { exitCode: 0, stdout: JSON.stringify({ headRefOid: "a".repeat(40) }), stderr: "" };
+    if (input.args[0] === "api") return { exitCode: 0, stdout: JSON.stringify([{ check_runs: [] }]), stderr: "" };
     return {
       exitCode: 8,
       stdout: JSON.stringify([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]),
@@ -30,8 +32,8 @@ test("pending pull request checks are parsed from gh exit code 8 output", async 
     owner: "acme",
     repo: "widget",
     number: 42,
-  })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]);
-  expect(request?.args).not.toContain("--required");
+  })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI", running: false }]);
+  expect(request?.args).toContain("--slurp");
 });
 test("pull request author data is required for self-review safety", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
@@ -43,17 +45,34 @@ test("pull request author data is required for self-review safety", async () => 
   await expect(gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow();
 });
 test("no required checks reported yet are treated as an empty check list", async () => {
-  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 1,
-    stdout: "",
-    stderr: "no required checks reported on the 'develop' branch",
-  }));
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view") return { exitCode: 0, stdout: JSON.stringify({ headRefOid: "a".repeat(40) }), stderr: "" };
+    if (input.args[0] === "api") return { exitCode: 0, stdout: JSON.stringify([{ check_runs: [] }]), stderr: "" };
+    return { exitCode: 1, stdout: "", stderr: "no required checks reported on the 'develop' branch" };
+  });
 
   await expect(gateway.getPullRequestChecks!({
     owner: "acme",
     repo: "widget",
     number: 42,
   })).resolves.toEqual([]);
+});
+test("in-progress check runs are marked running while queued checks remain reviewable", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "checks") return { exitCode: 0, stdout: JSON.stringify([
+      { name: "running", state: "PENDING", bucket: "pending", link: null, workflow: "CI" },
+      { name: "queued", state: "PENDING", bucket: "pending", link: null, workflow: "CI" },
+    ]), stderr: "" };
+    if (input.args[0] === "pr" && input.args[1] === "view") return { exitCode: 0, stdout: JSON.stringify({ headRefOid: "a".repeat(40) }), stderr: "" };
+    if (input.args[0] === "api") return { exitCode: 0, stdout: JSON.stringify([{ check_runs: [
+      { name: "running", status: "in_progress" }, { name: "queued", status: "queued" },
+    ] }]), stderr: "" };
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
+  });
+
+  await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toMatchObject([
+    { name: "running", running: true }, { name: "queued", running: false },
+  ]);
 });
 test("unrelated gh exit code 1 check failures are rejected", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
@@ -226,42 +245,43 @@ test("preflight permits no merge method only for review-only repositories", asyn
   const repository = { owner: "acme", name: "widget", defaultBranch: "main" };
   await expect(gateway.preflightRepository!(repository)).resolves.toMatchObject({ requiredChecks: expect.any(Array) });
 });
-test("open pull request discovery paginates and deduplicates repeated items", async () => {
+test("review-request discovery queries the authenticated user's open requests and deduplicates repeated items", async () => {
   let request: CommandRequest | undefined;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     request = input;
     return {
       exitCode: 0,
       stdout: JSON.stringify([
-        [{ number: 2, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }],
-        [{ number: 2, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }, { number: 1, head: { sha: "c".repeat(40) }, base: { sha: "d".repeat(40) } }],
+        { number: 2, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) },
+        { number: 2, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) },
+        { number: 1, headRefOid: "c".repeat(40), baseRefOid: "d".repeat(40) },
       ]),
       stderr: "",
     };
   });
-  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
+  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
     { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40) },
     { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40) },
   ]);
-  expect(request?.args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100", "--method", "GET", "--paginate", "--slurp"]);
+  expect(request?.args).toEqual(["pr", "list", "--repo", "acme/widget", "--state", "open", "--search", "review-requested:@me", "--limit", "1000", "--json", "number,headRefOid,baseRefOid"]);
   expect(request?.env.GH_TOKEN).toBe("test-token");
 });
 
-test("open pull request discovery rejects malformed or unknown response shapes", async () => {
+test("review-request discovery rejects malformed response shapes", async () => {
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify([[{ number: 0, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }]]), stderr: "",
+    exitCode: 0, stdout: JSON.stringify([{ number: 0, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) }]), stderr: "",
   }));
-  await expect(malformed.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("positive integer");
+  await expect(malformed.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("positive integer");
 
   const unknown = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify([{ number: 1, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) } }]), stderr: "",
+    exitCode: 0, stdout: JSON.stringify({ number: 1 }), stderr: "",
   }));
-  await expect(unknown.listOpenPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("slurped array");
+  await expect(unknown.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("review-requested pull requests JSON must be an array");
 });
 
-test("open pull request discovery returns an empty paginated result", async () => {
+test("review-request discovery returns an empty result", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0, stdout: "[]", stderr: "",
   }));
-  await expect(gateway.listOpenPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
+  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
 });

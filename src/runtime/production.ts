@@ -5,7 +5,7 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { dirname, resolve } from "node:path";
 
 import type { Repositories } from "../storage/repositories.js";
-import type { CiObservation } from "../workers/ci-gate.js";
+import { processCiObservation, type CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { bunCommandRunner, ciProofPassed, ciStatus, githubHost, isNeedsHuman, required, storedReviewConfigId } from "./production-command.js";
@@ -72,6 +72,16 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     onWorkerExited: (pid) => workerPids.delete(pid),
   });
   const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
+  const isReviewRequested = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha: string): Promise<boolean> => {
+    if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
+    return (await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name }))
+      .some((pullRequest) => pullRequest.number === pullRequestNumber && pullRequest.headSha.toLowerCase() === headSha.toLowerCase());
+  };
+  const hasReviewRequest = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number): Promise<boolean> => {
+    if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
+    return (await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name }))
+      .some((pullRequest) => pullRequest.number === pullRequestNumber);
+  };
   const refreshCi = async (repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> => {
     try {
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
@@ -89,11 +99,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       }
       if (observed.state !== "OPEN" || observed.isDraft) return undefined;
       options.metrics?.api("refresh_ci", "success");
+      const running = checks.some((check) => check.running === true);
       return {
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
         status: ciStatus(repository, checks),
+        running,
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
         failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
@@ -125,6 +137,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         const after = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         return after.state === "OPEN" && !after.isDraft && after.headRefOid.toLowerCase() === observation.headSha.toLowerCase()
+          && !checks.some((check) => check.running === true)
           && checks.some((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL"));
       },
       pr: { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber, headSha: observation.headSha },
@@ -156,12 +169,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     abortReviewSession(sessionId, reason): void {
       activeReviewAborters.get(sessionId)?.abort(new DOMException(reason, "AbortError"));
     },
+    isReviewRequested,
     refreshCi,
     publishCiFailure,
     clearCiFailure,
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
-      if (repository.provider !== "github" || !gateway.listOpenPullRequests) throw new Error("Authenticated GitHub open pull request discovery is unavailable");
-      const pullRequests = await gateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
+      if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
+      const pullRequests = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
       return pullRequests.map((pr) => ({
         repositoryId: repository.id,
         pullRequestNumber: pr.number,
@@ -221,10 +235,21 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const repository = options.repositories.getEnabledRepository(job.repositoryId);
       if (!repository || repository.provider !== "github") throw new Error("production review requires an enabled GitHub repository");
       if (!job.reviewConfigId) throw new Error("production review requires an effective review configuration");
+      if (!await hasReviewRequest(repository, job.pullRequestNumber)) {
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { reason: "Review request is no longer active for this exact head." }, completion: "cancel" };
+      }
       const reviewConfigId = job.reviewConfigId;
       const reviewPolicyId = controllerPolicyDigestV1(preset);
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
+      if (checks.some((check) => check.running === true)) {
+        options.repositories.recordCiAndEnqueue(job.repositoryId, job.pullRequestNumber, job.headSha, ciStatus(repository, checks), undefined, { baseSha: job.baseSha, reviewConfigId }, true);
+        return {
+          verdict: "OWNER_CONFIRMATION_REQUIRED",
+          detail: { reason: "CI is still running for this exact head." },
+          completion: "cancel",
+        };
+      }
       if (repository.reviewConfigId !== reviewConfigId || pr.state !== "OPEN" || pr.isDraft || pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() || (requiresPassedCi(repository) && !ciProofPassed(repository, checks))) {
         if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) {
           await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
@@ -345,7 +370,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         throw new Error("Formal review publication is duplicate and requires reconciliation");
       }
       if (publication?.kind === "stale") {
-        await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
+        const observation = await refreshCi({ ...repository, enabled: repository.enabled ?? true }, job.pullRequestNumber, job.headSha);
+        if (observation && await isReviewRequested(repository, job.pullRequestNumber, job.headSha)) processCiObservation(options.repositories, observation);
+        else await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
       }
       return {
         verdict: decision.decision === "APPROVED" ? "APPROVED" : decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "OWNER_CONFIRMATION_REQUIRED",
@@ -373,12 +400,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) ||
       (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) ||
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return false;
+    if (!await isReviewRequested(repository, pullRequestNumber, headSha)) return false;
     const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     return confirmed.state === "OPEN" && !confirmed.isDraft && confirmed.headRefOid.toLowerCase() === headSha.toLowerCase() &&
       (baseSha === undefined || confirmed.baseRefOid.toLowerCase() === baseSha.toLowerCase()) &&
       (reviewConfigId === undefined || options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId) &&
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId &&
+      !checks.some((check) => check.running === true) &&
       (!requiresPassedCi(repository) || ciProofPassed(repository, checks));
   }
 
@@ -405,6 +434,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       status,
       undefined,
       { baseSha: confirmed.baseRefOid, reviewConfigId: currentRepository.reviewConfigId },
+      checks.some((check) => check.running === true),
     );
   }
 }

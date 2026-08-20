@@ -111,13 +111,12 @@ function createReviewIngress(
     async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined> {
       const repository = repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
-      const discovered = intent.headSha === undefined
-        ? (await runtime.discoverOpenPullRequests?.(policyRepository(repository)) ?? []).find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber)
-        : undefined;
-      const headSha = discovered?.headSha ?? intent.headSha;
+      const discovered = (await runtime.discoverOpenPullRequests?.(policyRepository(repository)) ?? [])
+        .find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber);
+      const headSha = discovered?.headSha;
       if (headSha === undefined) return undefined;
       const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha);
-      if (!observation || (requiresPassedCi(repository) && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return undefined;
+      if (!observation || observation.running || (requiresPassedCi(repository) && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return undefined;
       repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
       return {
         repositoryId: repository.id, pullRequestNumber: observation.pullRequestNumber, actor: intent.actor,

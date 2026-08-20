@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { renderCiFailureReview, renderFormalReview } from "../src/review/renderer.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
@@ -129,6 +130,40 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
   }
 });
 
+test("cancelled CI observations are recorded without attempting to queue a review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const runtime = {
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED" as const }),
+      executeReview: async () => { throw new Error("cancelled CI must not start a review"); },
+    };
+    const webhook = { deliveryId: "cancelled-ci", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
+
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    expect(database.sqlite.query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({ status: "CANCELLED" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally { database.close(); }
+});
+
+test("an in-progress check defers review until the exact head has no running checks", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+
+    expect(processCiObservation(repositories, {
+      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "FAILED", running: true, baseSha, reviewConfigId: repository.reviewConfigId,
+    })).toBeNull();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    expect(processCiObservation(repositories, {
+      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "FAILED", baseSha, reviewConfigId: repository.reviewConfigId,
+    })).toMatchObject({ repositoryId: repository.id, headSha });
+  } finally { database.close(); }
+});
+
 test("CI failure rendering is structured, bounded, and neutralized", () => {
   const rendered = renderCiFailureReview({
     reviewedHeadSha: headSha,
@@ -187,6 +222,25 @@ test("formal rendering follows the reference section order and preserves only va
   expect(rendered).toContain("**[P1] Missing validation.**  \n   **Reference:** `src/api.ts:42-44`  ");
   expect(rendered).toContain("**[P3]** Legacy finding without a source &lt;tag&gt;");
   expect(rendered).toContain("| A2. Architecture / Correctness / Failure | CHANGES_REQUESTED | Reviewed failures. |");
-  expect(rendered).toContain("Needs-human checks are non-gating and excluded from the verdict");
+  expect(rendered).toContain("1 needs-human check is non-gating and excluded from the verdict");
   expect(rendered.match(/CI is pending for integration coverage/g)).toHaveLength(1);
+});
+
+test("formal CI summaries do not dump passing or pending check names", () => {
+  const rendered = renderFormalReview({
+    verdict: "APPROVED", summary: "Reviewed.", findings: [], verification: ["CI results were observed."],
+    ciChecks: [
+      ...Array.from({ length: 10 }, (_, index) => ({ name: `passing-${index}`, state: "SUCCESS", bucket: "pass" })),
+      ...Array.from({ length: 10 }, (_, index) => ({ name: `pending-${index}`, state: "PENDING", bucket: "pending" })),
+      { name: "failure-0", state: "FAILURE", bucket: "fail" },
+    ],
+    limitations: [], axisCoverage: { A1: "Reviewed.", A2: "Reviewed.", A3: "Reviewed.", A4: "Reviewed.", A5: "Reviewed." },
+    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    reviewedHeadSha: headSha, baseSha, evidenceDigest: "f".repeat(64), marker: `review:${headSha}`,
+  });
+
+  expect(rendered).toContain("CI summary: 10 passing, 1 failing, 10 pending/cancelled/skipped.");
+  expect(rendered).toContain("failure-0");
+  expect(rendered).not.toContain("passing-0");
+  expect(rendered).not.toContain("pending-0");
 });

@@ -26,11 +26,19 @@ export class RepositoryWork extends RepositoryLifecycle {
       .run(id, repositoryId, pullRequestNumber, headSha, status, now(), sourceUrl ?? null);
     return id;
   }
-  recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity): ReviewJob | null {
+  recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false): ReviewJob | null {
     return this.database.transaction(() => {
       const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl);
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
+      if (running) {
+        const timestamp = now();
+        this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'CI is running for this head' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING')")
+          .run(timestamp, repositoryId, pullRequestNumber, headSha);
+        this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'CI is running for this head', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('QUEUED', 'RUNNING')")
+          .run(timestamp, repositoryId, pullRequestNumber, headSha);
+        return null;
+      }
       if (status !== "PASSED" && requiresPassedCi(repository)) {
         const timestamp = now();
         this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'CI is no longer passed for this head' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING')")

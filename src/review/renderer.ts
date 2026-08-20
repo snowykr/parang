@@ -78,12 +78,10 @@ function renderCiSummary(
   const passing = considered.filter((check) => check.bucket.toLowerCase() === "pass");
   const failing = considered.filter((check) => check.bucket.toLowerCase() === "fail");
   const unavailable = considered.filter((check) => !passing.includes(check) && !failing.includes(check));
-  const names = (items: readonly { readonly name: string }[], limit = 8) => items.slice(0, limit).map((check) => `\`${clean(check.name, 160)}\``).join(", ");
+  const names = (items: readonly { readonly name: string }[], limit = 3) => items.slice(0, limit).map((check) => `\`${clean(check.name, 120)}\``).join(", ");
   const lines = [`- CI summary: ${passing.length} passing, ${failing.length} failing, ${unavailable.length} pending/cancelled/skipped.`];
   if (failing.length) lines.push(`- Failing checks: ${names(failing)}.`);
-  if (unavailable.length) lines.push(`- Non-successful checks without pass evidence: ${names(unavailable)}.`);
-  if (needsHuman.length) lines.push(`- Needs-human checks are non-gating and excluded from the verdict: ${names(needsHuman)}.`);
-  if (passing.length) lines.push(`- Passing evidence reviewed: ${names(passing)}.`);
+  if (needsHuman.length) lines.push(`- ${needsHuman.length} needs-human check${needsHuman.length === 1 ? " is" : "s are"} non-gating and excluded from the verdict.`);
   return lines;
 }
 
