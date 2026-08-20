@@ -9,6 +9,7 @@ import { processCiObservation, type CiObservation } from "../../workers/ci-gate.
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
 import { runOneReview } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
+import { MAX_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
   readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup"; readonly error: unknown;
@@ -182,7 +183,7 @@ export function startDaemonLifecycle(
     try { await reconcile(); await refreshPendingCi(); await discoverOpenPullRequests(); } finally { periodicReconciliation = false; }
   };
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
-  if (!Number.isSafeInteger(configuredMaxConcurrentReviews) || configuredMaxConcurrentReviews < 1) throw new TypeError("maxConcurrentReviews must be a positive safe integer");
+  if (!Number.isSafeInteger(configuredMaxConcurrentReviews) || configuredMaxConcurrentReviews < 1 || configuredMaxConcurrentReviews > MAX_DASHBOARD_CONCURRENCY) throw new TypeError(`maxConcurrentReviews must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
   // The durable dashboard target is read at every scheduling turn. Lowering it
   // therefore lets active workers finish naturally while preventing new claims.
   const concurrencyTarget = (): number => {

@@ -8,6 +8,7 @@ type JobRow = { id: string; repository_id: string; pull_request_number: number; 
 const mapJob = (row: JobRow): ReviewJob => ({ id: row.id, repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, baseSha: row.base_sha, reviewConfigId: row.review_config_id, state: row.state, priority: row.priority, requestedAt: row.requested_at });
 const TERMINAL_ERROR_LIMIT = 2_000;
 const DASHBOARD_JOB_LIMIT = 200;
+export const MAX_DASHBOARD_CONCURRENCY = 32;
 function terminalError(error: string): string {
   const sanitized = error.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, TERMINAL_ERROR_LIMIT);
   return sanitized || "Unknown review execution failure";
@@ -39,7 +40,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   setDashboardConcurrencyTarget(target: number): number {
-    if (!Number.isSafeInteger(target) || target < 1) throw new TypeError("dashboard concurrency target must be a positive safe integer");
+    if (!Number.isSafeInteger(target) || target < 1 || target > MAX_DASHBOARD_CONCURRENCY) throw new TypeError(`dashboard concurrency target must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
     const timestamp = now();
     this.database.sqlite.query(`INSERT INTO dashboard_settings (id, max_concurrent_reviews, updated_at)
       VALUES (1, ?, ?)
@@ -142,9 +143,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       // A job owns at most one current controller generation. Mark that
       // generation terminal as part of the same durable transition; the
       // runtime abort hook then stops its in-memory work by job identity.
-      const session = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string]>(
-        "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
-      ).get(existing.repository_id, existing.pull_request_number, existing.head_sha, existing.base_sha);
+      const session = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string, string]>(
+        "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
+      ).get(existing.repository_id, existing.pull_request_number, existing.head_sha, existing.base_sha, existing.review_config_id);
       if (session) {
         this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')")
           .run(cancellation, timestamp, timestamp, session.id, session.generation);

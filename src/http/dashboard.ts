@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 
 /** The bounded status projection returned by the daemon's dashboard controls. */
 export interface DashboardJob {
@@ -175,7 +176,7 @@ function card(job){const el=document.createElement('article');el.className='card
 function jobsFrom(status){const jobs=Array.isArray(status.jobs)?status.jobs:[];const waiting=Array.isArray(status.waitingForCi)?status.waitingForCi.map(item=>({id:'waiting:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,state:'WAITING FOR CI ('+item.status+')',priority:0,cancellable:false})):[];return [...jobs,...waiting]}
 function draw(status){const jobs=jobsFrom(status), groups=new Map();for(const job of jobs){const key=job.state||'UNKNOWN';if(!groups.has(key))groups.set(key,[]);groups.get(key).push(job)}const board=$('board');board.replaceChildren();for(const [state,items] of groups){const column=document.createElement('section');column.className='column';const heading=document.createElement('h2');heading.textContent=state+' ('+items.length+')';column.append(heading,...items.map(card));board.append(column)}const c=status.concurrency||{};if(Number.isSafeInteger(c.target))$('concurrency').value=c.target;$('summary').textContent='Queue '+esc(status.queueDepth??jobs.filter(j=>j.state==='QUEUED').length)+' · active '+esc(c.active??jobs.filter(j=>j.state==='RUNNING').length)+' · updated '+new Date().toLocaleTimeString()}
 async function refresh(){try{draw(await call('/dashboard/api/status',{method:'GET'}));say('Updated')}catch(e){say(e.message)}}
-$('save-concurrency').onclick=async()=>{const value=Number($('concurrency').value);try{await call('/dashboard/api/concurrency',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value})});say('Concurrency updated');await refresh()}catch(e){say(e.message)}};
+$('save-concurrency').onclick=async()=>{const value=Number($('concurrency').value);try{const result=await call('/dashboard/api/concurrency',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value})});say(result.active>result.target?'Saved. Active reviews will drain; no new review starts until the target is met.':'Concurrency updated');await refresh()}catch(e){say(e.message)}};
 refresh();setInterval(refresh,5000);
 </script></body></html>`;
 }
@@ -213,7 +214,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       return result === "cancelled" ? json({ status: result, jobId: body.jobId }) : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/concurrency") {
-      if (!exactKeys(body, ["value"]) || typeof body.value !== "number" || !Number.isSafeInteger(body.value) || body.value < 1) return json({ error: "value must be a positive safe integer" }, 400);
+      if (!exactKeys(body, ["value"]) || typeof body.value !== "number" || !Number.isSafeInteger(body.value) || body.value < 1 || body.value > MAX_DASHBOARD_CONCURRENCY) return json({ error: `value must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}` }, 400);
       return json(options.controls.setConcurrency(body.value));
     }
     return json({ error: "not_found" }, 404);
