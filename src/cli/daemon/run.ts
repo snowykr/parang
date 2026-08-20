@@ -181,7 +181,7 @@ function createDashboardControls(repositories: Repositories, runtime: DaemonRunt
     const jobs = projection?.jobs;
     const job = Array.isArray(jobs) ? jobs.find((candidate) => candidate.id === jobId) : undefined;
     if (job === undefined || job.headSha === undefined) return [];
-    return repositories.reviewControllerStatus().filter((session) => session.repositoryId === job.repositoryId && session.pullRequestNumber === job.pullRequestNumber && session.headSha === job.headSha).map((session) => session.sessionId);
+    return repositories.reviewControllerStatus().filter((session) => session.repositoryId === job.repositoryId && session.pullRequestNumber === job.pullRequestNumber && session.headSha === job.headSha && session.baseSha === job.baseSha).map((session) => session.sessionId);
   }
   return {
     status,

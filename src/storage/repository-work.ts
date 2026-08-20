@@ -71,13 +71,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       repository_id: string;
       pull_request_number: number;
       head_sha: string;
+      base_sha: string;
       state: JobState;
       priority: number;
       requested_at: string;
       started_at: string | null;
       finished_at: string | null;
       error: string | null;
-    }, []>(`SELECT id, repository_id, pull_request_number, head_sha, state, priority, requested_at, started_at, finished_at, error
+    }, []>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, state, priority, requested_at, started_at, finished_at, error
       FROM review_jobs WHERE state IN ('RUNNING', 'QUEUED')
       ORDER BY CASE state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, priority DESC, requested_at, review_jobs.rowid, id
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
@@ -86,6 +87,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
       headSha: row.head_sha,
+      baseSha: row.base_sha,
       state: row.state,
       priority: row.priority,
       requestedAt: row.requested_at,
@@ -143,9 +145,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       // A job owns at most one current controller generation. Mark that
       // generation terminal as part of the same durable transition; the
       // runtime abort hook then stops its in-memory work by job identity.
-      const session = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string, string]>(
-        "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
-      ).get(existing.repository_id, existing.pull_request_number, existing.head_sha, existing.base_sha, existing.review_config_id);
+      const session = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string]>(
+        "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
+      ).get(existing.repository_id, existing.pull_request_number, existing.head_sha, existing.base_sha);
       if (session) {
         this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')")
           .run(cancellation, timestamp, timestamp, session.id, session.generation);

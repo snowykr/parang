@@ -189,7 +189,7 @@ export function startDaemonLifecycle(
   const concurrencyTarget = (): number => {
     const durable = repositories.getDashboardConcurrencyTarget();
     if (durable !== undefined) {
-      if (!Number.isSafeInteger(durable) || durable < 1) throw new TypeError("durable dashboard concurrency target must be a positive safe integer");
+      if (!Number.isSafeInteger(durable) || durable < 1 || durable > MAX_DASHBOARD_CONCURRENCY) return configuredMaxConcurrentReviews;
       return durable;
     }
     return configuredMaxConcurrentReviews;

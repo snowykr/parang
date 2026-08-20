@@ -39,6 +39,7 @@ export interface DashboardJob {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  readonly baseSha: string;
   readonly state: JobState;
   readonly priority: number;
   readonly requestedAt: string;
