@@ -193,7 +193,7 @@ try {
     throw new Error("lane SDK completion violates closed schema");
   }
   const output = closedText(completion.output, 16_000);
-  const coverage = closedText(completion.coverage, 1_000);
+  const coverage = closedText(completion.coverage, 600);
   const findings = completion.findings.map((finding) => {
     if (finding === null || typeof finding !== "object" || Array.isArray(finding)) throw new Error("lane SDK completion contains a malformed finding");
     const record = finding as Record<string, unknown>;

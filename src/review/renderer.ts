@@ -62,7 +62,7 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     ...(checks.length ? checks : []),
     ...(verification.length ? verification : ["- No additional verification evidence."]), "",
     "## Axis Coverage", "", "| Axis | Verdict | Coverage |", "|---|---|---|",
-    ...(["A1", "A2", "A3", "A4", "A5"] as const).map((axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 512)} |`),
+    ...(["A1", "A2", "A3", "A4", "A5"] as const).map((axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 320)} |`),
     ...(limitations.length ? ["", "## Limitations", "", ...limitations] : []),
     "", `<!-- parang:${input.marker} -->`,
   ].join("\n");
