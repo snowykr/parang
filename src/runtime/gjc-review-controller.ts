@@ -230,6 +230,10 @@ export async function runGjcReviewController(input: {
     customTools,
   }, input.sessionFactory);
   const abortController = input.signal ?? new AbortController().signal;
+  if (abortController.aborted) {
+    await session.sdk.session.dispose();
+    throw abortController.reason instanceof Error ? abortController.reason : new DOMException("Review generation cancelled before controller admission", "AbortError");
+  }
   const abortSdk = () => {
     const cancellable = session.sdk.session as unknown as { abort?: () => void };
     cancellable.abort?.();

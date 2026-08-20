@@ -336,6 +336,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         }
         throw error;
       }
+      if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+        return {
+          verdict: "OWNER_CONFIRMATION_REQUIRED",
+          detail: { reason: "Review job was cancelled before publication." },
+          completion: "cancel",
+        };
+      }
       const ciEvidence = requiresPassedCi(repository)
         ? "Repository policy required passing CI; every gating current check passed before synthesis."
         : ciProofPassed(repository, checks)

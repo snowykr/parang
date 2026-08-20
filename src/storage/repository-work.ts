@@ -135,10 +135,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         review_config_id: string;
       }, [string]>("SELECT state, repository_id, pull_request_number, head_sha, base_sha, review_config_id FROM review_jobs WHERE id = ?").get(jobId);
       if (!existing) return "not_found";
-      // Running controller cancellation requires an explicit durable job-to-
-      // session binding. Until that binding exists, fail closed rather than
-      // risking a post-cancel controller admission or a sibling-session abort.
-      if (existing.state !== "QUEUED") return "terminal";
+      if (existing.state !== "QUEUED" && existing.state !== "RUNNING") return "terminal";
       const timestamp = now();
       const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')")
         .run(timestamp, cancellation, jobId);
