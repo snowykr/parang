@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 export type GjcReviewSandboxViolation =
   | "unsupported_platform"
   | "bwrap_unavailable"
+  | "namespace_unavailable"
   | "invalid_ipc_fd"
   | "invalid_launcher"
   | "invalid_runtime_path"
@@ -52,6 +53,23 @@ export class GjcReviewSandboxError extends Error {
   ) {
     super(message);
     this.name = "GjcReviewSandboxError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export class GjcReviewSandboxLifecycleError extends Error {
+  readonly diagnosticCode = "sandbox_lifecycle_failure" as const;
+
+  constructor(
+    readonly lifecycleError: unknown,
+    readonly exitCode: number,
+    readonly stderr: string,
+  ) {
+    const reason = lifecycleError instanceof Error ? lifecycleError.message : String(lifecycleError);
+    const diagnostic = stderr.trim().slice(0, 8_000);
+    super(`sandbox broker lifecycle failed: ${reason}; worker exit ${exitCode}${diagnostic.length === 0 ? "" : `; worker stderr: ${diagnostic}`}`);
+    this.name = "GjcReviewSandboxLifecycleError";
+    this.cause = lifecycleError;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -169,6 +187,19 @@ export function preflightGjcReviewSandbox(options: GjcSandboxOptions): void {
   }
 }
 
+/** Proves that the current service confinement permits the required nested namespace. */
+export function probeGjcReviewSandboxNamespace(options: GjcSandboxOptions): void {
+  preflightGjcReviewSandbox(options);
+  const result = Bun.spawnSync(createGjcReviewSandboxCommand({ ...options, launcher: ["/bin/true"] }), {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.toString().trim().slice(0, 2_000);
+    violation("namespace_unavailable", `bwrap namespace probe failed${stderr.length === 0 ? "" : `: ${stderr}`}`);
+  }
+}
+
 function spawnStdio(_options: GjcSandboxOptions): NonNullable<GjcReviewSandboxSpawnOptions["stdio"]> {
   const maxFd = IPC_FD;
   const stdio: Array<Bun.SpawnOptions.Readable | Bun.SpawnOptions.Writable> = ["ignore", "pipe", "pipe"];
@@ -215,7 +246,11 @@ export async function runGjcReviewSandbox(
           },
         ),
       ]);
-      if (settled.kind === "error") throw settled.error;
+      if (settled.kind === "error") {
+        const [stdout, stderr, exitCode] = await process;
+        void stdout;
+        throw new GjcReviewSandboxLifecycleError(settled.error, exitCode, stderr);
+      }
       if (settled.kind === "lifecycle") {
         const [stdout, stderr, exitCode] = await process;
         return { exitCode, stdout, stderr, cancelled, artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) }) };

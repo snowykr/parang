@@ -14,8 +14,8 @@ WorkingDirectory=/opt/parang
 EnvironmentFile=/etc/parang/parang.env
 Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
 Environment=PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent
-# Keep the OAuth/API-key registry in the service-owned state tree; ProtectHome=yes
-# intentionally prevents fallback to an operator's home-directory auth store.
+# Keep the OAuth/API-key registry in the dedicated service account's 0700 state
+# tree; never configure fallback to an operator-home credential store.
 Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent
 # bwrap re-binds only the deployed Bun executable and package/runtime source
 # for lanes; the controller credential directory is never mounted in a lane.
@@ -41,18 +41,11 @@ ExecStartPre=/usr/bin/bun -e "import { loadConfigFile } from './src/config/load.
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectHome=yes
-ProtectSystem=strict
-ProtectControlGroups=yes
-ProtectKernelLogs=yes
-ProtectKernelModules=yes
-ProtectKernelTunables=yes
-ProtectClock=yes
-ProtectHostname=yes
-ProtectProc=invisible
-ProcSubset=pid
+# Do not add systemd filesystem/namespace isolation directives here. Ubuntu's
+# restricted-userns profile rejects bwrap's nested namespace when the daemon is
+# already inside a systemd-created mount namespace. The dedicated `parang` user,
+# restrictive file modes, capability drop, syscall filter, and lane-owned bwrap
+# boundary provide the compatible isolation layers.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # Lanes use bwrap --unshare-all. Keep the daemon hardened while allowing bwrap
 # to create its short-lived namespace and mount setup before lane seccomp loads.
@@ -65,7 +58,6 @@ AmbientCapabilities=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=clone clone3 unshare mount umount2
-ReadWritePaths=/var/lib/parang /var/lib/parang/gjc-agent /run/parang
 
 [Install]
 WantedBy=multi-user.target

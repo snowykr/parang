@@ -255,15 +255,14 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("OAuth");
   expect(environment).toContain("API keys");
   expect(environment).toContain("service-owned GJC registry");
-  expect(environment).toContain("ProtectHome=yes");
+  expect(environment).toContain("dedicated service account");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(service).toContain("ProtectHome=yes");
+  expect(service).toContain("dedicated service account's 0700 state");
   expect(service).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
   expect(service).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
   expect(service).toContain("createGjcHostModelTransport");
   expect(service).toContain("config.gjc.preset");
   expect(service).not.toContain("openai-codex");
-  expect(service).toContain("ReadWritePaths=/var/lib/parang /var/lib/parang/gjc-agent /run/parang");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.14.0");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
@@ -292,8 +291,11 @@ test("systemd readiness preflights the selected profile and provider dynamically
 test("systemd permits bwrap's unshare-all namespace setup without relaxing other hardening", async () => {
   const service = await Bun.file("systemd/parang.service").text();
   expect(service).not.toContain("RestrictNamespaces=yes");
+  expect(service).not.toMatch(/^PrivateTmp=(?:yes|true)$/m);
+  expect(service).not.toMatch(/^PrivateDevices=(?:yes|true)$/m);
+  expect(service).not.toMatch(/^Protect(?:System|Home|Proc|ControlGroups|Kernel|Clock|Hostname)=/m);
+  expect(service).not.toMatch(/^ReadWritePaths=/m);
   expect(service).toContain("NoNewPrivileges=yes");
-  expect(service).toContain("ProtectSystem=strict");
   expect(service).toContain("SystemCallFilter=@system-service");
   expect(service).toContain("SystemCallFilter=clone clone3 unshare mount umount2");
 });

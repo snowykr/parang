@@ -3,7 +3,9 @@ import { describe, expect, test } from "bun:test";
 import {
   createGjcReviewSandboxCommand,
   GjcReviewSandboxError,
+  type GjcReviewSandboxLifecycleError,
   preflightGjcReviewSandbox,
+  probeGjcReviewSandboxNamespace,
   runGjcReviewSandbox,
 } from "../src/providers/gjc-review-sandbox.js";
 
@@ -77,6 +79,11 @@ describe("GJC review sandbox blocking spike", () => {
     expect(environment.sort()).toEqual(["HOME=/tmp", "LANG=C", "LC_ALL=C", "PATH=/usr/bin:/bin", "PWD=/tmp", "XDG_CONFIG_HOME=/tmp/config"]);
   });
 
+  test("proves the current service confinement permits a nested bwrap namespace", () => {
+    if (process.platform !== "linux" || Bun.which("bwrap") === null) return;
+    expect(() => probeGjcReviewSandboxNamespace(baselineOptions())).not.toThrow();
+  });
+
   test("does not inherit GitHub credentials into the lane", async () => {
     if (process.platform !== "linux" || Bun.which("bwrap") === null) return;
     const prior = process.env.GH_TOKEN;
@@ -142,6 +149,22 @@ describe("GJC review sandbox blocking spike", () => {
     }
     expect(bwrapError).toBeInstanceOf(GjcReviewSandboxError);
     expect(bwrapError).toMatchObject({ diagnosticCode: "sandbox_violation", reason: "bwrap_unavailable" });
+  });
+
+  test("retains bounded worker stderr when the broker lifecycle fails first", async () => {
+    if (process.platform !== "linux" || Bun.which("bwrap") === null) return;
+    await expect(runGjcReviewSandbox({
+      ...baselineOptions({ launcher: ["/bin/sh", "-c", "echo worker-bootstrap-failed >&2; sleep 30"] }),
+      async brokerLifecycle() {
+        await Bun.sleep(20);
+        throw new Error("host broker write failed");
+      },
+    })).rejects.toMatchObject({
+      name: "GjcReviewSandboxLifecycleError",
+      diagnosticCode: "sandbox_lifecycle_failure",
+      lifecycleError: expect.any(Error),
+      stderr: expect.stringContaining("worker-bootstrap-failed"),
+    } satisfies Partial<GjcReviewSandboxLifecycleError>);
   });
 
   test("rejects non-runtime and duplicate mount paths", () => {

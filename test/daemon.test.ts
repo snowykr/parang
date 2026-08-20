@@ -418,6 +418,7 @@ test("production refresh persists a closed exact head without querying checks", 
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
       modelTransport: { preset: "lunamaxxing", async *stream() {} },
+      seams: { launchLane: async () => { throw new Error("refresh test must not launch a review lane"); } },
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",

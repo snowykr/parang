@@ -2,6 +2,7 @@ import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canoni
 import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { dirname, resolve } from "node:path";
 
 import type { Repositories } from "../storage/repositories.js";
 import type { CiObservation } from "../workers/ci-gate.js";
@@ -21,6 +22,7 @@ import { findPublishedVerdict } from "../github-user/publisher.js";
 import { createControllerWorktree } from "./gjc-controller-worktree.js";
 import type { GjcControllerSessionFactory } from "./gjc-controller-session.js";
 import { preflightGjcReviewSeccompInstallation } from "../providers/gjc-review-seccomp.js";
+import { probeGjcReviewSandboxNamespace } from "../providers/gjc-review-sandbox.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 export interface ProductionRuntimeOptions {
@@ -50,7 +52,16 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const workerPids = new Set<number>();
   const activeReviewAborters = new Map<string, AbortController>();
   const activeJobAborters = new Map<string, AbortController>();
-  if (options.seams?.launchLane === undefined) preflightGjcReviewSeccompInstallation();
+  if (options.seams?.launchLane === undefined) {
+    preflightGjcReviewSeccompInstallation();
+    const workerPath = required(environment, "PARANG_GJC_LANE_WORKER");
+    probeGjcReviewSandboxNamespace({
+      bwrapPath: required(environment, "PARANG_BWRAP_PATH"),
+      runtimePaths: [process.execPath, dirname(dirname(resolve(workerPath))), resolve("node_modules"), "/usr", "/bin", "/lib", "/lib64"],
+      ipcFd: 3,
+      launcher: [process.execPath, resolve(workerPath)],
+    });
+  }
   const laneLauncher = options.seams?.launchLane ?? createProductionLaneLauncher({
     bwrapPath: required(environment, "PARANG_BWRAP_PATH"),
     workerPath: required(environment, "PARANG_GJC_LANE_WORKER"),
