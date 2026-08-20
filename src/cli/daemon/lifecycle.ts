@@ -181,14 +181,24 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     try { await reconcile(); await refreshPendingCi(); await discoverOpenPullRequests(); } finally { periodicReconciliation = false; }
   };
-  const maxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
-  if (!Number.isSafeInteger(maxConcurrentReviews) || maxConcurrentReviews < 1) throw new TypeError("maxConcurrentReviews must be a positive safe integer");
+  const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
+  if (!Number.isSafeInteger(configuredMaxConcurrentReviews) || configuredMaxConcurrentReviews < 1) throw new TypeError("maxConcurrentReviews must be a positive safe integer");
+  // The durable dashboard target is read at every scheduling turn. Lowering it
+  // therefore lets active workers finish naturally while preventing new claims.
+  const concurrencyTarget = (): number => {
+    const durable = repositories.getDashboardConcurrencyTarget();
+    if (durable !== undefined) {
+      if (!Number.isSafeInteger(durable) || durable < 1) throw new TypeError("durable dashboard concurrency target must be a positive safe integer");
+      return durable;
+    }
+    return configuredMaxConcurrentReviews;
+  };
   const review = (): void => {
-    while (!stopped && activeReviewWorkers < maxConcurrentReviews) {
+    while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track((async () => {
         try {
-      while (!stopped && await runOneReview(repositories, async (job) => {
+      while (!stopped && activeReviewWorkers <= concurrencyTarget() && await runOneReview(repositories, async (job) => {
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
           throw new Error(`Review job ${job.id} could not start with a live claim`);

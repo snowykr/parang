@@ -278,6 +278,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_DISCORD_PUBLIC_KEY",
     "PARANG_SLACK_SIGNING_SECRET",
     "PARANG_SLACK_BOT_TOKEN",
+    "PARANG_DASHBOARD_USER",
+    "PARANG_DASHBOARD_PASSWORD",
   ]);
 });
 

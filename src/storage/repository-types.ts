@@ -30,8 +30,38 @@ export interface ReviewJob {
   readonly baseSha: string;
   readonly reviewConfigId: string;
   readonly state: JobState;
+  readonly priority: number;
   readonly requestedAt: string;
   readonly claimToken?: string;
+}
+export interface DashboardJob {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly state: JobState;
+  readonly priority: number;
+  readonly requestedAt: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly error?: string;
+  readonly cancellable: boolean;
+}
+export interface DashboardConcurrency {
+  readonly target: number;
+  readonly active: number;
+}
+export interface DashboardWaitingCi {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly status: "PENDING" | "FAILED";
+}
+export interface DashboardStatus {
+  readonly jobs: readonly DashboardJob[];
+  readonly waitingForCi: readonly DashboardWaitingCi[];
+  readonly queueDepth: number;
+  readonly concurrency: DashboardConcurrency;
 }
 export interface OutboxMessage {
   readonly id: string;

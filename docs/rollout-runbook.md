@@ -29,6 +29,13 @@ operator home directory. `ExecStartPre` refreshes that registry and verifies the
 selected profile can resolve its credential before the daemon starts.
 For Slack ingress set both `PARANG_SLACK_SIGNING_SECRET` and
 `PARANG_SLACK_BOT_TOKEN`. Discord requires `PARANG_DISCORD_PUBLIC_KEY`.
+The optional review dashboard is enabled only when both
+`PARANG_DASHBOARD_USER` and `PARANG_DASHBOARD_PASSWORD` are set. Use a long,
+random password, keep the environment file mode `0640` and owned by
+`root:parang`, and never put these credentials in a repository or a reverse
+proxy configuration committed to source. Basic authentication protects the
+HTML page and every `/dashboard/api/*` request; it is not a substitute for
+TLS.
 
 ## Ingress
 
@@ -43,7 +50,11 @@ parang repo add --id example-owner-example-repository --provider github \
 GitHub delivers to `/webhook`; Discord and Slack use `/ingress/discord` and
 `/ingress/slack`. The daemon provisions configured repository webhooks at
 startup. Restrict the reverse proxy to HTTPS and expose `/metrics` only to the
-monitoring network.
+monitoring network. Publish `/dashboard` only through that HTTPS proxy, with
+the proxy forwarding the original host and origin. The dashboard is an
+inline, dependency-free board; it polls bounded status data and provides
+priority, cancellation, and hot concurrency controls. Leave both dashboard
+variables unset when the operator UI is not required.
 
 ## Recovery and rollback
 

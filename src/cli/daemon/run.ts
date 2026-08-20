@@ -1,6 +1,7 @@
 import { ConfigError, loadConfigFile } from "../../config/load.js";
 import { requiresPassedCi, type ParangConfig } from "../../config/types.js";
 import { startWebhookServer } from "../../http/server.js";
+import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import { ReviewIngressDispatcher, dispatchVerifiedChatEvent } from "../../ingress/dispatch.js";
 import { dispatchGitHubWebhookReview, githubPollReviewIntent, type GitHubRepositoryTarget } from "../../ingress/github.js";
@@ -32,7 +33,16 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const repositories = new Repositories(database);
     seedRepositoryPolicies(config, repositories);
     const createdRuntime = runtime ?? await createProductionRuntime({ config, repositories, metrics, ...(modelTransport === undefined ? {} : { modelTransport }) });
-    const daemonRuntime = { ...createdRuntime, metrics, maxConcurrentReviews: config.maxConcurrentReviews ?? 3 };
+    const repositoryDashboard = repositories as unknown as DashboardRepositoryApi;
+    const durableConcurrency = repositoryDashboard.getDashboardConcurrency?.();
+    const initialConcurrency = durableConcurrency ?? config.maxConcurrentReviews ?? 3;
+    const runtimeWithConcurrency = createdRuntime as DaemonRuntimeWithConcurrency;
+    const daemonRuntime = {
+      ...createdRuntime,
+      metrics,
+      maxConcurrentReviews: initialConcurrency,
+      ...(runtimeWithConcurrency.setConcurrencyTarget === undefined ? {} : { setConcurrencyTarget: runtimeWithConcurrency.setConcurrencyTarget }),
+    };
     await provisionSeededRepositories(config, repositories, createProductionRepositoryCliApiFromEnvironment(config, repositories));
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const stopCleanup = startCleanupWorker({
@@ -59,6 +69,14 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       }));
     });
     const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
+    const dashboardUser = process.env.PARANG_DASHBOARD_USER;
+    const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
+    const dashboard = dashboardUser === undefined || dashboardPassword === undefined || dashboardUser.length === 0 || dashboardPassword.length === 0
+      ? undefined
+      : createDashboardHandler({
+        auth: { username: dashboardUser, password: dashboardPassword },
+        controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency),
+      });
     const server = startWebhookServer({
       port,
       ...(process.env.PARANG_HTTP_HOST === undefined ? {} : { hostname: process.env.PARANG_HTTP_HOST }),
@@ -68,6 +86,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
         await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
       },
       ...(Object.keys(adapters).length === 0 ? {} : { adapters }),
+      ...(dashboard === undefined ? {} : { dashboard }),
       metrics: prometheus,
     });
     try {
@@ -89,6 +108,96 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
 interface ReviewIngress {
   readonly reviews: ReviewIngressDispatcher;
   readonly targets: readonly GitHubRepositoryTarget[];
+}
+
+interface DaemonRuntimeWithConcurrency extends DaemonRuntime {
+  readonly getConcurrencyTarget?: () => number;
+  readonly setConcurrencyTarget?: (target: number) => number;
+}
+
+interface DashboardRepositoryApi {
+  readonly dashboardStatus?: () => DashboardStatus;
+  readonly dashboardConcurrency?: (defaultConcurrency?: number) => { readonly limit: number; readonly active: number; readonly queued?: number };
+  readonly getDashboardConcurrency?: () => number | undefined;
+  readonly setDashboardConcurrency?: (target: number) => { readonly limit: number; readonly active: number; readonly queued?: number };
+  readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
+  readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
+  readonly cancelDashboardJob?: (jobId: string, reason: string) => unknown;
+  readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
+}
+
+function createDashboardControls(repositories: Repositories, runtime: DaemonRuntime, defaultConcurrency: number): DashboardControl {
+  const store = repositories as unknown as DashboardRepositoryApi;
+  const worker = runtime as DaemonRuntimeWithConcurrency;
+  const readConcurrency = (): { target: number; active: number; queued: number } => {
+    const persisted = store.dashboardConcurrency?.();
+    const target = store.getDashboardConcurrency?.() ?? worker.getConcurrencyTarget?.() ?? worker.maxConcurrentReviews ?? persisted?.limit ?? 3;
+    return { target, active: persisted?.active ?? 0, queued: persisted?.queued ?? 0 };
+  };
+  const status = (): DashboardStatus => {
+    const projection = store.dashboardStatus?.() ?? { jobs: [], waitingForCi: [], queueDepth: 0, concurrency: { target: defaultConcurrency, active: 0 } };
+    const concurrency = readConcurrency();
+    return { ...projection, concurrency: { target: concurrency.target, active: concurrency.active }, queueDepth: concurrency.queued };
+  };
+  const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
+    const result = (store.setReviewJobPriority ?? store.setReviewPriority)?.(jobId, priority);
+    if (result === "updated" || (result !== undefined && result !== null && result !== false && typeof result !== "string")) return "updated";
+    if (result === "terminal") return "conflict";
+    if (result === "not_found") return "not_found";
+    const jobs = status().jobs;
+    return jobs.some((job) => job.id === jobId) ? "conflict" : "not_found";
+  };
+  const cancel = async (jobId: string): Promise<"cancelled" | "not_found" | "terminal"> => {
+    const linkedSessions = linkedControllerSessions(jobId);
+    const result = (store.cancelDashboardJob ?? store.cancelDashboardReview)?.(jobId, "cancelled_by_dashboard");
+    if (result === undefined) return "not_found";
+    let outcome: "cancelled" | "not_found" | "terminal";
+    let cancelledJobId: string | undefined;
+    if (typeof result === "string") outcome = result as typeof outcome;
+    else if (typeof result === "boolean") outcome = result ? "cancelled" : "terminal";
+    else if (typeof result === "object" && result !== null && "outcome" in result) {
+      outcome = (result as { outcome: typeof outcome }).outcome;
+      cancelledJobId = (result as { jobId?: unknown }).jobId as string | undefined;
+    } else outcome = "terminal";
+    if (outcome === "cancelled") {
+      const abortJob = cancelledJobId ?? jobId;
+      try {
+        runtime.abortReviewJob?.(abortJob, "cancelled_by_dashboard");
+      } catch (error) {
+        runtime.diagnose?.({ component: "review-worker", error });
+      }
+      for (const sessionId of linkedSessions) {
+        try {
+          runtime.abortReviewSession?.(sessionId, "cancelled_by_dashboard");
+        } catch (error) {
+          runtime.diagnose?.({ component: "review-worker", error });
+        }
+      }
+    }
+    return outcome;
+  };
+  function linkedControllerSessions(jobId: string): readonly string[] {
+    const projection = store.dashboardStatus?.();
+    const jobs = projection?.jobs;
+    const job = Array.isArray(jobs) ? jobs.find((candidate) => candidate.id === jobId) : undefined;
+    if (job === undefined || job.headSha === undefined) return [];
+    return repositories.reviewControllerStatus().filter((session) => session.repositoryId === job.repositoryId && session.pullRequestNumber === job.pullRequestNumber && session.headSha === job.headSha).map((session) => session.sessionId);
+  }
+  return {
+    status,
+    setPriority,
+    cancel,
+    concurrency: () => {
+      const current = readConcurrency();
+      return { target: current.target, active: current.active };
+    },
+    setConcurrency: (value: number) => {
+      const persisted = store.setDashboardConcurrency?.(value);
+      const target = persisted?.limit ?? value;
+      worker.setConcurrencyTarget?.(target);
+      return { target, active: persisted?.active ?? readConcurrency().active };
+    },
+  };
 }
 
 export function cancelControllerReview(repositories: Repositories, runtime: DaemonRuntime, sessionId: string): "cancelled" | "not_found" | "terminal" {
