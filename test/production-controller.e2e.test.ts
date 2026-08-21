@@ -130,6 +130,33 @@ test("a submitted review suppresses an older still-visible review request", asyn
   } finally { database.close(); }
 });
 
+test("dashboard cancellation before formal submission prevents GitHub publication", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    let jobId = "";
+    const cancellationLauncher: GjcLaneLauncher = async (input) => {
+      const launched = await authoritativeLauncher()(input);
+      if (input.lane === "A5") expect(repositories.cancelDashboardJob(jobId, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled", jobId });
+      return launched;
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: cancellationLauncher, sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("expected a claimed review job");
+    jobId = job.id;
+
+    await expect(runtime.executeReview(job)).rejects.toThrow();
+    expect(reviews).toEqual([]);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({ state: "CANCELLED" });
+  } finally { database.close(); }
+});
+
 test("an oversized exact-head snapshot completes owner-confirmation once without launching or publishing", async () => {
   const database = new ParangDatabase(":memory:");
   try {
