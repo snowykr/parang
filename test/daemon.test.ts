@@ -158,6 +158,29 @@ test("composed dashboard session cancellation commits before exactly one runtime
   }
 });
 
+test("dashboard retry maps runtime validation errors to a precise blocked outcome", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 4720, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId! });
+    if (!queued) throw new Error("expected retry fixture job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected retry fixture claim");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "controller synthesis failed: transient provider response");
+    const runtime = {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      retryReviewJobRequest: async () => { throw new TypeError("exact-head review-request evidence is unavailable"); },
+    };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const ingress = { targets: durableGitHubTargets(repositories), reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {} }) };
+    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
+    expect(await controls.retry?.(claimed.id)).toBe("blocked_stale");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "FAILED" });
+  } finally { database.close(); }
+});
+
 test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
   const database = new ParangDatabase(":memory:");
   try {

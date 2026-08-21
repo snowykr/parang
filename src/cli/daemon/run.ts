@@ -16,9 +16,9 @@ import { Repositories } from "../../storage/repositories.js";
 import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
 import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, policyRepository, type RepositoryCliApi } from "../repository-api.js";
 import { policyReviewConfigId } from "../policy-identity.js";
-import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime } from "./lifecycle.js";
+import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime, type RetryReviewRequestResult } from "./lifecycle.js";
 import type { RetryReviewOutcome } from "../../storage/repository-types.js";
-import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
@@ -145,7 +145,16 @@ interface DashboardRepositoryApi {
 function retryFailureAllowed(error: string | undefined): boolean {
   if (error === undefined || error.length === 0) return false;
   if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error)) return false;
-  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|5\d\d|ECONN|EAI_)/i.test(error);
+  if (/(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(error)) return false;
+  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(error);
+}
+
+function retryValidationOutcome(error: unknown): RetryReviewOutcome | undefined {
+  if (isTransientGhError(error) || classifyGhError(error)) return undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/(?:ci\b|check\b|running|passed)/i.test(message)) return "ci_blocked";
+  if (error instanceof TypeError || /(?:review request|exact[- ]head|head (?:changed|moved|does not)|draft|closed|merged|policy|config|repository|evidence unavailable|unsupported production provider|pull request|invalid|missing|unavailable)/i.test(message)) return "blocked_stale";
+  return undefined;
 }
 
 export function createDashboardControls(
@@ -217,7 +226,14 @@ export function createDashboardControls(
     const validateRetry = runtime.retryReviewJobRequest;
     const enqueueRetry = store.retryFailedReviewJob;
     if (validateRetry === undefined || enqueueRetry === undefined) return "blocked_stale";
-    const live = await validateRetry(job, policyRepository(repository));
+    let live: RetryReviewRequestResult;
+    try {
+      live = await validateRetry(job, policyRepository(repository));
+    } catch (error) {
+      const blocked = retryValidationOutcome(error);
+      if (blocked !== undefined) return blocked;
+      throw error;
+    }
     if (typeof live === "string") return live;
     return enqueueRetry(jobId, live.snapshotId, job.priority, live.baseSha) ?? "terminal";
   };
