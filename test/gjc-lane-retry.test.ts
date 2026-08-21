@@ -130,3 +130,17 @@ test("legacy recovery preserves a live exact-head session with a matching lane s
     database.close();
   }
 });
+
+test("legacy recovery does not spend restart budget on a normal terminal lane-backed attempt", () => {
+  const { database, stores, request, generation, job } = setup();
+  try {
+    const admitted = stores.resumeLaneAttempt(request);
+    if (admitted.kind !== "admitted") throw new Error("lane was not admitted");
+    database.sqlite.query("UPDATE review_sessions SET state = 'FAILED', finished_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), request.sessionId);
+    expect(stores.recoverLegacyControllerGeneration({ ...generation, sessionId: request.sessionId, snapshotDigest })).toEqual({ kind: "valid" });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(job.id)?.count).toBe(0);
+  } finally {
+    database.close();
+  }
+});

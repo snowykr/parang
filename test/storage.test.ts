@@ -133,6 +133,63 @@ test("controller reservation retry reuses the same session and recovery preserve
   } finally { database.close(); }
 });
 
+test("fresh controller attempts can advance past terminal sessions without consuming legacy recovery budget", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const headSha = "e".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 4602, headSha, "PASSED", undefined, reviewIdentity);
+    let job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("review job was not claimed");
+    for (const [attempt, sessionId] of ["fresh-g1", "fresh-g2", "fresh-g3"].entries()) {
+      const reserved = repositories.reserveControllerGeneration({
+        sessionId,
+        jobId: job.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 4602,
+        headSha,
+        baseSha: reviewIdentity.baseSha,
+        presetId: reviewIdentity.reviewConfigId,
+      });
+      repositories.admitControllerSession({
+        jobId: job.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 4602,
+        headSha,
+        baseSha: reviewIdentity.baseSha,
+        presetId: reviewIdentity.reviewConfigId,
+        generation: reserved.generation,
+      }, reserved.sessionId, reserved.taskId);
+      database.sqlite.query("UPDATE review_sessions SET state = 'FAILED', finished_at = ?, job_id = ? WHERE id = ?")
+        .run(new Date().toISOString(), job.id, reserved.sessionId);
+      if (attempt < 2) {
+        expect(repositories.retryReviewJob(job.id, job.claimToken!, `controller attempt ${attempt + 1} failed`)).toBeTrue();
+        job = repositories.claimNextReviewJob();
+        if (!job?.claimToken) throw new Error("review retry was not reclaimed");
+      }
+    }
+    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)")
+      .run("legacy-budget-a", repository.id, job.id, new Date().toISOString());
+    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)")
+      .run("legacy-budget-b", repository.id, job.id, new Date().toISOString());
+    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)")
+      .run("legacy-budget-c", repository.id, job.id, new Date().toISOString());
+    const next = repositories.reserveControllerGeneration({
+      sessionId: "fresh-g4",
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 4602,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+    });
+    expect(next.generation).toBe(4);
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ?").get(job.id)).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(job.id)).toEqual({ count: 3 });
+  } finally { database.close(); }
+});
+
 test("CI schedules only a passed current head and delivery recording is idempotent", () => {
   const database = new ParangDatabase(":memory:");
   try {
