@@ -273,6 +273,10 @@ export class Repositories extends RepositoryWork {
         "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, job_id FROM review_sessions WHERE id = ?",
       ).get(sessionId);
       if (!session) return false;
+      const committed = this.database.sqlite.query<{ id: string }, [string, number, string, string]>(
+        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state = 'RUNNING' AND publication_committed_at IS NOT NULL",
+      ).get(session.repository_id, session.pull_request_number, session.head_sha, session.base_sha);
+      if (committed) return false;
       const cancelled = this.cancelReviewGeneration({
         ...(session.job_id === null ? {} : { jobId: session.job_id }),
         repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number, headSha: session.head_sha,
@@ -296,12 +300,12 @@ export class Repositories extends RepositoryWork {
       .run(randomUUID(), allocationId, eventType, canonicalizeJson(detail), now());
   }
 
-  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS): ActionReservation | null {
+  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS, jobId?: string): ActionReservation | null {
     return this.database.transaction(() => {
       const timestamp = now();
       const claimToken = randomUUID();
-      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json WHERE action_reservations.state = 'RELEASED'")
-        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail));
+      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json, job_id) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json, job_id = excluded.job_id WHERE action_reservations.state = 'RELEASED'")
+        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail), jobId ?? null);
       return result.changes === 1 ? { claimToken } : null;
     });
   }
@@ -347,6 +351,14 @@ export class Repositories extends RepositoryWork {
     const detail = this.actionReservationDetail(repositoryId, pullRequestNumber, headSha, actionKey);
     return detail !== null && !Array.isArray(detail) && typeof detail === "object"
       && (detail as Readonly<Record<string, JsonValue>>).outcome === "CONFIRMED_ABSENT";
+  }
+  actionReservationJobId(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): string | undefined {
+    return this.database.sqlite.query<{ job_id: string | null }, [string, number, string, string]>(
+      "SELECT job_id FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?",
+    ).get(repositoryId, pullRequestNumber, headSha, actionKey)?.job_id ?? undefined;
+  }
+  isCancelledReviewJob(jobId: string): boolean {
+    return this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ? AND state = 'CANCELLED'").get(jobId) !== null;
   }
   /** Re-arms a completed action after its external mutation has been safely reversed. */
   rearmActionReservation(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): boolean {

@@ -27,7 +27,9 @@ export interface PublicationDependencies {
   /** Publish a PR comment rather than an unavailable self-review. */
   readonly commentOnSelfReview?: boolean;
   /** Overrides verdict-scoped deduplication for a distinct publication generation. */
-  readonly actionKey?: string;
+  actionKey?: string;
+  /** Durable job which owns this publication reservation. */
+  jobId?: string;
 }
 
 /** Reserves one durable action; uncertain mutations are retained for marker reconciliation. */
@@ -35,19 +37,19 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
   if (!await dependencies.isCurrent()) return { kind: "stale" };
   const { repositories, repositoryId, pr } = dependencies;
   const actionKey = dependencies.actionKey ?? `publish:${verdict}`;
-  let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
+  let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId);
   if (reservation === null) {
     const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview);
     if (existing) {
       if (repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) {
-        const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
+        const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId);
         if (recovered === null) throw new Error(`Action reservation ${actionKey} cannot be recovered`);
         repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, recovered.claimToken);
       }
       return await dependencies.isCurrent() ? { kind: "reconciled", publication: existing } : { kind: "stale" };
     }
     if (!repositories.confirmAmbiguousActionAbsent(repositoryId, pr.number, pr.headSha, actionKey)) return { kind: "duplicate" };
-    reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body });
+    reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId);
     if (reservation === null) return { kind: "duplicate" };
   }
   const claimToken = reservation.claimToken;

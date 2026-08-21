@@ -218,6 +218,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const identity = options.repositories.getReviewIdentity(repository.id, pullRequestNumber, headSha);
       if (!identity) throw new Error("Ambiguous publication has no durable review identity");
       const body = actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail);
+      const ownerJobId = options.repositories.actionReservationJobId(repository.id, pullRequestNumber, headSha, actionKey);
+      if (ownerJobId !== undefined && options.repositories.isCancelledReviewJob(ownerJobId)) {
+        const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true);
+        if (existing) options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
+        else options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
+        return;
+      }
       const outcome = await publishReview(verdict, {
         repositories: options.repositories,
         repositoryId: repository.id,
@@ -225,6 +232,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         isCurrent: () => isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET)),
         pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha },
         body,
+        ...(ownerJobId === undefined ? {} : { jobId: ownerJobId }),
         commentOnSelfReview: repository.commentOnSelfReview ?? true,
         actionKey,
       });
@@ -399,6 +407,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         }),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
         body,
+        jobId: job.id,
         commentOnSelfReview: repository.commentOnSelfReview ?? true,
       });
       if (body !== undefined) options.metrics?.api("publish", "success");
