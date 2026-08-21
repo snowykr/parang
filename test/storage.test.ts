@@ -40,6 +40,47 @@ test("controller generation reservation and ownership evidence are durable and a
   } finally { database.close(); }
 });
 
+test("failed dashboard projection is scoped by resolved and newer evidence and exposes retryability", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "retry-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const headSha = "a".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("review job was not queued");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("review job was not claimed");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "transient lane failure");
+    expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id, retryable: true }]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z" });
+    expect(repositories.dashboardStatus().jobs.some((job) => job.id === claimed.id)).toBeFalse();
+    const secondHead = "b".repeat(40);
+    repositories.recordCiAndEnqueue(configured.id, 7, secondHead, "PASSED", undefined, reviewIdentity);
+    expect(repositories.dashboardStatus().jobs.some((job) => job.id === claimed.id)).toBeFalse();
+  } finally { database.close(); }
+});
+
+test("failed-job retry and publication reconciliation are guarded and idempotent", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "reconcile-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const headSha = "c".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 8, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("review job was not queued");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("review job was not claimed");
+    expect(repositories.commitDashboardPublication(claimed.id, claimed.claimToken)).toBeTrue();
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "publication uncertain");
+    expect(repositories.retryFailedReviewJob(claimed.id, repositories.recordCiSnapshot(configured.id, 8, headSha, "PASSED"), 0)).toBe("blocked_publication_committed");
+    expect(repositories.resolvePublicationReconciledJob(claimed.id)).toBe("resolved");
+    expect(repositories.resolvePublicationReconciledJob(claimed.id)).toBe("not_found");
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE reconciliation_key = ?").get(`resolve:${claimed.id}:${headSha}`)).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
 test("controller reservation retry reuses the same session and recovery preserves a live running-job reservation", () => {
   const database = new ParangDatabase(":memory:");
   try {

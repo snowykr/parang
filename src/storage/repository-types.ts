@@ -49,6 +49,8 @@ export interface DashboardJob {
   readonly finishedAt?: string;
   readonly error?: string;
   readonly cancellable: boolean;
+  /** Failed work may be retried only when no publication crossed the commit boundary. */
+  readonly retryable?: boolean;
 }
 export interface DashboardConcurrency {
   readonly target: number;
@@ -82,6 +84,25 @@ export interface MergedReviewDismissal {
   readonly dismissedAt: string;
 }
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
+export type RetryReviewOutcome =
+  | "requeued"
+  | "not_found"
+  | "terminal"
+  | "blocked_publication_committed"
+  | "blocked_cancelled"
+  | "blocked_stale"
+  | "ci_blocked";
+export interface RetryableFailedJob {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly priority: number;
+  readonly error?: string;
+  readonly publicationCommittedAt: boolean;
+}
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;

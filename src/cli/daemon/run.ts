@@ -17,6 +17,7 @@ import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
 import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, policyRepository, type RepositoryCliApi } from "../repository-api.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime } from "./lifecycle.js";
+import type { RetryReviewOutcome } from "../../storage/repository-types.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
@@ -133,6 +134,14 @@ interface DashboardRepositoryApi {
   readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
   readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
+  readonly getRetryableFailedJob?: (jobId: string) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
+  readonly retryFailedReviewJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha?: string) => RetryReviewOutcome;
+}
+
+function retryFailureAllowed(error: string | undefined): boolean {
+  if (error === undefined || error.length === 0) return false;
+  if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error)) return false;
+  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|5\d\d|ECONN|EAI_)/i.test(error);
 }
 
 export function createDashboardControls(
@@ -192,10 +201,27 @@ export function createDashboardControls(
     }
     return outcome;
   };
+  const retry = async (jobId: string): Promise<RetryReviewOutcome> => {
+    const job = store.getRetryableFailedJob?.(jobId);
+    if (!job) return "not_found";
+    if (job.publicationCommittedAt) return "blocked_publication_committed";
+    if (job.error === "cancelled_by_dashboard" || job.error === "cancelled_by_chat") return "blocked_cancelled";
+    if (/(?:ci\b|check\b)/i.test(job.error ?? "")) return "ci_blocked";
+    if (!retryFailureAllowed(job.error)) return "blocked_stale";
+    const repository = repositories.getEnabledRepository(job.repositoryId);
+    if (!repository || repository.reviewConfigId !== job.reviewConfigId) return "blocked_stale";
+    const validateRetry = runtime.retryReviewJobRequest;
+    const enqueueRetry = store.retryFailedReviewJob;
+    if (validateRetry === undefined || enqueueRetry === undefined) return "blocked_stale";
+    const live = await validateRetry(job, policyRepository(repository));
+    if (typeof live === "string") return live;
+    return enqueueRetry(jobId, live.snapshotId, job.priority, live.baseSha) ?? "terminal";
+  };
   return {
     status,
     setPriority,
     cancel,
+    retry,
     dismissMerged: (repositoryId, pullRequestNumber, headSha) => store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     concurrency: () => {
       const current = readConcurrency();

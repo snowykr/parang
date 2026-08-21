@@ -7,6 +7,7 @@ import {
   createGjcReviewBrokerSessionInit,
   decodeGjcReviewBrokerFrame,
   encodeGjcReviewBrokerFrame,
+  sanitizeBrokerText,
   type GjcReviewBrokerData,
 } from "../providers/gjc-review-broker-protocol.js";
 import { sha256Hex } from "../contracts/canonical.js";
@@ -55,6 +56,23 @@ function writeFrame(frame: Uint8Array): void {
     if (count <= 0) throw new Error("broker closed while writing frame");
     offset += count;
   }
+}
+function sanitizeBrokerValue(value: unknown): unknown {
+  if (typeof value === "string") return sanitizeBrokerText(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("lane context contains a non-finite number");
+    return value;
+  }
+  if (value === null || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.map(sanitizeBrokerValue);
+  if (typeof value !== "object") throw new Error("lane context contains a non-JSON value");
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const safeKey = sanitizeBrokerText(key);
+    if (Object.hasOwn(result, safeKey)) throw new Error("lane context contains colliding keys after sanitization");
+    result[safeKey] = sanitizeBrokerValue(child);
+  }
+  return result;
 }
 
 const challenge = decodeGjcReviewBrokerFrame(readFrame());
@@ -113,7 +131,13 @@ const agentRun = new Agent({
   initialState: { systemPrompt: [system], model, tools: [laneFactTool] },
   streamFn: async (_model, context, options) => {
     const requestId = modelRequestSequence++;
-    const brokerContext = JSON.parse(JSON.stringify(context)) as Record<string, unknown>;
+    let brokerContext: Record<string, unknown>;
+    try {
+      const scrubbedContext = sanitizeBrokerValue(context);
+      brokerContext = JSON.parse(JSON.stringify(scrubbedContext)) as Record<string, unknown>;
+    } catch (error) {
+      throw new Error(sanitizeBrokerText(error instanceof Error ? error.message : String(error)) || "lane context is not JSON data");
+    }
     brokerContext.tools = [{
       name: "parang_lane_fact_read",
       description: "Read one immutable exact-head review fact from the host broker.",
@@ -204,10 +228,21 @@ try {
   const result = { schemaVersion: 1 as const, allocationId, generation, lane, snapshotDigest, status: completion.status as "COMPLETE" | "INCONCLUSIVE" | "FAILED" | "CANCELLED", output, outputDigest: sha256Hex(output), findings, limitations, coverage };
   writeFrame(encodeGjcReviewBrokerFrame({ type: "broker_data", seq: outboundFrameSequence++, role: lane as "A1" | "A2" | "A3" | "A4" | "A5", promptDigest: init.promptDigest, payload: { type: "lane_complete", protocolSessionId, protocolTaskId, result } }));
 } catch (error) {
-  const message = error instanceof Error ? error.message : String(error);
-  writeFrame(encodeGjcReviewBrokerFrame({ type: "broker_data", seq: outboundFrameSequence++, role: lane as "A1" | "A2" | "A3" | "A4" | "A5", promptDigest: init.promptDigest, payload: {
-    type: "lane_failed", protocolSessionId, protocolTaskId, error: message.slice(0, 1_000) || "lane failed",
-  } }));
+  let message = "lane failed";
+  try { message = sanitizeBrokerText(error instanceof Error ? error.message : String(error)); } catch { /* retain static diagnostic */ }
+  try {
+    writeFrame(encodeGjcReviewBrokerFrame({ type: "broker_data", seq: outboundFrameSequence++, role: lane as "A1" | "A2" | "A3" | "A4" | "A5", promptDigest: init.promptDigest, payload: {
+      type: "lane_failed", protocolSessionId, protocolTaskId, error: message.slice(0, 1_000) || "lane failed",
+    } }));
+  } catch {
+    try {
+      writeFrame(encodeGjcReviewBrokerFrame({ type: "broker_data", seq: outboundFrameSequence++, role: lane as "A1" | "A2" | "A3" | "A4" | "A5", promptDigest: init.promptDigest, payload: {
+        type: "lane_failed", protocolSessionId, protocolTaskId, error: "lane failed with unencodable diagnostic",
+      } }));
+    } catch {
+      // The worker still exits non-zero when the broker itself is unavailable.
+    }
+  }
   throw error;
 } finally {
   agentRun.abort();

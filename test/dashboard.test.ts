@@ -41,6 +41,32 @@ test("dashboard validates priority and concurrency mutations", async () => {
   expect(await (await dashboard(request("/dashboard/api/concurrency", { value: 2 }))).json()).toEqual({ target: 2, active: 0 });
 });
 
+test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", async () => {
+  let outcome: "requeued" | "not_found" | "blocked_stale" = "requeued";
+  const dashboard = handler({ retry: async () => outcome });
+  const request = (body: unknown, origin?: string) => new Request("http://localhost/dashboard/api/retry", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
+    body: JSON.stringify(body),
+  });
+  expect((await dashboard(new Request("http://localhost/dashboard/api/retry", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }))).status).toBe(401);
+  expect((await dashboard(request({ jobId: "job" }, "https://attacker.example"))).status).toBe(403);
+  expect((await dashboard(request({ jobId: "job", extra: true }))).status).toBe(400);
+  expect((await dashboard(request({ jobId: "job" }))).status).toBe(202);
+  outcome = "not_found";
+  expect((await dashboard(request({ jobId: "job" }))).status).toBe(404);
+  outcome = "blocked_stale";
+  expect((await dashboard(request({ jobId: "job" }))).status).toBe(409);
+  expect((await dashboard(new Request("http://localhost/dashboard/api/retry", { method: "GET", headers: { authorization: auth } }))).status).toBe(405);
+});
+
+test("dashboard retry control is icon-only and precedes the PR link", async () => {
+  const dashboard = handler({ status: () => ({ jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  expect(html).toContain("Retry review #");
+  expect(html.indexOf("topActions.append(retry)")).toBeLessThan(html.indexOf("topActions.append(link)"));
+});
+
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
   const dashboard = handler();
   const crossOrigin = new Request("http://localhost/dashboard/api/cancel", { method: "POST", headers: { authorization: auth, origin: "https://attacker.example", "content-type": "application/json" }, body: JSON.stringify({ jobId: "job" }) });
@@ -295,7 +321,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(7);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(8);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardStatus, DismissMergedReviewOutcome, JobState, PendingCiObservation, ReviewIdentity, ReviewJob, Verdict } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardStatus, DismissMergedReviewOutcome, JobState, PendingCiObservation, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, Verdict } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = { id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string };
 type DashboardJobRow = {
@@ -20,6 +20,7 @@ type DashboardJobRow = {
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+  publication_committed_at: string | null;
 };
 const mapJob = (row: JobRow): ReviewJob => ({ id: row.id, repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, baseSha: row.base_sha, reviewConfigId: row.review_config_id, state: row.state, priority: row.priority, requestedAt: row.requested_at });
 const TERMINAL_ERROR_LIMIT = 2_000;
@@ -104,12 +105,12 @@ export class RepositoryWork extends RepositoryLifecycle {
   dashboardStatus(defaultConcurrency = 3): DashboardStatus {
     if (!Number.isSafeInteger(defaultConcurrency) || defaultConcurrency < 1) throw new TypeError("default dashboard concurrency must be a positive safe integer");
     const target = this.getDashboardConcurrencyTarget() ?? defaultConcurrency;
-    const rows = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
+    const rows = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.publication_committed_at
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('RUNNING', 'QUEUED')
       ORDER BY CASE review_jobs.state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
-    const inactive = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
+    const inactive = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.publication_committed_at
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE (review_jobs.state = 'FAILED' OR (review_jobs.state = 'CANCELLED' AND review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat')))
       AND NOT EXISTS (
@@ -121,6 +122,22 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE newer.repository_id = snapshot.repository_id AND newer.pull_request_number = snapshot.pull_request_number
               AND newer.rowid > snapshot.rowid
           )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM completed_review_snapshots AS resolved
+        WHERE resolved.repository_id = review_jobs.repository_id AND resolved.pull_request_number = review_jobs.pull_request_number
+          AND resolved.status = 'RESOLVED'
+          AND NOT EXISTS (
+            SELECT 1 FROM completed_review_snapshots AS newer_resolved
+            WHERE newer_resolved.repository_id = resolved.repository_id AND newer_resolved.pull_request_number = resolved.pull_request_number
+              AND newer_resolved.rowid > resolved.rowid
+          )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM review_jobs AS newer_job
+        WHERE newer_job.repository_id = review_jobs.repository_id AND newer_job.pull_request_number = review_jobs.pull_request_number
+          AND newer_job.rowid > review_jobs.rowid
+          AND newer_job.state IN ('QUEUED', 'RUNNING', 'COMPLETED')
       )
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`).all();
@@ -138,6 +155,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
       ...(row.error === null ? {} : { error: row.error.slice(0, TERMINAL_ERROR_LIMIT) }),
       cancellable,
+      ...(row.state === "FAILED" && row.publication_committed_at === null ? { retryable: true } : {}),
     });
     const jobs = rows.map((row) => mapDashboardJob(row, true)).concat(inactive.map((row) => mapDashboardJob(row, false)));
     const active = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()?.count ?? 0;
@@ -211,6 +229,68 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.status === "MERGED" ? { tag: MERGED_WITHOUT_FIX_TAG } : {}),
     }));
     return { jobs, waitingForCi, completedReviews, queueDepth: this.queuedReviewDepth(), concurrency: { target, active } };
+  }
+
+  /** Read-only authority for the dashboard retry control. */
+  getRetryableFailedJob(jobId: string): RetryableFailedJob | undefined {
+    const row = this.database.sqlite.query<{
+      id: string;
+      repository_id: string;
+      pull_request_number: number;
+      head_sha: string;
+      base_sha: string;
+      review_config_id: string;
+      priority: number;
+      error: string | null;
+      publication_committed_at: string | null;
+    }, [string]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, publication_committed_at FROM review_jobs WHERE id = ? AND state = 'FAILED'").get(jobId);
+    if (row === null || row === undefined) return undefined;
+    return {
+      id: row.id,
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+      baseSha: row.base_sha,
+      reviewConfigId: row.review_config_id,
+      priority: row.priority,
+      ...(row.error === null ? {} : { error: row.error }),
+      publicationCommittedAt: row.publication_committed_at !== null,
+    };
+  }
+
+  /** Requeues only a currently failed, uncommitted job; claims remain queue-owned. */
+  retryFailedReviewJob(jobId: string, ciSnapshotId: string, priority: number, baseSha?: string): RetryReviewOutcome {
+    if (!Number.isSafeInteger(priority) || priority < -100 || priority > 100) throw new TypeError("review priority must be an integer between -100 and 100");
+    return this.database.transaction(() => {
+      const current = this.database.sqlite.query<{ state: JobState; publication_committed_at: string | null }, [string]>("SELECT state, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
+      if (current === null || current === undefined) return "not_found";
+      if (current.state !== "FAILED") return "terminal";
+      if (current.publication_committed_at !== null) return "blocked_publication_committed";
+      const requestedAt = now();
+      const result = this.database.sqlite.query(`UPDATE review_jobs SET state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, base_sha = COALESCE(?, base_sha) WHERE id = ? AND state = 'FAILED' AND publication_committed_at IS NULL`)
+        .run(priority, requestedAt, ciSnapshotId, baseSha ?? null, jobId);
+      return result.changes === 1 ? "requeued" : "terminal";
+    });
+  }
+
+  /** Resolves a failed job only after the runtime has confirmed marker/verdict/commit evidence. */
+  resolvePublicationReconciledJob(jobId: string, _claimless = true): "resolved" | "not_found" | "conflict" {
+    return this.database.transaction(() => {
+      const current = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; state: JobState; publication_committed_at: string | null }, [string]>("SELECT repository_id, pull_request_number, head_sha, state, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
+      if (current === null || current === undefined) return "not_found";
+      if (current.state !== "FAILED") return "not_found";
+      if (current.publication_committed_at === null) return "conflict";
+      const timestamp = now();
+      const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'FAILED' AND publication_committed_at IS NOT NULL")
+        .run(timestamp, jobId);
+      if (updated.changes !== 1) return "not_found";
+      this.database.sqlite.query("UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL WHERE job_id = ? AND state = 'FAILED'").run(timestamp, jobId);
+      const detail = canonicalizeJson({ headSha: current.head_sha, jobId, publicationCommitted: true });
+      this.database.sqlite.query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+        VALUES (?, ?, 'review.publication_reconciled', ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+        .run(randomUUID(), current.repository_id, `${current.pull_request_number}:${current.head_sha}`, detail, timestamp, `resolve:${jobId}:${current.head_sha}`);
+      return "resolved";
+    });
   }
 
   /** Changes only queued work; an active claim remains governed by its lease. */

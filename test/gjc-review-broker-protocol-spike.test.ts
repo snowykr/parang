@@ -8,6 +8,7 @@ import {
   createGjcReviewBrokerSessionInit,
   decodeGjcReviewBrokerFrame,
   encodeGjcReviewBrokerFrame,
+  sanitizeBrokerText,
 } from "../src/providers/gjc-review-broker-protocol.js";
 
 const challenge = Uint8Array.from({ length: 32 }, (_, index) => index);
@@ -31,6 +32,17 @@ function completeHandshake() {
 }
 
 describe("GJC review broker FD-3 protocol composition spike", () => {
+  test("producer sanitizer replaces lone surrogates while wire validation remains fail-closed", () => {
+    const unsafe = `before${String.fromCharCode(0xd800)}after`;
+    expect(sanitizeBrokerText(unsafe)).toBe("before�after");
+    expect(sanitizeBrokerText("astral 😀 text")).toBe("astral 😀 text");
+    expect(() => encodeGjcReviewBrokerFrame({ type: "broker_data", seq: 4, role, promptDigest: computeGjcReviewPromptDigest(role, system, user), payload: { text: unsafe } })).toThrowError(
+      expect.objectContaining({ diagnosticCode: "message_invalid" }),
+    );
+    const safe = sanitizeBrokerText(unsafe);
+    expect(() => encodeGjcReviewBrokerFrame({ type: "broker_data", seq: 4, role, promptDigest: computeGjcReviewPromptDigest(role, system, user), payload: { text: safe } })).not.toThrow();
+  });
+
   test("performs the one-time challenge, exact session_init, and session_ready handshake", () => {
     const { result } = completeHandshake();
 

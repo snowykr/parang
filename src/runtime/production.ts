@@ -5,10 +5,11 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
+import type { CompletedReviewObservation, CompletedReviewState, Repositories, RetryableFailedJob } from "../storage/repositories.js";
 import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
 import { processCiObservation, type CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
+import type { RetryReviewRequestResult } from "../cli/daemon/lifecycle.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { bunCommandRunner, ciProofPassed, ciStatus, githubHost, isNeedsHuman, required, storedReviewConfigId } from "./production-command.js";
 import { runGjcReviewController, type GjcLaneLauncher } from "./gjc-review-controller.js";
@@ -251,6 +252,18 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       throw error;
     }
   };
+  const retryReviewJobRequest = async (job: RetryableFailedJob, repository: RepositoryConfig): Promise<RetryReviewRequestResult> => {
+    if (job.publicationCommittedAt) return "blocked_publication_committed";
+    const observation = await refreshCi(repository, job.pullRequestNumber, job.headSha);
+    if (!observation || observation.headSha.toLowerCase() !== job.headSha.toLowerCase() || observation.baseSha === undefined || (observation.reviewConfigId !== undefined && observation.reviewConfigId !== job.reviewConfigId)) {
+      return "blocked_stale";
+    }
+    if (observation.status === "CANCELLED") return "blocked_stale";
+    if (!await hasNewReviewRequest(repository, job.pullRequestNumber, job.headSha)) return "blocked_stale";
+    if (observation.running === true || (requiresPassedCi(repository) && observation.status !== "PASSED")) return "ci_blocked";
+    const snapshotId = options.repositories.recordCiSnapshot(repository.id, job.pullRequestNumber, job.headSha, observation.status, observation.sourceUrl, false);
+    return { status: "requeued", snapshotId, baseSha: observation.baseSha };
+  };
   const publishCiFailure = async (observation: CiObservation): Promise<void> => {
     const repository = options.repositories.getEnabledRepository(observation.repositoryId);
     if (!repository || !requiresPassedCi(repository) || observation.baseSha === undefined) return;
@@ -324,6 +337,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     isWorktreeReclaimable: worktreeReclaimable,
     reconcileClosedPullRequest,
     isReviewRequested: hasNewReviewRequest,
+    retryReviewJobRequest,
     refreshCi,
     publishCiFailure,
     clearCiFailure,
@@ -370,8 +384,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const ownerJobId = options.repositories.actionReservationJobId(repository.id, pullRequestNumber, headSha, actionKey);
       if (ownerJobId !== undefined) {
         const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true);
-        if (existing) options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
-        else options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
+        if (existing) {
+          if (options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey)) {
+            const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body }, undefined, ownerJobId);
+            if (!recovered) throw new Error("Publication reservation cannot be recovered after confirmation");
+            options.repositories.completeActionReservation(repository.id, pullRequestNumber, headSha, actionKey, recovered.claimToken);
+          }
+          options.repositories.resolvePublicationReconciledJob(ownerJobId);
+        } else options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
         return;
       }
       const outcome = await publishReview(verdict, {
@@ -655,7 +675,15 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         throw publication.error instanceof Error ? publication.error : new Error("Formal review publication is ambiguous");
       }
       if (body !== undefined && (publication === undefined || publication.kind === "duplicate")) {
-        throw new Error("Formal review publication is duplicate and requires reconciliation");
+        // A duplicate reservation is never safe to replay. Lease reconciliation
+        // demotes expired owners to AMBIGUOUS; the periodic reconciler owns the
+        // marker/verdict/commit evidence check and job resolution.
+        options.repositories.reconcileExpiredLeases();
+        return {
+          verdict: decision.decision === "APPROVED" ? "APPROVED" : decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "OWNER_CONFIRMATION_REQUIRED",
+          detail: { ...decision, publicationBody: body, reason: "Formal review publication is already owned and requires reconciliation." },
+          completion: "cancel",
+        };
       }
       if (publication?.kind === "stale") {
         if (options.repositories.hasCommittedPublication(job.id)) {

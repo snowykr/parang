@@ -128,6 +128,28 @@ test("ambiguous publication remains reserved for marker reconciliation and is no
     database.close();
   }
 });
+
+test("expired reserved publication is demoted before duplicate classification", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "Review body\n<!-- parang:expired:APPROVED -->";
+    const reservation = repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", { body });
+    if (!reservation) throw new Error("reservation must be created");
+    database.sqlite.query("UPDATE action_reservations SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?").run(repository.id, pr.number, headSha, "publish:APPROVED");
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("GET")) return { exitCode: 0, stdout: "[]", stderr: "" };
+      posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
+    await expect(publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body })).resolves.toMatchObject({ kind: "published" });
+    expect(posts).toBe(1);
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations WHERE action_key = 'publish:APPROVED'").get()).toEqual({ state: "COMPLETED" });
+  } finally { database.close(); }
+});
+
 test("ambiguous CI-failure publication reconciles under its distinct reservation", async () => {
   const database = new ParangDatabase(":memory:");
   try {

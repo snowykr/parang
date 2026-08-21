@@ -39,6 +39,10 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
   const actionKey = dependencies.actionKey ?? `publish:${verdict}`;
   let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId);
   if (reservation === null) {
+    // A lease may have expired after the external POST but before the durable
+    // AMBIGUOUS transition. Demote only lease-expired reservations before
+    // classifying this as a duplicate; live owners remain protected.
+    repositories.reconcileExpiredLeases();
     const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview);
     if (existing) {
       if (repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) {

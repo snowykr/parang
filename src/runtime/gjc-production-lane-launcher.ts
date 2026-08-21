@@ -1,7 +1,7 @@
 import { close, read, write } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
-import { createGjcReviewBrokerHost } from "../providers/gjc-review-broker-protocol.js";
+import { createGjcReviewBrokerHost, GjcReviewBrokerProtocolError, sanitizeBrokerText } from "../providers/gjc-review-broker-protocol.js";
 import { runGjcReviewSandbox } from "../providers/gjc-review-sandbox.js";
 import { GjcLaneReadBroker } from "./gjc-lane-broker.js";
 import type { GjcLaneLauncher } from "./gjc-review-controller.js";
@@ -24,6 +24,24 @@ const readAsync = promisify(read);
 const writeAsync = promisify(write);
 const closeAsync = promisify(close);
 const LANE_TEARDOWN_GRACE_MS = 100;
+
+function sanitizeBrokerValue(value: unknown, path = "event"): JsonValue {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "string") return sanitizeBrokerText(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new GjcReviewBrokerProtocolError("json_invalid", `${path} contains a non-finite number`);
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((item, index) => sanitizeBrokerValue(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) throw new GjcReviewBrokerProtocolError("json_invalid", `${path} is not JSON data`);
+  const output: Record<string, JsonValue> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const safeKey = sanitizeBrokerText(key);
+    if (Object.hasOwn(output, safeKey)) throw new GjcReviewBrokerProtocolError("json_invalid", `${path} contains colliding object keys after text sanitization`);
+    output[safeKey] = sanitizeBrokerValue(child, `${path}.${safeKey}`);
+  }
+  return output;
+}
 
 export class GjcProductionLaneTimeoutError extends Error {
   readonly kind = "timeout" as const;
@@ -199,9 +217,9 @@ export function createProductionLaneLauncher(input: {
                   protocolSessionId: protocolSessionNonce, protocolTaskId: protocolLaneNonce,
                   requestId, context: request.context as JsonValue, maxTokens, signal: AbortSignal.any([laneSignal, aborter.signal]),
                 })) {
-                  const eventJson = JSON.stringify(event);
-                  if (eventJson === undefined) throw new Error("host model emitted a non-JSON event");
-                  const normalizedEvent = JSON.parse(eventJson) as JsonValue;
+                  const normalizedEvent = sanitizeBrokerValue(event);
+                  const eventJson = JSON.stringify(normalizedEvent);
+                  if (eventJson === undefined) throw new GjcReviewBrokerProtocolError("json_invalid", "host model emitted a non-JSON event");
                   const eventBytes = Buffer.byteLength(eventJson);
                   modelEvents += 1;
                   modelEventBytes += eventBytes;

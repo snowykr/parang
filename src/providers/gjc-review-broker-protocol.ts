@@ -139,6 +139,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], label: string): void {
   const expected = new Set(keys);
   const actual = Object.keys(value);
@@ -149,7 +165,7 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[], labe
 
 function stringField(value: Record<string, unknown>, key: string, label: string): string {
   const field = value[key];
-  if (typeof field !== "string" || /[\uD800-\uDFFF]/.test(field)) {
+  if (typeof field !== "string" || hasLoneSurrogate(field)) {
     protocolError("message_invalid", `${label}.${key} must be a Unicode scalar string`);
   }
   return field;
@@ -179,12 +195,29 @@ function digestField(value: Record<string, unknown>, key: string, label: string)
 
 function isJsonValue(value: unknown): value is JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") {
-    return typeof value !== "string" || !/[\uD800-\uDFFF]/.test(value);
+    return typeof value !== "string" || !hasLoneSurrogate(value);
   }
   if (typeof value === "number") return Number.isFinite(value);
   if (Array.isArray(value)) return value.every(isJsonValue);
   if (!isRecord(value)) return false;
-  return Object.values(value).every(isJsonValue);
+  return Object.entries(value).every(([key, child]) => !hasLoneSurrogate(key) && isJsonValue(child));
+}
+
+/** Replaces UTF-16 lone surrogates before producer values cross the broker. */
+export function sanitizeBrokerText(text: string): string {
+  let output = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        output += text[index]! + text[index + 1]!;
+        index += 1;
+      } else output += "\uFFFD";
+    } else if (code >= 0xdc00 && code <= 0xdfff) output += "\uFFFD";
+    else output += text[index]!;
+  }
+  return output;
 }
 
 function challengeHex(bytes: Uint8Array): string {
@@ -199,7 +232,7 @@ function challengeBytes(value: string): Uint8Array {
 /** Computes the immutable digest that binds role and the two distinct prompt strings. */
 export function computeGjcReviewPromptDigest(role: GjcReviewBrokerRole, system: string, user: string): string {
   if (!GJC_REVIEW_BROKER_ROLES.includes(role)) protocolError("role_mismatch", "cannot digest an unregistered review role");
-  if (/[\uD800-\uDFFF]/.test(system) || /[\uD800-\uDFFF]/.test(user)) {
+  if (hasLoneSurrogate(system) || hasLoneSurrogate(user)) {
     protocolError("message_invalid", "prompt strings must contain Unicode scalar values");
   }
   return sha256Hex(canonicalizeJson({ role, system, user } as unknown as JsonValue));

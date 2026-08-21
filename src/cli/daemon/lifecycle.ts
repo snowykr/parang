@@ -4,7 +4,7 @@ import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob, Verdict } from "../../storage/repositories.js";
-import type { CompletedReviewObservation } from "../../storage/repository-types.js";
+import type { CompletedReviewObservation, RetryableFailedJob, RetryReviewOutcome } from "../../storage/repository-types.js";
 import type { ReviewExecution } from "../../workers/scheduler.js";
 import { processCiObservation, type CiObservation } from "../../workers/ci-gate.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
@@ -33,6 +33,8 @@ export interface DaemonRuntime {
   readonly discoverCompletedReviews?: (repository: RepositoryConfig) => Promise<readonly CompletedReviewObservation[]>;
   /** Whether the authenticated reviewer is currently requested on this exact head. */
   readonly isReviewRequested?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<boolean>;
+  /** Revalidates a failed exact-head job for an operator-triggered retry. */
+  readonly retryReviewJobRequest?: (job: RetryableFailedJob, repository: RepositoryConfig) => Promise<RetryReviewRequestResult>;
   /** Replays an uncertain review publication from its durable completed result. */
   readonly reconcileAmbiguousPublication?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string, verdict: Verdict, actionKey: string) => Promise<void>;
   /** Publishes a CI failure without invoking a code-review job. */
@@ -54,6 +56,7 @@ export interface DaemonRuntime {
   readonly metrics?: ControlPlaneMetrics;
   readonly logger?: StructuredLogger;
 }
+export type RetryReviewRequestResult = { readonly status: "requeued"; readonly snapshotId: string; readonly baseSha: string } | Exclude<RetryReviewOutcome, "requeued">;
 export interface DaemonLifecycleStop {
   (): Promise<void>;
   readonly startupReady: Promise<void>;
