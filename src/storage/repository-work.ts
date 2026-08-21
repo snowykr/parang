@@ -15,6 +15,12 @@ function terminalError(error: string): string {
 }
 
 export type ReviewHeartbeatOutcome = "renewed" | "revoked" | "expired";
+type DashboardCancellationOutcome = "cancelled" | "not_found" | "terminal";
+export interface DashboardCancellationResult {
+  readonly outcome: DashboardCancellationOutcome;
+  readonly jobId?: string;
+  readonly sessionId?: string;
+}
 
 export class RepositoryWork extends RepositoryLifecycle {
   queuedReviewDepth(): number {
@@ -123,47 +129,46 @@ export class RepositoryWork extends RepositoryLifecycle {
    * Dashboard cancellation is job-led: first make the durable job terminal,
    * then the daemon may abort its in-memory execution by job identity.
    */
-  cancelReviewJobById(jobId: string, reason: string): "cancelled" | "not_found" | "terminal" {
+  private cancelDashboardJobInternal(jobId: string, reason: string): DashboardCancellationResult {
     const cancellation = terminalError(reason);
     return this.database.transaction(() => {
       const existing = this.database.sqlite.query<{
         state: JobState;
-        repository_id: string;
-        pull_request_number: number;
-        head_sha: string;
-        base_sha: string;
-        review_config_id: string;
-      }, [string]>("SELECT state, repository_id, pull_request_number, head_sha, base_sha, review_config_id FROM review_jobs WHERE id = ?").get(jobId);
-      if (!existing) return "not_found";
-      if (existing.state !== "QUEUED" && existing.state !== "RUNNING") return "terminal";
+      }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(jobId);
+      if (!existing) return { outcome: "not_found" };
+      if (existing.state !== "QUEUED" && existing.state !== "RUNNING") return { outcome: "terminal" };
       const timestamp = now();
       const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')")
         .run(timestamp, cancellation, jobId);
-      if (updated.changes !== 1) return "terminal";
+      if (updated.changes !== 1) return { outcome: "terminal" };
       this.database.sqlite.query("UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE job_id = ? AND state = 'RUNNING'")
         .run(timestamp, cancellation, jobId);
       // A job owns at most one current controller generation. Mark that
       // generation terminal as part of the same durable transition; the
       // runtime abort hook then stops its in-memory work by job identity.
-      const session = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string]>(
-        "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
-      ).get(existing.repository_id, existing.pull_request_number, existing.head_sha, existing.base_sha);
+      const session = this.database.sqlite.query<{ id: string; generation: number }, [string]>(
+        "SELECT id, generation FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') LIMIT 1",
+      ).get(jobId);
       if (session) {
         this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')")
           .run(cancellation, timestamp, timestamp, session.id, session.generation);
         this.database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')")
           .run(cancellation, timestamp, timestamp, session.id, session.generation);
       }
-      return "cancelled";
+      return { outcome: "cancelled", jobId, ...(session == null ? {} : { sessionId: session.id }) };
     });
   }
 
-  cancelDashboardJob(jobId: string, reason: string): "cancelled" | "not_found" | "terminal" {
-    return this.cancelReviewJobById(jobId, reason);
+  cancelReviewJobById(jobId: string, reason: string): DashboardCancellationOutcome {
+    return this.cancelDashboardJobInternal(jobId, reason).outcome;
   }
 
-  cancelDashboardReview(jobId: string, reason: string): "cancelled" | "not_found" | "terminal" {
-    return this.cancelReviewJobById(jobId, reason);
+  cancelDashboardJob(jobId: string, reason: string): DashboardCancellationResult {
+    return this.cancelDashboardJobInternal(jobId, reason);
+  }
+
+  cancelDashboardReview(jobId: string, reason: string): DashboardCancellationResult {
+    return this.cancelDashboardJobInternal(jobId, reason);
   }
 
   recordCiSnapshot(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string): string {

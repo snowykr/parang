@@ -95,7 +95,7 @@ test("the contiguous comment fallback migration enables existing repositories", 
     legacy.close();
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 21 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 22 });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });

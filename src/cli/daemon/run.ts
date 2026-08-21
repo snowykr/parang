@@ -148,16 +148,17 @@ function createDashboardControls(repositories: Repositories, runtime: DaemonRunt
     return jobs.some((job) => job.id === jobId) ? "conflict" : "not_found";
   };
   const cancel = async (jobId: string): Promise<"cancelled" | "not_found" | "terminal"> => {
-    const linkedSessions = linkedControllerSessions(jobId);
     const result = (store.cancelDashboardJob ?? store.cancelDashboardReview)?.(jobId, "cancelled_by_dashboard");
     if (result === undefined) return "not_found";
     let outcome: "cancelled" | "not_found" | "terminal";
     let cancelledJobId: string | undefined;
+    let cancelledSessionId: string | undefined;
     if (typeof result === "string") outcome = result as typeof outcome;
     else if (typeof result === "boolean") outcome = result ? "cancelled" : "terminal";
     else if (typeof result === "object" && result !== null && "outcome" in result) {
       outcome = (result as { outcome: typeof outcome }).outcome;
       cancelledJobId = (result as { jobId?: unknown }).jobId as string | undefined;
+      cancelledSessionId = (result as { sessionId?: unknown }).sessionId as string | undefined;
     } else outcome = "terminal";
     if (outcome === "cancelled") {
       const abortJob = cancelledJobId ?? jobId;
@@ -166,9 +167,9 @@ function createDashboardControls(repositories: Repositories, runtime: DaemonRunt
       } catch (error) {
         runtime.diagnose?.({ component: "review-worker", error });
       }
-      for (const sessionId of linkedSessions) {
+      if (cancelledSessionId !== undefined) {
         try {
-          runtime.abortReviewSession?.(sessionId, "cancelled_by_dashboard");
+          runtime.abortReviewSession?.(cancelledSessionId, "cancelled_by_dashboard");
         } catch (error) {
           runtime.diagnose?.({ component: "review-worker", error });
         }
@@ -176,13 +177,6 @@ function createDashboardControls(repositories: Repositories, runtime: DaemonRunt
     }
     return outcome;
   };
-  function linkedControllerSessions(jobId: string): readonly string[] {
-    const projection = store.dashboardStatus?.();
-    const jobs = projection?.jobs;
-    const job = Array.isArray(jobs) ? jobs.find((candidate) => candidate.id === jobId) : undefined;
-    if (job === undefined || job.headSha === undefined) return [];
-    return repositories.reviewControllerStatus().filter((session) => session.repositoryId === job.repositoryId && session.pullRequestNumber === job.pullRequestNumber && session.headSha === job.headSha && session.baseSha === job.baseSha).map((session) => session.sessionId);
-  }
   return {
     status,
     setPriority,

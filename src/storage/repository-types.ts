@@ -104,6 +104,8 @@ export interface ReviewIdentity {
 export type ReviewSessionState = "ADMITTED" | "SYNTHESIZING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 export type ReviewLaneState = "ALLOCATED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 export interface ReviewGeneration {
+  /** Durable review job that owns this controller generation, when admitted by production. */
+  readonly jobId?: string;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;

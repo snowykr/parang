@@ -269,6 +269,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         };
       }
       const generation = options.repositories.nextReviewGeneration({
+        jobId: job.id,
         repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset,
       });
       const worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
@@ -311,6 +312,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           baseSha: job.baseSha,
           presetId: preset,
           generation,
+          jobId: job.id,
         },
         controllerTaskId: `${job.id}:g${generation}`,
         preset,
@@ -327,6 +329,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") {
           options.repositories.cancelReviewGeneration({
+            jobId: job.id,
             repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber,
             headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation,
           }, error.message || "Review generation aborted");
@@ -364,11 +367,36 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       });
       let publication: Awaited<ReturnType<typeof publishReview>> | undefined;
       try {
+      const publicationLiveClaim = job.claimToken === undefined ? undefined : { jobId: job.id, claimToken: job.claimToken };
+      const publicationGateway: GhGateway = {
+        ...gateway,
+        run: async (args) => {
+          if (args.includes("POST") && (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken))) {
+            throw new DOMException("Review job was cancelled before publication", "AbortError");
+          }
+          return gateway.run(args);
+        },
+        ...(gateway.preflightFormalReview === undefined ? {} : {
+          preflightFormalReview: async (pr: Parameters<NonNullable<GhGateway["preflightFormalReview"]>>[0]) => {
+            if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+              throw new DOMException("Review job was cancelled before publication", "AbortError");
+            }
+            await gateway.preflightFormalReview!(pr);
+            if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+              throw new DOMException("Review job was cancelled before publication", "AbortError");
+            }
+          },
+        }),
+      };
       publication = body === undefined ? undefined : await publishReview(decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED", {
         repositories: options.repositories,
         repositoryId: repository.id,
-        gateway,
-        isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId),
+        gateway: publicationGateway,
+        ...(publicationLiveClaim === undefined ? {
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId),
+        } : {
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim),
+        }),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
         body,
         commentOnSelfReview: repository.commentOnSelfReview ?? true,
@@ -379,12 +407,26 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         throw error;
       }
       if (publication?.kind === "ambiguous") {
+        if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+          return {
+            verdict: "OWNER_CONFIRMATION_REQUIRED",
+            detail: { reason: "Review job was cancelled before publication." },
+            completion: "cancel",
+          };
+        }
         throw publication.error instanceof Error ? publication.error : new Error("Formal review publication is ambiguous");
       }
       if (body !== undefined && (publication === undefined || publication.kind === "duplicate")) {
         throw new Error("Formal review publication is duplicate and requires reconciliation");
       }
       if (publication?.kind === "stale") {
+        if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+          return {
+            verdict: "OWNER_CONFIRMATION_REQUIRED",
+            detail: { reason: "Review job was cancelled before publication." },
+            completion: "cancel",
+          };
+        }
         const observation = await refreshCi({ ...repository, enabled: repository.enabled ?? true }, job.pullRequestNumber, job.headSha);
         if (observation && await hasNewReviewRequest(repository, job.pullRequestNumber, job.headSha)) processCiObservation(options.repositories, observation);
         else await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
@@ -409,7 +451,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     baseSha: string | undefined,
     reviewConfigId: string | undefined,
     reviewPolicyId: string,
+    liveClaim?: Readonly<{ jobId: string; claimToken: string }>,
   ): Promise<boolean> {
+    if (liveClaim !== undefined && (liveClaim.claimToken === undefined || !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) return false;
     const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (observed.state !== "OPEN" || observed.isDraft || observed.headRefOid.toLowerCase() !== headSha.toLowerCase() ||
       (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) ||
@@ -418,7 +462,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (!await hasNewReviewRequest(repository, pullRequestNumber, headSha)) return false;
     const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
-    return confirmed.state === "OPEN" && !confirmed.isDraft && confirmed.headRefOid.toLowerCase() === headSha.toLowerCase() &&
+    return (liveClaim === undefined || (liveClaim.claimToken !== undefined && options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) &&
+      confirmed.state === "OPEN" && !confirmed.isDraft && confirmed.headRefOid.toLowerCase() === headSha.toLowerCase() &&
       (baseSha === undefined || confirmed.baseRefOid.toLowerCase() === baseSha.toLowerCase()) &&
       (reviewConfigId === undefined || options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId) &&
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId &&

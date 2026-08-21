@@ -241,6 +241,9 @@ export async function runGjcReviewController(input: {
   abortController.addEventListener("abort", abortSdk, { once: true });
   try {
     const admittedControllerSessionId = randomUUID();
+    if (abortController.aborted) {
+      throw abortController.reason instanceof Error ? abortController.reason : new DOMException("Review generation cancelled before controller admission", "AbortError");
+    }
     controllerSessionId = admittedControllerSessionId;
     input.stores.admitControllerSession(input.generation, admittedControllerSessionId, input.controllerTaskId);
     input.metrics?.session("admitted");

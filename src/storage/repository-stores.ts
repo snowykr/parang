@@ -19,13 +19,34 @@ export class Repositories extends RepositoryWork {
     if (!sessionId || !taskId) throw new TypeError("controller identity and task are required");
     this.database.transaction(() => {
       const timestamp = now();
-      const existing = this.database.sqlite.query<{ id: string; task_id: string | null }, [string, number, string, string, string, number]>(
-        "SELECT id, task_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+      if (generation.jobId !== undefined) {
+        const job = this.database.sqlite.query<{
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          base_sha: string;
+          state: string;
+        }, [string]>(
+          "SELECT repository_id, pull_request_number, head_sha, base_sha, state FROM review_jobs WHERE id = ?",
+        ).get(generation.jobId);
+        if (!job || job.state !== "RUNNING" || job.repository_id !== generation.repositoryId || job.pull_request_number !== generation.pullRequestNumber || job.head_sha !== generation.headSha || job.base_sha !== generation.baseSha) {
+          throw new Error(`Review job ${generation.jobId} is not running for this controller generation`);
+        }
+        const linked = this.database.sqlite.query<{ id: string; generation: number }, [string]>(
+          "SELECT id, generation FROM review_sessions WHERE job_id = ?",
+        ).get(generation.jobId);
+        if (linked && (linked.id !== sessionId || linked.generation !== generation.generation)) {
+          throw new Error(`Review job ${generation.jobId} is already bound to another controller session`);
+        }
+      }
+      const existing = this.database.sqlite.query<{ id: string; task_id: string | null; job_id: string | null }, [string, number, string, string, string, number]>(
+        "SELECT id, task_id, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
       ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation);
       if (existing && (existing.id !== sessionId || existing.task_id !== taskId)) throw new Error("review generation is already bound to another controller identity");
+      if (existing && generation.jobId !== undefined && existing.job_id !== generation.jobId) throw new Error("review generation is already bound to another review job");
       if (!existing) this.database.sqlite.query(
-        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
-      ).run(sessionId, generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation, taskId, timestamp, timestamp);
+        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+      ).run(sessionId, generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation, taskId, generation.jobId ?? null, timestamp, timestamp);
     });
   }
 
@@ -46,15 +67,22 @@ export class Repositories extends RepositoryWork {
         throw new TypeError("lane admission requires reserved protocol authority nonces and an immutable snapshot digest");
       }
       const timestamp = now();
-      const existing = this.database.sqlite.query<{ id: string; task_id: string | null; state: string }, [string, number, string, string, string, number]>(
-        "SELECT id, task_id, state FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+      const existing = this.database.sqlite.query<{ id: string; task_id: string | null; state: string; job_id: string | null }, [string, number, string, string, string, number]>(
+        "SELECT id, task_id, state, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
       ).get(request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation);
       const sessionId = existing?.id ?? request.sessionId;
       if (existing && existing.task_id !== request.taskId) throw new Error(`Review session ${sessionId} is already bound to another task`);
+      if (existing && request.jobId !== undefined && existing.job_id !== request.jobId) throw new Error(`Review session ${sessionId} is already bound to another review job`);
       if (existing?.state === "CANCELLED") return null;
       if (!existing) {
-        this.database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)")
-          .run(sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation, request.taskId, timestamp, timestamp);
+        if (request.jobId !== undefined) {
+          const job = this.database.sqlite.query<{ state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string }, [string]>(
+            "SELECT state, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?",
+          ).get(request.jobId);
+          if (!job || job.state !== "RUNNING" || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) return null;
+        }
+        this.database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)")
+          .run(sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation, request.taskId, request.jobId ?? null, timestamp, timestamp);
       }
       const present = this.database.sqlite.query<{ id: string }, [string, number, string, number]>(
         "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
@@ -169,9 +197,13 @@ export class Repositories extends RepositoryWork {
 
   cancelReviewGeneration(generation: ReviewGeneration, reason: string): boolean {
     return this.database.transaction(() => {
-      const session = this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
-        "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
-      ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation);
+      const session = generation.jobId === undefined
+        ? this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
+          "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+        ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation)
+        : this.database.sqlite.query<{ id: string }, [string, number, string]>(
+          "SELECT id FROM review_sessions WHERE job_id = ? AND generation = ? AND preset_id = ?",
+        ).get(generation.jobId, generation.generation, generation.presetId);
       if (!session) return false;
       const timestamp = now();
       this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')")
@@ -237,21 +269,24 @@ export class Repositories extends RepositoryWork {
 
   cancelReviewSession(sessionId: string, reason: string): boolean {
     return this.database.transaction(() => {
-      const session = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number }, [string]>(
-        "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+      const session = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number; job_id: string | null }, [string]>(
+        "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, job_id FROM review_sessions WHERE id = ?",
       ).get(sessionId);
       if (!session) return false;
       const cancelled = this.cancelReviewGeneration({
+        ...(session.job_id === null ? {} : { jobId: session.job_id }),
         repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number, headSha: session.head_sha,
         baseSha: session.base_sha, presetId: session.preset_id, generation: session.generation,
       }, reason);
       if (!cancelled) return false;
-      this.database.sqlite.query(
-        "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('QUEUED', 'RUNNING'))",
-      ).run(now(), reason, session.repository_id, session.pull_request_number, session.head_sha, session.base_sha);
-      this.database.sqlite.query(
-        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state IN ('QUEUED', 'RUNNING')",
-      ).run(now(), reason, session.repository_id, session.pull_request_number, session.head_sha, session.base_sha);
+      if (session.job_id !== null) {
+        this.database.sqlite.query(
+          "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id = ?",
+        ).run(now(), reason, session.job_id);
+        this.database.sqlite.query(
+          "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+        ).run(now(), reason, session.job_id);
+      }
       return cancelled;
     });
   }

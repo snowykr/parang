@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 function handler(overrides: Partial<DashboardControl> = {}) {
@@ -29,4 +31,24 @@ test("dashboard validates priority and concurrency mutations", async () => {
   expect((await dashboard(request("/dashboard/api/priority", { jobId: "job", priority: 101 }))).status).toBe(400);
   expect((await dashboard(request("/dashboard/api/concurrency", { value: 33 }))).status).toBe(400);
   expect(await (await dashboard(request("/dashboard/api/concurrency", { value: 2 }))).json()).toEqual({ target: 2, active: 0 });
+});
+
+test("dashboard cancellation only terminates the controller session linked to its running job", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const running = repositories.claimNextReviewJob();
+    if (!queued || !running) throw new Error("expected a running review job");
+    repositories.admitControllerSession({ jobId: running.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1 }, "linked", "linked-task");
+    repositories.admitControllerSession({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "other", generation: 1 }, "other", "other-task");
+
+    expect(repositories.cancelDashboardJob(running.id, "cancelled_by_dashboard")).toEqual({ outcome: "cancelled", jobId: running.id, sessionId: "linked" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("linked")).toEqual({ state: "CANCELLED" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("other")).toEqual({ state: "ADMITTED" });
+  } finally { database.close(); }
 });

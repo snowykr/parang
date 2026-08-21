@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 21;
+export const SCHEMA_VERSION = 22;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -425,6 +425,13 @@ CREATE TABLE dashboard_settings (
   max_concurrent_reviews INTEGER NOT NULL CHECK (max_concurrent_reviews > 0),
   updated_at TEXT NOT NULL
 );
+`,
+  },
+  {
+    version: 22,
+    sql: `
+ALTER TABLE review_sessions ADD COLUMN job_id TEXT REFERENCES review_jobs(id) ON DELETE CASCADE;
+CREATE UNIQUE INDEX review_sessions_job_id ON review_sessions(job_id) WHERE job_id IS NOT NULL;
 `,
   },
 ];
