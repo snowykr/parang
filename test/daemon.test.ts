@@ -417,6 +417,180 @@ test("daemon startup refreshes discovered pull requests on every startup", async
     database.close();
   }
 });
+test("successful request discovery durably cancels an explicitly unrequested queued job", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 4712, headSha, "PASSED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected a queued review job");
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => [],
+      isReviewRequested: async () => false,
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await stop();
+
+    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id))
+      .toEqual({ state: "CANCELLED", error: "Review request is no longer active for this exact head" });
+    expect(repositories.dashboardStatus().jobs).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("successful request discovery preserves a job with positive exact-head request evidence", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.setDashboardConcurrencyTarget(1);
+    const blocker = repositories.recordCiAndEnqueue(repository.id, 999, "9".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.recordCiAndEnqueue(repository.id, 4712, headSha, "PASSED", undefined, reviewIdentity);
+    if (!blocker || !job) throw new Error("expected queued review jobs");
+    let entered!: () => void;
+    let release!: () => void;
+    const enteredDiscovery = new Promise<void>((resolve) => { entered = resolve; });
+    const releaseDiscovery = new Promise<void>((resolve) => { release = resolve; });
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => {
+        entered();
+        await releaseDiscovery;
+        return [];
+      },
+      isReviewRequested: async () => true,
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await enteredDiscovery;
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: blocker.id, state: "RUNNING" });
+    release();
+    await stop.startupReady;
+    await stop();
+
+    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id))
+      .toEqual({ state: "QUEUED", error: null });
+  } finally {
+    database.close();
+  }
+});
+test("request-evidence errors, including rate limits, preserve active jobs", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.setDashboardConcurrencyTarget(1);
+    const blocker = repositories.recordCiAndEnqueue(repository.id, 999, "9".repeat(40), "PASSED", undefined, reviewIdentity);
+    const errorHead = "e".repeat(40);
+    const rateHead = "f".repeat(40);
+    const errorJob = repositories.recordCiAndEnqueue(repository.id, 4712, errorHead, "PASSED", undefined, reviewIdentity);
+    const rateJob = repositories.recordCiAndEnqueue(repository.id, 4713, rateHead, "PASSED", undefined, reviewIdentity);
+    if (!blocker || !errorJob || !rateJob) throw new Error("expected queued review jobs");
+    let entered!: () => void;
+    let release!: () => void;
+    const enteredDiscovery = new Promise<void>((resolve) => { entered = resolve; });
+    const releaseDiscovery = new Promise<void>((resolve) => { release = resolve; });
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => {
+        entered();
+        await releaseDiscovery;
+        return [];
+      },
+      isReviewRequested: async (_configured, _pullRequestNumber, observedHeadSha) => {
+        if (observedHeadSha === errorHead) throw new Error("GitHub request lookup failed");
+        if (observedHeadSha === rateHead) throw new Error("GitHub rate limit");
+        return true;
+      },
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await enteredDiscovery;
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: blocker.id, state: "RUNNING" });
+    release();
+    await stop.startupReady;
+    await stop();
+
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(errorJob.id)).toEqual({ state: "QUEUED" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(rateJob.id)).toEqual({ state: "QUEUED" });
+  } finally {
+    database.close();
+  }
+});
+test("request cleanup cancels only the stale exact head when a pull request is reopened", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const staleHead = "1".repeat(40);
+    const currentHead = "2".repeat(40);
+    const stale = repositories.recordCiAndEnqueue(repository.id, 4712, staleHead, "PASSED", undefined, reviewIdentity);
+    if (!stale) throw new Error("expected a queued stale review job");
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 4712, headSha: currentHead, status: "PENDING" as const }],
+      isReviewRequested: async (_configured, _pullRequestNumber, observedHeadSha) => observedHeadSha.toLowerCase() === currentHead,
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await stop();
+
+    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(stale.id))
+      .toEqual({ state: "CANCELLED", error: "Review request is no longer active for this exact head" });
+  } finally {
+    database.close();
+  }
+});
+test("request cleanup durably cancels and aborts a stale running job", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 4712, headSha, "PASSED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected a queued review job");
+    let entered!: () => void;
+    let release!: () => void;
+    const enteredDiscovery = new Promise<void>((resolve) => { entered = resolve; });
+    const releaseDiscovery = new Promise<void>((resolve) => { release = resolve; });
+    const aborts: string[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => {
+        entered();
+        await releaseDiscovery;
+        return [];
+      },
+      isReviewRequested: async () => false,
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      abortReviewJob: (jobId, reason) => {
+        expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(jobId))
+          .toEqual({ state: "CANCELLED", error: reason });
+        aborts.push(jobId);
+      },
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await enteredDiscovery;
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+    release();
+    await stop.startupReady;
+    await stop();
+
+    expect(aborts).toEqual([job.id]);
+    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id))
+      .toEqual({ state: "CANCELLED", error: "Review request is no longer active for this exact head" });
+  } finally {
+    database.close();
+  }
+});
 test("daemon periodically discovers newly enabled repositories without duplicating exact heads", async () => {
   const database = new ParangDatabase(":memory:");
   try {

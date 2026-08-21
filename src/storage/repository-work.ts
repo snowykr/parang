@@ -30,6 +30,8 @@ export const MERGED_REVIEW_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
 export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
+/** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
+export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
 
 function validGitHubLogin(login: string): boolean {
@@ -49,6 +51,20 @@ export interface DashboardCancellationResult {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  /** Returns a bounded, exact-head view of active jobs for request reconciliation. */
+  listActiveReviewJobs(repositoryId: string, limit = REVIEW_REQUEST_RECONCILIATION_LIMIT): readonly ReviewJob[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("active review job limit must be a positive safe integer");
+    const boundedLimit = Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT);
+    const rows = this.database.sqlite.query<JobRow, [string, number]>(
+      `SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at
+       FROM review_jobs
+       WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING')
+       ORDER BY requested_at, rowid, id
+       LIMIT ?`,
+    ).all(repositoryId, boundedLimit);
+    return rows.map(mapJob);
+  }
+
   runningReviewJobIds(repositoryId: string, pullRequestNumber: number, headSha: string): readonly string[] {
     return this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING'")
       .all(repositoryId, pullRequestNumber, headSha).map((row) => row.id);

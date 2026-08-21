@@ -10,7 +10,7 @@ import { processCiObservation, type CiObservation } from "../../workers/ci-gate.
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
 import { runOneReview } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
-import { MAX_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
+import { MAX_DASHBOARD_CONCURRENCY, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 export interface DaemonDiagnostic {
@@ -67,6 +67,7 @@ interface WebhookRefreshState {
   readonly timers: Map<string, ReturnType<typeof setTimeout>>;
 }
 const webhookRefreshStates = new WeakMap<object, WebhookRefreshState>();
+const REVIEW_REQUEST_REMOVED_REASON = "Review request is no longer active for this exact head";
 
 export interface DaemonLifecycleStop {
   (): Promise<void>;
@@ -242,6 +243,28 @@ export function startDaemonLifecycle(
       }
     } catch (error) { runtime.metrics?.reconcile("poll", "failure"); diagnose("reconciliation", error); } finally { reconciling = false; }
   };
+  const reconcileUnrequestedReviewJobs = async (repository: RepositoryConfig, discovered: readonly CiObservation[]): Promise<void> => {
+    if (stopped || runtime.isReviewRequested === undefined) return;
+    const currentHeads = new Set(discovered.map((observation) => `${observation.pullRequestNumber}:${observation.headSha.toLowerCase()}`));
+    for (const job of repositories.listActiveReviewJobs(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
+      if (stopped) break;
+      if (currentHeads.has(`${job.pullRequestNumber}:${job.headSha.toLowerCase()}`)) continue;
+      let requested: boolean;
+      try {
+        requested = await runtime.isReviewRequested(repository, job.pullRequestNumber, job.headSha);
+      } catch (error) {
+        diagnose("reconciliation", error);
+        continue;
+      }
+      if (requested !== false) continue;
+      try {
+        const cancellation = repositories.cancelDashboardJob(job.id, REVIEW_REQUEST_REMOVED_REASON);
+        if (cancellation.outcome === "cancelled" && job.state === "RUNNING") runtime.abortReviewJob?.(job.id, REVIEW_REQUEST_REMOVED_REASON);
+      } catch (error) {
+        diagnose("reconciliation", error);
+      }
+    }
+  };
   const discoverOpenPullRequests = async (): Promise<void> => {
     if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
     discovering = true;
@@ -272,6 +295,7 @@ export function startDaemonLifecycle(
           if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
           runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
         }
+        await reconcileUnrequestedReviewJobs(repository, discovered);
         repositories.recordDiscoveryHealth(repository.id, "open_prs", "success");
         runtime.metrics?.api("discover_open", "success");
       }
