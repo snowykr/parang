@@ -163,6 +163,13 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("Stop this review?");
   expect(page).toContain("Stopped");
   expect(page).toContain("document.createElement('select')");
+  expect(page).toContain('<dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title">');
+  expect(page).toContain("typeof dialog.showModal==='function'");
+  expect(page).toContain("event.preventDefault();closeStop()");
+  expect(page).toContain("setInterval(refresh,5000)");
+  expect(page).toContain("state.refreshPending");
+  expect(page).toContain("state.focusReturn");
+  expect(page).toContain("min-height:40px");
   expect(page).toContain("--bg:#010102");
   expect(page).toContain("--purple:#5e6ad2");
   expect(page).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
@@ -172,6 +179,45 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect((await dashboard(request("/dashboard/api/sessions/live/cancel", "POST", {}))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
   expect(calls).toEqual(["add:repo", "remove:repo", "session:live"]);
+});
+
+test("dashboard session cancellation durably transitions the session before aborting runtime work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) });
+    repositories.admitControllerSession({ repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "c".repeat(64), generation: 1 }, "dashboard-session", "dashboard-task");
+    const aborted: Array<{ sessionId: string; reason: string }> = [];
+    const events: string[] = [];
+    const runtime = { abortReviewSession(sessionId: string, reason: string): void { aborted.push({ sessionId, reason }); events.push("abort"); } };
+    const dashboard = handler({
+      sessions: {
+        list: () => repositories.reviewControllerStatus(),
+        cancel: async (sessionId) => {
+          const cancelled = repositories.cancelReviewSession(sessionId, "cancelled_by_dashboard");
+          if (cancelled) {
+            events.push("durable");
+            runtime.abortReviewSession(sessionId, "cancelled_by_dashboard");
+          }
+          return cancelled ? "cancelled" : "not_found";
+        },
+      },
+    });
+    const response = await dashboard(new Request("http://localhost/dashboard/api/sessions/dashboard-session/cancel", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: "{}",
+    }));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "cancelled" });
+    expect(database.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?").get("dashboard-session"))
+      .toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
+    expect(events).toEqual(["durable", "abort"]);
+    expect(aborted).toEqual([{ sessionId: "dashboard-session", reason: "cancelled_by_dashboard" }]);
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard separates invalid review requests from upstream failures", async () => {

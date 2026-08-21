@@ -5,6 +5,7 @@ import { parseConfig } from "../src/config/load.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import type { ParangConfig } from "../src/config/types.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
 
@@ -75,6 +76,44 @@ test("daemon startup reconciles a stale repository policy identity without chang
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("daemon ingress target provider follows repository add, remove, and disabled state", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const targetRepository = { ...repository, id: "target-repo", externalId: "acme/widget", owner: "acme", name: "widget", reviewConfigId: "c".repeat(64), enabled: true };
+    const targets = durableGitHubTargets(repositories);
+    const pullRequestUrl = "https://github.com/acme/widget/pull/7";
+    const webhook = {
+      deliveryId: "target-delivery",
+      event: "pull_request" as const,
+      payload: {
+        action: "opened",
+        number: 7,
+        repository: { full_name: targetRepository.externalId },
+        pull_request: { number: 7, html_url: pullRequestUrl, head: { sha: headSha }, base: { sha: baseSha } },
+        sender: { login: "owner" },
+      },
+    };
+
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
+
+    repositories.upsertRepository(targetRepository);
+    expect(manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toMatchObject({ repositoryId: targetRepository.id, presetId: targetRepository.reviewConfigId });
+    expect(githubWebhookReviewIntent(webhook, targets)).toMatchObject({ repositoryId: targetRepository.id, pullRequestNumber: 7 });
+
+    expect(repositories.removeRepository(targetRepository.id)).toBeTrue();
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
+
+    repositories.upsertRepository({ ...targetRepository, enabled: false });
+    expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
+    expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
   } finally {
     database.close();
   }

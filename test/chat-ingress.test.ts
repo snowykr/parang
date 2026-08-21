@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import { createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { ReviewIngressDispatcher, dispatchVerifiedChatEvent } from "../src/ingress/dispatch.js";
 import { verifyDiscordEvent } from "../src/ingress/discord.js";
+import { durableGitHubTargets } from "../src/ingress/github.js";
 import { verifySlackEvent } from "../src/ingress/slack.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 
 const now = 1_700_000_000_000;
 const slackConfig = { signingSecret: "secret", workspaceId: "T1", channelId: "C1", actorIds: ["U1"] };
@@ -37,4 +41,54 @@ test("Discord verifies Ed25519 before admitting an authorized command", () => {
   const wrongChannel = body.replace('"channel_id":"C1"', '"channel_id":"other"');
   const wrongSignature = sign(null, Buffer.from(timestamp + wrongChannel), keys.privateKey).toString("hex");
   expect(verifyDiscordEvent(wrongChannel, new Headers({ "x-signature-timestamp": timestamp, "x-signature-ed25519": wrongSignature }), config, now)).toBeUndefined();
+});
+
+test("chat review targets follow durable repository add, removal, and disabled state", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const target = { id: "chat-repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const queued: string[] = [];
+    const reviews = new ReviewIngressDispatcher({
+      repositories,
+      resolver: {
+        resolve: async (intent) => ({
+          repositoryId: intent.repositoryId,
+          pullRequestNumber: intent.pullRequestNumber,
+          actor: intent.actor,
+          headSha: "a".repeat(40),
+          baseSha: "b".repeat(40),
+          presetId: intent.presetId,
+          pullRequestUrl: intent.pullRequestUrl,
+        }),
+      },
+      queue: (request) => { queued.push(request.repositoryId); },
+    });
+    const event = (eventId: string) => ({
+      provider: "slack" as const,
+      eventId,
+      actor: "U1",
+      channelId: "C1",
+      workspaceId: "T1",
+      replyTarget: { provider: "slack" as const, channelId: "C1" },
+      command: { kind: "review" as const, pullRequestUrl: "https://github.com/acme/widget/pull/7" },
+    });
+    const commands = { status: async () => "", cancel: async () => "not_found" as const };
+    const options = { reviews, repositories: durableGitHubTargets(repositories), commands };
+
+    expect(await dispatchVerifiedChatEvent(event("before-add"), options)).toBe("That pull request is not an enabled configured repository.");
+    repositories.upsertRepository(target);
+    expect(await dispatchVerifiedChatEvent(event("after-add"), options)).toBe("Review request accepted.");
+    expect(queued).toEqual([target.id]);
+
+    expect(repositories.removeRepository(target.id)).toBeTrue();
+    expect(await dispatchVerifiedChatEvent(event("after-remove"), options)).toBe("That pull request is not an enabled configured repository.");
+    repositories.upsertRepository({ ...target, enabled: false });
+    expect(await dispatchVerifiedChatEvent(event("disabled"), options)).toBe("That pull request is not an enabled configured repository.");
+    repositories.upsertRepository(target);
+    expect(await dispatchVerifiedChatEvent(event("re-enabled"), options)).toBe("Review request accepted.");
+    expect(queued).toEqual([target.id, target.id]);
+  } finally {
+    database.close();
+  }
 });

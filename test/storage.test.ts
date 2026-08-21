@@ -214,3 +214,62 @@ test("SQLite repository add and remove persist across new process-style database
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("dashboard status bounds sessions to 200 newest rows in deterministic order", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const sessionIds: string[] = [];
+    for (let index = 0; index <= 200; index += 1) {
+      const sessionId = `session-${index}`;
+      sessionIds.push(sessionId);
+      repositories.admitControllerSession({
+        repositoryId: repository.id,
+        pullRequestNumber: index + 1,
+        headSha: index.toString(16).padStart(40, "0"),
+        baseSha: "b".repeat(40),
+        presetId: "c".repeat(64),
+        generation: 1,
+      }, sessionId, `task-${index}`);
+      database.sqlite.query("UPDATE review_sessions SET updated_at = ? WHERE id = ?")
+        .run(new Date(1_700_000_000_000 + index * 1_000).toISOString(), sessionId);
+    }
+
+    const sessions = repositories.reviewControllerStatus();
+    expect(sessions).toHaveLength(200);
+    expect(sessions.map((session) => session.sessionId)).toEqual(sessionIds.slice(1).reverse());
+    expect(sessions[0]?.lanes).toHaveLength(5);
+    expect(sessions.every((session) => session.state === "ADMITTED")).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard status only exposes the bounded stopped allow-list as noncancellable rows", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const stoppedIds: string[] = [];
+    for (let index = 0; index <= 50; index += 1) {
+      const job = repositories.recordCiAndEnqueue(repository.id, index + 1, index.toString(16).padStart(40, "0"), "PASSED", undefined, reviewIdentity);
+      if (!job) throw new Error("expected a queued review job");
+      const reason = index % 2 === 0 ? "cancelled_by_dashboard" : "cancelled_by_chat";
+      expect(repositories.cancelDashboardJob(job.id, reason)).toMatchObject({ outcome: "cancelled", jobId: job.id });
+      stoppedIds.push(job.id);
+    }
+    const disallowed = repositories.recordCiAndEnqueue(repository.id, 1000, "d".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!disallowed) throw new Error("expected a disallowed stopped row");
+    expect(repositories.cancelDashboardJob(disallowed.id, "worker_failure")).toMatchObject({ outcome: "cancelled", jobId: disallowed.id });
+    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE state = 'CANCELLED'").run("2026-01-01T00:00:00.000Z");
+
+    const status = repositories.dashboardStatus();
+    expect(status.jobs).toHaveLength(50);
+    expect(status.jobs.map((job) => job.id)).toEqual(stoppedIds.slice(1).reverse());
+    expect(status.jobs.every((job) => job.state === "CANCELLED" && job.cancellable === false)).toBeTrue();
+    expect(status.jobs.some((job) => job.id === disallowed.id)).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
