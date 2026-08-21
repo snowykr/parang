@@ -9,6 +9,9 @@ type DashboardJobRow = {
   id: string;
   repository_id: string;
   pull_request_number: number;
+  owner: string;
+  name: string;
+  github_host: string | null;
   head_sha: string;
   base_sha: string;
   state: JobState;
@@ -91,19 +94,21 @@ export class RepositoryWork extends RepositoryLifecycle {
   dashboardStatus(defaultConcurrency = 3): DashboardStatus {
     if (!Number.isSafeInteger(defaultConcurrency) || defaultConcurrency < 1) throw new TypeError("default dashboard concurrency must be a positive safe integer");
     const target = this.getDashboardConcurrencyTarget() ?? defaultConcurrency;
-    const rows = this.database.sqlite.query<DashboardJobRow, []>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, state, priority, requested_at, started_at, finished_at, error
-      FROM review_jobs WHERE state IN ('RUNNING', 'QUEUED')
-      ORDER BY CASE state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, priority DESC, requested_at, review_jobs.rowid, id
+    const rows = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
+      FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
+      WHERE review_jobs.state IN ('RUNNING', 'QUEUED')
+      ORDER BY CASE review_jobs.state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
-    const stopped = this.database.sqlite.query<DashboardJobRow, []>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, state, priority, requested_at, started_at, finished_at, error
-      FROM review_jobs
-      WHERE state = 'CANCELLED' AND error IN ('cancelled_by_dashboard', 'cancelled_by_chat')
-      ORDER BY finished_at DESC, review_jobs.rowid DESC, id
+    const stopped = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
+      FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
+      WHERE review_jobs.state = 'CANCELLED' AND review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat')
+      ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`).all();
     const mapDashboardJob = (row: DashboardJobRow, cancellable: boolean) => ({
       id: row.id,
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
+      pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
       headSha: row.head_sha,
       baseSha: row.base_sha,
       state: row.state,
@@ -116,11 +121,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
     const jobs = rows.map((row) => mapDashboardJob(row, true)).concat(stopped.map((row) => mapDashboardJob(row, false)));
     const active = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()?.count ?? 0;
-    const waitingForCi = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; status: "PENDING" | "FAILED" }, []>(`SELECT ci.repository_id, ci.pull_request_number, ci.head_sha, ci.status
-      FROM ci_snapshots ci WHERE ci.status IN ('PENDING', 'FAILED')
+    const waitingForCi = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; owner: string; name: string; github_host: string | null; head_sha: string; status: "PENDING" | "FAILED" }, []>(`SELECT ci.repository_id, ci.pull_request_number, repositories.owner, repositories.name, repositories.github_host, ci.head_sha, ci.status
+      FROM ci_snapshots ci JOIN repositories ON repositories.id = ci.repository_id
+      WHERE ci.running = 1 AND ci.status IN ('PENDING', 'FAILED')
       AND NOT EXISTS (SELECT 1 FROM ci_snapshots newer WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid)
       AND NOT EXISTS (SELECT 1 FROM review_jobs job WHERE job.repository_id = ci.repository_id AND job.pull_request_number = ci.pull_request_number AND job.head_sha = ci.head_sha AND job.state IN ('RUNNING', 'QUEUED'))
-      ORDER BY ci.rowid DESC LIMIT ${DASHBOARD_JOB_LIMIT}`).all().map((row) => ({ repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, status: row.status }));
+      ORDER BY ci.rowid DESC LIMIT ${DASHBOARD_JOB_LIMIT}`).all().map((row) => ({
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
+      headSha: row.head_sha,
+      status: row.status,
+    }));
     return { jobs, waitingForCi, queueDepth: this.queuedReviewDepth(), concurrency: { target, active } };
   }
 
@@ -194,15 +206,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ? AND publication_committed_at IS NOT NULL").get(jobId) !== null;
   }
 
-  recordCiSnapshot(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string): string {
+  recordCiSnapshot(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, running = false): string {
     const id = randomUUID();
-    this.database.sqlite.query("INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(id, repositoryId, pullRequestNumber, headSha, status, now(), sourceUrl ?? null);
+    this.database.sqlite.query("INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, repositoryId, pullRequestNumber, headSha, status, now(), sourceUrl ?? null, running ? 1 : 0);
     return id;
   }
   recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false, force = false, priority = 0): ReviewJob | null {
     return this.database.transaction(() => {
-      const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl);
+      const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl, running);
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
       if (running) {
@@ -259,10 +271,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
-      const current = this.database.sqlite.query<{ id: string; head_sha: string; status: CiStatus }, [string, number]>(
-        "SELECT id, head_sha, status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      const current = this.database.sqlite.query<{ id: string; head_sha: string; status: CiStatus; running: number }, [string, number]>(
+        "SELECT id, head_sha, status, running FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
       ).get(repositoryId, pullRequestNumber);
-      if (!current || current.head_sha !== headSha || (requiresPassedCi(repository) && current.status !== "PASSED")) return null;
+      if (!current || current.head_sha !== headSha || current.running === 1 || (requiresPassedCi(repository) && current.status !== "PASSED")) return null;
       const completed = this.database.sqlite.query<JobRow, [string, number, string]>(
         "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'COMPLETED' ORDER BY finished_at DESC LIMIT 1",
       ).get(repositoryId, pullRequestNumber, headSha);
@@ -279,10 +291,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
-      const current = this.database.sqlite.query<{ id: string; head_sha: string; status: CiStatus }, [string, number]>(
-        "SELECT id, head_sha, status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      const current = this.database.sqlite.query<{ id: string; head_sha: string; status: CiStatus; running: number }, [string, number]>(
+        "SELECT id, head_sha, status, running FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
       ).get(repositoryId, pullRequestNumber);
-      if (!current || current.head_sha !== headSha || (requiresPassedCi(repository) && current.status !== "PASSED")) return null;
+      if (!current || current.head_sha !== headSha || current.running === 1 || (requiresPassedCi(repository) && current.status !== "PASSED")) return null;
       const existing = this.database.sqlite.query<JobRow, [string, number, string, string, string]>(
         "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
       ).get(repositoryId, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId);
@@ -319,7 +331,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         const active = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()?.count ?? 0;
         if (active >= durableTarget) return null;
       }
-      const job = this.database.sqlite.query<JobRow, []>("SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id, review_jobs.state, review_jobs.priority, review_jobs.requested_at FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id JOIN ci_snapshots AS authorization ON authorization.id = review_jobs.ci_snapshot_id WHERE review_jobs.state = 'QUEUED' AND repositories.enabled = 1 AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id) AND (repositories.require_passed_ci = 0 OR authorization.status = 'PASSED') AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = authorization.repository_id AND newer.pull_request_number = authorization.pull_request_number AND newer.rowid > authorization.rowid) ORDER BY review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id LIMIT 1").get();
+      const job = this.database.sqlite.query<JobRow, []>("SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id, review_jobs.state, review_jobs.priority, review_jobs.requested_at FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id JOIN ci_snapshots AS authorization ON authorization.id = review_jobs.ci_snapshot_id WHERE review_jobs.state = 'QUEUED' AND repositories.enabled = 1 AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id) AND authorization.running = 0 AND (repositories.require_passed_ci = 0 OR authorization.status = 'PASSED') AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = authorization.repository_id AND newer.pull_request_number = authorization.pull_request_number AND newer.rowid > authorization.rowid) ORDER BY review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id LIMIT 1").get();
       if (!job) return null;
       const startedAt = now();
       const claimToken = randomUUID();

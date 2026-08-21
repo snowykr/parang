@@ -93,6 +93,16 @@ export class RepositoryLifecycle {
       ).run(reviewConfigId, bool(commentOnSelfReview), timestamp, id, current.review_config_id, current.comment_on_self_review, current.updated_at).changes === 1;
     });
   }
+  /** Updates only the durable CI admission policy for an existing repository. */
+  setRequirePassedCi(id: string, requirePassedCi: boolean): "updated" | "not_found" {
+    if (typeof requirePassedCi !== "boolean") throw new TypeError("requirePassedCi must be a boolean");
+    return this.database.transaction(() => {
+      const result = this.database.sqlite.query(
+        "UPDATE repositories SET require_passed_ci = ?, updated_at = ? WHERE id = ?",
+      ).run(bool(requirePassedCi), now(), id);
+      return result.changes === 1 ? "updated" : "not_found";
+    });
+  }
   private assertRepositoryIdentity(input: RepositoryInput): void {
     const existing = this.database.sqlite.query<{ id: string }, [Provider, string]>(
       "SELECT id FROM repositories WHERE provider = ? AND external_id = ?",
@@ -129,7 +139,7 @@ export class RepositoryLifecycle {
     const rows = this.database.sqlite.query<{
       id: string; enabled: number; pending_ci: number; queued_reviews: number;
     }, [string | null, string | null]>(`SELECT repositories.id, repositories.enabled,
-      (SELECT COUNT(*) FROM ci_snapshots AS pending WHERE pending.repository_id = repositories.id AND pending.status = 'PENDING' AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid)) AS pending_ci,
+      (SELECT COUNT(*) FROM ci_snapshots AS pending WHERE pending.repository_id = repositories.id AND pending.running = 1 AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid)) AS pending_ci,
       (SELECT COUNT(*) FROM review_jobs WHERE repository_id = repositories.id AND state IN ('QUEUED', 'RUNNING')) AS queued_reviews
       FROM repositories WHERE (? IS NULL OR repositories.id = ?) ORDER BY repositories.id`).all(id ?? null, id ?? null);
     return rows.map((row) => ({ id: row.id, enabled: row.enabled === 1, pendingCi: row.pending_ci, queuedReviews: row.queued_reviews }));

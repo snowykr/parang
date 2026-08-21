@@ -6,7 +6,7 @@ import { Repositories } from "../src/storage/repositories.js";
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 function handler(overrides: Partial<DashboardControl> = {}) {
   const controls: DashboardControl = {
-    status: () => ({ jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40), status: "PENDING" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    status: () => ({ jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
     concurrency: () => ({ target: 3, active: 0 }),
@@ -143,10 +143,28 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
   } finally { database.close(); }
 });
 
+test("dashboard status derives exact PR URLs from configured repository identity", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = {
+      id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+      githubHost: "ghe.example.test", reviewConfigId: "c".repeat(64),
+    };
+    repositories.upsertRepository(repository);
+    repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING", undefined, true);
+    repositories.recordCiAndEnqueue(repository.id, 8, "b".repeat(40), "PASSED", undefined, { baseSha: "d".repeat(40), reviewConfigId: repository.reviewConfigId });
+
+    const status = repositories.dashboardStatus();
+    expect(status.jobs[0]?.pullRequestUrl).toBe("https://ghe.example.test/acme/widget/pull/8");
+    expect(status.waitingForCi[0]?.pullRequestUrl).toBe("https://ghe.example.test/acme/widget/pull/7");
+  } finally { database.close(); }
+});
+
 test("dashboard exposes strict administration controls and renders the PR card UI", async () => {
   const calls: string[] = [];
   const dashboard = handler({
-    status: () => ({ jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    status: () => ({ jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     submitReview: async (): Promise<"accepted"> => "accepted",
     repositories: {
       list: () => [{ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true }],
@@ -169,6 +187,16 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("setInterval(refresh,5000)");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("state.focusReturn");
+  expect(page).toContain("job.pullRequestUrl");
+  expect(page).toContain("link.target='_blank'");
+  expect(page).toContain("link.rel='noopener noreferrer'");
+  expect(page).toContain("Open GitHub pull request #");
+  expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
+  expect(page).toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
+  expect(page).toContain("input.dataset.requirePassedCi='true'");
+  expect(page).toContain("input.disabled=true");
+  expect(page).toContain("Promise.all([refreshRepositories(),refresh(true)])");
+  expect(page).toContain("stateName.startsWith('WAITING FOR CI')");
   expect(page).toContain("min-height:40px");
   expect(page).toContain("--bg:#010102");
   expect(page).toContain("--purple:#5e6ad2");
@@ -181,12 +209,31 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(calls).toEqual(["add:repo", "remove:repo", "session:live"]);
 });
 
+test("dashboard require-passed-ci route validates and persists repository policy", async () => {
+ const calls: Array<{ repositoryId: string; requirePassedCi: boolean }> = [];
+ const dashboard = handler({ repositories: {
+   list: () => [],
+   status: () => [],
+   add: () => {},
+   remove: () => false,
+   setRequirePassedCi: (repositoryId, requirePassedCi) => { calls.push({ repositoryId, requirePassedCi }); return "updated"; },
+ } });
+ const request = (body: unknown) => new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
+   method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body),
+ });
+ const response = await dashboard(request({ repositoryId: "repo", requirePassedCi: false }));
+ expect(response.status).toBe(200);
+ expect(await response.json()).toEqual({ status: "updated", repositoryId: "repo", requirePassedCi: false });
+ expect(calls).toEqual([{ repositoryId: "repo", requirePassedCi: false }]);
+ expect((await dashboard(request({ repositoryId: "repo", requirePassedCi: false, extra: true }))).status).toBe(400);
+});
+
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
   const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(4);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(5);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");

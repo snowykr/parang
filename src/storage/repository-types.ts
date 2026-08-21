@@ -38,6 +38,8 @@ export interface DashboardJob {
   readonly id: string;
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
+  /** Exact GitHub pull-request URL derived from the configured repository. */
+  readonly pullRequestUrl: string;
   readonly headSha: string;
   readonly baseSha: string;
   readonly state: JobState;
@@ -55,6 +57,8 @@ export interface DashboardConcurrency {
 export interface DashboardWaitingCi {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
+  /** Exact GitHub pull-request URL derived from the configured repository. */
+  readonly pullRequestUrl: string;
   readonly headSha: string;
   readonly status: "PENDING" | "FAILED";
 }

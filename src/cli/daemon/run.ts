@@ -127,6 +127,7 @@ interface DashboardRepositoryApi {
   readonly cancelDashboardJob?: (jobId: string, reason: string) => unknown;
   readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
   readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
+  readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
 }
 
 export function createDashboardControls(
@@ -212,6 +213,10 @@ export function createDashboardControls(
         await repositoryLifecycle.add(parsed);
       },
       remove: (id: string) => repositoryLifecycle.remove(id),
+      setRequirePassedCi: (repositoryId: string, requirePassedCi: boolean) => {
+        const result = store.setRequirePassedCi?.(repositoryId, requirePassedCi);
+        return result ?? "not_found";
+      },
     },
     sessions: {
       list: () => repositories.reviewControllerStatus(),

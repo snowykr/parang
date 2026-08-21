@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 25;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -441,5 +441,9 @@ CREATE UNIQUE INDEX review_sessions_job_id ON review_sessions(job_id) WHERE job_
   {
     version: 24,
     sql: "ALTER TABLE action_reservations ADD COLUMN job_id TEXT REFERENCES review_jobs(id) ON DELETE SET NULL;",
+  },
+  {
+    version: 25,
+    sql: "ALTER TABLE ci_snapshots ADD COLUMN running INTEGER NOT NULL DEFAULT 0 CHECK (running IN (0, 1));",
   },
 ];
