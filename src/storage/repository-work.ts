@@ -100,9 +100,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       WHERE review_jobs.state IN ('RUNNING', 'QUEUED')
       ORDER BY CASE review_jobs.state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, review_jobs.priority DESC, review_jobs.requested_at, review_jobs.rowid, review_jobs.id
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
-    const stopped = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
+    const inactive = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
-      WHERE review_jobs.state = 'CANCELLED' AND review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat')
+      WHERE review_jobs.state = 'FAILED' OR (review_jobs.state = 'CANCELLED' AND review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`).all();
     const mapDashboardJob = (row: DashboardJobRow, cancellable: boolean) => ({
@@ -120,7 +120,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.error === null ? {} : { error: row.error.slice(0, TERMINAL_ERROR_LIMIT) }),
       cancellable,
     });
-    const jobs = rows.map((row) => mapDashboardJob(row, true)).concat(stopped.map((row) => mapDashboardJob(row, false)));
+    const jobs = rows.map((row) => mapDashboardJob(row, true)).concat(inactive.map((row) => mapDashboardJob(row, false)));
     const active = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()?.count ?? 0;
     const waitingForCi = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; owner: string; name: string; github_host: string | null; head_sha: string; status: "PENDING" | "FAILED" }, []>(`SELECT ci.repository_id, ci.pull_request_number, repositories.owner, repositories.name, repositories.github_host, ci.head_sha, ci.status
       FROM ci_snapshots ci JOIN repositories ON repositories.id = ci.repository_id

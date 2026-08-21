@@ -94,7 +94,7 @@ export interface CompletedReviewObservation {
   readonly observedAt?: string;
 }
 export interface DashboardStatus {
-  /** Running and queued jobs are followed by user-cancelled jobs for the Stopped lane. */
+  /** Running and queued jobs are followed by failed and user-stopped jobs for the Inactive lane. */
   readonly jobs: readonly DashboardJob[];
   readonly waitingForCi: readonly DashboardWaitingCi[];
   readonly completedReviews: readonly DashboardCompletedReview[];

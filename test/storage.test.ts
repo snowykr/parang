@@ -246,7 +246,7 @@ test("dashboard status bounds sessions to 200 newest rows in deterministic order
   }
 });
 
-test("dashboard status only exposes the bounded stopped allow-list as noncancellable rows", () => {
+test("dashboard status exposes bounded failed and user-stopped inactive rows as noncancellable", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -269,6 +269,22 @@ test("dashboard status only exposes the bounded stopped allow-list as noncancell
     expect(status.jobs.map((job) => job.id)).toEqual(stoppedIds.slice(1).reverse());
     expect(status.jobs.every((job) => job.state === "CANCELLED" && job.cancellable === false)).toBeTrue();
     expect(status.jobs.some((job) => job.id === disallowed.id)).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard status projects failed reviews into the inactive lane", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, "f".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected queued review job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected running review job");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "worker failed");
+    expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: job.id, state: "FAILED", cancellable: false }]);
   } finally {
     database.close();
   }
