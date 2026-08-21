@@ -24,6 +24,8 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
   const webhookSecret = requiredEnvironment("PARANG_GITHUB_WEBHOOK_SECRET");
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
   const agentDir = requiredEnvironment("PARANG_GJC_AGENT_DIR");
+  const fallbackPollIntervalMs = boundedIntervalFromEnvironment("PARANG_FALLBACK_POLL_INTERVAL_MS", 900_000, 5_000);
+  const reconciliationIntervalMs = boundedIntervalFromEnvironment("PARANG_RECONCILIATION_INTERVAL_MS", fallbackPollIntervalMs, 5_000);
   const prometheus = new PrometheusMetrics();
   const metrics = new ControlPlaneMetrics(prometheus);
   metrics.preset(config.gjc!.preset);
@@ -41,6 +43,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const daemonRuntime = {
       ...createdRuntime,
       metrics,
+      reconciliationIntervalMs,
       maxConcurrentReviews: initialConcurrency,
       ...(runtimeWithConcurrency.setConcurrencyTarget === undefined ? {} : { setConcurrencyTarget: runtimeWithConcurrency.setConcurrencyTarget }),
     };
@@ -396,7 +399,17 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
 export async function provisionSeededRepositories(config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi): Promise<void> {
   const configured = new Set(config.repositories.map((repository) => repository.id));
   for (const repository of repositories.listRepositories()) {
-    if (!configured.has(repository.id) || !repository.enabled || repository.webhookId !== undefined) continue;
+    if (!configured.has(repository.id) || !repository.enabled) continue;
+    if (repository.webhookId !== undefined) {
+      if (lifecycle.ensureWebhookEvents) {
+        try {
+          await lifecycle.ensureWebhookEvents(policyRepository(repository));
+        } catch (error) {
+          repositories.appendAudit(repository.id, "webhook.migration_failed", String(repository.webhookId), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      continue;
+    }
     await lifecycle.add(policyRepository(repository));
   }
 }
@@ -474,6 +487,12 @@ function nonNegativeIntegerFromEnvironment(name: string, defaultValue: number): 
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed)) throw new ConfigError(`${name} must be a non-negative integer`);
   return parsed;
+}
+
+function boundedIntervalFromEnvironment(name: string, defaultValue: number, minimum: number): number {
+  const value = nonNegativeIntegerFromEnvironment(name, defaultValue);
+  if (value < minimum) throw new ConfigError(`${name} must be at least ${minimum} milliseconds`);
+  return value;
 }
 
 function portFromEnvironment(name: string, defaultValue: number): number {

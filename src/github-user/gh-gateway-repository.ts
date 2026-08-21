@@ -2,7 +2,7 @@ import { repositorySlug, type CommandResult, type CommandRunner } from "./types.
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type { GitHubUserIdentity, GitHubWebhook, RepositoryPreflight } from "./gh-gateway.js";
 
-type Run = (args: readonly string[]) => Promise<CommandResult>;
+type Run = (args: readonly string[], stdin?: string | Uint8Array) => Promise<CommandResult>;
 
 export class GhApiError extends Error {
   constructor(
@@ -62,13 +62,13 @@ export function parseWebhook(value: unknown): GitHubWebhook {
   return { id: number(webhook.id, "id"), active: boolean(webhook.active, "active"), url: string(object(webhook.config).url, "config.url"), events: array(webhook.events, "gh JSON field events must be an array").map((event) => string(event, "events")) };
 }
 
-const webhookEvents = ["pull_request", "pull_request_review"] as const;
+export const webhookEvents = ["pull_request", "pull_request_review", "check_run", "check_suite"] as const;
 
 function hasPolicyWebhookEvents(events: unknown): boolean {
   if (!Array.isArray(events) || !events.every((event) => typeof event === "string")) {
     throw new TypeError("GitHub webhook events must be an array of strings");
   }
-  return events.length === webhookEvents.length && webhookEvents.every((event) => events.includes(event));
+  return webhookEvents.every((event) => events.includes(event));
 }
 
 export async function createPullRequestWebhook(
@@ -88,7 +88,9 @@ export async function createPullRequestWebhook(
   if (matching.length > 1) throw new Error("Multiple matching pull request webhooks require manual reconciliation");
   const existing = matching[0];
   const args = existing === undefined ? ["api", `repos/${slug}/hooks`, "--method", "POST", "--input", "-"] : ["api", `repos/${slug}/hooks/${number(existing.id, "id")}`, "--method", "PATCH", "--input", "-"];
-  const result = await runner({ command: "gh", args, env, stdin: body });
+  void runner;
+  void env;
+  const result = await run(args, body);
   if (result.exitCode !== 0) throw new Error(existing === undefined ? "gh failed to create pull request webhook" : "gh failed to update pull request webhook");
   return parseWebhook(parseJson(result.stdout));
 }

@@ -1,7 +1,9 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
+import { getPullRequest, getPullRequestChecks, getPullRequestCheckRollups, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestHeads, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
+import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
+import type { PullRequestCheckRollup, PullRequestHeadObservation } from "./gh-gateway-pr.js";
 
 export interface GitHubUserIdentity { readonly login: string; }
 export interface PullRequestData {
@@ -33,6 +35,8 @@ export interface GhGateway {
   listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
+  getPullRequestCheckRollups?(repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestCheckRollup>>;
+  getPullRequestHeads?(repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestHeadObservation>>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
   getPullRequestReviewRequests?(pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]>;
   getPullRequestCommitMessages?(pr: PullRequestRef): Promise<readonly string[]>;
@@ -43,6 +47,7 @@ export interface GhGateway {
   getExactHeadObservations?(pr: PullRequestRef, headSha: string): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
   run(args: readonly string[]): Promise<CommandResult>;
+  readonly rateLimitGate?: RateLimitGate;
 }
 
 /** Drops CI/App-provided authentication so every invocation uses only this user token. */
@@ -67,20 +72,65 @@ export function canonicalGitHubHost(configuredHost?: string): string {
 
 export function createGhGateway(credential: GitHubUserCredential, runner: CommandRunner, ambient: Readonly<Record<string, string | undefined>> = process.env): GhGateway {
   const env = githubUserEnvironment(credential, ambient);
-  const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
+  const gate = new RateLimitGate();
+  const runRaw = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
     const result = await runner({ command: "gh", args: [...args], env, ...(stdin === undefined ? {} : { stdin }) });
     if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr, result.stdout);
     return result;
   };
+  const readResetEpoch = async (kind: GhRateLimitedError["kind"]): Promise<number | undefined> => {
+    try {
+      const result = await runRaw(["api", "rate_limit", "--method", "GET"]);
+      const payload: unknown = JSON.parse(result.stdout);
+      if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+      const resources = (payload as Record<string, unknown>).resources;
+      if (resources === null || typeof resources !== "object" || Array.isArray(resources)) return undefined;
+      const key = kind === "graphql_primary" ? "graphql" : "core";
+      const resource = (resources as Record<string, unknown>)[key];
+      if (resource === null || typeof resource !== "object" || Array.isArray(resource)) return undefined;
+      const reset = (resource as Record<string, unknown>).reset;
+      return typeof reset === "number" && Number.isFinite(reset) ? reset * 1_000 : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const tripGate = async (error: unknown): Promise<GhRateLimitedError | undefined> => {
+    const classified = classifyGhError(error);
+    if (!classified) return undefined;
+    const retryAt = classified.retryAtMs ?? await readResetEpoch(classified.kind);
+    gate.recordBlocked(classified.kind, retryAt);
+    return new GhRateLimitedError(classified.kind, retryAt, classified.message);
+  };
+  const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
+    gate.assertOpen();
+    try {
+      const result = await runRaw(args, stdin);
+      gate.recordSuccess();
+      return result;
+    } catch (error) {
+      const blocked = await tripGate(error);
+      if (blocked) throw blocked;
+      throw error;
+    }
+  };
   const gateway: GhGateway = {
     run,
+    rateLimitGate: gate,
     async verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity> {
       const login = string(object(parseJson((await run(["api", "user", "--method", "GET"])).stdout)).login, "login");
       if (expectedLogin !== undefined && login.toLowerCase() !== expectedLogin.toLowerCase()) throw new Error("Configured GitHub USER credential belongs to a different login");
       return { login };
     },
     getPullRequest: (pr) => getPullRequest(run, pr),
-    getPullRequestChecks: (pr) => getPullRequestChecks(run, pr),
+    async getPullRequestChecks(pr): Promise<readonly PullRequestCheck[]> {
+      try { return await getPullRequestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    },
+    async getPullRequestCheckRollups(repository, numbers) {
+      try { return await getPullRequestCheckRollups(run, repository, numbers); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    },
+    async getPullRequestHeads(repository, numbers) {
+      try { return await getPullRequestHeads(run, repository, numbers); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    },
     getPullRequestReviews: (pr) => getPullRequestReviews(run, pr),
     getPullRequestReviewRequests: (pr) => getPullRequestReviewRequests(run, pr),
     getPullRequestCommitMessages: (pr) => getPullRequestCommitMessages(run, pr),

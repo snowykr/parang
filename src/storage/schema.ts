@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 28;
+export const SCHEMA_VERSION = 29;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -497,6 +497,20 @@ CREATE TABLE merged_review_dismissals (
   dismissed_at TEXT NOT NULL,
   UNIQUE (repository_id, pull_request_number)
 );
+`,
+  },
+  {
+    version: 29,
+    sql: `
+CREATE TABLE discovery_health (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  component TEXT NOT NULL CHECK (component IN ('completed_reviews', 'open_prs', 'ci')),
+  last_attempt_at TEXT NOT NULL,
+  last_success_at TEXT,
+  last_error_kind TEXT,
+  PRIMARY KEY (repository_id, component)
+);
+CREATE INDEX discovery_health_component ON discovery_health(component, last_success_at);
 `,
   },
 ];

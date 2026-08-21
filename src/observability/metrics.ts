@@ -108,7 +108,10 @@ export class ControlPlaneMetrics {
   sandbox(outcome: "started" | "exited" | "cancelled" | "fault"): void { this.registry.counter("parang_sandbox_events_total", "Sandbox lifecycle events", { outcome }); }
   synthesis(outcome: "succeeded" | "failed"): void { this.registry.counter("parang_synthesis_total", "Synthesis outcomes", { outcome }); }
   finalObservation(status: "pending" | "passed" | "failed" | "cancelled"): void { this.registry.counter("parang_final_observations_total", "Final exact-head observations", { status }); }
-  api(operation: "refresh_ci" | "publish", outcome: "success" | "failure"): void { this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome }); }
+  api(operation: "refresh_ci" | "publish" | "discover_open" | "discover_completed" | "rollup_batch", outcome: "success" | "failure" | "rate_limited"): void { this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome }); }
+  githubRateLimit(kind: "graphql_primary" | "rest_primary" | "secondary"): void { this.registry.counter("parang_github_rate_limits_total", "GitHub rate-limit responses", { kind }); }
+  githubBlockedSeconds(value: number): void { this.registry.gauge("parang_github_rate_limit_blocked_seconds", "Seconds remaining in the GitHub rate-limit gate", value); }
+  webhookEvent(event: "pull_request" | "pull_request_review" | "check_run" | "check_suite", outcome: "accepted" | "ignored" | "duplicate" | "failure"): void { this.registry.counter("parang_webhook_events_total", "GitHub webhook event outcomes", { event, outcome }); }
   reconcile(kind: "startup" | "poll", outcome: "success" | "failure"): void { this.registry.counter("parang_reconciliations_total", "Recovery reconciliations", { kind, outcome }); }
   cleanup(outcome: "success" | "failure"): void { this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome }); }
   worktreeReclaim(outcome: "removed" | "active" | "ambiguous" | "refused" | "failed"): void {

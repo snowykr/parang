@@ -16,6 +16,7 @@ export interface RepositoryCliApi {
   status(id?: string): Promise<unknown> | unknown;
   requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
   cancelReview?(sessionId: string): Promise<boolean> | boolean;
+  ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
 }
 
 export interface ProductionRepositoryCliOptions {
@@ -99,6 +100,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     return { review: await dispatcher.dispatch(intent) };
   };
   return {
+    async ensureWebhookEvents(repository): Promise<void> {
+      const normalized = policy(repository);
+      if (!normalized.enabled) return;
+      const webhook = mutationWebhook();
+      const reconciled = await createPullRequestWebhook(normalized, webhook.url, webhook.secret);
+      options.repositories.upsertRepository({ ...normalized, ...(githubHost === undefined ? {} : { githubHost }), webhookUrl: webhook.url, webhookId: reconciled.id });
+    },
     async add(repository): Promise<void> {
       const normalized = policy(repository);
       if (!normalized.enabled) {

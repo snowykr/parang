@@ -1,6 +1,7 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview, PullRequestReviewRequest } from "./gh-gateway.js";
+import { classifyGhError } from "./rate-limit.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
 
@@ -89,11 +90,41 @@ function nullableString(value: unknown, field: string): string | null {
 
 function graphQlPayload(stdout: string): Record<string, unknown> {
   const payload = object(parseJson(stdout));
+  const classified = classifyGhError(payload);
+  if (classified) throw classified;
   if (payload.errors !== undefined) {
     const errors = array(payload.errors, "gh GraphQL errors must be an array");
     if (errors.length > 0) throw new Error("gh GraphQL query returned errors");
   }
   return object(payload.data);
+}
+
+export interface PullRequestCheckRollup {
+  readonly number: number;
+  readonly headRefOid: string;
+  readonly baseRefOid: string;
+  readonly state: string;
+  readonly isDraft: boolean;
+  readonly checks: readonly PullRequestCheck[];
+}
+
+const ROLLUP_BATCH_LIMIT = 10;
+
+function rollupCommit(value: unknown): { readonly oid: string; readonly id: string; readonly checks: readonly PullRequestCheck[]; readonly hasNextPage: boolean } {
+  const pullRequest = object(value);
+  const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
+  assertHeadSha(headRefOid);
+  const commits = object(pullRequest.commits);
+  const nodes = array(commits.nodes, "gh GraphQL pull request commits.nodes must be an array");
+  if (nodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
+  const commit = object(object(nodes[0]).commit);
+  const commitId = string(commit.id, "commit.id");
+  const commitOid = string(commit.oid, "commit.oid").toLowerCase();
+  assertHeadSha(commitOid);
+  if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  if (commit.statusCheckRollup === null || commit.statusCheckRollup === undefined) return { oid: headRefOid, id: commitId, checks: [], hasNextPage: false };
+  const page = rollupPage(object(commit.statusCheckRollup).contexts);
+  return { oid: headRefOid, id: commitId, checks: page.nodes.map(mapRollupContext), hasNextPage: page.hasNextPage };
 }
 
 function rollupPage(value: unknown): { readonly nodes: readonly unknown[]; readonly hasNextPage: boolean; readonly endCursor: string | null } {
@@ -304,4 +335,91 @@ export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promis
     pages += 1;
   }
   return contexts.map(mapRollupContext);
+}
+
+function batchQuery(numbers: readonly number[], includeChecks: boolean): string {
+  const fields = includeChecks ? `
+      commits(last:1) {
+        nodes { commit { id oid statusCheckRollup {
+          contexts(first:${ROLLUP_PAGE_SIZE}) { pageInfo { hasNextPage endCursor } nodes {
+            __typename
+            ... on CheckRun { name status conclusion completedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }
+            ... on StatusContext { context state targetUrl }
+          } }
+        } } }
+      }` : "";
+  const selections = numbers.map((numberValue) => `pr${numberValue}: pullRequest(number:${numberValue}) { headRefOid baseRefOid state isDraft${fields} }`).join("\n");
+  return `query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) { ${selections} } }`;
+}
+
+function batchArgs(repository: RepositoryRef, query: string): readonly string[] {
+  return ["api", "graphql", "-F", `owner=${repository.owner}`, "-F", `name=${repository.repo}`, "-f", `query=${query}`];
+}
+
+/** Fetches bounded batches of PR rollups.  Aliases are capped at ten to keep
+ * GraphQL node/complexity cost bounded even when a repository has a large
+ * pending queue. */
+export async function getPullRequestCheckRollups(run: Run, repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestCheckRollup>> {
+  if (!numbers.every((numberValue) => Number.isSafeInteger(numberValue) && numberValue > 0)) throw new TypeError("Pull request numbers must be positive safe integers");
+  const unique = [...new Set(numbers)];
+  const result = new Map<number, PullRequestCheckRollup>();
+  for (let offset = 0; offset < unique.length; offset += ROLLUP_BATCH_LIMIT) {
+    const chunk = unique.slice(offset, offset + ROLLUP_BATCH_LIMIT);
+    const payload = graphQlPayload((await run(batchArgs(repository, batchQuery(chunk, true)))).stdout);
+    const repositoryValue = object(payload.repository);
+    for (const numberValue of chunk) {
+      const value = repositoryValue[`pr${numberValue}`];
+      if (value === null || value === undefined) continue;
+      const pullRequest = object(value);
+      const rollup = rollupCommit(pullRequest);
+      let checks = rollup.checks;
+      if (rollup.hasNextPage) {
+        checks = await getPullRequestChecks(run, { owner: repository.owner, repo: repository.repo, number: numberValue });
+      }
+      result.set(numberValue, {
+        number: numberValue,
+        headRefOid: rollup.oid,
+        baseRefOid: string(pullRequest.baseRefOid, "pullRequest.baseRefOid"),
+        state: string(pullRequest.state, "pullRequest.state"),
+        isDraft: boolean(pullRequest.isDraft, "pullRequest.isDraft"),
+        checks: Object.freeze([...checks]),
+      });
+    }
+  }
+  return result;
+}
+
+export interface PullRequestHeadObservation {
+  readonly number: number;
+  readonly headRefOid: string;
+  readonly baseRefOid: string;
+  readonly state: string;
+  readonly isDraft: boolean;
+}
+
+/** Lightweight exact-head revalidation used after a batched rollup fetch. */
+export async function getPullRequestHeads(run: Run, repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestHeadObservation>> {
+  if (!numbers.every((numberValue) => Number.isSafeInteger(numberValue) && numberValue > 0)) throw new TypeError("Pull request numbers must be positive safe integers");
+  const unique = [...new Set(numbers)];
+  const result = new Map<number, PullRequestHeadObservation>();
+  for (let offset = 0; offset < unique.length; offset += ROLLUP_BATCH_LIMIT) {
+    const chunk = unique.slice(offset, offset + ROLLUP_BATCH_LIMIT);
+    const payload = graphQlPayload((await run(batchArgs(repository, batchQuery(chunk, false)))).stdout);
+    const repositoryValue = object(payload.repository);
+    for (const numberValue of chunk) {
+      const value = repositoryValue[`pr${numberValue}`];
+      if (value === null || value === undefined) continue;
+      const pullRequest = object(value);
+      const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
+      assertHeadSha(headRefOid);
+      result.set(numberValue, {
+        number: numberValue,
+        headRefOid,
+        baseRefOid: string(pullRequest.baseRefOid, "pullRequest.baseRefOid"),
+        state: string(pullRequest.state, "pullRequest.state"),
+        isDraft: boolean(pullRequest.isDraft, "pullRequest.isDraft"),
+      });
+    }
+  }
+  return result;
 }

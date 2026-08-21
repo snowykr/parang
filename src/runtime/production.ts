@@ -28,6 +28,7 @@ import type { GjcControllerSessionFactory } from "./gjc-controller-session.js";
 import { preflightGjcReviewSeccompInstallation } from "../providers/gjc-review-seccomp.js";
 import { probeGjcReviewSandboxNamespace } from "../providers/gjc-review-sandbox.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
+import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
 class ControllerWorktreeOwnershipError extends Error {
@@ -67,6 +68,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const workerPids = new Set<number>();
   const activeReviewAborters = new Map<string, AbortController>();
   const activeJobAborters = new Map<string, AbortController>();
+  const reviewRequestListCache = new Map<string, { readonly list: readonly { readonly number: number; readonly headSha: string }[]; readonly expiresAt: number }>();
   if (options.seams?.launchLane === undefined) {
     preflightGjcReviewSeccompInstallation();
     const workerPath = required(environment, "PARANG_GJC_LANE_WORKER");
@@ -120,10 +122,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       return false;
     }
   };
-  const newReviewRequestAt = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<string | undefined> => {
-    if (!gateway.listReviewRequestedPullRequests || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
+  const newReviewRequestAt = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, requestedList: readonly { readonly number: number; readonly headSha: string }[], headSha?: string): Promise<string | undefined> => {
+    if (!gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-    const requested = (await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name }))
+    const requested = requestedList
       .find((pullRequest) => pullRequest.number === pullRequestNumber && (headSha === undefined || pullRequest.headSha.toLowerCase() === headSha.toLowerCase()));
     if (!requested) return undefined;
     const [requests, reviews] = await Promise.all([gateway.getPullRequestReviewRequests(pr), gateway.getPullRequestReviews(pr)]);
@@ -134,8 +136,16 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       .sort((left, right) => Date.parse(right.submittedAt) - Date.parse(left.submittedAt))[0];
     return latestReview === undefined || Date.parse(latestRequest.requestedAt) > Date.parse(latestReview.submittedAt) ? latestRequest.requestedAt : undefined;
   };
-  const hasNewReviewRequest = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> =>
-    await newReviewRequestAt(repository, pullRequestNumber, headSha) !== undefined;
+  const hasNewReviewRequest = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> => {
+    if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
+    const key = `${repository.owner}/${repository.name}`;
+    const cached = reviewRequestListCache.get(key);
+    const requestedList = cached !== undefined && cached.expiresAt > Date.now()
+      ? cached.list
+      : await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
+    reviewRequestListCache.set(key, { list: requestedList, expiresAt: Date.now() + 250 });
+    return await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha) !== undefined;
+  };
   const discoverCompletedReviews = async (repository: RepositoryConfig): Promise<readonly CompletedReviewObservation[]> => {
     if (repository.provider !== "github" || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests || !gateway.getPullRequestCommitShas) {
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
@@ -166,7 +176,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     }
     const viewerLogin = viewer.login.toLowerCase();
     const bounded = [...candidates.entries()].slice(0, 100);
-    const observations = await Promise.all(bounded.map(async ([pullRequestNumber, candidateHeadSha]): Promise<CompletedReviewObservation | undefined> => {
+    const observeCandidate = async ([pullRequestNumber, candidateHeadSha]: readonly [number, string]): Promise<CompletedReviewObservation | undefined> => {
       try {
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
         const current = await gateway.getPullRequest(pr);
@@ -210,45 +220,103 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         const state = latestReview.state.toUpperCase();
         const reviewState: CompletedReviewState = state === "APPROVED" ? "APPROVED" : state === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "COMMENTED";
         return { repositoryId: repository.id, pullRequestNumber, headSha, status: "RESOLVED" as const, reviewState, submittedAt: latestReview.submittedAt };
-      } catch {
+      } catch (error) {
+        if (classifyGhError(error) || isTransientGhError(error)) throw error;
         // A failed candidate is intentionally omitted so its prior snapshot
         // ages out rather than being refreshed with unverified evidence.
         void candidateHeadSha;
         return undefined;
       }
-    }));
+    };
+    const observations: CompletedReviewObservation[] = [];
+    let next = 0;
+    let abortError: unknown;
+    const worker = async (): Promise<void> => {
+      while (abortError === undefined) {
+        const index = next++;
+        const candidate = bounded[index];
+        if (candidate === undefined) return;
+        try {
+          const observation = await observeCandidate(candidate);
+          if (observation) observations.push(observation);
+        } catch (error) {
+          abortError = error;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, bounded.length) }, () => worker()));
+    if (abortError !== undefined) throw abortError;
     return observations.filter((observation): observation is CompletedReviewObservation => observation !== undefined);
+  };
+  const refreshCiBatch = async (repository: RepositoryConfig, pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[]): Promise<ReadonlyMap<string, CiObservation | undefined>> => {
+    if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+    const output = new Map<string, CiObservation | undefined>();
+    try {
+      const rollups = gateway.getPullRequestCheckRollups
+        ? await gateway.getPullRequestCheckRollups({ owner: repository.owner, repo: repository.name }, pending.map((entry) => entry.pullRequestNumber))
+        : undefined;
+      const after = gateway.getPullRequestHeads
+        ? await gateway.getPullRequestHeads({ owner: repository.owner, repo: repository.name }, pending.map((entry) => entry.pullRequestNumber))
+        : undefined;
+      for (const entry of pending) {
+        const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
+        if (!rollups) {
+          const before = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
+          if (before.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
+          if (before.state === "CLOSED" || before.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
+          if (before.state !== "OPEN" || before.isDraft) { output.set(key, undefined); continue; }
+          const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
+          const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
+          if (confirmed.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
+          if (confirmed.state === "CLOSED" || confirmed.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
+          if (confirmed.state !== "OPEN" || confirmed.isDraft) { output.set(key, undefined); continue; }
+          output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
+          continue;
+        }
+        const before = rollups.get(entry.pullRequestNumber);
+        if (!before || before.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
+        if (before.state === "CLOSED" || before.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
+        if (before.state !== "OPEN" || before.isDraft) { output.set(key, undefined); continue; }
+        const confirmed = after?.get(entry.pullRequestNumber) ?? await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
+        if (!confirmed || confirmed.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
+        if (confirmed.state === "CLOSED" || confirmed.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
+        if (confirmed.state !== "OPEN" || confirmed.isDraft) { output.set(key, undefined); continue; }
+        const checks = before.checks;
+        output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
+      }
+      options.metrics?.api("rollup_batch", "success");
+      return output;
+    } catch (error) {
+      options.metrics?.api("rollup_batch", classifyGhError(error) ? "rate_limited" : "failure");
+      throw error;
+    }
   };
   const refreshCi = async (repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> => {
     try {
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
-      if (pr.state === "CLOSED" || pr.state === "MERGED") {
-        return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
-      }
+      if (pr.state === "CLOSED" || pr.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || pr.isDraft) return undefined;
       const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
-      if (observed.state === "CLOSED" || observed.state === "MERGED") {
-        return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
-      }
+      if (observed.state === "CLOSED" || observed.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (observed.state !== "OPEN" || observed.isDraft) return undefined;
       options.metrics?.api("refresh_ci", "success");
-      const running = checks.some((check) => check.running === true);
       return {
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
         status: ciStatus(repository, checks),
-        running,
+        running: checks.some((check) => check.running === true),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
         failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
       };
     } catch (error) {
-      options.metrics?.api("refresh_ci", "failure");
+      options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
       throw error;
     }
   };
@@ -322,6 +390,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     await reconcileClosedControllerWorkspaces(worktreeRecoveryDependencies, repository, pullRequestNumber);
   };
   return {
+    githubLogin: viewer.login,
+    ...(gateway.rateLimitGate === undefined ? {} : { rateLimitGate: gateway.rateLimitGate }),
     async reapControllerRuntime(): Promise<void> {
       for (const aborter of activeReviewAborters.values()) aborter.abort(new DOMException("daemon shutdown", "AbortError"));
       for (const aborter of activeJobAborters.values()) aborter.abort(new DOMException("daemon shutdown", "AbortError"));
@@ -339,13 +409,24 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     isReviewRequested: hasNewReviewRequest,
     retryReviewJobRequest,
     refreshCi,
+    refreshCiBatch,
     publishCiFailure,
     clearCiFailure,
     discoverCompletedReviews,
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
       if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
       const pullRequests = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
-      const requested = await Promise.all(pullRequests.map(async (pr) => ({ pr, requestedAt: await newReviewRequestAt(repository, pr.number, pr.headSha) })));
+      const requested: { readonly pr: typeof pullRequests[number]; readonly requestedAt: string | undefined }[] = [];
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const index = next++;
+          const pr = pullRequests[index];
+          if (pr === undefined) return;
+          requested.push({ pr, requestedAt: await newReviewRequestAt(repository, pr.number, pullRequests, pr.headSha) });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, pullRequests.length) }, () => worker()));
       return requested.filter(({ requestedAt }) => requestedAt !== undefined).map(({ pr, requestedAt }) => ({
         repositoryId: repository.id,
         pullRequestNumber: pr.number,

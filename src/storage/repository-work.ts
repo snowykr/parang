@@ -31,6 +31,7 @@ export const MERGED_REVIEW_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
 export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
+export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
 function terminalError(error: string): string {
   const sanitized = error.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, TERMINAL_ERROR_LIMIT);
   return sanitized || "Unknown review execution failure";
@@ -91,6 +92,17 @@ export class RepositoryWork extends RepositoryLifecycle {
   dashboardConcurrency(defaultConcurrency = 3): { readonly limit: number; readonly active: number; readonly queued: number } {
     const status = this.dashboardStatus(defaultConcurrency);
     return { limit: status.concurrency.target, active: status.concurrency.active, queued: status.queueDepth };
+  }
+
+  /** Records discovery health without touching any GitHub-derived snapshot. */
+  recordDiscoveryHealth(repositoryId: string, component: DiscoveryHealthComponent, result: "success" | "rate_limited" | "transient" | "error"): void {
+    const timestamp = now();
+    this.database.sqlite.query(`INSERT INTO discovery_health (repository_id, component, last_attempt_at, last_success_at, last_error_kind)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(repository_id, component) DO UPDATE SET last_attempt_at = excluded.last_attempt_at,
+        last_success_at = CASE WHEN excluded.last_success_at IS NOT NULL THEN excluded.last_success_at ELSE discovery_health.last_success_at END,
+        last_error_kind = excluded.last_error_kind`)
+      .run(repositoryId, component, timestamp, result === "success" ? timestamp : null, result === "success" ? null : result);
   }
 
   setDashboardConcurrency(target: number): { readonly limit: number; readonly active: number; readonly queued: number } {
@@ -186,7 +198,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     }, [string, string]>(`SELECT current.repository_id, current.pull_request_number, repositories.owner, repositories.name, repositories.github_host, current.head_sha, current.status, current.review_state, current.submitted_at
       FROM completed_review_snapshots AS current
       JOIN repositories ON repositories.id = current.repository_id
-      WHERE ((current.status = 'RESOLVED' AND current.observed_at >= ?) OR (current.status = 'MERGED' AND current.observed_at >= ?))
+      LEFT JOIN discovery_health AS health ON health.repository_id = current.repository_id AND health.component = 'completed_reviews'
+      WHERE ((current.status = 'RESOLVED' AND (current.observed_at >= ? OR health.last_success_at IS NULL OR health.last_success_at <= current.observed_at)) OR (current.status = 'MERGED' AND current.observed_at >= ?))
       AND current.review_state IS NOT NULL AND current.submitted_at IS NOT NULL
       AND NOT EXISTS (
         SELECT 1 FROM completed_review_snapshots AS newer

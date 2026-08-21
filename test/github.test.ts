@@ -208,7 +208,7 @@ test("webhook creation sends its secret only in the JSON stdin body", async () =
         id: 7,
         active: true,
         config: { url: "https://parang.example/webhook" },
-        events: ["pull_request", "pull_request_review"],
+        events: ["pull_request", "pull_request_review", "check_run", "check_suite"],
       }),
       stderr: "",
     };
@@ -221,7 +221,7 @@ test("webhook creation sends its secret only in the JSON stdin body", async () =
   expect(JSON.parse(request?.stdin as string)).toEqual({
     name: "web",
     active: true,
-    events: ["pull_request", "pull_request_review"],
+    events: ["pull_request", "pull_request_review", "check_run", "check_suite"],
     config: { url: "https://parang.example/webhook", secret, content_type: "json" },
   });
 });
@@ -246,7 +246,7 @@ test("webhook reconciliation updates a pull-request-only hook with both policy e
   await gateway.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "rotated-secret");
 
   expect(requests[1]?.args).toEqual(["api", "repos/acme/widget/hooks/7", "--method", "PATCH", "--input", "-"]);
-  expect(JSON.parse(requests[1]?.stdin as string).events).toEqual(["pull_request", "pull_request_review"]);
+  expect(JSON.parse(requests[1]?.stdin as string).events).toEqual(["pull_request", "pull_request_review", "check_run", "check_suite"]);
 });
 
 test("webhook reconciliation recognizes policy events in any order", async () => {

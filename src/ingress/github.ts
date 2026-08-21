@@ -80,7 +80,7 @@ export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, target
   const sender = object(payload?.sender);
   const action = String(payload?.action);
   if (!payload || !repository || !pr || !sender ||
-    (webhook.event === "pull_request" && !["opened", "reopened", "synchronize"].includes(action)) ||
+    (webhook.event === "pull_request" && !["opened", "reopened", "synchronize", "review_requested", "review_request_removed", "closed", "converted_to_draft", "ready_for_review"].includes(action)) ||
     (webhook.event === "pull_request_review" && !["submitted", "dismissed"].includes(action))) return undefined;
   const externalId = nonEmpty(repository.full_name);
   const actor = nonEmpty(sender.login);
