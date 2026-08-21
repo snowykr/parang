@@ -129,7 +129,7 @@ interface DashboardRepositoryApi {
   readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
 }
 
-function createDashboardControls(
+export function createDashboardControls(
   repositories: Repositories,
   runtime: DaemonRuntime,
   defaultConcurrency: number,

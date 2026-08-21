@@ -181,6 +181,95 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(calls).toEqual(["add:repo", "remove:repo", "session:live"]);
 });
 
+test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
+  const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
+  if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
+  const script = scriptMatch[1];
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(4);
+  const refreshStart = script.indexOf("async function refresh");
+  const openStopStart = script.indexOf("function openStop", refreshStart);
+  if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
+  const makeRefresh = new Function("state", "$", "draw", "call", "say", `${script.slice(refreshStart, openStopStart)};return refresh;`) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
+  const state: { busy: number; refreshPending: boolean } = { busy: 1, refreshPending: false };
+  const stopDialog = { open: false };
+  let requests = 0;
+  let draws = 0;
+  const refresh = makeRefresh(
+    state,
+    (id: string) => id === "stop-dialog" ? stopDialog : undefined,
+    () => { draws += 1; },
+    async () => { requests += 1; return {}; },
+    () => {},
+  );
+
+  await refresh();
+  expect(requests).toBe(0);
+  expect(draws).toBe(0);
+  expect(state.refreshPending).toBeTrue();
+
+  await refresh(true);
+  expect(requests).toBe(1);
+  expect(draws).toBe(1);
+  expect(state.refreshPending).toBeFalse();
+
+  state.busy = 0;
+  stopDialog.open = true;
+  await refresh();
+  expect(requests).toBe(1);
+  expect(state.refreshPending).toBeTrue();
+});
+
+test("dashboard DOM stop dialog restores the initiating control focus", async () => {
+  const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
+  if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
+  const script = scriptMatch[1];
+  const openStopStart = script.indexOf("function openStop");
+  const closeStopStart = script.indexOf("function closeStop", openStopStart);
+  const handlersStart = script.indexOf("$('stop-close').onclick", closeStopStart);
+  if (openStopStart < 0 || closeStopStart < 0 || handlersStart < 0) throw new Error("dashboard stop dialog functions are missing");
+
+  class FakeElement {
+    open = false;
+    focused = 0;
+    readonly isConnected = true;
+    focus(): void { this.focused += 1; dom.activeElement = this; }
+    showModal(): void { this.open = true; }
+    close(): void { this.open = false; }
+    setAttribute(name: string): void { if (name === "open") this.open = true; }
+  }
+  const dom: { activeElement: FakeElement | null } = { activeElement: null };
+  const elements = new Map<string, FakeElement>([
+    ["stop-dialog", new FakeElement()],
+    ["stop-copy", new FakeElement()],
+    ["stop-close", new FakeElement()],
+    ["refresh", new FakeElement()],
+  ]);
+  const state: { dialogJob: unknown; focusReturn: FakeElement | null; refreshPending: boolean; busy: number } = { dialogJob: null, focusReturn: null, refreshPending: false, busy: 0 };
+  const makeControls = new Function("$", "state", "document", "HTMLElement", "setTimeout", "refresh", `${script.slice(openStopStart, handlersStart)};return {openStop,closeStop};`) as (...args: unknown[]) => { openStop: (job: unknown) => void; closeStop: () => void };
+  const controls = makeControls(
+    (id: string) => elements.get(id),
+    state,
+    dom,
+    FakeElement,
+    () => 0,
+    () => {},
+  );
+  const initiatingControl = new FakeElement();
+  dom.activeElement = initiatingControl;
+  controls.openStop({ repositoryId: "repo", pullRequestNumber: 7 });
+  expect(state.focusReturn).toBe(initiatingControl);
+  expect(elements.get("stop-dialog")?.open).toBeTrue();
+
+  dom.activeElement = elements.get("stop-close") ?? null;
+  controls.closeStop();
+  expect(initiatingControl.focused).toBe(1);
+  expect(dom.activeElement).toBe(initiatingControl);
+  expect(state.focusReturn).toBeNull();
+  expect(elements.get("stop-dialog")?.open).toBeFalse();
+});
+
 test("dashboard session cancellation durably transitions the session before aborting runtime work", async () => {
   const database = new ParangDatabase(":memory:");
   try {

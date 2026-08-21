@@ -1,16 +1,19 @@
 import { expect, test } from "bun:test";
 import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
+import { createDashboardControls } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import type { ParangConfig } from "../src/config/types.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
+
 test("daemon configuration rejects removed Pi selectors", () => {
   expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" }))
     .toThrow("config.pi_harness_profile: is not supported");
@@ -120,6 +123,40 @@ test("daemon ingress target provider follows repository add, remove, and disable
 });
 
 const baseSha = "b".repeat(40);
+
+test("composed dashboard session cancellation commits before exactly one runtime abort", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64) });
+    repositories.admitControllerSession({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "c".repeat(64), generation: 1 }, "dashboard-session", "dashboard-task");
+    const aborts: Array<{ readonly sessionId: string; readonly reason: string }> = [];
+    const runtime = {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      abortReviewSession(sessionId: string, reason: string): void {
+        const durable = database.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?").get(sessionId);
+        expect(durable).toEqual({ state: "CANCELLED", cancellation_reason: reason });
+        aborts.push({ sessionId, reason });
+      },
+    };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const ingress = {
+      targets: durableGitHubTargets(repositories),
+      reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {} }),
+    };
+    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
+    const sessions = controls.sessions;
+    if (sessions === undefined) throw new Error("dashboard session controls are missing");
+
+    expect(await sessions.cancel("dashboard-session")).toBe("cancelled");
+    expect(aborts).toEqual([{ sessionId: "dashboard-session", reason: "cancelled_by_dashboard" }]);
+    expect(database.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?").get("dashboard-session"))
+      .toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
+  } finally {
+    database.close();
+  }
+});
 
 test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
   const database = new ParangDatabase(":memory:");
