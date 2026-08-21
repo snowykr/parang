@@ -52,3 +52,21 @@ test("dashboard cancellation only terminates the controller session linked to it
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("other")).toEqual({ state: "ADMITTED" });
   } finally { database.close(); }
 });
+
+test("a cancelled job cannot admit a controller session after dashboard cancellation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("expected a claimed review job");
+    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard")).toEqual({ outcome: "cancelled", jobId: job.id });
+
+    expect(() => repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1 }, "late", "late-task"))
+      .toThrow(`Review job ${job.id} is not running`);
+  } finally { database.close(); }
+});
