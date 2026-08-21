@@ -429,6 +429,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         throw new Error("Formal review publication is duplicate and requires reconciliation");
       }
       if (publication?.kind === "stale") {
+        if (options.repositories.hasCommittedPublication(job.id)) {
+          return {
+            verdict: decision.decision === "APPROVED" ? "APPROVED" : decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "OWNER_CONFIRMATION_REQUIRED",
+            detail: body === undefined ? decision : { ...decision, publicationBody: body },
+          };
+        }
         if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
           return {
             verdict: "OWNER_CONFIRMATION_REQUIRED",

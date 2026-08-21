@@ -177,6 +177,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.sqlite.query("UPDATE review_jobs SET publication_committed_at = ? WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? AND publication_committed_at IS NULL")
       .run(timestamp, jobId, claimToken, timestamp).changes === 1;
   }
+  hasCommittedPublication(jobId: string): boolean {
+    return this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ? AND publication_committed_at IS NOT NULL").get(jobId) !== null;
+  }
 
   recordCiSnapshot(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string): string {
     const id = randomUUID();
