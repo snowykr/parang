@@ -124,6 +124,7 @@ interface DashboardRepositoryApi {
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
   readonly cancelDashboardJob?: (jobId: string, reason: string) => unknown;
   readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
+  readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
 }
 
 function createDashboardControls(repositories: Repositories, runtime: DaemonRuntime, defaultConcurrency: number): DashboardControl {

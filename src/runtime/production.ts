@@ -371,7 +371,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const publicationGateway: GhGateway = {
         ...gateway,
         run: async (args) => {
-          if (args.includes("POST") && (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken))) {
+          if (args.includes("POST") && (!job.claimToken || !options.repositories.commitDashboardPublication(job.id, job.claimToken))) {
             throw new DOMException("Review job was cancelled before publication", "AbortError");
           }
           return gateway.run(args);

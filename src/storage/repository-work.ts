@@ -138,7 +138,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!existing) return { outcome: "not_found" };
       if (existing.state !== "QUEUED" && existing.state !== "RUNNING") return { outcome: "terminal" };
       const timestamp = now();
-      const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')")
+      const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING') AND publication_committed_at IS NULL")
         .run(timestamp, cancellation, jobId);
       if (updated.changes !== 1) return { outcome: "terminal" };
       this.database.sqlite.query("UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE job_id = ? AND state = 'RUNNING'")
@@ -169,6 +169,13 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   cancelDashboardReview(jobId: string, reason: string): DashboardCancellationResult {
     return this.cancelDashboardJobInternal(jobId, reason);
+  }
+
+  /** Atomically makes a running job non-cancellable before an irreversible review POST. */
+  commitDashboardPublication(jobId: string, claimToken: string): boolean {
+    const timestamp = now();
+    return this.database.sqlite.query("UPDATE review_jobs SET publication_committed_at = ? WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? AND publication_committed_at IS NULL")
+      .run(timestamp, jobId, claimToken, timestamp).changes === 1;
   }
 
   recordCiSnapshot(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string): string {
