@@ -3,6 +3,7 @@ import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../c
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { dirname, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
@@ -20,12 +21,24 @@ import { controllerPolicyDigestV1, type ControllerSynthesisDecisionV1 } from "..
 import { publishReview } from "../workers/publication.js";
 import { renderCiFailureReview, renderFormalReview } from "../review/renderer.js";
 import { findPublishedVerdict } from "../github-user/publisher.js";
-import { createControllerWorktree } from "./gjc-controller-worktree.js";
+import { ControllerWorktreeExistsError, createControllerWorktree, isControllerWorktreeQuarantineName, parseControllerWorktreeName, reclaimControllerWorktree } from "./gjc-controller-worktree.js";
+import { classifyControllerWorktreeOwnership, reconcileClosedControllerWorkspaces, reconcileControllerWorkspaces, type ControllerWorktreeEvidence } from "./gjc-controller-worktree-recovery.js";
 import type { GjcControllerSessionFactory } from "./gjc-controller-session.js";
 import { preflightGjcReviewSeccompInstallation } from "../providers/gjc-review-seccomp.js";
 import { probeGjcReviewSandboxNamespace } from "../providers/gjc-review-sandbox.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
+
+class ControllerWorktreeOwnershipError extends Error {
+  readonly classification: "active" | "ambiguous" | "refused";
+
+  constructor(classification: "active" | "ambiguous" | "refused", message: string) {
+    super(message);
+    this.name = "ControllerWorktreeOwnershipError";
+    this.classification = classification;
+  }
+}
+
 export interface ProductionRuntimeOptions {
   readonly config: ParangConfig; readonly repositories: Repositories; readonly runner?: CommandRunner;
   readonly environment?: Readonly<Record<string, string | undefined>>;
@@ -73,6 +86,39 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     onWorkerExited: (pid) => workerPids.delete(pid),
   });
   const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
+  const activeWorktreePaths = new Set<string>();
+  const worktreeRecoveryDiagnose = (error: unknown): void => {
+    options.repositories.appendAudit(null, "controller.worktree.recovery", workspaceRoot, { error: error instanceof Error ? error.message : String(error) });
+  };
+  const worktreeRecoveryDependencies = {
+    workspaceRoot,
+    repositories: options.repositories,
+    isActive: (path: string) => activeWorktreePaths.has(path),
+    diagnose: worktreeRecoveryDiagnose,
+    onDecision: (outcome: "removed" | "active" | "ambiguous" | "refused" | "failed") => options.metrics?.worktreeReclaim(outcome),
+  };
+  const repositoryForWorktree = (name: string): Pick<RepositoryConfig, "id" | "owner" | "name"> | undefined => {
+    const parsed = parseControllerWorktreeName(name);
+    if (!parsed) return undefined;
+    const repositoryKey = `${parsed.owner}-${parsed.name}`;
+    const matches = options.repositories.listEnabledRepositories().filter((candidate) => `${candidate.owner}-${candidate.name}` === repositoryKey);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const worktreeReclaimable = (name: string): boolean => {
+    if (isControllerWorktreeQuarantineName(name)) return true;
+    const parsed = parseControllerWorktreeName(name);
+    const repository = repositoryForWorktree(name);
+    if (!parsed || !repository) return false;
+    const path = resolve(workspaceRoot, name);
+    if (activeWorktreePaths.has(path)) return false;
+    try {
+      const evidence = options.repositories.controllerWorktreeEvidence(repository.id, parsed.pullRequestNumber, parsed.generation);
+      return classifyControllerWorktreeOwnership(path, evidence, (candidate) => activeWorktreePaths.has(candidate)) === "stale";
+    } catch (error) {
+      worktreeRecoveryDiagnose(error);
+      return false;
+    }
+  };
   const newReviewRequestAt = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<string | undefined> => {
     if (!gateway.listReviewRequestedPullRequests || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
@@ -247,6 +293,21 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (!repository) return;
     options.repositories.rearmActionReservation(repository.id, observation.pullRequestNumber, observation.headSha, "publish-ci:CHANGES_REQUESTED");
   };
+  const reconcileControllerWorkspacesProduction = async (): Promise<void> => {
+    await reconcileControllerWorkspaces(worktreeRecoveryDependencies);
+  };
+  const reconcileClosedPullRequest = async (repository: RepositoryConfig, pullRequestNumber: number, status: "MERGED" | "STALE"): Promise<void> => {
+    const reason = `Pull request ${repository.owner}/${repository.name}#${pullRequestNumber} is ${status.toLowerCase()}; controller work is no longer current`;
+    for (const jobId of options.repositories.reviewJobIdsForPullRequest(repository.id, pullRequestNumber)) {
+      options.repositories.cancelReviewJobById(jobId, reason);
+      activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
+    }
+    for (const session of options.repositories.cancelControllerSessionsForPullRequest(repository.id, pullRequestNumber, reason)) {
+      if (session.jobId !== null) activeJobAborters.get(session.jobId)?.abort(new DOMException(reason, "AbortError"));
+      activeReviewAborters.get(session.id)?.abort(new DOMException(reason, "AbortError"));
+    }
+    await reconcileClosedControllerWorkspaces(worktreeRecoveryDependencies, repository, pullRequestNumber);
+  };
   return {
     async reapControllerRuntime(): Promise<void> {
       for (const aborter of activeReviewAborters.values()) aborter.abort(new DOMException("daemon shutdown", "AbortError"));
@@ -259,6 +320,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     abortReviewSession(sessionId, reason): void {
       activeReviewAborters.get(sessionId)?.abort(new DOMException(reason, "AbortError"));
     },
+    reconcileControllerWorkspaces: reconcileControllerWorkspacesProduction,
+    isWorktreeReclaimable: worktreeReclaimable,
+    reconcileClosedPullRequest,
     isReviewRequested: hasNewReviewRequest,
     refreshCi,
     publishCiFailure,
@@ -361,14 +425,85 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           completion: "cancel",
         };
       }
-      const generation = options.repositories.nextReviewGeneration({
+      const controllerSessionId = randomUUID();
+      const reservation = options.repositories.reserveControllerGeneration({
+        sessionId: controllerSessionId,
         jobId: job.id,
-        repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset,
+        repositoryId: job.repositoryId,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        presetId: preset,
       });
-      const worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
-        workspaceRoot, repository: { owner: repository.owner, name: repository.name }, pullRequestNumber: job.pullRequestNumber,
-        generation, headSha: job.headSha, baseSha: job.baseSha, runner, credential,
-      });
+      const generation = reservation.generation;
+      const controllerTaskId = reservation.taskId;
+      const createWorktree = options.seams?.createWorktree ?? createControllerWorktree;
+      let worktree: Awaited<ReturnType<typeof createControllerWorktree>>;
+      try {
+        const name = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${generation}`;
+        let reclaimAttempted = false;
+        const create = async (): Promise<Awaited<ReturnType<typeof createControllerWorktree>>> => {
+          try {
+            const created = await createWorktree({
+              workspaceRoot, repository: { owner: repository.owner, name: repository.name }, pullRequestNumber: job.pullRequestNumber,
+              generation, headSha: job.headSha, baseSha: job.baseSha, runner, credential,
+            });
+            activeWorktreePaths.add(created.path);
+            return created;
+          } catch (error) {
+            if (!(error instanceof ControllerWorktreeExistsError)) throw error;
+            const parsed = parseControllerWorktreeName(error.name);
+            const expected = { owner: repository.owner, name: repository.name, pullRequestNumber: job.pullRequestNumber, generation };
+            if (!parsed || `${parsed.owner}-${parsed.name}` !== `${expected.owner}-${expected.name}` || parsed.pullRequestNumber !== expected.pullRequestNumber || parsed.generation !== expected.generation) {
+              options.repositories.appendAudit(job.repositoryId, "controller.worktree.reclaim", name, { classification: "refused", outcome: "failed", reason: "worktree identity does not match the current review" });
+              options.metrics?.worktreeReclaim("refused");
+              throw new ControllerWorktreeOwnershipError("refused", "Controller worktree identity does not match the current review.");
+            }
+            let evidence: ControllerWorktreeEvidence;
+            try {
+              evidence = options.repositories.controllerWorktreeEvidence(job.repositoryId, job.pullRequestNumber, generation);
+            } catch (error) {
+              options.repositories.appendAudit(job.repositoryId, "controller.worktree.reclaim", name, { classification: "refused", outcome: "failed", error: error instanceof Error ? error.message : String(error) });
+              options.metrics?.worktreeReclaim("failed");
+              throw error;
+            }
+            const ownership = classifyControllerWorktreeOwnership(error.path, evidence, (path) => activeWorktreePaths.has(path), controllerSessionId, job.id);
+            const sessionStates = evidence.sessions.map((session) => session.state);
+            const detail = { name, classification: ownership, outcome: ownership === "stale" ? "reclaiming" : "kept", sessionStates, liveJobIds: [...evidence.liveJobIds] } as const;
+            options.repositories.appendAudit(job.repositoryId, "controller.worktree.reclaim", name, detail);
+            if (ownership !== "stale") {
+              options.metrics?.worktreeReclaim(ownership);
+              throw new ControllerWorktreeOwnershipError(ownership, ownership === "active"
+                ? "Controller worktree is held by an active review session."
+                : "Controller worktree ownership is unresolved; retry after durable recovery.");
+            }
+            if (reclaimAttempted) throw new ControllerWorktreeOwnershipError("refused", "Controller worktree reclaim was already attempted for this review attempt.");
+            reclaimAttempted = true;
+            let reclaimOutcome: Awaited<ReturnType<typeof reclaimControllerWorktree>>;
+            try {
+              reclaimOutcome = await reclaimControllerWorktree({ workspaceRoot, name });
+            } catch (error) {
+              options.repositories.appendAudit(job.repositoryId, "controller.worktree.reclaim", name, { ...detail, outcome: "failed", error: error instanceof Error ? error.message : String(error) });
+              options.metrics?.worktreeReclaim("failed");
+              throw error;
+            }
+            options.repositories.appendAudit(job.repositoryId, "controller.worktree.reclaim", name, { ...detail, outcome: reclaimOutcome });
+            options.metrics?.worktreeReclaim(reclaimOutcome === "refused" ? "refused" : "removed");
+            if (reclaimOutcome === "removed" || reclaimOutcome === "gone") return create();
+            throw new ControllerWorktreeOwnershipError("refused", "Controller worktree could not be safely reclaimed.");
+          }
+        };
+        worktree = await create();
+      } catch (error) {
+        if (error instanceof ControllerWorktreeOwnershipError) {
+          options.repositories.cancelReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message);
+          if (error.classification === "active" || error.classification === "ambiguous") {
+            return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { reason: error.message }, completion: "cancel" };
+          }
+        }
+        options.repositories.cancelReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error instanceof Error ? error.message : String(error));
+        throw error;
+      }
       try {
       let snapshot: ReviewFactSnapshotV1;
       try {
@@ -407,7 +542,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           generation,
           jobId: job.id,
         },
-        controllerTaskId: `${job.id}:g${generation}`,
+        controllerSessionId,
+        controllerTaskId,
         preset,
         cwd: worktree.path,
         agentDir: required(environment, "PARANG_GJC_AGENT_DIR"),
@@ -538,7 +674,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       };
       } finally {
       activeJobAborters.delete(job.id);
-        await cleanupWorktree(worktree, options.metrics);
+        try {
+          await cleanupWorktree(worktree, options.metrics);
+        } finally {
+          activeWorktreePaths.delete(worktree.path);
+        }
       }
     },
     diagnose: ({ component, error }) => new StructuredLogger().error("production daemon worker failed", { component, error }),

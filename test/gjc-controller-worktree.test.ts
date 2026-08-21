@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { access, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
+import { ControllerWorktreeExistsError, createControllerWorktree, reclaimControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
 import { materializeExactHeadSnapshot } from "../src/runtime/gjc-exact-head-snapshot.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 
@@ -69,5 +69,45 @@ test("concrete worktree uses exact local commits and cleanup restores readonly d
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("existing controller worktree reports a typed collision and reclaim is evidence-safe", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-recovery-"));
+  try {
+    const workspace = join(root, "workspaces");
+    await mkdir(join(workspace, "acme-widget-pr7-g1", ".git"), { recursive: true });
+    const runner: CommandRunner = async () => ({ exitCode: 1, stdout: "", stderr: "unused" });
+    let collision: unknown;
+    try {
+      await createControllerWorktree({ workspaceRoot: workspace, repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, generation: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), runner, credential: { kind: "github_user", token: "test" } });
+    } catch (error) {
+      collision = error;
+    }
+    expect(collision instanceof ControllerWorktreeExistsError && collision.path.endsWith("acme-widget-pr7-g1") && collision.name === "acme-widget-pr7-g1").toBeTrue();
+    await expect(reclaimControllerWorktree({ workspaceRoot: workspace, name: "acme-widget-pr7-g1" })).resolves.toBe("removed");
+    await expect(lstat(join(workspace, "acme-widget-pr7-g1"))).rejects.toThrow();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("controller worktree reclaim refuses links and non-worktree directories and serializes races", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-reclaim-"));
+  try {
+    const workspace = join(root, "workspaces");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(join(root, "outside"));
+    await symlink(join(root, "outside"), join(workspace, "acme-widget-pr7-g1"));
+    expect(await reclaimControllerWorktree({ workspaceRoot: workspace, name: "acme-widget-pr7-g1" })).toBe("refused");
+    await rm(join(workspace, "acme-widget-pr7-g1"));
+    await mkdir(join(workspace, "acme-widget-pr7-g1"));
+    expect(await reclaimControllerWorktree({ workspaceRoot: workspace, name: "acme-widget-pr7-g1" })).toBe("refused");
+    await mkdir(join(workspace, "acme-widget-pr7-g2", ".git"), { recursive: true });
+    const outcomes = await Promise.all([
+      reclaimControllerWorktree({ workspaceRoot: workspace, name: "acme-widget-pr7-g2" }),
+      reclaimControllerWorktree({ workspaceRoot: workspace, name: "acme-widget-pr7-g2" }),
+    ]);
+    expect(outcomes.filter((outcome) => outcome === "removed")).toHaveLength(1);
+    expect(outcomes.filter((outcome) => outcome === "gone")).toHaveLength(1);
+    expect(await lstat(join(root, "outside"))).toBeDefined();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 

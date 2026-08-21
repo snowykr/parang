@@ -48,6 +48,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING'")
       .all(repositoryId, pullRequestNumber, headSha).map((row) => row.id);
   }
+
+  /** Returns every non-terminal job for a pull request so closure can cancel queued and running work. */
+  reviewJobIdsForPullRequest(repositoryId: string, pullRequestNumber: number): readonly string[] {
+    return this.database.sqlite.query<{ id: string }, [string, number]>(
+      "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') ORDER BY requested_at, id",
+    ).all(repositoryId, pullRequestNumber).map((row) => row.id);
+  }
   queuedReviewDepth(): number {
     const row = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'QUEUED'").get();
     return row?.count ?? 0;

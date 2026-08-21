@@ -11,6 +11,35 @@ import { migrations } from "../src/storage/schema.js";
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
 
+test("controller generation reservation and ownership evidence are durable and auditable", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const headSha = "a".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("review job was not claimed");
+    const sessionId = "controller-session-1";
+    const reservation = repositories.reserveControllerGeneration({
+      sessionId,
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: "preset-1",
+    });
+    expect(reservation).toEqual({ generation: 1, taskId: `${job.id}:g1` });
+    expect(repositories.controllerWorktreeEvidence(repository.id, 7, 1)).toEqual({
+      sessions: [{ id: sessionId, state: "ADMITTED", jobId: job.id, finishedAt: null }],
+      liveJobIds: [job.id],
+    });
+    repositories.appendAudit(repository.id, "controller.worktree.reclaim", "acme-widget-pr7-g1", { classification: "active", outcome: "kept" });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("controller.worktree.reclaim")).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
 test("CI schedules only a passed current head and delivery recording is idempotent", () => {
   const database = new ParangDatabase(":memory:");
   try {

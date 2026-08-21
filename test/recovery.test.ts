@@ -269,6 +269,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",
     "PARANG_WORKSPACE_ROOT",
+    "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_BWRAP_PATH",
     "PARANG_GJC_LANE_WORKER",
     "PARANG_GJC_AGENT_DIR",

@@ -4,6 +4,31 @@ import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 
+const HEAD_SHA = "a".repeat(40);
+
+function rollupResponse(contexts: readonly Record<string, unknown>[] | null, commitOid = HEAD_SHA, headRefOid = HEAD_SHA): string {
+  return JSON.stringify({
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid,
+          commits: {
+            nodes: [{
+              commit: {
+                id: "commit-id",
+                oid: commitOid,
+                statusCheckRollup: contexts === null ? null : {
+                  contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: contexts },
+                },
+              },
+            }],
+          },
+        },
+      },
+    },
+  });
+}
+
 test("webhooks require a valid raw-body HMAC before parsing", () => {
   const body = new TextEncoder().encode('{"action":"opened"}');
   const signature = `sha256=${createHmac("sha256", "test-secret").update(body).digest("hex")}`;
@@ -15,25 +40,24 @@ test("webhooks require a valid raw-body HMAC before parsing", () => {
   }, "test-secret")).toThrow("Invalid GitHub webhook signature");
 });
 
-test("pending pull request checks are parsed from gh exit code 8 output", async () => {
+test("pull request checks are parsed from the GraphQL status-check rollup", async () => {
   let request: CommandRequest | undefined;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     request = input;
-    if (input.args[0] === "pr" && input.args[1] === "view") return { exitCode: 0, stdout: JSON.stringify({ headRefOid: "a".repeat(40) }), stderr: "" };
-    if (input.args[0] === "api") return { exitCode: 0, stdout: JSON.stringify([{ check_runs: [] }]), stderr: "" };
-    return {
-      exitCode: 8,
-      stdout: JSON.stringify([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI" }]),
+    if (input.args[0] === "api" && input.args[1] === "graphql") return {
+      exitCode: 0,
+      stdout: rollupResponse([{ __typename: "StatusContext", context: "Test", state: "PENDING", targetUrl: null }]),
       stderr: "",
     };
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
   await expect(gateway.getPullRequestChecks!({
     owner: "acme",
     repo: "widget",
     number: 42,
-  })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: "CI", running: false }]);
-  expect(request?.args).toContain("--slurp");
+  })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: null, running: false }]);
+  expect(request?.args.slice(0, 2)).toEqual(["api", "graphql"]);
 });
 test("pull request author data is required for self-review safety", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
@@ -44,11 +68,10 @@ test("pull request author data is required for self-review safety", async () => 
 
   await expect(gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow();
 });
-test("no required checks reported yet are treated as an empty check list", async () => {
+test("a rollup with no contexts is treated as an empty check list", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[0] === "pr" && input.args[1] === "view") return { exitCode: 0, stdout: JSON.stringify({ headRefOid: "a".repeat(40) }), stderr: "" };
-    if (input.args[0] === "api") return { exitCode: 0, stdout: JSON.stringify([{ check_runs: [] }]), stderr: "" };
-    return { exitCode: 1, stdout: "", stderr: "no required checks reported on the 'develop' branch" };
+    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse(null), stderr: "" };
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
   await expect(gateway.getPullRequestChecks!({
@@ -59,14 +82,10 @@ test("no required checks reported yet are treated as an empty check list", async
 });
 test("in-progress check runs are marked running while queued checks remain reviewable", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[0] === "pr" && input.args[1] === "checks") return { exitCode: 0, stdout: JSON.stringify([
-      { name: "running", state: "PENDING", bucket: "pending", link: null, workflow: "CI" },
-      { name: "queued", state: "PENDING", bucket: "pending", link: null, workflow: "CI" },
+    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse([
+      { __typename: "CheckRun", name: "running", status: "IN_PROGRESS", conclusion: null, detailsUrl: null, checkSuite: null },
+      { __typename: "CheckRun", name: "queued", status: "QUEUED", conclusion: null, detailsUrl: null, checkSuite: null },
     ]), stderr: "" };
-    if (input.args[0] === "pr" && input.args[1] === "view") return { exitCode: 0, stdout: JSON.stringify({ headRefOid: "a".repeat(40) }), stderr: "" };
-    if (input.args[0] === "api") return { exitCode: 0, stdout: JSON.stringify([{ check_runs: [
-      { name: "running", status: "in_progress" }, { name: "queued", status: "queued" },
-    ] }]), stderr: "" };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
@@ -74,6 +93,81 @@ test("in-progress check runs are marked running while queued checks remain revie
     { name: "running", running: true }, { name: "queued", running: false },
   ]);
 });
+
+test("stale check runs in the current rollup do not remain running", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse([
+      { __typename: "CheckRun", name: "stale", status: "COMPLETED", conclusion: "STALE", detailsUrl: null, checkSuite: null },
+    ]), stderr: "" };
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
+  });
+  await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
+    { name: "stale", state: "STALE", bucket: "cancel", link: null, workflow: null, running: false },
+  ]);
+});
+
+test("completed rollup failures remain reviewable when passed-CI policy is disabled", async () => {
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse([
+      { __typename: "CheckRun", name: "failure", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.example/failure", checkSuite: null },
+    ]), stderr: "" };
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
+  });
+  await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
+    { name: "failure", state: "FAILURE", bucket: "fail", link: "https://ci.example/failure", workflow: null, running: false },
+  ]);
+});
+
+test("status-check rollup contexts are paginated from the pinned commit", async () => {
+  let calls = 0;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    calls += 1;
+    if (calls === 1) return {
+      exitCode: 0,
+      stdout: JSON.stringify({ data: { repository: { pullRequest: { headRefOid: HEAD_SHA, commits: { nodes: [{ commit: {
+        id: "commit-id", oid: HEAD_SHA, statusCheckRollup: { contexts: {
+          pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
+          nodes: [{ __typename: "StatusContext", context: "first", state: "SUCCESS", targetUrl: null }],
+        } },
+      } }] } } } } }),
+      stderr: "",
+    };
+    if (calls === 2) {
+      expect(input.args).toContain("-F");
+      expect(input.args).toContain("after=cursor-1");
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ data: { node: { oid: HEAD_SHA, statusCheckRollup: { contexts: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [{ __typename: "StatusContext", context: "second", state: "FAILURE", targetUrl: null }],
+        } } } } }),
+        stderr: "",
+      };
+    }
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
+  });
+  await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toMatchObject([
+    { name: "first", bucket: "pass", running: false },
+    { name: "second", bucket: "fail", running: false },
+  ]);
+});
+
+test("GraphQL rollup errors and head mismatches fail closed", async () => {
+  const graphQlError = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ errors: [{ message: "forbidden" }] }),
+    stderr: "",
+  }));
+  await expect(graphQlError.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("GraphQL query returned errors");
+
+  const mismatch = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: rollupResponse([], "b".repeat(40)),
+    stderr: "",
+  }));
+  await expect(mismatch.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("does not match");
+});
+
 test("unrelated gh exit code 1 check failures are rejected", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 1,

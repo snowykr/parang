@@ -46,10 +46,6 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
     await provisionSeededRepositories(config, repositories, repositoryLifecycle);
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
-    const stopCleanup = startCleanupWorker({
-      workspaceRoot: requiredEnvironment("PARANG_WORKSPACE_ROOT"),
-      maxAgeMs: nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000),
-    }, diagnose);
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
     const ingress = createReviewIngress(repositories, daemonRuntime);
@@ -69,6 +65,14 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
         ...(observation.reviewRequestAt === undefined ? {} : { reviewRequestAt: observation.reviewRequestAt }),
       }));
     });
+    // Lifecycle startup performs lease reconciliation, process reaping, and
+    // controller-workspace recovery before the periodic janitor is started.
+    const stopCleanup = startCleanupWorker({
+      workspaceRoot: requiredEnvironment("PARANG_WORKSPACE_ROOT"),
+      maxAgeMs: nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000),
+      isReclaimable: (name) => daemonRuntime.isWorktreeReclaimable?.(name) ?? false,
+      diagnose: (message) => daemonRuntime.diagnose?.({ component: "cleanup", error: new Error(message) }),
+    }, diagnose, stopLifecycle.startupReady);
     const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
     const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
@@ -410,13 +414,14 @@ function startOutboxWorker(dispatcher: OutboxDispatcher, diagnose: (component: "
   return async () => { clearInterval(timer); await inFlight; };
 }
 
-function startCleanupWorker(options: Parameters<typeof cleanupStaleArtifacts>[0], diagnose: (component: "cleanup", error: unknown) => void): () => Promise<void> {
+function startCleanupWorker(options: Parameters<typeof cleanupStaleArtifacts>[0], diagnose: (component: "cleanup", error: unknown) => void, ready?: Promise<void>): () => Promise<void> {
   let running = false;
   let inFlight: Promise<void> | undefined;
   const cleanup = async (): Promise<void> => {
     if (running) return;
     running = true;
     try {
+      await ready;
       await cleanupStaleArtifacts(options);
     } catch (error) {
       diagnose("cleanup", error);

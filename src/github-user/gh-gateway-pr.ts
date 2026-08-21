@@ -1,13 +1,157 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview, PullRequestReviewRequest } from "./gh-gateway.js";
-import { GhApiError } from "./gh-gateway-repository.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
-function isNoChecksYet(error: GhApiError): boolean {
-  return error.exitCode === 1
-    && error.stdout.trim().length === 0
-    && /^no (?:required )?checks reported on the '[^\r\n']+' branch$/i.test(error.stderr.trim());
+
+const ROLLUP_PAGE_SIZE = 100;
+const ROLLUP_PAGE_LIMIT = 10;
+const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      headRefOid
+      commits(last:1) {
+        nodes {
+          commit {
+            id
+            oid
+            statusCheckRollup {
+              state
+              contexts(first:${ROLLUP_PAGE_SIZE}) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    completedAt
+                    detailsUrl
+                    checkSuite {
+                      workflowRun {
+                        workflow { name }
+                      }
+                    }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
+  node(id:$id) {
+    ... on Commit {
+      oid
+      statusCheckRollup {
+        state
+        contexts(first:${ROLLUP_PAGE_SIZE}, after:$after) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            __typename
+            ... on CheckRun {
+              name
+              status
+              conclusion
+              completedAt
+              detailsUrl
+              checkSuite {
+                workflowRun {
+                  workflow { name }
+                }
+              }
+            }
+            ... on StatusContext {
+              context
+              state
+              targetUrl
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+function nullableString(value: unknown, field: string): string | null {
+  if (value === undefined) return null;
+  if (value !== null && typeof value !== "string") throw new Error(`gh GraphQL field ${field} must be a string or null`);
+  return value as string | null;
+}
+
+function graphQlPayload(stdout: string): Record<string, unknown> {
+  const payload = object(parseJson(stdout));
+  if (payload.errors !== undefined) {
+    const errors = array(payload.errors, "gh GraphQL errors must be an array");
+    if (errors.length > 0) throw new Error("gh GraphQL query returned errors");
+  }
+  return object(payload.data);
+}
+
+function rollupPage(value: unknown): { readonly nodes: readonly unknown[]; readonly hasNextPage: boolean; readonly endCursor: string | null } {
+  const contexts = object(value);
+  const nodes = array(contexts.nodes, "gh GraphQL status-check rollup nodes must be an array");
+  const pageInfo = object(contexts.pageInfo);
+  const hasNextPage = pageInfo.hasNextPage;
+  if (typeof hasNextPage !== "boolean") throw new Error("gh GraphQL status-check rollup pageInfo.hasNextPage must be a boolean");
+  const endCursor = nullableString(pageInfo.endCursor, "status-check rollup pageInfo.endCursor");
+  return { nodes, hasNextPage, endCursor };
+}
+
+function workflowName(checkSuite: unknown): string | null {
+  if (checkSuite === null || checkSuite === undefined) return null;
+  const suite = object(checkSuite);
+  if (suite.workflowRun === null || suite.workflowRun === undefined) return null;
+  const workflowRun = object(suite.workflowRun);
+  if (workflowRun.workflow === null || workflowRun.workflow === undefined) return null;
+  return string(object(workflowRun.workflow).name, "checkSuite.workflowRun.workflow.name");
+}
+
+function mapRollupContext(value: unknown): PullRequestCheck {
+  const context = object(value);
+  const typeName = string(context.__typename, "status-check rollup context.__typename");
+  if (typeName === "CheckRun") {
+    const name = string(context.name, "CheckRun.name");
+    const status = string(context.status, "CheckRun.status").toUpperCase();
+    const conclusionValue = nullableString(context.conclusion, "CheckRun.conclusion");
+    const conclusion = conclusionValue?.toUpperCase();
+    const completedAt = nullableString(context.completedAt, "CheckRun.completedAt");
+    const detailsUrl = nullableString(context.detailsUrl, "CheckRun.detailsUrl");
+    const workflow = workflowName(context.checkSuite);
+    if (status === "COMPLETED" || conclusion === "STALE" || completedAt !== null) {
+      if (conclusion === undefined) throw new Error("gh GraphQL field CheckRun.conclusion must be a string for a completed check");
+      if (conclusion === "FAILURE" || conclusion === "STARTUP_FAILURE" || conclusion === "TIMED_OUT" || conclusion === "ACTION_REQUIRED") {
+        return { name, state: conclusion, bucket: "fail", link: detailsUrl, workflow, running: false };
+      }
+      if (conclusion === "SUCCESS") return { name, state: conclusion, bucket: "pass", link: detailsUrl, workflow, running: false };
+      if (conclusion === "SKIPPED" || conclusion === "NEUTRAL") return { name, state: conclusion, bucket: "skipping", link: detailsUrl, workflow, running: false };
+      if (conclusion === "CANCELLED" || conclusion === "STALE") return { name, state: conclusion, bucket: "cancel", link: detailsUrl, workflow, running: false };
+      throw new Error(`Unsupported CheckRun conclusion ${conclusion}`);
+    }
+    if (status === "QUEUED" || status === "WAITING" || status === "PENDING" || status === "REQUESTED") {
+      return { name, state: status, bucket: "pending", link: detailsUrl, workflow, running: false };
+    }
+    if (status === "IN_PROGRESS") return { name, state: status, bucket: "pending", link: detailsUrl, workflow, running: true };
+    throw new Error(`Unsupported CheckRun status ${status}`);
+  }
+  if (typeName === "StatusContext") {
+    const name = string(context.context, "StatusContext.context");
+    const state = string(context.state, "StatusContext.state").toUpperCase();
+    const link = nullableString(context.targetUrl, "StatusContext.targetUrl");
+    if (state === "SUCCESS") return { name, state, bucket: "pass", link, workflow: null, running: false };
+    if (state === "FAILURE" || state === "ERROR") return { name, state, bucket: "fail", link, workflow: null, running: false };
+    if (state === "PENDING" || state === "EXPECTED") return { name, state, bucket: "pending", link, workflow: null, running: false };
+    throw new Error(`Unsupported StatusContext state ${state}`);
+  }
+  throw new Error(`Unsupported status-check rollup context type ${typeName}`);
 }
 export async function listReviewRequestedPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
   const values = parseJson((await run(["pr", "list", "--repo", repositorySlug(repository), "--state", "open", "--search", "review-requested:@me", "--limit", "1000", "--json", "number,headRefOid,baseRefOid"])).stdout);
@@ -115,28 +259,49 @@ export async function getPullRequestReviewRequests(run: Run, pr: PullRequestRef)
 
 export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promise<readonly PullRequestCheck[]> {
   assertPullRequestRef(pr);
-  let output: string;
-  try {
-    output = (await run(["pr", "checks", String(pr.number), "--repo", repositorySlug(pr), "--json", "name,state,bucket,link,workflow"])).stdout;
-  } catch (error) {
-    if (!(error instanceof GhApiError) || (error.exitCode !== 8 && !isNoChecksYet(error))) throw error;
-    output = error.exitCode === 8 ? error.stdout : "[]";
+  const first = graphQlPayload((await run([
+    "api", "graphql",
+    "-F", `owner=${pr.owner}`,
+    "-F", `name=${pr.repo}`,
+    "-F", `number=${pr.number}`,
+    "-f", `query=${ROLLUP_QUERY}`,
+  ])).stdout);
+  const repository = object(first.repository);
+  const pullRequest = object(repository.pullRequest);
+  const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
+  assertHeadSha(headRefOid);
+  const commits = object(pullRequest.commits);
+  const commitNodes = array(commits.nodes, "gh GraphQL pull request commits.nodes must be an array");
+  if (commitNodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
+  const commit = object(object(commitNodes[0]).commit);
+  const commitId = string(commit.id, "commit.id");
+  const commitOid = string(commit.oid, "commit.oid").toLowerCase();
+  assertHeadSha(commitOid);
+  if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  const rollup = commit.statusCheckRollup;
+  if (rollup === null) return [];
+  let page = rollupPage(object(rollup).contexts);
+  const contexts = [...page.nodes];
+  let pages = 1;
+  while (page.hasNextPage) {
+    if (pages >= ROLLUP_PAGE_LIMIT) throw new Error("gh GraphQL status-check rollup exceeds the supported page limit");
+    if (page.endCursor === null || page.endCursor.length === 0) throw new Error("gh GraphQL status-check rollup pagination cursor is missing");
+    const next = graphQlPayload((await run([
+      "api", "graphql",
+      "-F", `id=${commitId}`,
+      "-F", `after=${page.endCursor}`,
+      "-f", `query=${ROLLUP_PAGE_QUERY}`,
+    ])).stdout);
+    const node = next.node;
+    if (node === null) throw new Error("gh GraphQL status-check rollup commit node is missing");
+    const nextCommit = object(node);
+    const nextOid = string(nextCommit.oid, "commit.oid").toLowerCase();
+    if (nextOid !== commitOid) throw new Error("gh GraphQL status-check rollup commit changed during pagination");
+    const nextRollup = nextCommit.statusCheckRollup;
+    if (nextRollup === null) throw new Error("gh GraphQL status-check rollup disappeared during pagination");
+    page = rollupPage(object(nextRollup).contexts);
+    contexts.push(...page.nodes);
+    pages += 1;
   }
-  const values = parseJson(output);
-  if (!Array.isArray(values)) throw new Error("gh checks JSON must be an array");
-  const head = object(parseJson((await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "headRefOid"])).stdout));
-  const headSha = string(head.headRefOid, "headRefOid");
-  const pages = array(parseJson((await run(["api", `repos/${repositorySlug(pr)}/commits/${headSha}/check-runs?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout), "gh check-runs JSON must be a paginated array");
-  const runningNames = new Set(pages.flatMap((page) => array(object(page).check_runs, "gh check-runs page must contain an array"))
-    .filter((entry) => string(object(entry).status, "check_runs.status") === "in_progress")
-    .map((entry) => string(object(entry).name, "check_runs.name")));
-  return values.map((entry) => {
-    const check = object(entry);
-    const link = check.link;
-    const workflow = check.workflow;
-    if (link !== null && typeof link !== "string") throw new Error("gh JSON field link must be a string or null");
-    if (workflow !== null && typeof workflow !== "string") throw new Error("gh JSON field workflow must be a string or null");
-    const name = string(check.name, "name");
-    return { name, state: string(check.state, "state"), bucket: string(check.bucket, "bucket"), link, workflow, running: runningNames.has(name) };
-  });
+  return contexts.map(mapRollupContext);
 }

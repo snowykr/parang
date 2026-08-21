@@ -111,4 +111,7 @@ export class ControlPlaneMetrics {
   api(operation: "refresh_ci" | "publish", outcome: "success" | "failure"): void { this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome }); }
   reconcile(kind: "startup" | "poll", outcome: "success" | "failure"): void { this.registry.counter("parang_reconciliations_total", "Recovery reconciliations", { kind, outcome }); }
   cleanup(outcome: "success" | "failure"): void { this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome }); }
+  worktreeReclaim(outcome: "removed" | "active" | "ambiguous" | "refused" | "failed"): void {
+    this.registry.counter("parang_worktree_reclaims_total", "Controller worktree reclaim decisions", { outcome });
+  }
 }

@@ -138,6 +138,8 @@ export async function runGjcReviewController(input: {
   readonly stores: Repositories;
   readonly generation: ReviewGeneration;
   readonly controllerTaskId: string;
+  /** Host-reserved identity persisted before worktree creation, when available. */
+  readonly controllerSessionId?: string;
   readonly preset: string;
   readonly cwd: string;
   readonly agentDir: string;
@@ -240,7 +242,7 @@ export async function runGjcReviewController(input: {
   };
   abortController.addEventListener("abort", abortSdk, { once: true });
   try {
-    const admittedControllerSessionId = randomUUID();
+    const admittedControllerSessionId = input.controllerSessionId ?? randomUUID();
     if (abortController.aborted) {
       throw abortController.reason instanceof Error ? abortController.reason : new DOMException("Review generation cancelled before controller admission", "AbortError");
     }

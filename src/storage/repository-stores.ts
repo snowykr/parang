@@ -8,12 +8,72 @@ const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 
 export class Repositories extends RepositoryWork {
-  nextReviewGeneration(identity: Omit<ReviewGeneration, "generation">): number {
-    const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
-      "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
-    ).get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId);
-    return (row?.generation ?? 0) + 1;
+  /** Reserves a generation/session identity before touching the workspace filesystem. */
+  reserveControllerGeneration(identity: Omit<ReviewGeneration, "generation"> & { readonly sessionId: string }): { readonly generation: number; readonly taskId: string } {
+    if (!identity.sessionId) throw new TypeError("controller session identity is required");
+    return this.database.transaction(() => {
+      const timestamp = now();
+      if (identity.jobId !== undefined) {
+        const job = this.database.sqlite.query<{
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          base_sha: string;
+          state: string;
+        }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, state FROM review_jobs WHERE id = ?").get(identity.jobId);
+        if (!job || job.state !== "RUNNING" || job.repository_id !== identity.repositoryId || job.pull_request_number !== identity.pullRequestNumber || job.head_sha !== identity.headSha || job.base_sha !== identity.baseSha) {
+          throw new Error(`Review job ${identity.jobId} is not running for this controller generation`);
+        }
+      }
+      const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
+        "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
+      ).get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId);
+      const generation = (row?.generation ?? 0) + 1;
+      const taskId = `${identity.jobId ?? identity.sessionId}:g${generation}`;
+      this.database.sqlite.query(
+        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+      ).run(identity.sessionId, identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId, generation, taskId, identity.jobId ?? null, timestamp, timestamp);
+      return { generation, taskId };
+    });
   }
+
+  /** Durable ownership evidence for safe controller worktree reclaim. */
+  controllerWorktreeEvidence(repositoryId: string, pullRequestNumber: number, generation: number): {
+    readonly sessions: readonly { readonly id: string; readonly state: string; readonly jobId: string | null; readonly finishedAt: string | null }[];
+    readonly liveJobIds: readonly string[];
+  } {
+    const sessions = this.database.sqlite.query<{
+      id: string;
+      state: string;
+      job_id: string | null;
+      finished_at: string | null;
+    }, [string, number, number]>(
+      "SELECT id, state, job_id, finished_at FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND generation = ? ORDER BY created_at, id",
+    ).all(repositoryId, pullRequestNumber, generation).map((session) => ({ id: session.id, state: session.state, jobId: session.job_id, finishedAt: session.finished_at }));
+    const liveJobIds = sessions.flatMap((session) => session.jobId === null ? [] : this.database.sqlite.query<{ id: string }, [string, string]>(
+      "SELECT id FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND lease_expires_at > ?",
+    ).get(session.jobId, now())?.id === undefined ? [] : [session.jobId]);
+    return { sessions, liveJobIds };
+  }
+
+  /** Durably cancels all non-terminal controller sessions for a closed pull request. */
+  cancelControllerSessionsForPullRequest(repositoryId: string, pullRequestNumber: number, reason: string): readonly { readonly id: string; readonly jobId: string | null }[] {
+    return this.database.transaction(() => {
+      const sessions = this.database.sqlite.query<{ id: string; generation: number; job_id: string | null }, [string, number]>(
+        "SELECT id, generation, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+      ).all(repositoryId, pullRequestNumber);
+      if (sessions.length === 0) return [];
+      const timestamp = now();
+      for (const session of sessions) {
+        this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')")
+          .run(reason, timestamp, timestamp, session.id, session.generation);
+        this.database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')")
+          .run(reason, timestamp, timestamp, session.id);
+      }
+      return sessions.map((session) => ({ id: session.id, jobId: session.job_id }));
+    });
+  }
+
 
   /** Persists the SDK-issued controller identity before it can perform work. */
   admitControllerSession(generation: ReviewGeneration, sessionId: string, taskId: string): void {
@@ -517,7 +577,24 @@ export class Repositories extends RepositoryWork {
           updated_at = ?, finished_at = ?
         WHERE state IN ('ADMITTED', 'SYNTHESIZING') AND (${sessionCondition})`)
         .run(...(recoverAll ? [at, at] : [at, at, at])).changes;
-      return { recoveredReviewJobs, recoveredOutboxMessages, recoveredWebhookDeliveries, reapedLaneAllocations, cancelledReviewSessions, ambiguousActions };
+      this.database.sqlite.query(`UPDATE review_lane_allocations
+        SET state = 'CANCELLED', error = 'Controller session lost its durable review-job ownership during recovery',
+          lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ?
+        WHERE state IN ('ALLOCATED', 'RUNNING')
+          AND session_id IN (
+            SELECT id FROM review_sessions
+            WHERE state IN ('ADMITTED', 'SYNTHESIZING')
+              AND job_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM review_jobs WHERE review_jobs.id = review_sessions.job_id AND review_jobs.state = 'RUNNING')
+          )`).run(at, at);
+      const cancelledUnownedSessions = this.database.sqlite.query(`UPDATE review_sessions
+        SET state = 'CANCELLED', cancellation_reason = 'Controller session lost its durable review-job ownership during recovery',
+          updated_at = ?, finished_at = ?
+        WHERE state IN ('ADMITTED', 'SYNTHESIZING')
+          AND job_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM review_jobs WHERE review_jobs.id = review_sessions.job_id AND review_jobs.state = 'RUNNING')`)
+        .run(at, at).changes;
+      return { recoveredReviewJobs, recoveredOutboxMessages, recoveredWebhookDeliveries, reapedLaneAllocations, cancelledReviewSessions: cancelledReviewSessions + cancelledUnownedSessions, ambiguousActions };
     });
   }
 

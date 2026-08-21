@@ -1,4 +1,6 @@
-import { chmod, lstat, mkdir, readdir, rm } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { chmod, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join, resolve, sep } from "node:path";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 
@@ -7,10 +9,56 @@ export interface ControllerWorktreeLease {
   cleanup(): Promise<void>;
 }
 
+/** A controller worktree name is occupied by an existing filesystem entry. */
+export class ControllerWorktreeExistsError extends Error {
+  readonly path: string;
+  readonly name: string;
+
+  constructor(path: string, name: string) {
+    super("controller worktree already exists");
+    this.name = name;
+    this.path = path;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface ParsedControllerWorktreeName {
+  readonly owner: string;
+  readonly name: string;
+  readonly pullRequestNumber: number;
+  readonly generation: number;
+}
+
+const controllerWorktreeQuarantinePattern = /^\.reaping-.+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isControllerWorktreeQuarantineName(name: string): boolean {
+  return controllerWorktreeQuarantinePattern.test(name);
+}
+
+/** Strictly parses the controller worktree naming contract. */
+export function parseControllerWorktreeName(name: string): ParsedControllerWorktreeName | undefined {
+  if (!/^[A-Za-z0-9._-]{1,200}$/.test(name)) return undefined;
+  const match = /^(.+)-pr([1-9][0-9]*)-g([1-9][0-9]*)$/.exec(name);
+  if (!match) return undefined;
+  const prefix = match[1]!;
+  const separator = prefix.indexOf("-");
+  if (separator <= 0 || separator === prefix.length - 1) return undefined;
+  const pullRequestNumber = Number(match[2]!);
+  const generation = Number(match[3]!);
+  if (!Number.isSafeInteger(pullRequestNumber) || !Number.isSafeInteger(generation)) return undefined;
+  return { owner: prefix.slice(0, separator), name: prefix.slice(separator + 1), pullRequestNumber, generation };
+}
+
 function childPath(root: string, name: string): string {
   const path = resolve(root, name);
   if (!path.startsWith(`${root}${sep}`)) throw new TypeError("controller worktree escapes its configured root");
   return path;
+}
+
+function normalizedRoot(workspaceRoot: string): string {
+  const root = resolve(workspaceRoot);
+  if (root !== workspaceRoot || !root.startsWith(sep)) throw new TypeError("workspace root must be an absolute normalized path");
+  return root;
 }
 
 async function makeReadonly(path: string, root = true): Promise<void> {
@@ -45,6 +93,60 @@ async function makeRemovable(path: string, root = true): Promise<void> {
   await chmod(path, 0o700);
 }
 
+/**
+ * Reclaims an abandoned controller worktree only after structural and
+ * containment checks. Rename into a private quarantine first so concurrent
+ * reapers cannot both remove the same directory or race an owner using it.
+ */
+export async function reclaimControllerWorktree(input: { readonly workspaceRoot: string; readonly name: string }): Promise<"removed" | "gone" | "refused"> {
+  const root = normalizedRoot(input.workspaceRoot);
+  if (parseControllerWorktreeName(input.name) === undefined) return "refused";
+  let rootStat: Stats;
+  try { rootStat = await lstat(root); } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "gone";
+    throw error;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "refused";
+  const path = childPath(root, input.name);
+  let candidate: Stats;
+  try { candidate = await lstat(path); } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "gone";
+    throw error;
+  }
+  if (candidate.isSymbolicLink() || !candidate.isDirectory()) return "refused";
+  let gitEntry: Stats;
+  try { gitEntry = await lstat(join(path, ".git")); } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "refused";
+    throw error;
+  }
+  if (!gitEntry.isDirectory() && !gitEntry.isFile()) return "refused";
+  const quarantine = childPath(root, `.reaping-${input.name}-${randomUUID()}`);
+  try {
+    await rename(path, quarantine);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "gone";
+    throw error;
+  }
+  await makeRemovable(quarantine, true);
+  await rm(quarantine, { recursive: true, force: true, maxRetries: 3 });
+  return "removed";
+}
+
+/** Finishes removal of a previously quarantined controller worktree. */
+export async function finishControllerWorktreeReclaim(workspaceRoot: string, name: string): Promise<boolean> {
+  const root = normalizedRoot(workspaceRoot);
+  const path = childPath(root, name);
+  let metadata: Stats;
+  try { metadata = await lstat(path); } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) return false;
+  await makeRemovable(path, true);
+  await rm(path, { recursive: true, force: true, maxRetries: 3 });
+  return true;
+}
+
 /** Creates one isolated, immutable checkout for a single repo/PR/generation. */
 export async function createControllerWorktree(input: {
   readonly workspaceRoot: string;
@@ -56,17 +158,18 @@ export async function createControllerWorktree(input: {
   readonly runner: CommandRunner;
   readonly credential: GitHubUserCredential;
 }): Promise<ControllerWorktreeLease> {
-  const root = resolve(input.workspaceRoot);
-  if (root !== input.workspaceRoot || !root.startsWith(sep)) throw new TypeError("workspace root must be an absolute normalized path");
+  const root = normalizedRoot(input.workspaceRoot);
   if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber <= 0 || !Number.isSafeInteger(input.generation) || input.generation <= 0) throw new TypeError("controller worktree requires positive PR and generation");
   if (!/^[0-9a-f]{40,64}$/i.test(input.headSha) || !/^[0-9a-f]{40,64}$/i.test(input.baseSha)) throw new TypeError("controller worktree requires full commit SHAs");
   if (input.credential.kind !== "github_user" || input.credential.token.length === 0) throw new TypeError("controller worktree requires a GitHub user credential");
   const name = `${input.repository.owner}-${input.repository.name}-pr${input.pullRequestNumber}-g${input.generation}`;
   if (!/^[A-Za-z0-9._-]{1,200}$/.test(name)) throw new TypeError("controller worktree name is unsafe");
   await mkdir(root, { recursive: true, mode: 0o700 });
-  if ((await lstat(root)).isSymbolicLink()) throw new Error("workspace root cannot be a symbolic link");
+  const rootMetadata = await lstat(root);
+  if (rootMetadata.isSymbolicLink()) throw new Error("workspace root cannot be a symbolic link");
+  if (!rootMetadata.isDirectory()) throw new Error("workspace root must be a directory");
   const path = childPath(root, name);
-  try { await lstat(path); throw new Error("controller worktree already exists"); } catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
+  try { await lstat(path); throw new ControllerWorktreeExistsError(path, name); } catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
   await mkdir(path, { mode: 0o700 });
   const host = input.credential.host ?? "github.com";
   if (!/^[A-Za-z0-9.-]+(?::[0-9]+)?$/.test(host)) throw new TypeError("GitHub host is invalid");

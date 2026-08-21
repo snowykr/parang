@@ -41,12 +41,22 @@ export interface DaemonRuntime {
   readonly clearCiFailure?: (observation: CiObservation) => Promise<void>;
   /** Stops inherited sandbox children and disposes controller SDK sessions before new work is claimed. */
   readonly reapControllerRuntime?: () => Promise<void>;
+  /** Reconciles controller worktree directories after durable startup recovery and before claims. */
+  readonly reconcileControllerWorkspaces?: () => Promise<void>;
+  /** Evidence-gated predicate used by the periodic workspace janitor. */
+  readonly isWorktreeReclaimable?: (name: string) => boolean;
+  /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
+  readonly reconcileClosedPullRequest?: (repository: RepositoryConfig, pullRequestNumber: number, status: "MERGED" | "STALE") => Promise<void>;
   /** Aborts the in-memory generation matching a durably cancelled controller session. */
   readonly abortReviewSession?: (sessionId: string, reason: string) => void;
   readonly abortReviewJob?: (jobId: string, reason: string) => void;
   /** Optional bounded-label telemetry for daemon control-plane events. */
   readonly metrics?: ControlPlaneMetrics;
   readonly logger?: StructuredLogger;
+}
+export interface DaemonLifecycleStop {
+  (): Promise<void>;
+  readonly startupReady: Promise<void>;
 }
 export function interpretGitHubPullRequestEvent(repositories: readonly RepositoryConfig[], webhook: VerifiedGitHubWebhook, expectedHost?: string): CiObservation | undefined {
   return webhook.event === "pull_request" ? webhookPullRequest(repositories, webhook, expectedHost) : undefined;
@@ -86,7 +96,7 @@ export function startDaemonLifecycle(
   repositories: Repositories,
   runtime: DaemonRuntime,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
-): () => Promise<void> {
+): DaemonLifecycleStop {
   let stopped = false;
   let reconciling = false; let periodicReconciliation = false;
   let activeReviewWorkers = 0;
@@ -201,7 +211,13 @@ export function startDaemonLifecycle(
           }
           unique.add(key);
         }
-        for (const observation of discovered) repositories.recordCompletedReviewSnapshot(observation);
+        for (const observation of discovered) {
+          repositories.recordCompletedReviewSnapshot(observation);
+          const closedPullRequest = observation.status === "MERGED" || (observation.status === "STALE" && (observation.staleReason === "closed" || observation.staleReason === "merged" || observation.staleReason === "merged_with_fix"));
+          if (closedPullRequest) {
+            await runtime.reconcileClosedPullRequest?.(repository, observation.pullRequestNumber, observation.status);
+          }
+        }
       }
     } catch (error) {
       diagnose("reconciliation", error);
@@ -267,9 +283,10 @@ export function startDaemonLifecycle(
   runtime.metrics?.reconcile("startup", "success");
   for (let index = 0; index < (recovered.reapedLaneAllocations ?? 0); index += 1) runtime.metrics?.allocation("reaped");
   for (let index = 0; index < (recovered.cancelledReviewSessions ?? 0); index += 1) runtime.metrics?.session("reaped");
-  track((async () => {
+  const startupReady = (async () => {
     try {
       await runtime.reapControllerRuntime?.();
+      await runtime.reconcileControllerWorkspaces?.();
     } catch (error) {
       diagnose("reconciliation", error);
     }
@@ -278,12 +295,13 @@ export function startDaemonLifecycle(
     await reconcile();
     await refreshPendingCi();
     review();
-  })());
+  })();
+  track(startupReady);
   const reconciliationTimer = setInterval(() => {
     track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const reviewTimer = setInterval(() => { review(); }, runtime.reviewPollIntervalMs ?? 1_000);
-  return async () => {
+  const stop = async (): Promise<void> => {
     stopped = true;
     clearInterval(reconciliationTimer);
     clearInterval(reviewTimer);
@@ -291,6 +309,7 @@ export function startDaemonLifecycle(
     await runtime.reapControllerRuntime?.();
     await Promise.all([...inFlight]);
   };
+  return Object.assign(stop, { startupReady });
 }
 function publicationVerdict(actionKey: string): Verdict | undefined {
   const separator = actionKey.indexOf(":");
