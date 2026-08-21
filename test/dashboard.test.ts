@@ -213,6 +213,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("link.target='_blank'");
   expect(page).toContain("link.rel='noopener noreferrer'");
   expect(page).toContain("Open GitHub pull request #");
+  expect(page).toContain("icon-button pr-link-button");
+  expect(page).toContain("link.innerHTML='<svg viewBox=\"0 0 24 24\"");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
   expect(page).toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
   expect(page).toContain("input.dataset.requirePassedCi='true'");
