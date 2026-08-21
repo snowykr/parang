@@ -224,6 +224,17 @@ export interface LaneResumeRequest extends LaneAllocationRequest {
   readonly retryPermit?: LaneRetryPermit | true;
 }
 
+export interface LegacyControllerRecoveryRequest extends ReviewGeneration {
+  readonly sessionId: string;
+  readonly snapshotDigest: string;
+  readonly maxRestarts?: number;
+}
+
+export type LegacyControllerRecoveryOutcome =
+  | { readonly kind: "valid" }
+  | { readonly kind: "restarted"; readonly generation: number; readonly sessionId: string; readonly taskId: string; readonly restartCount: number }
+  | { readonly kind: "rejected"; readonly reason: string; readonly restartCount: number };
+
 export type LaneResumeOutcome =
   | { readonly kind: "admitted"; readonly allocation: LaneAllocation }
   | { readonly kind: "adopted"; readonly artifact: JsonValue; readonly allocation?: LaneAllocation }

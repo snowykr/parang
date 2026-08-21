@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, LaneResumeOutcome, LaneResumeRequest, LaneRetryPermit, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
+import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, LaneResumeOutcome, LaneResumeRequest, LaneRetryPermit, LegacyControllerRecoveryOutcome, LegacyControllerRecoveryRequest, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
@@ -27,6 +27,7 @@ export class Repositories extends RepositoryWork {
     if (!identity.sessionId) throw new TypeError("controller session identity is required");
     return this.database.transaction(() => {
       const timestamp = now();
+      let hadTerminalRows = false;
       if (identity.jobId !== undefined) {
         const job = this.database.sqlite.query<{
           repository_id: string;
@@ -41,6 +42,10 @@ export class Repositories extends RepositoryWork {
         // Terminal rows retain job_id for historical linkage. Release that
         // linkage before reserving a fresh generation; non-terminal rows are
         // authoritative and are returned below for idempotent retry.
+        const terminalRows = this.database.sqlite.query<{ id: string; state: string; generation: number }, [string]>(
+          "SELECT id, state, generation FROM review_sessions WHERE job_id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED') ORDER BY generation DESC",
+        ).all(identity.jobId);
+        hadTerminalRows = terminalRows.length > 0;
         this.database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE job_id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')").run(identity.jobId);
         const existing = this.database.sqlite.query<{
           id: string;
@@ -62,6 +67,8 @@ export class Repositories extends RepositoryWork {
           if (existing.task_id === null) throw new Error(`Review job ${identity.jobId} has an admitted controller session without a task binding`);
           return { generation: existing.generation, taskId: existing.task_id, sessionId: existing.id };
         }
+        const restartCount = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(identity.jobId)?.count ?? 0;
+        if (hadTerminalRows && restartCount >= 3) throw new Error(`Review job ${identity.jobId} exhausted its bounded controller generation restart budget`);
       }
       const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
         "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
@@ -71,7 +78,76 @@ export class Repositories extends RepositoryWork {
       this.database.sqlite.query(
         "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
       ).run(identity.sessionId, identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId, generation, taskId, identity.jobId ?? null, timestamp, timestamp);
+      if (identity.jobId !== undefined && hadTerminalRows) {
+        const restartCount = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(identity.jobId)?.count ?? 0;
+        this.appendAudit(identity.repositoryId, "review.generation.restarted", identity.jobId, { newSessionId: identity.sessionId, newGeneration: generation, reason: "terminal legacy controller session", restartCount: restartCount + 1 });
+      }
       return { generation, taskId, sessionId: identity.sessionId };
+    });
+  }
+
+  /**
+   * Repairs pre-resume generations which were left ADMITTED around a canceled
+   * session or bound to a different exact-head snapshot.  The old generation
+   * is closed and detached before one fresh generation is inserted, so a
+   * queued job cannot spin forever on the same durable mismatch.
+   */
+  recoverLegacyControllerGeneration(request: LegacyControllerRecoveryRequest): LegacyControllerRecoveryOutcome {
+    return this.database.transaction(() => {
+      const maxRestarts = request.maxRestarts ?? 3;
+      if (!Number.isSafeInteger(maxRestarts) || maxRestarts < 1 || !request.jobId || !request.sessionId || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) {
+        return { kind: "rejected", reason: "legacy recovery requires bounded job/session/snapshot authority", restartCount: 0 };
+      }
+      const timestamp = now();
+      const job = this.database.sqlite.query<{
+        state: string; lease_expires_at: string | null; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string;
+      }, [string]>("SELECT state, lease_expires_at, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?").get(request.jobId);
+      if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) {
+        return { kind: "rejected", reason: "legacy recovery requires a live exact-head review claim", restartCount: 0 };
+      }
+      const session = this.database.sqlite.query<{
+        id: string; generation: number; task_id: string | null; state: string; job_id: string | null; snapshot_digest: string | null;
+        lane_mismatch_count: number; lane_count: number;
+        repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string;
+      }, [string, string]>(
+        "SELECT id, generation, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, (SELECT snapshot_digest FROM review_lane_allocations WHERE session_id = review_sessions.id AND generation = review_sessions.generation ORDER BY attempt DESC LIMIT 1) AS snapshot_digest, (SELECT COUNT(*) FROM review_lane_allocations WHERE session_id = review_sessions.id AND generation = review_sessions.generation AND snapshot_digest <> ?) AS lane_mismatch_count, (SELECT COUNT(*) FROM review_lane_allocations WHERE session_id = review_sessions.id AND generation = review_sessions.generation) AS lane_count FROM review_sessions WHERE id = ?",
+      ).get(request.snapshotDigest, request.sessionId);
+      if (!session || session.task_id === null || session.generation !== request.generation || session.repository_id !== request.repositoryId || session.pull_request_number !== request.pullRequestNumber || session.head_sha !== request.headSha || session.base_sha !== request.baseSha || session.preset_id !== request.presetId) {
+        return { kind: "rejected", reason: "legacy session is absent, foreign, or no longer owned by the review job", restartCount: 0 };
+      }
+      if (session.job_id !== null && session.job_id !== request.jobId) {
+        return { kind: "rejected", reason: "legacy session is actively owned by another review job", restartCount: 0 };
+      }
+      const unowned = session.job_id !== request.jobId;
+      const mismatch = unowned || session.state === "CANCELLED" || session.state === "FAILED" || session.state === "SUCCEEDED" || session.lane_mismatch_count > 0;
+      if (!mismatch) return { kind: "valid" };
+      const count = this.database.sqlite.query<{ count: number }, [string]>(
+        "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?",
+      ).get(request.jobId)?.count ?? 0;
+      const alreadyRecovered = this.database.sqlite.query<{ count: number }, [string, string]>(
+        "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ? AND detail_json LIKE '%' || ? || '%'",
+      ).get(request.jobId, session.id)?.count ?? 0;
+      if (alreadyRecovered > 0) return { kind: "rejected", reason: "legacy controller generation was already recovered", restartCount: count };
+      if (count >= maxRestarts) return { kind: "rejected", reason: "legacy controller restart budget exhausted", restartCount: count };
+      const reason = unowned ? "legacy controller session is unowned" : session.state === "CANCELLED" ? "legacy canceled controller session" : session.lane_mismatch_count > 0 ? "legacy lane snapshot digest mismatch" : "legacy controller session is terminal";
+      const terminalJson = canonicalizeJson({ category: "legacy_generation_recovered", reason, replacementSnapshotDigest: request.snapshotDigest, observedAt: timestamp });
+      this.database.sqlite.query(
+        "UPDATE review_lane_allocations SET state = CASE WHEN state IN ('SUCCEEDED', 'FAILED', 'CANCELLED') THEN state ELSE 'FAILED' END, terminal_json = CASE WHEN state IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND terminal_json IS NOT NULL THEN terminal_json ELSE ? END, error = CASE WHEN state IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND error IS NOT NULL THEN error ELSE ? END, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE session_id = ? AND generation = ?",
+      ).run(terminalJson, reason, timestamp, timestamp, session.id, session.generation);
+      this.database.sqlite.query(
+        "UPDATE review_sessions SET state = CASE WHEN state IN ('ADMITTED', 'SYNTHESIZING') THEN 'FAILED' ELSE state END, cancellation_reason = COALESCE(cancellation_reason, ?), job_id = NULL, updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND generation = ?",
+      ).run(reason, timestamp, timestamp, session.id, session.generation);
+      const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
+        "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
+      ).get(request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId);
+      const generation = (row?.generation ?? request.generation) + 1;
+      const sessionId = randomUUID();
+      const taskId = `${request.jobId}:g${generation}`;
+      this.database.sqlite.query(
+        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+      ).run(sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, generation, taskId, request.jobId, timestamp, timestamp);
+      this.appendAudit(request.repositoryId, "review.generation.restarted", request.jobId, { oldSessionId: session.id, oldGeneration: session.generation, newSessionId: sessionId, newGeneration: generation, reason, restartCount: count + 1 });
+      return { kind: "restarted", generation, sessionId, taskId, restartCount: count + 1 };
     });
   }
 

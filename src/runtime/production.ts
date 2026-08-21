@@ -17,7 +17,7 @@ import { DEFAULT_GJC_PRESET } from "../config/gjc-preset.js";
 import { createProductionLaneLauncher } from "./gjc-production-lane-launcher.js";
 import type { GjcHostModelTransport } from "./gjc-production-lane-launcher.js";
 import { ExactHeadSnapshotError, materializeExactHeadSnapshot } from "./gjc-exact-head-snapshot.js";
-import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
+import { createReviewFactSnapshotV1, type ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import { controllerPolicyDigestV1, type ControllerSynthesisDecisionV1 } from "../../contracts/review-controller-v1/contract.js";
 import { publishReview } from "../workers/publication.js";
 import { renderCiFailureReview, renderFormalReview } from "../review/renderer.js";
@@ -553,12 +553,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         baseSha: job.baseSha,
         presetId: preset,
       });
-      const generation = reservation.generation;
-      const controllerTaskId = reservation.taskId;
+      let generation = reservation.generation;
+      let controllerTaskId = reservation.taskId;
       // A retried execution of the same running job may reuse the durable
       // reservation created by its predecessor. Always admit and track the
       // identity returned by storage, never the newly generated request ID.
-      const controllerSessionId = reservation.sessionId;
+      let controllerSessionId = reservation.sessionId;
       const createWorktree = options.seams?.createWorktree ?? createControllerWorktree;
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>>;
       try {
@@ -654,6 +654,40 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           };
         }
         throw error;
+      }
+      const legacyRecovery = options.repositories.recoverLegacyControllerGeneration({
+        jobId: job.id,
+        repositoryId: job.repositoryId,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        presetId: preset,
+        generation,
+        sessionId: controllerSessionId,
+        snapshotDigest: snapshot.digest,
+        maxRestarts: 3,
+      });
+      if (legacyRecovery.kind === "rejected") {
+        throw new Error(`legacy controller recovery rejected: ${legacyRecovery.reason}`);
+      }
+      if (legacyRecovery.kind === "restarted") {
+        generation = legacyRecovery.generation;
+        controllerSessionId = legacyRecovery.sessionId;
+        controllerTaskId = legacyRecovery.taskId;
+        snapshot = createReviewFactSnapshotV1({
+          repository: snapshot.repository,
+          pullRequestNumber: snapshot.pullRequestNumber,
+          headSha: snapshot.headSha,
+          baseSha: snapshot.baseSha,
+          ...(snapshot.reviewPolicyId === undefined ? {} : { reviewPolicyId: snapshot.reviewPolicyId }),
+          ...(snapshot.reviewConfigId === undefined ? {} : { reviewConfigId: snapshot.reviewConfigId }),
+          generation: String(generation),
+          manifest: snapshot.manifest,
+          diff: snapshot.diff,
+          files: snapshot.files,
+          ciSummary: snapshot.ciSummary,
+          prMetadata: snapshot.prMetadata,
+        });
       }
       let decision: ControllerSynthesisDecisionV1;
       try {
