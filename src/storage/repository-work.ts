@@ -194,17 +194,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!repository) return null;
       if (running) {
         const timestamp = now();
-        this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'CI is running for this head' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING')")
+        this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'CI is running for this head' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING' AND publication_committed_at IS NULL)")
           .run(timestamp, repositoryId, pullRequestNumber, headSha);
-        this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'CI is running for this head', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('QUEUED', 'RUNNING')")
+        this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'CI is running for this head', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('QUEUED', 'RUNNING') AND publication_committed_at IS NULL")
           .run(timestamp, repositoryId, pullRequestNumber, headSha);
         return null;
       }
       if (status !== "PASSED" && requiresPassedCi(repository)) {
         const timestamp = now();
-        this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'CI is no longer passed for this head' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING')")
+        this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'CI is no longer passed for this head' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING' AND publication_committed_at IS NULL)")
           .run(timestamp, repositoryId, pullRequestNumber, headSha);
-        this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'CI is no longer passed for this head', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('QUEUED', 'RUNNING')")
+        this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'CI is no longer passed for this head', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('QUEUED', 'RUNNING') AND publication_committed_at IS NULL")
           .run(timestamp, repositoryId, pullRequestNumber, headSha);
         return null;
       }
@@ -380,6 +380,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           .run(randomUUID(), job.repository_id, `${job.pull_request_number}:${job.head_sha}`, canonicalizeJson(payload), timestamp, `review.failed:${jobId}:${run.attempt}`);
         this.database.sqlite.query("INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at) VALUES (?, 'review.failed', ?, 'PENDING', ?, ?)")
           .run(randomUUID(), canonicalizeJson(payload), timestamp, timestamp);
+        return false;
+      }
+      const committed = this.hasCommittedPublication(jobId);
+      if (committed) {
+        const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?")
+          .run(timestamp, failure, jobId, claimToken, timestamp);
+        if (updated.changes !== 1) throw new Error(`Review job ${jobId} cannot retain committed publication failure`);
+        this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE id = ? AND job_id = ? AND state = 'RUNNING'")
+          .run(timestamp, failure, claimToken, jobId);
         return false;
       }
       const updated = this.database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ?")
