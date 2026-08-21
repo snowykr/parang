@@ -301,6 +301,13 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   expect(state.refreshPending).toBeTrue();
 });
 
+test("dashboard client script remains syntactically valid", async () => {
+  const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  expect(() => new Function(script)).not.toThrow();
+});
+
 test("dashboard DOM stop dialog restores the initiating control focus", async () => {
   const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
