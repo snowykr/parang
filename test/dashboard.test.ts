@@ -182,6 +182,8 @@ test("dashboard completed lane renders only the server-projected review evidence
     expect(page).toContain("state:'COMPLETED · '+item.reviewState");
     expect(page).toContain("verdict-changes");
     expect(page).toContain("verdict-approved");
+    expect(page).toContain("state.slice('COMPLETED · '.length)");
+    expect(page).toContain("chip.textContent='CI RUNNING'");
   } finally { database.close(); }
 });
 
