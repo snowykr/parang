@@ -26,7 +26,6 @@ const mapJob = (row: JobRow): ReviewJob => ({ id: row.id, repositoryId: row.repo
 const TERMINAL_ERROR_LIMIT = 2_000;
 const DASHBOARD_JOB_LIMIT = 200;
 const DASHBOARD_STOPPED_JOB_LIMIT = 50;
-export const COMPLETED_REVIEW_FRESH_MS = 120_000;
 export const MERGED_REVIEW_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
 export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
@@ -199,7 +198,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       headSha: row.head_sha,
       status: row.status,
     }));
-    const completedCutoff = new Date(Date.now() - COMPLETED_REVIEW_FRESH_MS).toISOString();
     const mergedCutoff = new Date(Date.now() - MERGED_REVIEW_RETENTION_MS).toISOString();
     const completedReviews = this.database.sqlite.query<{
       repository_id: string;
@@ -211,11 +209,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       status: "RESOLVED" | "MERGED";
       review_state: CompletedReviewState;
       submitted_at: string;
-    }, [string, string]>(`SELECT current.repository_id, current.pull_request_number, repositories.owner, repositories.name, repositories.github_host, current.head_sha, current.status, current.review_state, current.submitted_at
+    }, [string]>(`SELECT current.repository_id, current.pull_request_number, repositories.owner, repositories.name, repositories.github_host, current.head_sha, current.status, current.review_state, current.submitted_at
       FROM completed_review_snapshots AS current
       JOIN repositories ON repositories.id = current.repository_id
-      LEFT JOIN discovery_health AS health ON health.repository_id = current.repository_id AND health.component = 'completed_reviews'
-      WHERE ((current.status = 'RESOLVED' AND (current.observed_at >= ? OR health.last_success_at IS NULL OR health.last_success_at <= current.observed_at)) OR (current.status = 'MERGED' AND current.observed_at >= ?))
+      WHERE (current.status = 'RESOLVED' OR (current.status = 'MERGED' AND current.observed_at >= ?))
       AND current.review_state IS NOT NULL AND current.submitted_at IS NOT NULL
       AND NOT EXISTS (
         SELECT 1 FROM completed_review_snapshots AS newer
@@ -248,7 +245,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND dismissed.submitted_at = current.submitted_at
       )
       ORDER BY current.rowid DESC
-      LIMIT ${DASHBOARD_JOB_LIMIT}`).all(completedCutoff, mergedCutoff).map((row) => ({
+      LIMIT ${DASHBOARD_JOB_LIMIT}`).all(mergedCutoff).map((row) => ({
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
       pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
