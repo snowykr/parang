@@ -142,3 +142,34 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally { database.close(); }
 });
+
+test("dashboard exposes strict administration controls and renders the PR card UI", async () => {
+  const calls: string[] = [];
+  const dashboard = handler({
+    status: () => ({ jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    submitReview: async (): Promise<"accepted"> => "accepted",
+    repositories: {
+      list: () => [{ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true }],
+      status: () => [{ id: "repo", queuedReviews: 0, pendingCi: 0 }],
+      add: (repository) => { calls.push(`add:${repository.id}`); },
+      remove: (id) => { calls.push(`remove:${id}`); return true; },
+    },
+    sessions: { list: () => [], cancel: async (id): Promise<"cancelled"> => { calls.push(`session:${id}`); return "cancelled"; } },
+  });
+  const request = (path: string, method = "GET", body?: unknown) => body === undefined
+    ? new Request(`http://localhost${path}`, { method, headers: { authorization: auth } })
+    : new Request(`http://localhost${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const page = await (await dashboard(request("/dashboard"))).text();
+  expect(page).toContain("Stop this review?");
+  expect(page).toContain("Stopped");
+  expect(page).toContain("document.createElement('select')");
+  expect(page).toContain("--bg:#010102");
+  expect(page).toContain("--purple:#5e6ad2");
+  expect(page).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+  expect((await dashboard(request("/dashboard/api/reviews", "POST", { pullRequestUrl: "https://github.com/acme/widget/pull/7" }))).status).toBe(202);
+  expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true }))).status).toBe(201);
+  expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
+  expect((await dashboard(request("/dashboard/api/sessions/live/cancel", "POST", {}))).status).toBe(200);
+  expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
+  expect(calls).toEqual(["add:repo", "remove:repo", "session:live"]);
+});

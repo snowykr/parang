@@ -1,7 +1,7 @@
 import { canonicalJsonSha256 } from "../contracts/canonical.js";
 import type { Repositories } from "../storage/repositories.js";
 import type { ReviewIntentQueue, ReviewIntentResolver, ReviewRequestIntent } from "./types.js";
-import { manualGitHubReviewIntent, type GitHubRepositoryTarget } from "./github.js";
+import { manualGitHubReviewIntent, type GitHubRepositoryTarget, type GitHubRepositoryTargets } from "./github.js";
 import type { VerifiedChatEvent } from "./types.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 
@@ -55,7 +55,7 @@ export interface ChatCommandService {
 
 export interface ChatIngressDispatcherOptions {
   readonly reviews: ReviewIngressDispatcher;
-  readonly repositories: readonly GitHubRepositoryTarget[];
+  readonly repositories: GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
   readonly commands: ChatCommandService;
 }
 

@@ -5,6 +5,7 @@ import { RepositoryWork } from "./repository-work.js";
 import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
+const DASHBOARD_SESSION_LIMIT = 200;
 
 export class Repositories extends RepositoryWork {
   nextReviewGeneration(identity: Omit<ReviewGeneration, "generation">): number {
@@ -252,7 +253,11 @@ export class Repositories extends RepositoryWork {
   }[] {
     const sessions = this.database.sqlite.query<{
       id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number; state: string;
-    }, [string | null, string | null]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, state FROM review_sessions WHERE (? IS NULL OR repository_id = ?) ORDER BY updated_at DESC, id DESC").all(repositoryId ?? null, repositoryId ?? null);
+    }, [string | null, string | null]>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, state
+      FROM review_sessions
+      WHERE (? IS NULL OR repository_id = ?)
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ${DASHBOARD_SESSION_LIMIT}`).all(repositoryId ?? null, repositoryId ?? null);
     const lanes = this.database.sqlite.query<{ lane: string; attempt: number; max_attempts: number; state: string }, [string]>(
       "SELECT lane, attempt, max_attempts, state FROM review_lane_allocations WHERE session_id = ? ORDER BY lane, attempt",
     );

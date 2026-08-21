@@ -1,10 +1,10 @@
-import { ConfigError, loadConfigFile } from "../../config/load.js";
-import { requiresPassedCi, type ParangConfig } from "../../config/types.js";
+import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
+import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../../config/types.js";
 import { startWebhookServer } from "../../http/server.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import { ReviewIngressDispatcher, dispatchVerifiedChatEvent } from "../../ingress/dispatch.js";
-import { dispatchGitHubWebhookReview, githubPollReviewIntent, type GitHubRepositoryTarget } from "../../ingress/github.js";
+import { dispatchGitHubWebhookReview, durableGitHubTargets, githubPollReviewIntent, manualGitHubReviewIntent, type GitHubRepositoryTargets } from "../../ingress/github.js";
 import { verifySlackEvent, verifySlackUrlChallenge } from "../../ingress/slack.js";
 import type { ExactHeadReviewRequest, ReviewIntentResolver, ReviewRequestIntent } from "../../ingress/types.js";
 import { DiscordInteractionReplyTransport, DiscordTransport, OutboxDispatcher, SlackReplyTransport, SlackTransport, TelegramTransport, type NotificationTransport } from "../../notifications/outbox.js";
@@ -43,7 +43,8 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       maxConcurrentReviews: initialConcurrency,
       ...(runtimeWithConcurrency.setConcurrencyTarget === undefined ? {} : { setConcurrencyTarget: runtimeWithConcurrency.setConcurrencyTarget }),
     };
-    await provisionSeededRepositories(config, repositories, createProductionRepositoryCliApiFromEnvironment(config, repositories));
+    const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
+    await provisionSeededRepositories(config, repositories, repositoryLifecycle);
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const stopCleanup = startCleanupWorker({
       workspaceRoot: requiredEnvironment("PARANG_WORKSPACE_ROOT"),
@@ -75,7 +76,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const dashboard = trustedTailnetDashboard || (dashboardUser !== undefined && dashboardPassword !== undefined && dashboardUser.length > 0 && dashboardPassword.length > 0)
       ? createDashboardHandler({
         ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
-        controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency),
+        controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency, repositoryLifecycle, ingress),
       })
       : undefined;
     const server = startWebhookServer({
@@ -108,7 +109,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
 
 interface ReviewIngress {
   readonly reviews: ReviewIngressDispatcher;
-  readonly targets: readonly GitHubRepositoryTarget[];
+  readonly targets: GitHubRepositoryTargets;
 }
 
 interface DaemonRuntimeWithConcurrency extends DaemonRuntime {
@@ -128,7 +129,13 @@ interface DashboardRepositoryApi {
   readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
 }
 
-function createDashboardControls(repositories: Repositories, runtime: DaemonRuntime, defaultConcurrency: number): DashboardControl {
+function createDashboardControls(
+  repositories: Repositories,
+  runtime: DaemonRuntime,
+  defaultConcurrency: number,
+  repositoryLifecycle: RepositoryCliApi,
+  ingress: ReviewIngress,
+): DashboardControl {
   const store = repositories as unknown as DashboardRepositoryApi;
   const worker = runtime as DaemonRuntimeWithConcurrency;
   const readConcurrency = (): { target: number; active: number; queued: number } => {
@@ -193,26 +200,48 @@ function createDashboardControls(repositories: Repositories, runtime: DaemonRunt
       worker.setConcurrencyTarget?.(target);
       return { target, active: persisted?.active ?? readConcurrency().active };
     },
+    submitReview: async (pullRequestUrl: string) => {
+      const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", ingress.targets);
+      return ingress.reviews.dispatch(intent);
+    },
+    repositories: {
+      list: () => repositoryLifecycle.list(),
+      status: (id?: string) => repositoryLifecycle.status(id),
+      add: async (input: RepositoryConfig) => {
+        const parsed = parseRepository(input);
+        await repositoryLifecycle.add(parsed);
+      },
+      remove: (id: string) => repositoryLifecycle.remove(id),
+    },
+    sessions: {
+      list: () => repositories.reviewControllerStatus(),
+      cancel: (sessionId: string) => cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_dashboard"),
+    },
   };
 }
 
 export function cancelControllerReview(repositories: Repositories, runtime: DaemonRuntime, sessionId: string): "cancelled" | "not_found" | "terminal" {
+  return cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_chat");
+}
+
+function cancelSessionDurablyAndAbort(repositories: Repositories, runtime: DaemonRuntime, sessionId: string, reason: string): "cancelled" | "not_found" | "terminal" {
   const review = repositories.reviewControllerStatus().find((candidate) => candidate.sessionId === sessionId);
   if (!review) return "not_found";
-  const cancelled = repositories.cancelReviewSession(sessionId, "cancelled_by_chat");
-  if (cancelled) runtime.abortReviewSession?.(sessionId, "cancelled_by_chat");
-  return cancelled ? "cancelled" : "terminal";
+  const cancelled = repositories.cancelReviewSession(sessionId, reason);
+  if (!cancelled) return "terminal";
+  try {
+    runtime.abortReviewSession?.(sessionId, reason);
+  } catch (error) {
+    runtime.diagnose?.({ component: "review-worker", error });
+  }
+  return "cancelled";
 }
 
 function createReviewIngress(
   repositories: Repositories,
   runtime: DaemonRuntime,
 ): ReviewIngress {
-  const targets: GitHubRepositoryTarget[] = repositories.listRepositories().map((repository) => ({
-    id: repository.id, externalId: repository.externalId, reviewConfigId: repository.reviewConfigId ?? "",
-    ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
-    enabled: repository.enabled !== false,
-  }));
+  const targets = durableGitHubTargets(repositories);
   const resolver: ReviewIntentResolver = {
     async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined> {
       const repository = repositories.getEnabledRepository(intent.repositoryId);

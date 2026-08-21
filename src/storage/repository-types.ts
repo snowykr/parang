@@ -59,6 +59,7 @@ export interface DashboardWaitingCi {
   readonly status: "PENDING" | "FAILED";
 }
 export interface DashboardStatus {
+  /** Running and queued jobs are followed by user-cancelled jobs for the Stopped lane. */
   readonly jobs: readonly DashboardJob[];
   readonly waitingForCi: readonly DashboardWaitingCi[];
   readonly queueDepth: number;

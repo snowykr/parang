@@ -5,9 +5,24 @@ import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type { CiStatus, DashboardStatus, JobState, PendingCiObservation, ReviewIdentity, ReviewJob, Verdict } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = { id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string };
+type DashboardJobRow = {
+  id: string;
+  repository_id: string;
+  pull_request_number: number;
+  head_sha: string;
+  base_sha: string;
+  state: JobState;
+  priority: number;
+  requested_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+};
 const mapJob = (row: JobRow): ReviewJob => ({ id: row.id, repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, baseSha: row.base_sha, reviewConfigId: row.review_config_id, state: row.state, priority: row.priority, requestedAt: row.requested_at });
 const TERMINAL_ERROR_LIMIT = 2_000;
 const DASHBOARD_JOB_LIMIT = 200;
+const DASHBOARD_STOPPED_JOB_LIMIT = 50;
+export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 function terminalError(error: string): string {
   const sanitized = error.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, TERMINAL_ERROR_LIMIT);
@@ -76,23 +91,16 @@ export class RepositoryWork extends RepositoryLifecycle {
   dashboardStatus(defaultConcurrency = 3): DashboardStatus {
     if (!Number.isSafeInteger(defaultConcurrency) || defaultConcurrency < 1) throw new TypeError("default dashboard concurrency must be a positive safe integer");
     const target = this.getDashboardConcurrencyTarget() ?? defaultConcurrency;
-    const rows = this.database.sqlite.query<{
-      id: string;
-      repository_id: string;
-      pull_request_number: number;
-      head_sha: string;
-      base_sha: string;
-      state: JobState;
-      priority: number;
-      requested_at: string;
-      started_at: string | null;
-      finished_at: string | null;
-      error: string | null;
-    }, []>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, state, priority, requested_at, started_at, finished_at, error
+    const rows = this.database.sqlite.query<DashboardJobRow, []>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, state, priority, requested_at, started_at, finished_at, error
       FROM review_jobs WHERE state IN ('RUNNING', 'QUEUED')
       ORDER BY CASE state WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END, priority DESC, requested_at, review_jobs.rowid, id
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
-    const jobs = rows.map((row) => ({
+    const stopped = this.database.sqlite.query<DashboardJobRow, []>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, state, priority, requested_at, started_at, finished_at, error
+      FROM review_jobs
+      WHERE state = 'CANCELLED' AND error IN ('cancelled_by_dashboard', 'cancelled_by_chat')
+      ORDER BY finished_at DESC, review_jobs.rowid DESC, id
+      LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`).all();
+    const mapDashboardJob = (row: DashboardJobRow, cancellable: boolean) => ({
       id: row.id,
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
@@ -104,8 +112,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.started_at === null ? {} : { startedAt: row.started_at }),
       ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
       ...(row.error === null ? {} : { error: row.error.slice(0, TERMINAL_ERROR_LIMIT) }),
-      cancellable: row.state === "QUEUED" || row.state === "RUNNING",
-    }));
+      cancellable,
+    });
+    const jobs = rows.map((row) => mapDashboardJob(row, true)).concat(stopped.map((row) => mapDashboardJob(row, false)));
     const active = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()?.count ?? 0;
     const waitingForCi = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; status: "PENDING" | "FAILED" }, []>(`SELECT ci.repository_id, ci.pull_request_number, ci.head_sha, ci.status
       FROM ci_snapshots ci WHERE ci.status IN ('PENDING', 'FAILED')

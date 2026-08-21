@@ -1,4 +1,5 @@
 import type { VerifiedGitHubWebhook } from "../github-user/webhooks.js";
+import type { Repositories } from "../storage/repositories.js";
 import type { ReviewIngressDispatcher } from "./dispatch.js";
 import type { ReviewRequestIntent, ReviewRequestSource } from "./types.js";
 
@@ -24,6 +25,26 @@ export interface GitHubRepositoryTarget {
   readonly enabled?: boolean;
 }
 
+/** Resolves the durable, currently configured GitHub repositories for one ingress event. */
+export type GitHubRepositoryTargets = () => readonly GitHubRepositoryTarget[];
+
+/** Builds a live target provider so repository lifecycle changes take effect without a restart. */
+export function durableGitHubTargets(repositories: Repositories): GitHubRepositoryTargets {
+  return () => repositories.listRepositories().filter((repository) => repository.enabled !== false).map((repository) => ({
+    id: repository.id,
+    externalId: repository.externalId,
+    reviewConfigId: repository.reviewConfigId ?? "",
+    ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
+    enabled: true,
+  }));
+}
+
+type GitHubRepositoryTargetInput = GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];
+
+function resolveGitHubRepositoryTargets(input: GitHubRepositoryTargetInput): readonly GitHubRepositoryTarget[] {
+  return typeof input === "function" ? input() : input;
+}
+
 export function parseGitHubPullRequestUrl(url: string): { readonly host: string; readonly owner: string; readonly name: string; readonly pullRequestNumber: number } {
   let parsed: URL;
   try { parsed = new URL(url); } catch { throw new TypeError("Pull request URL must be an absolute GitHub pull request URL"); }
@@ -34,10 +55,11 @@ export function parseGitHubPullRequestUrl(url: string): { readonly host: string;
   return { host: parsed.host, owner: parts[0]!, name: parts[1]!, pullRequestNumber: number };
 }
 
-export function manualGitHubReviewIntent(url: string, actor: string, repositories: readonly GitHubRepositoryTarget[], presetId?: string): ReviewRequestIntent {
+export function manualGitHubReviewIntent(url: string, actor: string, targets: GitHubRepositoryTargetInput, presetId?: string): ReviewRequestIntent {
   const parsed = parseGitHubPullRequestUrl(url);
   const validActor = nonEmpty(actor);
   if (!validActor) throw new TypeError("Manual review actor is required");
+  const repositories = resolveGitHubRepositoryTargets(targets);
   const target = repositories.find((candidate) => candidate.enabled !== false && candidate.externalId === `${parsed.owner}/${parsed.name}` && (candidate.githubHost === undefined || candidate.githubHost === parsed.host));
   if (!target) throw new TypeError("Pull request URL does not identify an enabled configured repository");
   const effectivePreset = presetId ?? target.reviewConfigId;
@@ -49,8 +71,9 @@ export function manualGitHubReviewIntent(url: string, actor: string, repositorie
   };
 }
 
-export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, repositories: readonly GitHubRepositoryTarget[]): ReviewRequestIntent | undefined {
+export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, targets: GitHubRepositoryTargetInput): ReviewRequestIntent | undefined {
   if (webhook.event !== "pull_request" && webhook.event !== "pull_request_review") return undefined;
+  const repositories = resolveGitHubRepositoryTargets(targets);
   const payload = object(webhook.payload);
   const repository = object(payload?.repository);
   const pr = object(payload?.pull_request);
@@ -72,7 +95,7 @@ export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, reposi
     const review = object(payload.review);
     if (nonEmpty(review?.commit_id) !== headSha) return undefined;
   }
-  const target = repositories.find((candidate) => candidate.externalId === externalId);
+  const target = repositories.find((candidate) => candidate.enabled !== false && candidate.externalId === externalId);
   if (!target) return undefined;
   const parsed = parseGitHubPullRequestUrl(url);
   if (parsed.pullRequestNumber !== number || (target.githubHost !== undefined && parsed.host !== target.githubHost)) return undefined;
@@ -83,9 +106,9 @@ export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, reposi
 export async function dispatchGitHubWebhookReview(
   dispatcher: ReviewIngressDispatcher,
   webhook: VerifiedGitHubWebhook,
-  repositories: readonly GitHubRepositoryTarget[],
+  targets: GitHubRepositoryTargetInput,
 ): Promise<"accepted" | "duplicate" | "stale" | "ignored"> {
-  const intent = githubWebhookReviewIntent(webhook, repositories);
+  const intent = githubWebhookReviewIntent(webhook, targets);
   return intent === undefined ? "ignored" : dispatcher.dispatch(intent);
 }
 
