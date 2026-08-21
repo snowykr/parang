@@ -23,6 +23,10 @@ export interface DashboardCancellationResult {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  runningReviewJobIds(repositoryId: string, pullRequestNumber: number, headSha: string): readonly string[] {
+    return this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING'")
+      .all(repositoryId, pullRequestNumber, headSha).map((row) => row.id);
+  }
   queuedReviewDepth(): number {
     const row = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'QUEUED'").get();
     return row?.count ?? 0;

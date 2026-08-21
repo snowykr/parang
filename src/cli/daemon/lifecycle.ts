@@ -130,6 +130,7 @@ export function startDaemonLifecycle(
           const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha);
           if (!observation) continue;
           if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()) throw new Error("CI refresh did not return the discovered pull request's exact head");
+          const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
           if (observation.status === "CANCELLED") {
             if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
             else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
@@ -137,6 +138,7 @@ export function startDaemonLifecycle(
             if (dispatchPassedReview) await dispatchPassedReview(observation);
             else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
           } else processCiObservation(repositories, observation);
+          for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
           if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
           runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
         }
@@ -162,6 +164,7 @@ export function startDaemonLifecycle(
         if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
           throw new Error("CI refresh did not return the pending pull request's exact head");
         }
+        const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
         if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
         if (observation.status === "CANCELLED") {
           if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
@@ -170,6 +173,7 @@ export function startDaemonLifecycle(
           if (dispatchPassedReview) await dispatchPassedReview(observation);
           else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
         } else processCiObservation(repositories, observation);
+        for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
         if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
         runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
       }
@@ -289,6 +293,7 @@ export async function dispatchDaemonWebhook(
           const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
           if (observation) {
           if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) throw new Error("CI refresh did not return the webhook pull request's exact head");
+          const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
           if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
           if (observation.status === "CANCELLED") {
             if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
@@ -297,6 +302,7 @@ export async function dispatchDaemonWebhook(
             if (dispatchPassedReview) await dispatchPassedReview(observation);
             else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
           } else processCiObservation(repositories, observation);
+          for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
           if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
           repositories.appendAudit(observation.repositoryId, "ci.refreshed", `${observation.pullRequestNumber}:${observation.headSha}`, { status: observation.status });
           }
