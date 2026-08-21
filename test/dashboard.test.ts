@@ -79,6 +79,25 @@ test("a cancelled job cannot admit a controller session after dashboard cancella
   } finally { database.close(); }
 });
 
+test("a recovered terminal controller session releases its job for the next generation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("expected a claimed review job");
+    repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1 }, "old", "old-task");
+    database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED' WHERE id = ?").run("old");
+    repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 2 }, "new", "new-task");
+    expect(database.sqlite.query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?").get("old")).toEqual({ job_id: null });
+    expect(database.sqlite.query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?").get("new")).toEqual({ job_id: job.id });
+  } finally { database.close(); }
+});
+
 test("dashboard cancellation and publication commit have one durable winner", () => {
   const database = new ParangDatabase(":memory:");
   try {
