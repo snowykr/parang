@@ -3,6 +3,7 @@ import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardStatus, DismissMergedReviewOutcome, JobState, PendingCiObservation, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
+import { isLegacyControllerGenerationBudgetError } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = { id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string };
 type DashboardJobRow = {
@@ -166,7 +167,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return rows.map((row) => ({ repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, ...(row.requested_at === null ? {} : { requestedAt: row.requested_at }), source: row.source, observedAt: row.observed_at }));
   }
 
-  /** Current request rows whose exact head has no durable CI observation yet. */
+  /** Current request rows whose exact-head CI/job lifecycle needs refresh. */
   listReviewRequestsNeedingCi(repositoryId: string, limit = DASHBOARD_JOB_LIMIT): readonly ReviewRequestProjection[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("review request CI bootstrap limit must be a positive safe integer");
     const boundedLimit = Math.min(limit, DASHBOARD_JOB_LIMIT);
@@ -175,11 +176,75 @@ export class RepositoryWork extends RepositoryLifecycle {
     }, [string, number]>(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.source, requests.observed_at
       FROM review_requests AS requests
       WHERE requests.repository_id = ? AND requests.cleared_at IS NULL
+        -- A durable failed job is an explicit retry boundary. Refreshing CI
+        -- here would silently turn an operator-visible retry into auto-rerun.
         AND NOT EXISTS (
-          SELECT 1 FROM ci_snapshots AS snapshots
-          WHERE snapshots.repository_id = requests.repository_id
-            AND snapshots.pull_request_number = requests.pull_request_number
-            AND snapshots.head_sha = requests.head_sha
+          SELECT 1 FROM review_jobs AS failed
+          WHERE failed.repository_id = requests.repository_id
+            AND failed.pull_request_number = requests.pull_request_number
+            AND failed.head_sha = requests.head_sha
+            AND failed.state = 'FAILED'
+        )
+        AND (
+          -- No exact-head observation exists, or the latest exact-head
+          -- observation predates a newer verified request.
+          NOT EXISTS (
+            SELECT 1 FROM ci_snapshots AS snapshots
+            WHERE snapshots.repository_id = requests.repository_id
+              AND snapshots.pull_request_number = requests.pull_request_number
+              AND snapshots.head_sha = requests.head_sha
+          )
+          OR (
+            requests.requested_at IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM ci_snapshots AS snapshots
+              WHERE snapshots.repository_id = requests.repository_id
+                AND snapshots.pull_request_number = requests.pull_request_number
+                AND snapshots.head_sha = requests.head_sha
+                AND snapshots.rowid = (
+                  SELECT latest.rowid FROM ci_snapshots AS latest
+                  WHERE latest.repository_id = requests.repository_id
+                    AND latest.pull_request_number = requests.pull_request_number
+                    AND latest.head_sha = requests.head_sha
+                  ORDER BY latest.rowid DESC LIMIT 1
+                )
+                AND snapshots.observed_at < requests.requested_at
+            )
+          )
+          OR (
+            -- A PASSED/CANCELLED snapshot can be stranded without a job when
+            -- request evidence arrived later. Revalidate it, but leave active
+            -- CI and completed/current review evidence to their own lifecycles.
+            NOT EXISTS (
+              SELECT 1 FROM review_jobs AS current_job
+              WHERE current_job.repository_id = requests.repository_id
+                AND current_job.pull_request_number = requests.pull_request_number
+                AND current_job.head_sha = requests.head_sha
+                AND current_job.state IN ('RUNNING', 'QUEUED', 'COMPLETED')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM completed_review_snapshots AS completed
+              WHERE completed.repository_id = requests.repository_id
+                AND completed.pull_request_number = requests.pull_request_number
+                AND completed.head_sha = requests.head_sha
+                AND completed.status IN ('RESOLVED', 'MERGED')
+                AND (requests.requested_at IS NULL OR completed.submitted_at IS NULL OR completed.submitted_at >= requests.requested_at)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM ci_snapshots AS pending
+              WHERE pending.repository_id = requests.repository_id
+                AND pending.pull_request_number = requests.pull_request_number
+                AND pending.head_sha = requests.head_sha
+                AND pending.rowid = (
+                  SELECT latest.rowid FROM ci_snapshots AS latest
+                  WHERE latest.repository_id = requests.repository_id
+                    AND latest.pull_request_number = requests.pull_request_number
+                    AND latest.head_sha = requests.head_sha
+                  ORDER BY latest.rowid DESC LIMIT 1
+                )
+                AND pending.status IN ('PENDING', 'FAILED')
+            )
+          )
         )
       ORDER BY requests.observed_at, requests.pull_request_number
       LIMIT ?`).all(repositoryId, boundedLimit);
@@ -414,6 +479,33 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.error === null ? {} : { error: row.error }),
       publicationCommittedAt: row.publication_committed_at !== null,
     };
+  }
+
+  /** Returns a bounded set of failed jobs carrying the pre-fix budget error. */
+  listLegacyControllerBudgetJobs(limit = 50): readonly RetryableFailedJob[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("legacy recovery job limit must be a positive safe integer");
+    const rows = this.database.sqlite.query<{
+      id: string;
+      repository_id: string;
+      pull_request_number: number;
+      head_sha: string;
+      base_sha: string;
+      review_config_id: string;
+      priority: number;
+      error: string | null;
+      publication_committed_at: string | null;
+    }, [number]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, publication_committed_at FROM review_jobs WHERE state = 'FAILED' AND publication_committed_at IS NULL AND error LIKE '%bounded controller generation restart budget%' ORDER BY finished_at, rowid LIMIT ?").all(limit);
+    return rows.filter((row) => isLegacyControllerGenerationBudgetError(row.error ?? undefined)).map((row) => ({
+      id: row.id,
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+      baseSha: row.base_sha,
+      reviewConfigId: row.review_config_id,
+      priority: row.priority,
+      ...(row.error === null ? {} : { error: row.error }),
+      publicationCommittedAt: row.publication_committed_at !== null,
+    }));
   }
 
   /** Requeues only a currently failed, uncommitted job; claims remain queue-owned. */

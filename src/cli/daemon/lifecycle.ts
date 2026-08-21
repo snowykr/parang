@@ -225,6 +225,24 @@ export function startDaemonLifecycle(
       runtime.metrics?.githubBlockedSeconds(blockedUntil === undefined ? 0 : Math.max(0, (blockedUntil - Date.now()) / 1_000));
     }
   };
+  const recoverLegacyControllerBudgetJobs = async (): Promise<void> => {
+    if (runtime.retryReviewJobRequest === undefined) return;
+    for (const job of repositories.listLegacyControllerBudgetJobs(25)) {
+      if (stopped) break;
+      const stored = repositories.getEnabledRepository(job.repositoryId);
+      if (!stored || stored.reviewConfigId !== job.reviewConfigId) continue;
+      try {
+        const evidence = await runtime.retryReviewJobRequest(job, policyRepository(stored));
+        if (typeof evidence === "string") continue;
+        const outcome = repositories.recoverLegacyControllerBudgetJob(job.id, evidence.snapshotId, job.priority, evidence.baseSha, evidence.snapshotId);
+        if (outcome === "legacy_recovered") runtime.metrics?.reconcile("poll", "success");
+      } catch (error) {
+        const kind = transientFailureKind(error);
+        if (kind) recordRateMetric(error);
+        diagnose("reconciliation", error);
+      }
+    }
+  };
   const reconcile = async (): Promise<void> => {
     if (stopped || reconciling) return;
     reconciling = true;
@@ -232,6 +250,7 @@ export function startDaemonLifecycle(
       reconcileExpiredLeases({ repositories });
       runtime.metrics?.reconcile("poll", "success");
       if (runtime.rateLimitGate?.isBlocked()) return;
+      await recoverLegacyControllerBudgetJobs();
       for (const action of repositories.listAmbiguousActionReservations()) {
         if (stopped) break;
         const repository = repositories.getEnabledRepository(action.repositoryId);
@@ -297,9 +316,10 @@ export function startDaemonLifecycle(
         for (const current of repositories.listOpenReviewRequests(repository.id)) {
           if (!discoveredHeads.has(`${current.pullRequestNumber}:${current.headSha.toLowerCase()}`)) repositories.clearReviewRequest(repository.id, current.pullRequestNumber, "Review request is no longer active");
         }
-        // A request projection is durable before CI exists. Bootstrap only the
-        // bounded set of exact heads with no snapshot so a fresh request can
-        // advance into CI/job precedence without waiting for the CI poller.
+        // A request projection is durable before CI exists. Bootstrap the
+        // bounded set of exact heads whose CI/job lifecycle is stale or
+        // stranded so a fresh/reasserted request can advance without waiting
+        // for another CI poller turn.
         const bootstrapped = new Set<string>();
         let ciBootstrapSucceeded = false;
         for (const request of repositories.listReviewRequestsNeedingCi(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {

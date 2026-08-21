@@ -181,6 +181,31 @@ test("dashboard retry maps runtime validation errors to a precise blocked outcom
   } finally { database.close(); }
 });
 
+test("dashboard retry migrates a legacy exhausted-budget job exactly once", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 4602, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId! });
+    if (!queued) throw new Error("expected legacy retry fixture job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected legacy retry fixture claim");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, `Review job ${claimed.id} exhausted its bounded controller generation restart budget`);
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 4602, headSha, "PASSED");
+    const runtime = {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      retryReviewJobRequest: async () => ({ status: "requeued" as const, snapshotId, baseSha }),
+    };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const ingress = { targets: durableGitHubTargets(repositories), reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {} }) };
+    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
+    expect(await controls.retry?.(claimed.id)).toBe("legacy_recovered");
+    expect(await controls.retry?.(claimed.id)).toBe("not_found");
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.legacy_controller_budget.recovered' AND subject = ?").get(claimed.id)).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
 test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -306,6 +331,42 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
     await started;
     expect(repositories.dashboardStatus().jobs).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" }]);
     expect(database.sqlite.query<{ last_success_at: string | null }, [string, string]>("SELECT last_success_at FROM discovery_health WHERE repository_id = ? AND component = ?").get(repository.id, "ci")).toMatchObject({ last_success_at: expect.any(String) });
+    releaseExecution?.();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+test("a newer request revalidates a stranded prior-head snapshot and queues the current head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
+    let refreshes = 0;
+    let releaseExecution: (() => void) | undefined;
+    let executionStarted!: () => void;
+    const started = new Promise<void>((resolve) => { executionStarted = resolve; });
+    const runtime = {
+      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2999-01-01T00:00:00.000Z", baseSha, reviewConfigId: repository.reviewConfigId }],
+      refreshCi: async () => {
+        refreshes += 1;
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId };
+      },
+      executeReview: async () => {
+        executionStarted();
+        await new Promise<void>((resolve) => { releaseExecution = resolve; });
+        return { verdict: "APPROVED" as const, detail: {} };
+      },
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    };
+    const stop = startDaemonLifecycle(repositories, runtime, dispatchPassedReview(repositories));
+    await stop.startupReady;
+    await started;
+    expect(refreshes).toBe(2);
+    expect(repositories.dashboardStatus().jobs).toMatchObject([{ pullRequestNumber: 7, headSha, state: "RUNNING" }]);
     releaseExecution?.();
     await stop();
   } finally {
