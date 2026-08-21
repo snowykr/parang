@@ -259,6 +259,7 @@ export function startDaemonLifecycle(
       if (requested !== false) continue;
       try {
         const cancellation = repositories.cancelDashboardJob(job.id, REVIEW_REQUEST_REMOVED_REASON);
+        repositories.clearReviewRequest(job.repositoryId, job.pullRequestNumber, REVIEW_REQUEST_REMOVED_REASON, job.headSha);
         if (cancellation.outcome === "cancelled" && job.state === "RUNNING") runtime.abortReviewJob?.(job.id, REVIEW_REQUEST_REMOVED_REASON);
       } catch (error) {
         diagnose("reconciliation", error);
@@ -274,10 +275,27 @@ export function startDaemonLifecycle(
         const repository = policyRepository(stored);
         const discovered = await runtime.discoverOpenPullRequests(repository);
         const unique = new Set<string>();
+        const uniquePullRequests = new Set<number>();
         for (const pending of discovered) {
           const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
-          if (pending.repositoryId !== repository.id || pending.status !== "PENDING" || !Number.isSafeInteger(pending.pullRequestNumber) || pending.pullRequestNumber < 1 || !/^[0-9a-f]{40}$/i.test(pending.headSha) || unique.has(key)) throw new Error("Open pull request discovery returned an invalid or duplicate observation");
+          if (pending.repositoryId !== repository.id || pending.status !== "PENDING" || !Number.isSafeInteger(pending.pullRequestNumber) || pending.pullRequestNumber < 1 || !/^[0-9a-f]{40}$/i.test(pending.headSha) || unique.has(key) || uniquePullRequests.has(pending.pullRequestNumber)) throw new Error("Open pull request discovery returned an invalid or duplicate observation");
           unique.add(key);
+          uniquePullRequests.add(pending.pullRequestNumber);
+        }
+        // Only mutate the durable projection after the complete discovery list
+        // has passed validation; transient/partial failures leave rows intact.
+        for (const pending of discovered) {
+          repositories.upsertReviewRequest({
+            repositoryId: pending.repositoryId,
+            pullRequestNumber: pending.pullRequestNumber,
+            headSha: pending.headSha,
+            ...(pending.reviewRequestAt === undefined ? {} : { requestedAt: pending.reviewRequestAt }),
+            source: "poll",
+          });
+        }
+        const discoveredHeads = new Set(discovered.map((pending) => `${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`));
+        for (const current of repositories.listOpenReviewRequests(repository.id)) {
+          if (!discoveredHeads.has(`${current.pullRequestNumber}:${current.headSha.toLowerCase()}`)) repositories.clearReviewRequest(repository.id, current.pullRequestNumber, "Review request is no longer active");
         }
         for (const pending of discovered) {
           const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha);
@@ -347,7 +365,10 @@ export function startDaemonLifecycle(
             eligible.push(entry);
           }
           if (eligible.length === 0) {
-            for (const entry of cancelled) repositories.recordCiSnapshot(entry.repositoryId, entry.pullRequestNumber, entry.headSha, "CANCELLED");
+            for (const entry of cancelled) {
+              repositories.recordCiSnapshot(entry.repositoryId, entry.pullRequestNumber, entry.headSha, "CANCELLED");
+              repositories.clearReviewRequest(entry.repositoryId, entry.pullRequestNumber, "Review request is no longer active", entry.headSha);
+            }
             if (cancelled.length > 0) repositories.recordDiscoveryHealth(cancelled[0]!.repositoryId, "ci", "success");
             continue;
           }
@@ -356,7 +377,10 @@ export function startDaemonLifecycle(
             const observation = refreshed.get(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`);
             if (observation) await applyCiObservation(entry.repository, entry.pending, observation);
           }
-          for (const entry of cancelled) repositories.recordCiSnapshot(entry.repositoryId, entry.pullRequestNumber, entry.headSha, "CANCELLED");
+          for (const entry of cancelled) {
+            repositories.recordCiSnapshot(entry.repositoryId, entry.pullRequestNumber, entry.headSha, "CANCELLED");
+            repositories.clearReviewRequest(entry.repositoryId, entry.pullRequestNumber, "Review request is no longer active", entry.headSha);
+          }
           repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
         }
         return;
@@ -367,6 +391,7 @@ export function startDaemonLifecycle(
         if (!repository) continue;
         if (runtime.isReviewRequested && !await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha)) {
           repositories.recordCiSnapshot(pending.repositoryId, pending.pullRequestNumber, pending.headSha, "CANCELLED");
+          repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, "Review request is no longer active", pending.headSha);
           continue;
         }
         const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
@@ -415,6 +440,7 @@ export function startDaemonLifecycle(
           repositories.recordCompletedReviewSnapshot(observation);
           const closedPullRequest = observation.status === "MERGED" || (observation.status === "STALE" && (observation.staleReason === "closed" || observation.staleReason === "merged" || observation.staleReason === "merged_with_fix"));
           if (closedPullRequest) {
+            repositories.clearReviewRequest(observation.repositoryId, observation.pullRequestNumber, observation.status === "MERGED" ? "Pull request was merged" : "Pull request was closed");
             await runtime.reconcileClosedPullRequest?.(repository, observation.pullRequestNumber, observation.status);
           }
         }
@@ -556,20 +582,41 @@ export async function dispatchDaemonWebhook(
   try {
     await withWebhookClaimHeartbeat(repositories, webhook.deliveryId, claimToken, runtime.webhookHeartbeatIntervalMs ?? 10_000, async (assertClaim) => {
       repositories.appendAudit(null, "webhook.received", webhook.deliveryId, { event: webhook.event, payloadHash });
+      const configured = repositories.listEnabledRepositories().map(policyRepository);
+      const pending = interpretGitHubPullRequestEvent(configured, webhook, undefined, runtime.githubLogin);
+      const webhookAction = webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload)
+        ? (webhook.payload as Record<string, unknown>).action
+        : undefined;
+      // A viewer-filtered review_requested payload is already verified evidence
+      // and must be durable before any rate-limit gate or CI refresh can hide it.
+      if (pending && (webhookAction === "review_requested" || webhookAction === "review_request_removed" || webhookAction === "closed" || webhookAction === "converted_to_draft")) {
+        const repository = repositories.getEnabledRepository(pending.repositoryId);
+        if (!repository || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) throw new Error(`Webhook references unknown repository ${pending.repositoryId}`);
+        if (webhookAction === "review_requested") {
+          const payload = webhook.payload as Record<string, unknown>;
+          const reviewRequest = payload.review_request;
+          const requestRecord = reviewRequest !== null && typeof reviewRequest === "object" && !Array.isArray(reviewRequest) ? reviewRequest as Record<string, unknown> : undefined;
+          const requestedAt = typeof requestRecord?.created_at === "string" ? requestRecord.created_at : typeof requestRecord?.requested_at === "string" ? requestRecord.requested_at : undefined;
+          repositories.upsertReviewRequest({ repositoryId: pending.repositoryId, pullRequestNumber: pending.pullRequestNumber, headSha: pending.headSha, ...(requestedAt === undefined ? {} : { requestedAt }), source: "webhook" });
+        } else {
+          repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, webhookAction === "closed" ? "Pull request is closed" : "Review request is no longer active");
+        }
+      }
       if (runtime.rateLimitGate?.isBlocked()) {
         runtime.metrics?.githubBlockedSeconds(Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000));
         assertClaim();
         repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
         return;
       }
-      const configured = repositories.listEnabledRepositories().map(policyRepository);
-      const pending = interpretGitHubPullRequestEvent(configured, webhook, undefined, runtime.githubLogin);
       if (pending) {
         const repository = repositories.getEnabledRepository(pending.repositoryId);
         if (!repository || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) throw new Error(`Webhook references unknown repository ${pending.repositoryId}`);
-        const action = webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload) ? (webhook.payload as Record<string, unknown>).action : undefined;
-        const requested = action === "closed" || action === "review_request_removed" || runtime.isReviewRequested === undefined || await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
+        const action = webhookAction;
+        const requested = action === "review_requested" || action === "closed" || action === "review_request_removed" || runtime.isReviewRequested === undefined || await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
         if (requested) {
+          if (action !== "closed" && action !== "review_request_removed" && action !== "converted_to_draft" && (action === "review_requested" || runtime.isReviewRequested !== undefined)) {
+            repositories.upsertReviewRequest({ repositoryId: pending.repositoryId, pullRequestNumber: pending.pullRequestNumber, headSha: pending.headSha, source: "webhook" });
+          }
           const refreshed = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
           const invalidate = action === "closed" || action === "review_request_removed" || action === "converted_to_draft";
           const observation = invalidate && refreshed === undefined

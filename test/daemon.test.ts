@@ -233,6 +233,32 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     database.close();
   }
 });
+test("review-requested webhook persists a fallback card before CI evidence exists", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
+      githubLogin: "reviewer",
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+    }, {
+      deliveryId: "review-requested-fallback",
+      event: "pull_request",
+      payload: {
+        action: "review_requested",
+        repository: { full_name: repository.externalId },
+        requested_reviewer: { login: "reviewer" },
+        review_request: { created_at: "2026-08-21T00:00:00.000Z" },
+        pull_request: { number: 7, head: { sha: headSha } },
+      },
+    });
+    expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, headSha, requestedAt: "2026-08-21T00:00:00.000Z" }]);
+    expect(repositories.dashboardStatus().jobs).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
 test("stale pull request webhooks preserve the current head's pending CI observation", async () => {
   const database = new ParangDatabase(":memory:");
   try {

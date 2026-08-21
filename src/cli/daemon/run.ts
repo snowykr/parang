@@ -163,7 +163,7 @@ export function createDashboardControls(
     return { target, active: persisted?.active ?? 0, queued: persisted?.queued ?? 0 };
   };
   const status = (): DashboardStatus => {
-    const projection = store.dashboardStatus?.() ?? { jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: defaultConcurrency, active: 0 } };
+    const projection = store.dashboardStatus?.() ?? { jobs: [], waitingForCi: [], completedReviews: [], requested: [], queueDepth: 0, concurrency: { target: defaultConcurrency, active: 0 } };
     const concurrency = readConcurrency();
     return { ...projection, concurrency: { target: concurrency.target, active: concurrency.active }, queueDepth: concurrency.queued };
   };

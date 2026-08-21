@@ -78,6 +78,22 @@ export interface DashboardCompletedReview {
   readonly submittedAt: string;
   readonly tag?: "MERGED WITHOUT FIX";
 }
+export interface ReviewRequestProjection {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly requestedAt?: string;
+  readonly source: "webhook" | "poll";
+  readonly observedAt: string;
+}
+export interface DashboardRequestedReview {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly pullRequestUrl: string;
+  readonly headSha: string;
+  readonly requestedAt?: string;
+  readonly source: "webhook" | "poll";
+}
 export interface MergedReviewDismissal {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -130,6 +146,8 @@ export interface DashboardStatus {
   readonly jobs: readonly DashboardJob[];
   readonly waitingForCi: readonly DashboardWaitingCi[];
   readonly completedReviews: readonly DashboardCompletedReview[];
+  /** Current verified review requests with no higher-precedence evidence yet. */
+  readonly requested: readonly DashboardRequestedReview[];
   readonly queueDepth: number;
   readonly concurrency: DashboardConcurrency;
 }

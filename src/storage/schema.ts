@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 30;
+export const SCHEMA_VERSION = 31;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -521,6 +521,23 @@ CREATE TABLE github_identity_cache (
   login TEXT NOT NULL CHECK (length(login) > 0),
   verified_at TEXT NOT NULL
 );
+`,
+  },
+  {
+    version: 31,
+    sql: `
+CREATE TABLE review_requests (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  requested_at TEXT,
+  source TEXT NOT NULL CHECK (source IN ('webhook', 'poll')),
+  observed_at TEXT NOT NULL,
+  cleared_at TEXT,
+  cleared_reason TEXT,
+  PRIMARY KEY (repository_id, pull_request_number)
+);
+CREATE INDEX review_requests_open ON review_requests(repository_id, cleared_at, pull_request_number);
 `,
   },
 ];

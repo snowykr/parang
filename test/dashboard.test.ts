@@ -33,6 +33,13 @@ test("trusted-network dashboard omits Basic authentication", async () => {
   expect((await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status).toBe(200);
 });
 
+test("dashboard renders a request-awaiting-admission card in Queued", async () => {
+  const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "webhook" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  expect(html).toContain("REVIEW REQUESTED");
+  expect(html).toContain("REVIEW REQUESTED · AWAITING CI");
+});
+
 test("dashboard validates priority and concurrency mutations", async () => {
   const dashboard = handler();
   const request = (path: string, body: unknown) => new Request(`http://localhost${path}`, { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -283,7 +290,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("input.disabled=true");
   expect(page).toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("stateName.startsWith('WAITING FOR CI')");
-  expect(page).toContain("stateName==='QUEUED'||stateName.startsWith('WAITING FOR CI')");
+  expect(page).toContain("stateName==='QUEUED'||stateName.startsWith('REVIEW REQUESTED')||stateName.startsWith('WAITING FOR CI')");
   expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("['Inactive',[]]");
   expect(page).not.toContain("['Needs attention',[]]");

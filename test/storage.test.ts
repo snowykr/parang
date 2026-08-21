@@ -220,7 +220,7 @@ test("the contiguous comment fallback migration enables existing repositories", 
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 30 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 31 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -504,6 +504,33 @@ test("dismissed merged evidence never places its terminal job in Inactive", () =
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 22, headSha, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z" });
     expect(repositories.dismissMergedCompletedReview(repository.id, 22, headSha)).toBe("dismissed");
     expect(repositories.dashboardStatus().jobs).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("current review request projection keeps one exact-head dashboard card across transitions", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, id: "projection-repo", reviewConfigId: reviewIdentity.reviewConfigId });
+    const oldHead = "1".repeat(40);
+    const currentHead = "2".repeat(40);
+    repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: oldHead, source: "webhook", requestedAt: "2026-08-21T00:00:00.000Z" });
+    expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, headSha: oldHead }]);
+    repositories.recordCiAndEnqueue("projection-repo", 7, oldHead, "PASSED", undefined, reviewIdentity);
+    repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: currentHead, source: "poll", requestedAt: "2026-08-21T00:01:00.000Z" });
+    const transitioned = repositories.dashboardStatus();
+    const transitionedCards = [...transitioned.jobs, ...transitioned.waitingForCi, ...transitioned.completedReviews, ...transitioned.requested].filter((card) => card.pullRequestNumber === 7);
+    expect(transitionedCards).toHaveLength(1);
+    expect(transitioned.requested).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
+    repositories.recordCiSnapshot("projection-repo", 7, currentHead, "PENDING", undefined, true);
+    expect(repositories.dashboardStatus().waitingForCi).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
+    expect(repositories.dashboardStatus().requested).toEqual([]);
+    repositories.clearReviewRequest("projection-repo", 7, "old head removal", oldHead);
+    expect(repositories.listOpenReviewRequests("projection-repo")).toHaveLength(1);
+    repositories.clearReviewRequest("projection-repo", 7, "verified removal", currentHead);
+    expect(repositories.listOpenReviewRequests("projection-repo")).toEqual([]);
   } finally {
     database.close();
   }
