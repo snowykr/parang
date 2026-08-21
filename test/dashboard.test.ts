@@ -100,3 +100,19 @@ test("dashboard cancellation and publication commit have one durable winner", ()
     expect(repositories.commitDashboardPublication(cancelled.id, cancelled.claimToken)).toBeFalse();
   } finally { database.close(); }
 });
+
+test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqueue", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    repositories.upsertRepository(repository);
+    const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    if (!first) throw new Error("expected a queued review job");
+    expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled", jobId: first.id });
+    expect(repositories.enqueueReviewForPassedHead(repository.id, 7, headSha, { baseSha, reviewConfigId: repository.reviewConfigId }, undefined, true)).toMatchObject({ id: first.id, state: "CANCELLED" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally { database.close(); }
+});

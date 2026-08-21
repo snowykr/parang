@@ -82,7 +82,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     } finally {
       reader.releaseLock();
     }
-    const bytes = new Uint8Array(failure === undefined ? size : 0);
+    if (failure !== undefined) return new Uint8Array();
+    const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
     return bytes;

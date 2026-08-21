@@ -42,6 +42,23 @@ test("self-authored reviews publish the canonical reserved body as an issue comm
   }
 });
 
+test("an aborted publication releases its reservation rather than becoming ambiguous", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const api = gateway(async (args) => {
+      if (args.includes("POST")) throw new DOMException("cancelled", "AbortError");
+      return { exitCode: 0, stdout: "[]", stderr: "" };
+    });
+
+    await expect(publishReview("APPROVED", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body: "body\n<!-- parang:review:cancelled -->",
+    })).resolves.toEqual({ kind: "stale" });
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY reserved_at DESC LIMIT 1").get()).toEqual({ state: "RELEASED" });
+  } finally { database.close(); }
+});
+
 test("self-authored review comments reconcile by their deterministic marker", async () => {
   const database = new ParangDatabase(":memory:");
   try {

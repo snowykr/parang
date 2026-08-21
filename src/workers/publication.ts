@@ -62,6 +62,10 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
       return await dependencies.isCurrent() ? { kind: "reconciled", publication: existing } : { kind: "stale" };
     }
   } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
+      return { kind: "stale" };
+    }
     repositories.markActionAmbiguous(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return { kind: "ambiguous", error };
   }
@@ -78,6 +82,10 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return await dependencies.isCurrent() ? { kind: "published", publication } : { kind: "stale" };
   } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
+      return { kind: "stale" };
+    }
     repositories.markActionAmbiguous(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return { kind: "ambiguous", error };
   }
