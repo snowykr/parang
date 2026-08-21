@@ -219,7 +219,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (!identity) throw new Error("Ambiguous publication has no durable review identity");
       const body = actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail);
       const ownerJobId = options.repositories.actionReservationJobId(repository.id, pullRequestNumber, headSha, actionKey);
-      if (ownerJobId !== undefined && options.repositories.isCancelledReviewJob(ownerJobId)) {
+      if (ownerJobId !== undefined) {
         const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true);
         if (existing) options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
         else options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
