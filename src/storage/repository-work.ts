@@ -276,7 +276,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (existing !== null && existing !== undefined && existing.state === "RUNNING") return mapJob(existing);
       if (existing?.state === "FAILED" && !force) return mapJob(existing);
       if (existing?.state === "CANCELLED") {
-        return mapJob(existing);
+        const cancellation = this.database.sqlite.query<{ error: string | null }, [string]>("SELECT error FROM review_jobs WHERE id = ?").get(existing.id)?.error;
+        if (cancellation === "cancelled_by_dashboard" || cancellation === "cancelled_by_chat") return mapJob(existing);
       }
       if (existing?.state === "COMPLETED") {
         const rerun = this.database.sqlite.query<{ found: number }, [string, number, string, string]>("SELECT EXISTS(SELECT 1 FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = ?1 AND snapshots.pull_request_number = ?2 AND snapshots.head_sha = ?3 AND snapshots.status != 'PASSED' AND snapshots.rowid > (SELECT authorization.rowid FROM review_jobs AS jobs JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id WHERE jobs.id = ?4)) AS found")
