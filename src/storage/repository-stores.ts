@@ -273,9 +273,9 @@ export class Repositories extends RepositoryWork {
         "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, job_id FROM review_sessions WHERE id = ?",
       ).get(sessionId);
       if (!session) return false;
-      const committed = this.database.sqlite.query<{ id: string }, [string, number, string, string]>(
-        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state = 'RUNNING' AND publication_committed_at IS NOT NULL",
-      ).get(session.repository_id, session.pull_request_number, session.head_sha, session.base_sha);
+      const committed = session.job_id === null
+        ? this.database.sqlite.query<{ id: string }, [string, number, string, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND state = 'RUNNING' AND publication_committed_at IS NOT NULL").get(session.repository_id, session.pull_request_number, session.head_sha, session.base_sha)
+        : this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND publication_committed_at IS NOT NULL").get(session.job_id);
       if (committed) return false;
       const cancelled = this.cancelReviewGeneration({
         ...(session.job_id === null ? {} : { jobId: session.job_id }),

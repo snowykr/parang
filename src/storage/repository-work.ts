@@ -283,7 +283,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       if (existing) {
         const requestedAt = now();
-        this.database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ? WHERE id = ?")
+        this.database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, publication_committed_at = NULL, ci_snapshot_id = ? WHERE id = ?")
           .run(priority, requestedAt, snapshotId ?? current.id, existing.id);
         return { ...mapJob(existing), state: "QUEUED", priority, requestedAt };
       }
