@@ -229,6 +229,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("input.disabled=true");
   expect(page).toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("stateName.startsWith('WAITING FOR CI')");
+  expect(page).toContain("stateName==='RUNNING'||stateName.startsWith('WAITING FOR CI')");
+  expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("min-height:40px");
   expect(page).toContain("--bg:#010102");
   expect(page).toContain("--purple:#5e6ad2");
