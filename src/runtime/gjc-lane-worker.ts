@@ -135,6 +135,9 @@ type LaneTerminalEvidence = {
   readonly reason?: string;
   readonly stopReason?: string;
   readonly errorMessage?: string;
+  readonly errorKind?: string;
+  readonly errorStatus?: number;
+  readonly rootCause?: string;
   readonly textBytes?: number;
   readonly totalTokens?: number;
 };
@@ -149,7 +152,24 @@ function boundedEvidence(value: unknown): string {
   return text.slice(0, 768) || "terminal stream provided no diagnostic text";
 }
 
-function laneFailureDiagnostics(error: unknown): { readonly category: GjcLaneFailureCategory; readonly stopReason?: string; readonly lastEventType?: string; readonly evidence: string } {
+function isTransientRootCause(message: string, status: number | undefined, kind: string | undefined): boolean {
+  if (status !== undefined && (status === 408 || status === 409 || status === 425 || status === 429 || status >= 500)) return true;
+  if (kind === "transport" || kind === "timeout" || kind === "rate_limit" || kind === "overloaded") return true;
+  return /(?:timeout|timed out|temporar(?:y|ily)|try again|rate.?limit|too many requests|overloaded|connection reset|connection refused|network|econnreset|eai_again|503|502|504)/i.test(message);
+}
+
+function boundedTransportCause(value: unknown): string | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const source = value as Record<string, unknown>;
+  const safe: Record<string, unknown> = {};
+  for (const key of ["kind", "status", "providerCode", "anthropicErrorType", "openaiErrorCode", "requestBytes", "firstEventElapsedMs", "firstEventTimeoutMs", "endpointClass", "retryMaxAttempts"]) {
+    const field = source[key];
+    if (typeof field === "string" || (typeof field === "number" && Number.isFinite(field))) safe[key] = field;
+  }
+  return Object.keys(safe).length === 0 ? undefined : boundedEvidence(safe);
+}
+
+function laneFailureDiagnostics(error: unknown): { readonly category: GjcLaneFailureCategory; readonly stopReason?: string; readonly lastEventType?: string; readonly rootError?: string; readonly rootCause?: string; readonly retryable?: boolean; readonly evidence: string } {
   const errorText = error instanceof Error ? error.message : String(error);
   const stopReason = terminalEvidence.stopReason ?? terminalEvidence.reason;
   let category: GjcLaneFailureCategory = "transport_error";
@@ -157,11 +177,17 @@ function laneFailureDiagnostics(error: unknown): { readonly category: GjcLaneFai
   else if (stopReason === "length" || terminalEvidence.reason === "length") category = "assistant_truncated";
   else if (errorText.includes("no completion artifact") || errorText.includes("no completion text") || errorText.includes("no_completion_text")) category = "no_completion_text";
   else if (errorText.includes("closed schema") || errorText.includes("completion contains") || (terminalEvidence.eventType === "done" && (errorText.includes("JSON") || errorText.includes("Unexpected")))) category = "completion_schema";
-  const evidence = boundedEvidence({ error: errorText, stream: terminalEvidence });
+  const rootError = terminalEvidence.errorMessage ?? errorText;
+  const rootCause = terminalEvidence.rootCause;
+  const retryable = isTransientRootCause(rootError, terminalEvidence.errorStatus, terminalEvidence.errorKind);
+  const evidence = boundedEvidence({ error: errorText, rootError, rootCause, stream: terminalEvidence });
   return {
     category,
     ...(stopReason === undefined ? {} : { stopReason: boundedEvidence(stopReason) }),
     ...(terminalEvidence.eventType === undefined ? {} : { lastEventType: boundedEvidence(terminalEvidence.eventType) }),
+    ...(rootError.length === 0 ? {} : { rootError: boundedEvidence(rootError) }),
+    ...(rootCause === undefined ? {} : { rootCause: boundedEvidence(rootCause) }),
+    retryable,
     evidence,
   };
 }
@@ -215,18 +241,26 @@ const agentRun = new Agent({
             payload.event === null || typeof payload.event !== "object") throw new Error("broker model event is foreign or malformed");
           const event = payload.event as Parameters<typeof stream.push>[0];
           const eventRecord = event as unknown as Record<string, unknown>;
-          const eventMessage = eventRecord.message as Record<string, unknown> | undefined;
+          const eventMessage = (eventRecord.message ?? eventRecord.error ?? eventRecord.partial) as Record<string, unknown> | undefined;
           const eventUsage = eventMessage?.usage as Record<string, unknown> | undefined;
           const eventContent = eventMessage?.content;
           const textBytes = Array.isArray(eventContent)
             ? eventContent.reduce((total, part) => total + (part !== null && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string" ? Buffer.byteLength((part as Record<string, unknown>).text as string) : 0), 0)
             : undefined;
-          const errorMessage = typeof eventRecord.errorMessage === "string" ? eventRecord.errorMessage : typeof eventRecord.error === "string" ? eventRecord.error : undefined;
+          const errorMessage = typeof eventRecord.errorMessage === "string" ? eventRecord.errorMessage : typeof eventMessage?.errorMessage === "string" ? eventMessage.errorMessage : typeof eventRecord.error === "string" ? eventRecord.error : undefined;
+          const eventTransportFailure = eventMessage?.transportFailure ?? eventRecord.transportFailure;
+          const eventRootCause = boundedTransportCause(eventTransportFailure) ?? (eventMessage?.cause === undefined && eventRecord.cause === undefined ? undefined : boundedEvidence(eventMessage?.cause ?? eventRecord.cause));
+          const transportRecord = eventTransportFailure !== null && typeof eventTransportFailure === "object" ? eventTransportFailure as Record<string, unknown> : undefined;
+          const eventErrorKind = typeof eventMessage?.errorKind === "string" ? eventMessage.errorKind : typeof eventRecord.errorKind === "string" ? eventRecord.errorKind : typeof transportRecord?.kind === "string" ? transportRecord.kind : undefined;
+          const eventErrorStatus = typeof eventMessage?.errorStatus === "number" && Number.isSafeInteger(eventMessage.errorStatus) ? eventMessage.errorStatus : typeof eventRecord.errorStatus === "number" && Number.isSafeInteger(eventRecord.errorStatus) ? eventRecord.errorStatus : typeof transportRecord?.status === "number" && Number.isSafeInteger(transportRecord.status) ? transportRecord.status : undefined;
           terminalEvidence = {
             ...(typeof eventRecord.type === "string" ? { eventType: eventRecord.type } : {}),
             ...(typeof eventRecord.reason === "string" ? { reason: eventRecord.reason } : {}),
             ...(typeof eventMessage?.stopReason === "string" ? { stopReason: eventMessage.stopReason } : {}),
             ...(errorMessage === undefined ? {} : { errorMessage }),
+            ...(eventErrorKind === undefined ? {} : { errorKind: eventErrorKind }),
+            ...(eventErrorStatus === undefined ? {} : { errorStatus: eventErrorStatus }),
+            ...(eventRootCause === undefined ? {} : { rootCause: eventRootCause }),
             ...(textBytes === undefined ? {} : { textBytes }),
             ...(typeof eventUsage?.totalTokens === "number" && Number.isFinite(eventUsage.totalTokens) ? { totalTokens: eventUsage.totalTokens } : {}),
           };

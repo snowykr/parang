@@ -109,8 +109,8 @@ describe("GJC review broker FD-3 protocol composition spike", () => {
   });
 
   test("accepts only bounded closed lane failure diagnostics", () => {
-    const diagnostics = parseGjcLaneFailureDiagnostics({ category: "assistant_error", stopReason: "error", lastEventType: "done", evidence: "terminal stream error" });
-    expect(diagnostics).toEqual({ category: "assistant_error", stopReason: "error", lastEventType: "done", evidence: "terminal stream error" });
+    const diagnostics = parseGjcLaneFailureDiagnostics({ category: "assistant_error", stopReason: "error", lastEventType: "error", rootError: "HTTP 503 overloaded", rootCause: "transportFailure=upstream_overloaded", retryable: true, evidence: "terminal stream error" });
+    expect(diagnostics).toEqual({ category: "assistant_error", stopReason: "error", lastEventType: "error", rootError: "HTTP 503 overloaded", rootCause: "transportFailure=upstream_overloaded", retryable: true, evidence: "terminal stream error" });
     expect(() => parseGjcLaneFailureDiagnostics({ category: "assistant_error", evidence: "x", extra: true })).toThrowError(
       expect.objectContaining({ diagnosticCode: "message_invalid" }),
     );

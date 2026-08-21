@@ -252,6 +252,42 @@ test("a post-bind lane failure records FAILED and retries once with a fresh allo
   } finally { database.close(); }
 });
 
+test("#4784 all lanes preserve provider root errors, retry transient failures once, and terminalize without synthesis", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const invoked = { value: 0 };
+    const launcher: GjcLaneLauncher = async () => {
+      const error = Object.assign(new Error("isolated lane failed [assistant_error]: upstream model overloaded"), {
+        diagnostics: {
+          category: "assistant_error",
+          rootError: "Provider returned HTTP 503: model overloaded",
+          rootCause: "transportFailure=upstream_overloaded; retry-after=1",
+          retryable: true,
+          evidence: "event.error.errorMessage preserved from provider terminal event",
+        },
+      });
+      throw error;
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway([]), launchLane: launcher, sessionFactory: fakeSessionFactory(invoked),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    expect(queued).not.toBeNull();
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(invoked.value).toBe(0);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)?.state).toBe("CANCELLED");
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_sessions ORDER BY generation DESC LIMIT 1").get()?.state).toBe("FAILED");
+    const attempts = database.sqlite.query<{ lane: string; attempt: number; state: string; terminal_json: string | null }, []>("SELECT lane, attempt, state, terminal_json FROM review_lane_allocations ORDER BY lane, attempt").all();
+    expect(attempts).toHaveLength(10);
+    expect(attempts.every((attempt) => attempt.state === "FAILED")).toBeTrue();
+    expect(JSON.parse(attempts[0]!.terminal_json ?? "null")).toMatchObject({ category: "assistant_error", rootError: "Provider returned HTTP 503: model overloaded", rootCause: "transportFailure=upstream_overloaded; retry-after=1", retryable: true });
+  } finally { database.close(); }
+});
+
 test("AbortError terminally cancels a production job without retry", async () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -40,6 +40,9 @@ export interface GjcLaneFailureDiagnostics {
   readonly category: GjcLaneFailureCategory;
   readonly stopReason?: string;
   readonly lastEventType?: string;
+  readonly rootError?: string;
+  readonly rootCause?: string;
+  readonly retryable?: boolean;
   readonly evidence: string;
 }
 
@@ -47,7 +50,7 @@ export interface GjcLaneFailureDiagnostics {
 export function parseGjcLaneFailureDiagnostics(value: unknown): GjcLaneFailureDiagnostics {
   if (!isRecord(value)) throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics must be an object");
   const keys = Object.keys(value);
-  if (keys.some((key) => !["category", "stopReason", "lastEventType", "evidence"].includes(key)) || !Object.hasOwn(value, "category") || !Object.hasOwn(value, "evidence")) {
+  if (keys.some((key) => !["category", "stopReason", "lastEventType", "rootError", "rootCause", "retryable", "evidence"].includes(key)) || !Object.hasOwn(value, "category") || !Object.hasOwn(value, "evidence")) {
     throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics must be a closed object");
   }
   const category = value.category;
@@ -64,10 +67,19 @@ export function parseGjcLaneFailureDiagnostics(value: unknown): GjcLaneFailureDi
   };
   const stopReason = bounded("stopReason", 128);
   const lastEventType = bounded("lastEventType", 128);
+  const rootError = bounded("rootError", 512);
+  const rootCause = bounded("rootCause", 768);
+  const retryable = value.retryable === undefined ? undefined : value.retryable;
+  if (retryable !== undefined && typeof retryable !== "boolean") {
+    throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics retryable must be boolean");
+  }
   return Object.freeze({
     category: category as GjcLaneFailureCategory,
     ...(stopReason === undefined ? {} : { stopReason }),
     ...(lastEventType === undefined ? {} : { lastEventType }),
+    ...(rootError === undefined ? {} : { rootError }),
+    ...(rootCause === undefined ? {} : { rootCause }),
+    ...(retryable === undefined ? {} : { retryable }),
     evidence: bounded("evidence", 768, true)!,
   });
 }

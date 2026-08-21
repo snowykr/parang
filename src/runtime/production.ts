@@ -12,7 +12,7 @@ import type { DaemonRuntime } from "../cli/main.js";
 import type { RetryReviewRequestResult } from "../cli/daemon/lifecycle.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { bunCommandRunner, ciProofPassed, ciStatus, githubHost, isNeedsHuman, required, storedReviewConfigId } from "./production-command.js";
-import { runGjcReviewController, type GjcLaneLauncher } from "./gjc-review-controller.js";
+import { GjcLaneGenerationExhaustedError, runGjcReviewController, type GjcLaneLauncher } from "./gjc-review-controller.js";
 import { DEFAULT_GJC_PRESET } from "../config/gjc-preset.js";
 import { createProductionLaneLauncher } from "./gjc-production-lane-launcher.js";
 import type { GjcHostModelTransport } from "./gjc-production-lane-launcher.js";
@@ -716,6 +716,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ...(options.metrics === undefined ? {} : { metrics: options.metrics }),
       });
       } catch (error) {
+        if (error instanceof GjcLaneGenerationExhaustedError) {
+          return {
+            verdict: "OWNER_CONFIRMATION_REQUIRED",
+            detail: { reason: error.message, lanes: error.results.map((result) => ({ lane: result.lane, status: result.status, output: result.output.slice(0, 1_000), outputDigest: result.outputDigest })) },
+            completion: "cancel",
+          };
+        }
         if (error instanceof Error && error.name === "AbortError") {
           options.repositories.cancelReviewGeneration({
             jobId: job.id,

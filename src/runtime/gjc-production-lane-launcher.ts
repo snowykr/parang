@@ -57,7 +57,8 @@ export class GjcProductionLaneTimeoutError extends Error {
 export class GjcLaneFailureError extends Error {
   readonly kind = "lane_failure" as const;
   constructor(readonly diagnostics: GjcLaneFailureDiagnostics, message: string) {
-    super(`isolated lane failed [${diagnostics.category}]: ${message}`);
+    const root = diagnostics.rootError ?? message;
+    super(`isolated lane failed [${diagnostics.category}]: ${root}${diagnostics.rootCause === undefined ? "" : `; cause=${diagnostics.rootCause}`}`);
     this.name = "GjcLaneFailureError";
     Object.setPrototypeOf(this, new.target.prototype);
   }

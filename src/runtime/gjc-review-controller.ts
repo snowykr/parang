@@ -13,6 +13,39 @@ import { parseControllerSynthesisDecisionV1 } from "../../contracts/review-contr
 import { GjcControllerCapabilities } from "./gjc-controller-capabilities.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 
+export class GjcLaneGenerationExhaustedError extends Error {
+  readonly kind = "lane_generation_exhausted" as const;
+  constructor(readonly generation: ReviewGeneration, readonly results: readonly ControllerLaneResultV1[]) {
+    super("All review lanes exhausted their transient retry budgets; synthesis was not attempted");
+    this.name = "GjcLaneGenerationExhaustedError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+function retryableLaneFailure(error: unknown): boolean {
+  if (error !== null && typeof error === "object") {
+    const diagnostics = "diagnostics" in error ? error.diagnostics : undefined;
+    if (diagnostics !== null && typeof diagnostics === "object" && (diagnostics as { retryable?: unknown }).retryable === true) return true;
+    if ("kind" in error && (error as { kind?: unknown }).kind === "timeout") return true;
+  }
+  if (error instanceof Error && /(?:disconnected|transport|network|worker exit(?:ed)?)/i.test(error.message)) return true;
+  return false;
+}
+
+function failedLaneResult(lane: ReviewLaneV1, allocation: { readonly id: string; readonly generation: number }, snapshot: ReviewFactSnapshotV1, error: unknown): ControllerLaneResultV1 {
+  const diagnostics = error !== null && typeof error === "object" && "diagnostics" in error && error.diagnostics !== null && typeof error.diagnostics === "object"
+    ? error.diagnostics as { rootError?: unknown; rootCause?: unknown }
+    : undefined;
+  const rootError = typeof diagnostics?.rootError === "string" ? diagnostics.rootError : String(error);
+  const rootCause = typeof diagnostics?.rootCause === "string" ? `; cause=${diagnostics.rootCause}` : "";
+  const message = `${rootError}${rootCause}`.slice(0, 1_000);
+  return {
+    schemaVersion: 1, allocationId: allocation.id, generation: snapshot.generation, lane, status: "FAILED", snapshotDigest: snapshot.digest,
+    output: message || "Lane failed without a bounded diagnostic.", outputDigest: sha256Hex(message || "Lane failed without a bounded diagnostic."), findings: [],
+    limitations: ["Lane did not produce a structured completion artifact."], coverage: "No complete lane artifact was produced.",
+  };
+}
+
 export interface GjcLaneLaunch {
   readonly protocolSessionNonce: string;
   readonly protocolLaneNonce: string;
@@ -119,7 +152,7 @@ export class GjcReviewController {
           this.metrics?.allocation(state.toLowerCase() as "succeeded" | "failed" | "cancelled");
           if (state === "SUCCEEDED") return launched.result;
           if (state === "CANCELLED") return launched.result;
-          retryPermit = { allocationId: allocation.id, sessionId: allocation.sessionId, generation: allocation.generation, lane: allocation.lane, attempt: allocation.attempt, snapshotDigest: allocation.snapshotDigest };
+          return launched.result;
         } catch (error) {
           if (consumed) throw error;
           if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("review generation cancelled");
@@ -161,7 +194,9 @@ export class GjcReviewController {
             throw error;
           }
           this.metrics?.allocation("failed");
+          if (!retryableLaneFailure(error) || allocation.attempt >= allocation.maxAttempts) return failedLaneResult(lane, allocation, snapshot, error);
           retryPermit = { allocationId: allocation.id, sessionId: allocation.sessionId, generation: allocation.generation, lane: allocation.lane, attempt: allocation.attempt, snapshotDigest: allocation.snapshotDigest };
+          await new Promise<void>((resolve) => setTimeout(resolve, Math.min(2_000, 100 * 2 ** Math.max(0, allocation.attempt - 1))));
         } finally {
           if (heartbeat !== undefined) clearInterval(heartbeat);
         }
@@ -213,6 +248,10 @@ export async function runGjcReviewController(input: {
       admittedLanes = true;
       workflow = controller.run(input.generation, controllerSessionId, input.controllerTaskId, input.preset, input.snapshot, abortController);
       laneResults = await workflow;
+      if (laneResults.some((result) => result.status !== "COMPLETE" && result.status !== "INCONCLUSIVE")) {
+        input.stores.failReviewGeneration(input.generation, "All lanes exhausted or produced non-retryable failures; synthesis was not attempted");
+        throw new GjcLaneGenerationExhaustedError(input.generation, laneResults);
+      }
       return {
         generation: input.generation.generation,
         admittedLanes: ["A1", "A2", "A3", "A4", "A5"],

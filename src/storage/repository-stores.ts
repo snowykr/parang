@@ -545,6 +545,27 @@ export class Repositories extends RepositoryWork {
     });
   }
 
+  /** Terminalizes a controller generation after all lanes have exhausted their
+   * bounded, transient-only retry budget; synthesis must not be attempted. */
+  failReviewGeneration(generation: ReviewGeneration, reason: string): boolean {
+    return this.database.transaction(() => {
+      const session = generation.jobId === undefined
+        ? this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
+          "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+        ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation)
+        : this.database.sqlite.query<{ id: string }, [string, number, string]>(
+          "SELECT id FROM review_sessions WHERE job_id = ? AND generation = ? AND preset_id = ?",
+        ).get(generation.jobId, generation.generation, generation.presetId);
+      if (!session) return false;
+      const timestamp = now();
+      this.database.sqlite.query(
+        "UPDATE review_sessions SET state = 'FAILED', cancellation_reason = COALESCE(cancellation_reason, ?), updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+      ).run(reason, timestamp, timestamp, session.id);
+      this.appendAudit(generation.repositoryId, "review.generation.failed", session.id, { reason });
+      return true;
+    });
+  }
+
   acceptReviewIngress(source: string, dedupeKey: string, payloadHash: string, sessionId?: string): boolean {
     return this.database.transaction(() => {
       const existing = this.database.sqlite.query<{ payload_hash: string }, [string, string]>(
