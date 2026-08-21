@@ -4,6 +4,7 @@ import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob, Verdict } from "../../storage/repositories.js";
+import type { CompletedReviewObservation } from "../../storage/repository-types.js";
 import type { ReviewExecution } from "../../workers/scheduler.js";
 import { processCiObservation, type CiObservation } from "../../workers/ci-gate.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
@@ -28,6 +29,8 @@ export interface DaemonRuntime {
   readonly webhookHeartbeatIntervalMs?: number;
   /** Authenticated startup and periodic discovery of currently open GitHub pull requests. */
   readonly discoverOpenPullRequests?: (repository: RepositoryConfig) => Promise<readonly CiObservation[]>;
+  /** Authenticated startup and periodic projection of currently resolved reviews. */
+  readonly discoverCompletedReviews?: (repository: RepositoryConfig) => Promise<readonly CompletedReviewObservation[]>;
   /** Whether the authenticated reviewer is currently requested on this exact head. */
   readonly isReviewRequested?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<boolean>;
   /** Replays an uncertain review publication from its durable completed result. */
@@ -89,6 +92,7 @@ export function startDaemonLifecycle(
   let activeReviewWorkers = 0;
   let refreshingCi = false;
   let discovering = false;
+  let refreshingCompleted = false;
   const diagnose = (component: DaemonDiagnostic["component"], error: unknown): void => {
     if (runtime.diagnose) runtime.diagnose({ component, error });
     else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { component, error });
@@ -181,10 +185,32 @@ export function startDaemonLifecycle(
       diagnose("reconciliation", error);
     } finally { refreshingCi = false; }
   };
+  const refreshCompletedReviews = async (): Promise<void> => {
+    if (stopped || refreshingCompleted || !runtime.discoverCompletedReviews) return;
+    refreshingCompleted = true;
+    try {
+      for (const stored of repositories.listEnabledRepositories()) {
+        if (stopped) break;
+        const repository = policyRepository(stored);
+        const discovered = await runtime.discoverCompletedReviews(repository);
+        const unique = new Set<string>();
+        for (const observation of discovered) {
+          const key = `${observation.repositoryId}:${observation.pullRequestNumber}`;
+          if (observation.repositoryId !== repository.id || !Number.isSafeInteger(observation.pullRequestNumber) || observation.pullRequestNumber < 1 || !/^[0-9a-f]{40}$/i.test(observation.headSha) || (observation.status === "RESOLVED" && (observation.reviewState === undefined || observation.submittedAt === undefined)) || (observation.status === "MERGED" && (observation.reviewState !== "CHANGES_REQUESTED" || observation.submittedAt === undefined)) || unique.has(key)) {
+            throw new Error("Completed review discovery returned an invalid or duplicate observation");
+          }
+          unique.add(key);
+        }
+        for (const observation of discovered) repositories.recordCompletedReviewSnapshot(observation);
+      }
+    } catch (error) {
+      diagnose("reconciliation", error);
+    } finally { refreshingCompleted = false; }
+  };
   const reconcilePeriodically = async (): Promise<void> => {
     if (stopped || periodicReconciliation) return;
     periodicReconciliation = true;
-    try { await reconcile(); await refreshPendingCi(); await discoverOpenPullRequests(); } finally { periodicReconciliation = false; }
+    try { await reconcile(); await refreshPendingCi(); await discoverOpenPullRequests(); await refreshCompletedReviews(); } finally { periodicReconciliation = false; }
   };
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
   if (!Number.isSafeInteger(configuredMaxConcurrentReviews) || configuredMaxConcurrentReviews < 1 || configuredMaxConcurrentReviews > MAX_DASHBOARD_CONCURRENCY) throw new TypeError(`maxConcurrentReviews must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
@@ -248,6 +274,7 @@ export function startDaemonLifecycle(
       diagnose("reconciliation", error);
     }
     await discoverOpenPullRequests();
+    await refreshCompletedReviews();
     await reconcile();
     await refreshPendingCi();
     review();

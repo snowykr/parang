@@ -72,6 +72,21 @@ export async function getPullRequestCommitMessages(run: Run, pr: PullRequestRef)
   return values.map((entry) => string(object(object(entry).commit).message, "commit.message"));
 }
 
+export async function getPullRequestCommitShas(run: Run, pr: PullRequestRef): Promise<readonly string[]> {
+  assertPullRequestRef(pr);
+  const slug = repositorySlug(pr);
+  const pull = object(parseJson((await run(["api", `repos/${slug}/pulls/${pr.number}`, "--method", "GET"])).stdout));
+  if (number(pull.commits, "commits") > 250) throw new Error("Pull request commit history exceeds GitHub's 250-commit API limit");
+  const values = slurpedPaginatedArray((await run(["api", `repos/${slug}/pulls/${pr.number}/commits?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh pull request commits JSON must be a slurped array");
+  const shas = values.map((entry) => {
+    const sha = string(object(entry).sha, "sha");
+    assertHeadSha(sha);
+    return sha;
+  });
+  if (shas.length === 0) throw new Error("Pull request commit history is empty");
+  return shas;
+}
+
 export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promise<readonly PullRequestReview[]> {
   assertPullRequestRef(pr);
   const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh pull request reviews JSON must be a slurped array");

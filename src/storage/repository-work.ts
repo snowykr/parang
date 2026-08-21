@@ -26,6 +26,8 @@ const TERMINAL_ERROR_LIMIT = 2_000;
 const DASHBOARD_JOB_LIMIT = 200;
 const DASHBOARD_STOPPED_JOB_LIMIT = 50;
 export const COMPLETED_REVIEW_FRESH_MS = 120_000;
+export const MERGED_REVIEW_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
 export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 function terminalError(error: string): string {
@@ -102,7 +104,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
     const inactive = this.database.sqlite.query<DashboardJobRow, []>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
-      WHERE review_jobs.state = 'FAILED' OR (review_jobs.state = 'CANCELLED' AND review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))
+      WHERE (review_jobs.state = 'FAILED' OR (review_jobs.state = 'CANCELLED' AND review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat')))
+      AND NOT EXISTS (
+        SELECT 1 FROM completed_review_snapshots AS snapshot
+        WHERE snapshot.repository_id = review_jobs.repository_id AND snapshot.pull_request_number = review_jobs.pull_request_number
+          AND snapshot.status IN ('STALE', 'MERGED')
+          AND NOT EXISTS (
+            SELECT 1 FROM completed_review_snapshots AS newer
+            WHERE newer.repository_id = snapshot.repository_id AND newer.pull_request_number = snapshot.pull_request_number
+              AND newer.rowid > snapshot.rowid
+          )
+      )
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`).all();
     const mapDashboardJob = (row: DashboardJobRow, cancellable: boolean) => ({
@@ -135,6 +147,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       status: row.status,
     }));
     const completedCutoff = new Date(Date.now() - COMPLETED_REVIEW_FRESH_MS).toISOString();
+    const mergedCutoff = new Date(Date.now() - MERGED_REVIEW_RETENTION_MS).toISOString();
     const completedReviews = this.database.sqlite.query<{
       repository_id: string;
       pull_request_number: number;
@@ -142,12 +155,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       name: string;
       github_host: string | null;
       head_sha: string;
+      status: "RESOLVED" | "MERGED";
       review_state: CompletedReviewState;
       submitted_at: string;
-    }, [string]>(`SELECT current.repository_id, current.pull_request_number, repositories.owner, repositories.name, repositories.github_host, current.head_sha, current.review_state, current.submitted_at
+    }, [string, string]>(`SELECT current.repository_id, current.pull_request_number, repositories.owner, repositories.name, repositories.github_host, current.head_sha, current.status, current.review_state, current.submitted_at
       FROM completed_review_snapshots AS current
       JOIN repositories ON repositories.id = current.repository_id
-      WHERE current.status = 'RESOLVED' AND current.review_state IS NOT NULL AND current.submitted_at IS NOT NULL AND current.observed_at >= ?
+      WHERE ((current.status = 'RESOLVED' AND current.observed_at >= ?) OR (current.status = 'MERGED' AND current.observed_at >= ?))
+      AND current.review_state IS NOT NULL AND current.submitted_at IS NOT NULL
       AND NOT EXISTS (
         SELECT 1 FROM completed_review_snapshots AS newer
         WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number
@@ -171,13 +186,14 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
       )
       ORDER BY current.rowid DESC
-      LIMIT ${DASHBOARD_JOB_LIMIT}`).all(completedCutoff).map((row) => ({
+      LIMIT ${DASHBOARD_JOB_LIMIT}`).all(completedCutoff, mergedCutoff).map((row) => ({
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
       pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
       headSha: row.head_sha,
       reviewState: row.review_state,
       submittedAt: row.submitted_at,
+      ...(row.status === "MERGED" ? { tag: MERGED_WITHOUT_FIX_TAG } : {}),
     }));
     return { jobs, waitingForCi, completedReviews, queueDepth: this.queuedReviewDepth(), concurrency: { target, active } };
   }
@@ -262,6 +278,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!Number.isSafeInteger(snapshot.pullRequestNumber) || snapshot.pullRequestNumber < 1) throw new TypeError("completed review pull request number must be a positive safe integer");
     if (!/^[0-9a-f]{40}$/i.test(snapshot.headSha)) throw new TypeError("completed review head SHA must be a 40-character Git commit ID");
     if (snapshot.status === "RESOLVED" && snapshot.reviewState === undefined) throw new TypeError("resolved completed review requires a review state");
+    if (snapshot.status === "MERGED" && (snapshot.reviewState !== "CHANGES_REQUESTED" || snapshot.submittedAt === undefined)) throw new TypeError("merged completed review requires CHANGES_REQUESTED review state and submitted time");
     const id = randomUUID();
     this.database.sqlite.query("INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(id, snapshot.repositoryId, snapshot.pullRequestNumber, snapshot.headSha, snapshot.status, snapshot.reviewState ?? null, snapshot.staleReason ?? null, snapshot.submittedAt ?? null, snapshot.observedAt ?? now());
@@ -271,7 +288,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   listOpenCompletedReviewSnapshots(maxAgeMs = Number.POSITIVE_INFINITY): readonly CompletedReviewSnapshot[] {
     const rows = Number.isFinite(maxAgeMs)
       ? this.database.sqlite.query<{
-        repository_id: string; pull_request_number: number; head_sha: string; status: "RESOLVED" | "STALE"; review_state: CompletedReviewState | null; stale_reason: string | null; submitted_at: string | null; observed_at: string;
+        repository_id: string; pull_request_number: number; head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; review_state: CompletedReviewState | null; stale_reason: string | null; submitted_at: string | null; observed_at: string;
       }, [string]>(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at
         FROM completed_review_snapshots AS current
         WHERE current.observed_at >= ? AND NOT EXISTS (
@@ -280,7 +297,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND newer.rowid > current.rowid
         ) ORDER BY current.rowid DESC`).all(new Date(Date.now() - maxAgeMs).toISOString())
       : this.database.sqlite.query<{
-        repository_id: string; pull_request_number: number; head_sha: string; status: "RESOLVED" | "STALE"; review_state: CompletedReviewState | null; stale_reason: string | null; submitted_at: string | null; observed_at: string;
+        repository_id: string; pull_request_number: number; head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; review_state: CompletedReviewState | null; stale_reason: string | null; submitted_at: string | null; observed_at: string;
       }, []>(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at
         FROM completed_review_snapshots AS current
         WHERE NOT EXISTS (
@@ -299,10 +316,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       observedAt: row.observed_at,
     }));
   }
-  /** Historical completed jobs are candidate seeds only; they never render directly. */
-  listCompletedReviewCandidates(repositoryId: string): readonly { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }[] {
+  /** Historical terminal jobs are candidate seeds only; they never render directly. */
+  listTerminalReviewCandidates(repositoryId: string): readonly { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }[] {
     return this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
-      "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE repository_id = ? AND state = 'COMPLETED' ORDER BY finished_at DESC, rowid DESC LIMIT 100",
+      "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE repository_id = ? AND (state = 'COMPLETED' OR state = 'FAILED' OR (state = 'CANCELLED' AND error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))) ORDER BY finished_at DESC, rowid DESC LIMIT 100",
     ).all(repositoryId).map((row) => ({ repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha }));
   }
   recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false, force = false, priority = 0): ReviewJob | null {

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -460,6 +460,28 @@ CREATE TABLE completed_review_snapshots (
   submitted_at TEXT,
   observed_at TEXT NOT NULL
 );
+CREATE INDEX completed_review_snapshots_current ON completed_review_snapshots(repository_id, pull_request_number, observed_at DESC, id DESC);
+`,
+  },
+  {
+    version: 27,
+    sql: `
+CREATE TABLE completed_review_snapshots_v27 (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('RESOLVED', 'STALE', 'MERGED')),
+  review_state TEXT CHECK (review_state IN ('APPROVED', 'CHANGES_REQUESTED', 'COMMENTED')),
+  stale_reason TEXT,
+  submitted_at TEXT,
+  observed_at TEXT NOT NULL
+);
+INSERT INTO completed_review_snapshots_v27 (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at)
+  SELECT id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at
+  FROM completed_review_snapshots;
+DROP TABLE completed_review_snapshots;
+ALTER TABLE completed_review_snapshots_v27 RENAME TO completed_review_snapshots;
 CREATE INDEX completed_review_snapshots_current ON completed_review_snapshots(repository_id, pull_request_number, observed_at DESC, id DESC);
 `,
   },

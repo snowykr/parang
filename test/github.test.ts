@@ -218,6 +218,33 @@ test("review gateway accepts the REST review shape and rejects incomplete review
   }));
   await expect(malformed.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("commit_id");
 });
+test("pull request commit SHA gateway preserves order and fails closed on malformed or oversized history", async () => {
+  const expected = ["a".repeat(40), "b".repeat(40)];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[1] === "repos/acme/widget/pulls/42") return { exitCode: 0, stdout: JSON.stringify({ commits: 2 }), stderr: "" };
+    return { exitCode: 0, stdout: JSON.stringify([[{ sha: expected[0] }], [{ sha: expected[1] }]]), stderr: "" };
+  });
+  await expect(gateway.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual(expected);
+
+  const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => ({
+    exitCode: 0,
+    stdout: input.args[1] === "repos/acme/widget/pulls/42" ? JSON.stringify({ commits: 1 }) : JSON.stringify([[{ sha: "not-a-sha" }]]),
+    stderr: "",
+  }));
+  await expect(malformed.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("Git commit ID");
+
+  const empty = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => ({
+    exitCode: 0,
+    stdout: input.args[1] === "repos/acme/widget/pulls/42" ? JSON.stringify({ commits: 0 }) : JSON.stringify([[]]),
+    stderr: "",
+  }));
+  await expect(empty.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("commit history is empty");
+
+  const oversized = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0, stdout: JSON.stringify({ commits: 251 }), stderr: "",
+  }));
+  await expect(oversized.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("250-commit");
+});
 test("review request timeline preserves reviewer and request timestamp", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,

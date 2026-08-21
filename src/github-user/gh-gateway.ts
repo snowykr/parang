@@ -1,6 +1,6 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
+import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 
 export interface GitHubUserIdentity { readonly login: string; }
@@ -36,6 +36,7 @@ export interface GhGateway {
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
   getPullRequestReviewRequests?(pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]>;
   getPullRequestCommitMessages?(pr: PullRequestRef): Promise<readonly string[]>;
+  getPullRequestCommitShas?(pr: PullRequestRef): Promise<readonly string[]>;
   preflightRepository?(repository: Readonly<{ owner: string; name: string; defaultBranch: string }>, expectedLogin?: string): Promise<RepositoryPreflight>;
   createPullRequestWebhook?(repository: Readonly<{ owner: string; name: string }>, url: string, secret: string): Promise<GitHubWebhook>;
   removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
@@ -83,6 +84,7 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     getPullRequestReviews: (pr) => getPullRequestReviews(run, pr),
     getPullRequestReviewRequests: (pr) => getPullRequestReviewRequests(run, pr),
     getPullRequestCommitMessages: (pr) => getPullRequestCommitMessages(run, pr),
+    getPullRequestCommitShas: (pr) => getPullRequestCommitShas(run, pr),
     async preflightFormalReview(pr): Promise<void> {
       assertPullRequestRef(pr);
       await gateway.verifyUser();

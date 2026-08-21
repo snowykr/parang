@@ -179,7 +179,8 @@ test("dashboard completed lane renders only the server-projected review evidence
     const page = await (await handler({ status: () => ({ ...status, concurrency: { target: 3, active: 0 } }) })(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
     expect(page).toContain("stateName.startsWith('COMPLETED')");
     expect(page).toContain("status.completedReviews");
-    expect(page).toContain("state:'COMPLETED · '+item.reviewState");
+    expect(page).toContain("item.tag==='MERGED WITHOUT FIX'?'MERGED WITHOUT FIX':'COMPLETED · '+item.reviewState");
+    expect(page).toContain("state==='MERGED WITHOUT FIX'");
     expect(page).toContain("verdict-changes");
     expect(page).toContain("verdict-approved");
     expect(page).toContain("state.slice('COMPLETED · '.length)");
@@ -397,6 +398,22 @@ test("dashboard session cancellation durably transitions the session before abor
   } finally {
     database.close();
   }
+});
+
+test("dashboard renders the merged-without-fix exception as a completed tag", async () => {
+  const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [{
+    repositoryId: "repo",
+    pullRequestNumber: 10,
+    pullRequestUrl: "https://github.com/acme/widget/pull/10",
+    headSha: "f".repeat(40),
+    reviewState: "CHANGES_REQUESTED",
+    submittedAt: "2026-08-20T00:01:00.000Z",
+    tag: "MERGED WITHOUT FIX",
+  }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const page = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  expect(page).toContain("MERGED WITHOUT FIX");
+  expect(page).toContain("state==='MERGED WITHOUT FIX'");
+  expect(page).toContain("chip.classList.add('verdict-changes')");
 });
 
 test("dashboard separates invalid review requests from upstream failures", async () => {

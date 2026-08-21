@@ -62,7 +62,7 @@ export interface DashboardWaitingCi {
   readonly headSha: string;
   readonly status: "PENDING" | "FAILED";
 }
-export type CompletedReviewStatus = "RESOLVED" | "STALE";
+export type CompletedReviewStatus = "RESOLVED" | "STALE" | "MERGED";
 export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
 export interface DashboardCompletedReview {
   readonly repositoryId: string;
@@ -72,6 +72,7 @@ export interface DashboardCompletedReview {
   readonly headSha: string;
   readonly reviewState: CompletedReviewState;
   readonly submittedAt: string;
+  readonly tag?: "MERGED WITHOUT FIX";
 }
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;

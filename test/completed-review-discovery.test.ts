@@ -1,0 +1,166 @@
+import { expect, test } from "bun:test";
+import { createProductionRuntime } from "../src/runtime/production.js";
+import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import type { CommandResult } from "../src/github-user/types.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+
+const head = (digit: string): string => digit.repeat(40);
+const repository = {
+  id: "repo-discovery",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  requirePassedCi: false,
+  reviewConfigId: "c".repeat(64),
+};
+const config = { providers: { github: {} }, repositories: [repository] };
+const reviewAt = "2026-08-20T00:01:00.000Z";
+const requestAt = "2026-08-19T00:01:00.000Z";
+
+function pullRequest(number: number, state: string, headRefOid = head(String(number % 10))): PullRequestData {
+  return {
+    number,
+    authorLogin: "author",
+    headRefOid,
+    baseRefOid: head("b"),
+    baseRefName: "main",
+    title: "PR",
+    body: "",
+    state,
+    isDraft: false,
+    mergeable: "MERGEABLE",
+  };
+}
+
+function review(state: string, commitId: string, submittedAt = reviewAt): PullRequestReview {
+  return { state, commitId, login: "reviewer", submittedAt };
+}
+
+function gatewayFor(
+  pullRequests: ReadonlyMap<number, PullRequestData>,
+  reviews: ReadonlyMap<number, readonly PullRequestReview[]>,
+  commits: ReadonlyMap<number, readonly string[]> = new Map(),
+): GhGateway {
+  const requested = [...pullRequests.values()].map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid }));
+  return {
+    verifyUser: async () => ({ login: "reviewer" }),
+    listReviewRequestedPullRequests: async () => requested,
+    listReviewedByMePullRequests: async () => [],
+    getPullRequest: async (pr) => {
+      const value = pullRequests.get(pr.number);
+      if (!value) throw new Error(`missing PR ${pr.number}`);
+      return value;
+    },
+    getPullRequestChecks: async () => [],
+    getPullRequestReviews: async (pr) => reviews.get(pr.number) ?? [],
+    getPullRequestReviewRequests: async (pr) => {
+      if (pr.number >= 3) throw new Error("merged PR review-request timing must not be consulted");
+      return [{ login: "reviewer", requestedAt: requestAt }];
+    },
+    getPullRequestCommitShas: async (pr) => {
+      const value = commits.get(pr.number);
+      if (!value) throw new Error(`missing commit history ${pr.number}`);
+      return value;
+    },
+    run: async (): Promise<CommandResult> => ({ exitCode: 0, stdout: "", stderr: "" }),
+  };
+}
+
+test("completed-review discovery is open-only except for exact-SHA merged without fix", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pullRequests = new Map<number, PullRequestData>([
+      [1, pullRequest(1, "OPEN")],
+      [2, pullRequest(2, "CLOSED")],
+      [3, pullRequest(3, "MERGED")],
+      [4, pullRequest(4, "MERGED")],
+      [5, pullRequest(5, "MERGED")],
+      [6, pullRequest(6, "MERGED")],
+      [7, pullRequest(7, "MERGED")],
+      [8, pullRequest(8, "MERGED")],
+      [9, pullRequest(9, "MERGED")],
+    ]);
+    const reviews = new Map<number, readonly PullRequestReview[]>([
+      [1, [review("CHANGES_REQUESTED", head("1"))]],
+      [3, [review("CHANGES_REQUESTED", head("3"))]],
+      [4, [review("CHANGES_REQUESTED", head("4"))]],
+      [5, [review("CHANGES_REQUESTED", head("5"), "2026-08-20T00:01:00.000Z"), review("APPROVED", head("5"), "2026-08-21T00:01:00.000Z")]],
+      [6, [review("CHANGES_REQUESTED", head("6")), review("DISMISSED", head("6"), "2026-08-21T00:01:00.000Z")]],
+      [7, [review("CHANGES_REQUESTED", head("7"))]],
+      [8, [review("CHANGES_REQUESTED", head("8"))]],
+      [9, [review("CHANGES_REQUESTED", head("9")), review("COMMENTED", head("9"), "2026-08-21T00:01:00.000Z")]],
+    ]);
+    const commits = new Map<number, readonly string[]>([
+      [3, [head("3")]],
+      [4, [head("9")]],
+      [5, [head("5")]],
+      [6, [head("6")]],
+      [7, [head("7")]],
+      [9, [head("9")]],
+    ]);
+    const runtime = await createProductionRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-test" },
+      seams: {
+        gateway: gatewayFor(pullRequests, reviews, commits),
+        launchLane: async () => { throw new Error("discovery test must not launch review lanes"); },
+      },
+    });
+
+    const observations = await runtime.discoverCompletedReviews?.(repository);
+    expect(observations).toEqual(expect.arrayContaining([
+      { repositoryId: repository.id, pullRequestNumber: 1, headSha: head("1"), status: "RESOLVED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt },
+      { repositoryId: repository.id, pullRequestNumber: 2, headSha: head("2"), status: "STALE", staleReason: "closed" },
+      { repositoryId: repository.id, pullRequestNumber: 3, headSha: head("3"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt },
+      { repositoryId: repository.id, pullRequestNumber: 4, headSha: head("4"), status: "STALE", staleReason: "merged_with_fix" },
+      { repositoryId: repository.id, pullRequestNumber: 5, headSha: head("5"), status: "STALE", staleReason: "merged" },
+      { repositoryId: repository.id, pullRequestNumber: 6, headSha: head("6"), status: "STALE", staleReason: "merged" },
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head("7"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt },
+      { repositoryId: repository.id, pullRequestNumber: 9, headSha: head("9"), status: "STALE", staleReason: "merged" },
+    ]));
+    expect(observations?.some((observation) => observation.pullRequestNumber === 8)).toBeFalse();
+
+    for (const observation of observations ?? []) repositories.recordCompletedReviewSnapshot(observation);
+    expect(repositories.dashboardStatus().completedReviews).toEqual(expect.arrayContaining([{
+      repositoryId: repository.id,
+      pullRequestNumber: 1,
+      pullRequestUrl: "https://github.com/acme/widget/pull/1",
+      headSha: head("1"),
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: reviewAt,
+    }, {
+      repositoryId: repository.id,
+      pullRequestNumber: 3,
+      pullRequestUrl: "https://github.com/acme/widget/pull/3",
+      headSha: head("3"),
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: reviewAt,
+      tag: "MERGED WITHOUT FIX",
+    }]));
+    expect(repositories.dashboardStatus().completedReviews?.some((item) => item.pullRequestNumber === 4)).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("terminal dashboard discovery seeding does not admit queued work or alter queue depth", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 12, head("2"), "PASSED", undefined, { baseSha: head("b"), reviewConfigId: repository.reviewConfigId });
+    expect(queued?.state).toBe("QUEUED");
+    expect(repositories.queuedReviewDepth()).toBe(1);
+    expect(repositories.listTerminalReviewCandidates(repository.id)).toEqual([]);
+    expect(repositories.queuedReviewDepth()).toBe(1);
+  } finally {
+    database.close();
+  }
+});

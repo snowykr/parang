@@ -5,6 +5,7 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { dirname, resolve } from "node:path";
 
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
+import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
 import { processCiObservation, type CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
 import { StructuredLogger } from "../observability/logger.js";
@@ -89,24 +90,33 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const hasNewReviewRequest = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> =>
     await newReviewRequestAt(repository, pullRequestNumber, headSha) !== undefined;
   const discoverCompletedReviews = async (repository: RepositoryConfig): Promise<readonly CompletedReviewObservation[]> => {
-    if (repository.provider !== "github" || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests) {
+    if (repository.provider !== "github" || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests || !gateway.getPullRequestCommitShas) {
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
+    }
+    const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
+    const cachedMerged = new Set<number>();
+    for (const snapshot of storedSnapshots) {
+      if (snapshot.repositoryId !== repository.id || snapshot.status !== "MERGED" || snapshot.observedAt === undefined) continue;
+      const observedAt = Date.parse(snapshot.observedAt);
+      if (Number.isFinite(observedAt) && observedAt >= Date.now() - MERGED_REVIEW_RETENTION_MS) cachedMerged.add(snapshot.pullRequestNumber);
     }
     const candidates = new Map<number, string>();
     if (gateway.listReviewRequestedPullRequests) {
       for (const pullRequest of await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })) {
-        candidates.set(pullRequest.number, pullRequest.headSha);
+        if (!cachedMerged.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
       }
     }
     if (gateway.listReviewedByMePullRequests) {
       for (const pullRequest of await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })) {
-        if (!candidates.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
+        if (!cachedMerged.has(pullRequest.number) && !candidates.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
       }
     }
-    for (const snapshot of options.repositories.listOpenCompletedReviewSnapshots()) {
-      if (snapshot.repositoryId === repository.id) candidates.set(snapshot.pullRequestNumber, snapshot.headSha);
+    for (const snapshot of storedSnapshots) {
+      if (snapshot.repositoryId === repository.id && !cachedMerged.has(snapshot.pullRequestNumber)) candidates.set(snapshot.pullRequestNumber, snapshot.headSha);
     }
-    for (const candidate of options.repositories.listCompletedReviewCandidates(repository.id)) candidates.set(candidate.pullRequestNumber, candidate.headSha);
+    for (const candidate of options.repositories.listTerminalReviewCandidates(repository.id)) {
+      if (!cachedMerged.has(candidate.pullRequestNumber)) candidates.set(candidate.pullRequestNumber, candidate.headSha);
+    }
     const viewerLogin = viewer.login.toLowerCase();
     const bounded = [...candidates.entries()].slice(0, 100);
     const observations = await Promise.all(bounded.map(async ([pullRequestNumber, candidateHeadSha]): Promise<CompletedReviewObservation | undefined> => {
@@ -114,7 +124,21 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
         const current = await gateway.getPullRequest(pr);
         const headSha = current.headRefOid;
-        if (current.state !== "OPEN") {
+        if (current.state.toUpperCase() === "MERGED") {
+          const reviews = await gateway.getPullRequestReviews!(pr);
+          const latestReview = reviews.filter((review) => review.login.toLowerCase() === viewerLogin)
+            .sort((left, right) => Date.parse(right.submittedAt) - Date.parse(left.submittedAt))[0];
+          if (latestReview?.state.toUpperCase() !== "CHANGES_REQUESTED") {
+            return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "merged" };
+          }
+          const commitShas = await gateway.getPullRequestCommitShas!(pr);
+          const finalSha = commitShas[commitShas.length - 1];
+          if (finalSha === undefined || !/^[0-9a-f]{40}$/i.test(finalSha) || finalSha.toLowerCase() !== latestReview.commitId.toLowerCase()) {
+            return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "merged_with_fix" };
+          }
+          return { repositoryId: repository.id, pullRequestNumber, headSha: finalSha, status: "MERGED" as const, reviewState: "CHANGES_REQUESTED" as const, submittedAt: latestReview.submittedAt };
+        }
+        if (current.state.toUpperCase() !== "OPEN") {
           return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "closed" };
         }
         const [reviews, requests] = await Promise.all([gateway.getPullRequestReviews!(pr), gateway.getPullRequestReviewRequests!(pr)]);

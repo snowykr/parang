@@ -92,10 +92,13 @@ test("the contiguous comment fallback migration enables existing repositories", 
     }
     legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
       .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
+    legacy.query("INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at) VALUES (?, ?, ?, ?, 'RESOLVED', 'APPROVED', ?, ?)")
+      .run("snapshot-v26", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:02:00.000Z");
     legacy.close();
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 26 });
+    expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 27 });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -285,6 +288,41 @@ test("dashboard status projects failed reviews into the inactive lane", () => {
     if (!claimed?.claimToken) throw new Error("expected running review job");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "worker failed");
     expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: job.id, state: "FAILED", cancellable: false }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard history suppresses stale terminal PRs and tags only retained merged-without-fix evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: false, reviewConfigId: reviewIdentity.reviewConfigId };
+    repositories.upsertRepository(configured);
+    const fail = (pullRequestNumber: number, headSha: string): void => {
+      repositories.recordCiAndEnqueue(configured.id, pullRequestNumber, headSha, "FAILED", undefined, reviewIdentity);
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error("expected a running failed job");
+      repositories.failReviewJob(claimed.id, claimed.claimToken, "worker failed");
+    };
+    fail(7, "a".repeat(40));
+    fail(8, "b".repeat(40));
+    fail(9, "c".repeat(40));
+    const stopped = repositories.recordCiAndEnqueue(configured.id, 10, "d".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!stopped) throw new Error("expected a queued stopped job");
+    expect(repositories.cancelDashboardJob(stopped.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 8, headSha: "b".repeat(40), status: "STALE", staleReason: "closed" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 9, headSha: "c".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "STALE", staleReason: "closed" });
+    expect(repositories.dashboardStatus().jobs.map((job) => job.pullRequestNumber)).toEqual([7]);
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{
+      pullRequestNumber: 9,
+      reviewState: "CHANGES_REQUESTED",
+      tag: "MERGED WITHOUT FIX",
+    }]);
+    expect(() => repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "MERGED", reviewState: "APPROVED", submittedAt: "2026-08-20T00:00:00.000Z" })).toThrow(TypeError);
+    database.sqlite.query("UPDATE completed_review_snapshots SET observed_at = '2000-01-01T00:00:00.000Z' WHERE pull_request_number = 9").run();
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
   } finally {
     database.close();
   }
