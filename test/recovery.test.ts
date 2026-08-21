@@ -90,6 +90,23 @@ test("fresh enabled TOML repositories are provisioned through the lifecycle API"
     database.close();
   }
 });
+
+test("rate-limited startup webhook provisioning does not stop the daemon", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const config = { providers: {}, repositories: [{ ...repository, enabled: true }] };
+    repositories.seedRepository(repository);
+    await expect(provisionSeededRepositories(config, repositories, {
+      add: async () => { throw new Error("GitHub API rate limit exceeded"); },
+      remove: () => false,
+      list: () => [],
+      status: () => ({}),
+    })).resolves.toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
 test("startup repository seeding surfaces conflicting local repository identities", () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -410,7 +410,11 @@ export async function provisionSeededRepositories(config: ParangConfig, reposito
       }
       continue;
     }
-    await lifecycle.add(policyRepository(repository));
+    try {
+      await lifecycle.add(policyRepository(repository));
+    } catch (error) {
+      repositories.appendAudit(repository.id, "webhook.provision_failed", repository.externalId, { error: error instanceof Error ? error.message : String(error) });
+    }
   }
 }
 
