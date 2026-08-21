@@ -173,3 +173,13 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
   expect(calls).toEqual(["add:repo", "remove:repo", "session:live"]);
 });
+
+test("dashboard separates invalid review requests from upstream failures", async () => {
+  const request = (body: unknown) => new Request("http://localhost/dashboard/api/reviews", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const invalid = handler({ submitReview: () => { throw new TypeError("Pull request URL is invalid"); } });
+  expect((await invalid(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }))).status).toBe(400);
+  const unavailable = handler({ submitReview: () => { throw new Error("token leaked from upstream"); } });
+  const response = await unavailable(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
+  expect(response.status).toBe(502);
+  expect(await response.json()).toEqual({ error: "Unable to submit review to GitHub" });
+});

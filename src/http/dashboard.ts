@@ -222,11 +222,10 @@ function validText(value: unknown, maximum = 256): value is string {
 }
 
 function validRepository(value: Record<string, unknown>): value is Record<string, unknown> & RepositoryConfig {
-  if (!optionalKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"], ["requirePassedCi", "requiredCiChecks", "commentOnSelfReview", "reviewConfigId"])) return false;
+  if (!optionalKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"], ["requirePassedCi", "requiredCiChecks", "commentOnSelfReview"])) return false;
   if (!validId(value.id) || value.provider !== "github" || !validText(value.externalId, 256) || !validText(value.owner, 128) || !validText(value.name, 128) || !validText(value.defaultBranch, 256) || typeof value.enabled !== "boolean") return false;
   if (value.requirePassedCi !== undefined && typeof value.requirePassedCi !== "boolean") return false;
   if (value.commentOnSelfReview !== undefined && typeof value.commentOnSelfReview !== "boolean") return false;
-  if (value.reviewConfigId !== undefined && (!validText(value.reviewConfigId, 128) || !/^[a-f0-9]{64}$/i.test(value.reviewConfigId))) return false;
   if (value.requiredCiChecks !== undefined && (!Array.isArray(value.requiredCiChecks) || value.requiredCiChecks.some((check) => !validText(check, 256)))) return false;
   return true;
 }
@@ -246,13 +245,14 @@ function renderDashboard(): string {
 </style><style>
 /* VoltAgent awesome-design-md / linear.app: literal dark-system override. */
 :root{--bg:#010102;--panel:#0f1011;--panel-2:#141516;--line:#23252a;--line-strong:#23252a;--ink:#f7f8f8;--muted:#a0a0a8;--subtle:#6f7078;--purple:#5e6ad2;--purple-strong:#828fff;--green:#5e6ad2;--yellow:#828fff;--red:#5e6ad2;--blue:#828fff;--radius:8px}body{background:#010102}.brand-mark{background:#5e6ad2}.danger{background:#5e6ad2}.danger:hover{background:#828fff}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:0.01ms!important}}
 </style></head><body><main>
 <header class="topbar"><div><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v3H8v4h8v3H8v6H5V4Zm10 0h4v3h-4V4Z"/></svg></span><span>Parang control center</span></div><p class="subhead">Review operations at a glance</p></div><div class="top-actions"><button class="icon-button" id="refresh" type="button" title="Refresh dashboard" aria-label="Refresh dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 7.1A8 8 0 1 0 20 12h-2a6 6 0 1 1-1.8-4.3L14 10h6V4l-2.6 3.1Z"/></svg></button><button class="secondary" id="open-review" type="button">Request review</button></div></header>
 <nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Repositories</button></nav>
 <section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div><div class="metric-note">running now</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div><div class="metric-note">waiting for a slot</div></div><div class="metric"><div class="metric-label">Waiting on CI</div><div class="metric-value" id="metric-ci">—</div><div class="metric-note">latest head observation</div></div><div class="metric"><div class="metric-label">Concurrency</div><div class="metric-value" id="metric-concurrency">—</div><div class="metric-note">target capacity</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="1" max="32" step="1" inputmode="numeric" placeholder="Target"><button class="secondary" id="save-concurrency" type="button">Apply</button></div></div><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div id="board" class="board" aria-live="polite"></div></section>
 <section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Controller sessions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><div id="sessions" class="table-wrap"><div class="empty">Loading sessions…</div></div></section>
 <section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label">ID<input class="field" name="id" required pattern="[A-Za-z0-9._-]{1,128}"></label><label class="form-label">External ID<input class="field" name="externalId" required placeholder="org/repository"></label><label class="form-label">Owner<input class="field" name="owner" required></label><label class="form-label">Name<input class="field" name="name" required></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
-</main><dialog id="stop-dialog" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog>
+</main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog>
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,lastStatus:null};
 const message=$('message');
@@ -346,7 +346,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         const status = typeof result === "string" ? result : result.status;
         return json(typeof result === "string" ? { status } : result, status === "accepted" ? 202 : 200);
       } catch (error) {
-        return json({ error: error instanceof Error ? error.message : String(error) }, 422);
+        if (error instanceof TypeError) return json({ error: error.message }, 400);
+        return json({ error: "Unable to submit review to GitHub" }, 502);
       }
     }
     if (path === "/dashboard/api/repositories") {
@@ -363,7 +364,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     if (sessionCancel !== null) {
       if (options.controls.sessions === undefined) return json({ error: "session_adapter_unavailable" }, 503);
       if (!exactKeys(body, [])) return json({ error: "request body must be an empty object" }, 400);
-      const result = await options.controls.sessions.cancel(decodeURIComponent(sessionCancel[1]!));
+      const sessionId = sessionCancel[1]!;
+      if (!validId(sessionId)) return json({ error: "sessionId is invalid" }, 400);
+      const result = await options.controls.sessions.cancel(sessionId);
       return result === "cancelled" ? json({ status: result }) : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     return json({ error: "not_found" }, 404);
