@@ -32,10 +32,13 @@ export class Repositories extends RepositoryWork {
         if (!job || job.state !== "RUNNING" || job.repository_id !== generation.repositoryId || job.pull_request_number !== generation.pullRequestNumber || job.head_sha !== generation.headSha || job.base_sha !== generation.baseSha) {
           throw new Error(`Review job ${generation.jobId} is not running for this controller generation`);
         }
-        const linked = this.database.sqlite.query<{ id: string; generation: number }, [string]>(
-          "SELECT id, generation FROM review_sessions WHERE job_id = ?",
+        const linked = this.database.sqlite.query<{ id: string; generation: number; state: string }, [string]>(
+          "SELECT id, generation, state FROM review_sessions WHERE job_id = ?",
         ).get(generation.jobId);
-        if (linked && (linked.id !== sessionId || linked.generation !== generation.generation)) {
+        if (linked && ["SUCCEEDED", "FAILED", "CANCELLED"].includes(linked.state)) {
+          this.database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')").run(linked.id);
+        }
+        if (linked && !["SUCCEEDED", "FAILED", "CANCELLED"].includes(linked.state) && (linked.id !== sessionId || linked.generation !== generation.generation)) {
           throw new Error(`Review job ${generation.jobId} is already bound to another controller session`);
         }
       }
