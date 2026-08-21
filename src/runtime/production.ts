@@ -425,9 +425,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           completion: "cancel",
         };
       }
-      const controllerSessionId = randomUUID();
+      const requestedControllerSessionId = randomUUID();
       const reservation = options.repositories.reserveControllerGeneration({
-        sessionId: controllerSessionId,
+        sessionId: requestedControllerSessionId,
         jobId: job.id,
         repositoryId: job.repositoryId,
         pullRequestNumber: job.pullRequestNumber,
@@ -437,6 +437,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       });
       const generation = reservation.generation;
       const controllerTaskId = reservation.taskId;
+      // A retried execution of the same running job may reuse the durable
+      // reservation created by its predecessor. Always admit and track the
+      // identity returned by storage, never the newly generated request ID.
+      const controllerSessionId = reservation.sessionId;
       const createWorktree = options.seams?.createWorktree ?? createControllerWorktree;
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>>;
       try {
@@ -496,10 +500,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         worktree = await create();
       } catch (error) {
         if (error instanceof ControllerWorktreeOwnershipError) {
-          options.repositories.cancelReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message);
           if (error.classification === "active" || error.classification === "ambiguous") {
+            // An active or unresolved owner is never canceled by the retrying
+            // caller. Leave its durable reservation intact; reconciliation or
+            // the owner itself must establish terminal state.
             return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { reason: error.message }, completion: "cancel" };
           }
+          options.repositories.cancelReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message);
+          throw error;
         }
         options.repositories.cancelReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error instanceof Error ? error.message : String(error));
         throw error;

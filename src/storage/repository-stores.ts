@@ -8,8 +8,11 @@ const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 
 export class Repositories extends RepositoryWork {
-  /** Reserves a generation/session identity before touching the workspace filesystem. */
-  reserveControllerGeneration(identity: Omit<ReviewGeneration, "generation"> & { readonly sessionId: string }): { readonly generation: number; readonly taskId: string } {
+  /** Reserves a generation/session identity before touching the workspace filesystem.
+   * A retry for the same running job reuses its existing non-terminal reservation;
+   * it must not allocate another generation or bind a second session to the job.
+   */
+  reserveControllerGeneration(identity: Omit<ReviewGeneration, "generation"> & { readonly sessionId: string }): { readonly generation: number; readonly taskId: string; readonly sessionId: string } {
     if (!identity.sessionId) throw new TypeError("controller session identity is required");
     return this.database.transaction(() => {
       const timestamp = now();
@@ -24,6 +27,30 @@ export class Repositories extends RepositoryWork {
         if (!job || job.state !== "RUNNING" || job.repository_id !== identity.repositoryId || job.pull_request_number !== identity.pullRequestNumber || job.head_sha !== identity.headSha || job.base_sha !== identity.baseSha) {
           throw new Error(`Review job ${identity.jobId} is not running for this controller generation`);
         }
+        // Terminal rows retain job_id for historical linkage. Release that
+        // linkage before reserving a fresh generation; non-terminal rows are
+        // authoritative and are returned below for idempotent retry.
+        this.database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE job_id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')").run(identity.jobId);
+        const existing = this.database.sqlite.query<{
+          id: string;
+          generation: number;
+          task_id: string | null;
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          base_sha: string;
+          preset_id: string;
+          state: string;
+        }, [string]>(
+          "SELECT id, generation, task_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, state FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
+        ).get(identity.jobId);
+        if (existing) {
+          if (existing.repository_id !== identity.repositoryId || existing.pull_request_number !== identity.pullRequestNumber || existing.head_sha !== identity.headSha || existing.base_sha !== identity.baseSha || existing.preset_id !== identity.presetId) {
+            throw new Error(`Review job ${identity.jobId} is already bound to another controller generation`);
+          }
+          if (existing.task_id === null) throw new Error(`Review job ${identity.jobId} has an admitted controller session without a task binding`);
+          return { generation: existing.generation, taskId: existing.task_id, sessionId: existing.id };
+        }
       }
       const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
         "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
@@ -33,7 +60,7 @@ export class Repositories extends RepositoryWork {
       this.database.sqlite.query(
         "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
       ).run(identity.sessionId, identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId, generation, taskId, identity.jobId ?? null, timestamp, timestamp);
-      return { generation, taskId };
+      return { generation, taskId, sessionId: identity.sessionId };
     });
   }
 
@@ -106,6 +133,9 @@ export class Repositories extends RepositoryWork {
       const existing = this.database.sqlite.query<{ id: string; task_id: string | null; job_id: string | null }, [string, number, string, string, string, number]>(
         "SELECT id, task_id, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
       ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation);
+      // The reservation path has already inserted this exact row. Re-admitting
+      // the same session/task is intentionally a no-op, including after a
+      // worktree collision retry; only identity mismatches are rejected.
       if (existing && (existing.id !== sessionId || existing.task_id !== taskId)) throw new Error("review generation is already bound to another controller identity");
       if (existing && generation.jobId !== undefined && existing.job_id !== generation.jobId) throw new Error("review generation is already bound to another review job");
       if (!existing) this.database.sqlite.query(

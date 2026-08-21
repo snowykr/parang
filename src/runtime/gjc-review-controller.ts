@@ -131,8 +131,9 @@ export class GjcReviewController {
 }
 
 /**
- * Production entry point. A controller session is created in the caller's verified
- * worktree before any durable lane allocation; disposal is unconditional.
+ * Production entry point. The host reserves/adopts the controller session before
+ * worktree use; this function idempotently admits that durable identity before
+ * any lane allocation. Disposal is unconditional.
  */
 export async function runGjcReviewController(input: {
   readonly stores: Repositories;

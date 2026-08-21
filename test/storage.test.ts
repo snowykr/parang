@@ -30,13 +30,65 @@ test("controller generation reservation and ownership evidence are durable and a
       baseSha: reviewIdentity.baseSha,
       presetId: "preset-1",
     });
-    expect(reservation).toEqual({ generation: 1, taskId: `${job.id}:g1` });
+    expect(reservation).toEqual({ generation: 1, taskId: `${job.id}:g1`, sessionId });
     expect(repositories.controllerWorktreeEvidence(repository.id, 7, 1)).toEqual({
       sessions: [{ id: sessionId, state: "ADMITTED", jobId: job.id, finishedAt: null }],
       liveJobIds: [job.id],
     });
     repositories.appendAudit(repository.id, "controller.worktree.reclaim", "acme-widget-pr7-g1", { classification: "active", outcome: "kept" });
     expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("controller.worktree.reclaim")).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
+test("controller reservation retry reuses the same session and recovery preserves a live running-job reservation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const headSha = "d".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 4687, headSha, "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("review job was not claimed");
+    const first = repositories.reserveControllerGeneration({
+      sessionId: "d125-first",
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 4687,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+    });
+    repositories.admitControllerSession({
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 4687,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+      generation: first.generation,
+    }, first.sessionId, first.taskId);
+    const retried = repositories.reserveControllerGeneration({
+      sessionId: "d125-retry-must-not-win",
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 4687,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+    });
+    expect(retried).toEqual(first);
+    expect(() => repositories.admitControllerSession({
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 4687,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+      generation: retried.generation,
+    }, retried.sessionId, retried.taskId)).not.toThrow();
+    repositories.reconcileExpiredLeases();
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get(first.sessionId)).toEqual({ state: "ADMITTED" });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ?").get(job.id)).toEqual({ count: 1 });
   } finally { database.close(); }
 });
 
