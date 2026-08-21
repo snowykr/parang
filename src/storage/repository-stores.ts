@@ -473,6 +473,10 @@ export class Repositories extends RepositoryWork {
       const webhookLeaseCondition = recoverAll ? "1 = 1" : "claim_expires_at IS NULL OR claim_expires_at <= ?";
       const webhookLeaseParameters = recoverAll ? [] : [at];
       const jobError = "Worker lease expired during recovery";
+      this.database.sqlite.query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ? WHERE state = 'RUNNING' AND publication_committed_at IS NOT NULL AND (${leaseCondition})`)
+        .run(at, "Committed publication requires reconciliation", ...leaseParameters);
+      this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE publication_committed_at IS NOT NULL AND state = 'FAILED')")
+        .run(at, "Committed publication requires reconciliation");
       this.database.sqlite.query(`UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`)
         .run(at, jobError, ...leaseParameters);
       const recoveredReviewJobs = this.database.sqlite.query(`UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ? WHERE state = 'RUNNING' AND (${leaseCondition})`)
