@@ -297,7 +297,24 @@ export function startDaemonLifecycle(
         for (const current of repositories.listOpenReviewRequests(repository.id)) {
           if (!discoveredHeads.has(`${current.pullRequestNumber}:${current.headSha.toLowerCase()}`)) repositories.clearReviewRequest(repository.id, current.pullRequestNumber, "Review request is no longer active");
         }
+        // A request projection is durable before CI exists. Bootstrap only the
+        // bounded set of exact heads with no snapshot so a fresh request can
+        // advance into CI/job precedence without waiting for the CI poller.
+        const bootstrapped = new Set<string>();
+        let ciBootstrapSucceeded = false;
+        for (const request of repositories.listReviewRequestsNeedingCi(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
+          if (stopped) break;
+          const key = `${request.pullRequestNumber}:${request.headSha.toLowerCase()}`;
+          bootstrapped.add(key);
+          const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha);
+          if (!observation) continue;
+          if (observation.repositoryId !== request.repositoryId || observation.pullRequestNumber !== request.pullRequestNumber || observation.headSha.toLowerCase() !== request.headSha.toLowerCase()) throw new Error("CI bootstrap refresh did not return the requested exact head");
+          ciBootstrapSucceeded = true;
+          await applyCiObservation(repository, request, request.requestedAt === undefined ? observation : { ...observation, reviewRequestAt: request.requestedAt });
+        }
+        if (ciBootstrapSucceeded) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
         for (const pending of discovered) {
+          if (bootstrapped.has(`${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
           const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha);
           if (!observation) continue;
           if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()) throw new Error("CI refresh did not return the discovered pull request's exact head");

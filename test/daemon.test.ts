@@ -282,6 +282,36 @@ test("review-requested webhook persists a fallback card before CI evidence exist
     database.close();
   }
 });
+test("request discovery bootstraps exact-head CI and admits the review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let releaseExecution: (() => void) | undefined;
+    let executionStarted!: () => void;
+    const started = new Promise<void>((resolve) => { executionStarted = resolve; });
+    const runtime = {
+      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2026-08-21T00:00:00.000Z", baseSha, reviewConfigId: repository.reviewConfigId }],
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId }),
+      executeReview: async () => {
+        executionStarted();
+        await new Promise<void>((resolve) => { releaseExecution = resolve; });
+        return { verdict: "APPROVED" as const, detail: {} };
+      },
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    };
+    const stop = startDaemonLifecycle(repositories, runtime, dispatchPassedReview(repositories));
+    await stop.startupReady;
+    await started;
+    expect(repositories.dashboardStatus().jobs).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" }]);
+    expect(database.sqlite.query<{ last_success_at: string | null }, [string, string]>("SELECT last_success_at FROM discovery_health WHERE repository_id = ? AND component = ?").get(repository.id, "ci")).toMatchObject({ last_success_at: expect.any(String) });
+    releaseExecution?.();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
 test("stale pull request webhooks preserve the current head's pending CI observation", async () => {
   const database = new ParangDatabase(":memory:");
   try {

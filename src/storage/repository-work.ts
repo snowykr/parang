@@ -166,6 +166,33 @@ export class RepositoryWork extends RepositoryLifecycle {
     return rows.map((row) => ({ repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, ...(row.requested_at === null ? {} : { requestedAt: row.requested_at }), source: row.source, observedAt: row.observed_at }));
   }
 
+  /** Current request rows whose exact head has no durable CI observation yet. */
+  listReviewRequestsNeedingCi(repositoryId: string, limit = DASHBOARD_JOB_LIMIT): readonly ReviewRequestProjection[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("review request CI bootstrap limit must be a positive safe integer");
+    const boundedLimit = Math.min(limit, DASHBOARD_JOB_LIMIT);
+    const rows = this.database.sqlite.query<{
+      repository_id: string; pull_request_number: number; head_sha: string; requested_at: string | null; source: "webhook" | "poll"; observed_at: string;
+    }, [string, number]>(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.source, requests.observed_at
+      FROM review_requests AS requests
+      WHERE requests.repository_id = ? AND requests.cleared_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM ci_snapshots AS snapshots
+          WHERE snapshots.repository_id = requests.repository_id
+            AND snapshots.pull_request_number = requests.pull_request_number
+            AND snapshots.head_sha = requests.head_sha
+        )
+      ORDER BY requests.observed_at, requests.pull_request_number
+      LIMIT ?`).all(repositoryId, boundedLimit);
+    return rows.map((row) => ({
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+      ...(row.requested_at === null ? {} : { requestedAt: row.requested_at }),
+      source: row.source,
+      observedAt: row.observed_at,
+    }));
+  }
+
   setDashboardConcurrency(target: number): { readonly limit: number; readonly active: number; readonly queued: number } {
     this.setDashboardConcurrencyTarget(target);
     return this.dashboardConcurrency(target);
