@@ -93,9 +93,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
     }
     const candidates = new Map<number, string>();
+    if (gateway.listReviewRequestedPullRequests) {
+      for (const pullRequest of await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })) {
+        candidates.set(pullRequest.number, pullRequest.headSha);
+      }
+    }
     if (gateway.listReviewedByMePullRequests) {
       for (const pullRequest of await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })) {
-        candidates.set(pullRequest.number, pullRequest.headSha);
+        if (!candidates.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
       }
     }
     for (const snapshot of options.repositories.listOpenCompletedReviewSnapshots()) {
