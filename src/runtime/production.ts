@@ -4,7 +4,7 @@ import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { dirname, resolve } from "node:path";
 
-import type { Repositories } from "../storage/repositories.js";
+import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import { processCiObservation, type CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
 import { StructuredLogger } from "../observability/logger.js";
@@ -88,6 +88,61 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   };
   const hasNewReviewRequest = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> =>
     await newReviewRequestAt(repository, pullRequestNumber, headSha) !== undefined;
+  const discoverCompletedReviews = async (repository: RepositoryConfig): Promise<readonly CompletedReviewObservation[]> => {
+    if (repository.provider !== "github" || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests) {
+      throw new Error("Authenticated GitHub completed-review evidence is unavailable");
+    }
+    const candidates = new Map<number, string>();
+    if (gateway.listReviewedByMePullRequests) {
+      for (const pullRequest of await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })) {
+        candidates.set(pullRequest.number, pullRequest.headSha);
+      }
+    }
+    for (const snapshot of options.repositories.listOpenCompletedReviewSnapshots()) {
+      if (snapshot.repositoryId === repository.id) candidates.set(snapshot.pullRequestNumber, snapshot.headSha);
+    }
+    for (const candidate of options.repositories.listCompletedReviewCandidates(repository.id)) candidates.set(candidate.pullRequestNumber, candidate.headSha);
+    const viewerLogin = viewer.login.toLowerCase();
+    const bounded = [...candidates.entries()].slice(0, 100);
+    const observations = await Promise.all(bounded.map(async ([pullRequestNumber, candidateHeadSha]): Promise<CompletedReviewObservation | undefined> => {
+      try {
+        const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+        const current = await gateway.getPullRequest(pr);
+        const headSha = current.headRefOid;
+        if (current.state !== "OPEN") {
+          return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "closed" };
+        }
+        const [reviews, requests] = await Promise.all([gateway.getPullRequestReviews!(pr), gateway.getPullRequestReviewRequests!(pr)]);
+        const latestRequest = requests.filter((request) => request.login.toLowerCase() === viewerLogin)
+          .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
+        const latestReview = reviews.filter((review) => review.login.toLowerCase() === viewerLogin)
+          .sort((left, right) => Date.parse(right.submittedAt) - Date.parse(left.submittedAt))[0];
+        if (latestReview?.state.toUpperCase() === "DISMISSED") {
+          return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "dismissed" };
+        }
+        if (latestReview === undefined || latestRequest === undefined) {
+          return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "not_resolved" };
+        }
+        const submittedAt = Date.parse(latestReview.submittedAt);
+        const requestedAt = Date.parse(latestRequest.requestedAt);
+        if (!Number.isFinite(submittedAt) || !Number.isFinite(requestedAt) || submittedAt <= requestedAt) {
+          return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "new_request" };
+        }
+        if (latestReview.commitId.toLowerCase() !== headSha.toLowerCase()) {
+          return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "stale_head" };
+        }
+        const state = latestReview.state.toUpperCase();
+        const reviewState: CompletedReviewState = state === "APPROVED" ? "APPROVED" : state === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "COMMENTED";
+        return { repositoryId: repository.id, pullRequestNumber, headSha, status: "RESOLVED" as const, reviewState, submittedAt: latestReview.submittedAt };
+      } catch {
+        // A failed candidate is intentionally omitted so its prior snapshot
+        // ages out rather than being refreshed with unverified evidence.
+        void candidateHeadSha;
+        return undefined;
+      }
+    }));
+    return observations.filter((observation): observation is CompletedReviewObservation => observation !== undefined);
+  };
   const refreshCi = async (repository: RepositoryConfig, pullRequestNumber: number, headSha: string): Promise<CiObservation | undefined> => {
     try {
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
@@ -179,6 +234,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     refreshCi,
     publishCiFailure,
     clearCiFailure,
+    discoverCompletedReviews,
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
       if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
       const pullRequests = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });

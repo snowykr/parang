@@ -62,10 +62,42 @@ export interface DashboardWaitingCi {
   readonly headSha: string;
   readonly status: "PENDING" | "FAILED";
 }
+export type CompletedReviewStatus = "RESOLVED" | "STALE";
+export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+export interface DashboardCompletedReview {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  /** Exact GitHub pull-request URL derived from the configured repository. */
+  readonly pullRequestUrl: string;
+  readonly headSha: string;
+  readonly reviewState: CompletedReviewState;
+  readonly submittedAt: string;
+}
+export interface CompletedReviewSnapshot {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly status: CompletedReviewStatus;
+  readonly reviewState?: CompletedReviewState;
+  readonly staleReason?: string;
+  readonly submittedAt?: string;
+  readonly observedAt?: string;
+}
+export interface CompletedReviewObservation {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly status: CompletedReviewStatus;
+  readonly reviewState?: CompletedReviewState;
+  readonly staleReason?: string;
+  readonly submittedAt?: string;
+  readonly observedAt?: string;
+}
 export interface DashboardStatus {
   /** Running and queued jobs are followed by user-cancelled jobs for the Stopped lane. */
   readonly jobs: readonly DashboardJob[];
   readonly waitingForCi: readonly DashboardWaitingCi[];
+  readonly completedReviews: readonly DashboardCompletedReview[];
   readonly queueDepth: number;
   readonly concurrency: DashboardConcurrency;
 }

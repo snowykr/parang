@@ -32,6 +32,30 @@ export async function listReviewRequestedPullRequests(run: Run, repository: Repo
   return [...pullRequests.values()];
 }
 
+/** Lists open pull requests already reviewed by the authenticated account. */
+export async function listReviewedByMePullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
+  const values = parseJson((await run(["pr", "list", "--repo", repositorySlug(repository), "--state", "open", "--search", "reviewed-by:@me", "--limit", "1000", "--json", "number,headRefOid,baseRefOid"])).stdout);
+  if (!Array.isArray(values)) throw new Error("gh reviewed-by pull requests JSON must be an array");
+  const pullRequests = new Map<number, OpenPullRequest>();
+  for (const entry of values) {
+    const pull = object(entry);
+    const current = {
+      number: number(pull.number, "number"),
+      headSha: string(pull.headRefOid, "headRefOid"),
+      baseSha: string(pull.baseRefOid, "baseRefOid"),
+    };
+    if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
+    assertHeadSha(current.headSha);
+    assertHeadSha(current.baseSha);
+    const previous = pullRequests.get(current.number);
+    if (previous !== undefined && (previous.headSha !== current.headSha || previous.baseSha !== current.baseSha)) {
+      throw new Error("Duplicate open pull request has conflicting exact SHAs");
+    }
+    pullRequests.set(current.number, current);
+  }
+  return [...pullRequests.values()];
+}
+
 export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<PullRequestData> {
   assertPullRequestRef(pr);
   const result = await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "number,author,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable"]);

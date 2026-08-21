@@ -6,7 +6,7 @@ import { Repositories } from "../src/storage/repositories.js";
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 function handler(overrides: Partial<DashboardControl> = {}) {
   const controls: DashboardControl = {
-    status: () => ({ jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    status: () => ({ jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
     concurrency: () => ({ target: 3, active: 0 }),
@@ -27,7 +27,7 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
 
 test("trusted-network dashboard omits Basic authentication", async () => {
   const controls: DashboardControl = {
-    status: () => ({ jobs: [], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
+    status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
   };
   expect((await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status).toBe(200);
 });
@@ -161,10 +161,32 @@ test("dashboard status derives exact PR URLs from configured repository identity
   } finally { database.close(); }
 });
 
+test("dashboard completed lane renders only the server-projected review evidence", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: "repo", pullRequestNumber: 9, headSha: "e".repeat(40), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-20T00:01:00.000Z" });
+    const status = repositories.dashboardStatus();
+    expect(status.completedReviews).toEqual([{
+      repositoryId: "repo",
+      pullRequestNumber: 9,
+      pullRequestUrl: "https://github.com/acme/widget/pull/9",
+      headSha: "e".repeat(40),
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-20T00:01:00.000Z",
+    }]);
+    const page = await (await handler({ status: () => ({ ...status, concurrency: { target: 3, active: 0 } }) })(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+    expect(page).toContain("stateName.startsWith('COMPLETED')");
+    expect(page).toContain("status.completedReviews");
+    expect(page).toContain("state:'COMPLETED · '+item.reviewState");
+  } finally { database.close(); }
+});
+
 test("dashboard exposes strict administration controls and renders the PR card UI", async () => {
   const calls: string[] = [];
   const dashboard = handler({
-    status: () => ({ jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    status: () => ({ jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     submitReview: async (): Promise<"accepted"> => "accepted",
     repositories: {
       list: () => [{ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true }],

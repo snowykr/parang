@@ -1,6 +1,6 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviewRequests, getPullRequestReviews, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
+import { getPullRequest, getPullRequestChecks, getPullRequestCommitMessages, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 
 export interface GitHubUserIdentity { readonly login: string; }
@@ -30,6 +30,7 @@ export interface GitHubWebhook { readonly id: number; readonly active: boolean; 
 export interface GhGateway {
   verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity>;
   listReviewRequestedPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
+  listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
@@ -94,6 +95,7 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     preflightRepository: (repository, expectedLogin) => preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
     createPullRequestWebhook: (repository, url, secret) => createPullRequestWebhook(run, runner, env, repository, url, secret),
     listReviewRequestedPullRequests: (repository) => listReviewRequestedPullRequests(run, repository),
+    listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
     async removePullRequestWebhooks(repository, hookId): Promise<void> {
       if (!Number.isSafeInteger(hookId) || hookId < 1) throw new TypeError("GitHub webhook ID must be a positive safe integer");
       await run(["api", `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks/${hookId}`, "--method", "DELETE"]);
