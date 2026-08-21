@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 30;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -511,6 +511,16 @@ CREATE TABLE discovery_health (
   PRIMARY KEY (repository_id, component)
 );
 CREATE INDEX discovery_health_component ON discovery_health(component, last_success_at);
+`,
+  },
+  {
+    version: 30,
+    sql: `
+CREATE TABLE github_identity_cache (
+  host TEXT PRIMARY KEY,
+  login TEXT NOT NULL CHECK (length(login) > 0),
+  verified_at TEXT NOT NULL
+);
 `,
   },
 ];

@@ -28,7 +28,7 @@ import type { GjcControllerSessionFactory } from "./gjc-controller-session.js";
 import { preflightGjcReviewSeccompInstallation } from "../providers/gjc-review-seccomp.js";
 import { probeGjcReviewSandboxNamespace } from "../providers/gjc-review-sandbox.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
-import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
+import { classifyGhError, isTransientGhError, RateLimitGate } from "../github-user/rate-limit.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
 class ControllerWorktreeOwnershipError extends Error {
@@ -64,7 +64,24 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const credential: GitHubUserCredential = { kind: "github_user", token: required(environment, "PARANG_GITHUB_USER_TOKEN"), ...(environment.PARANG_GITHUB_USER_LOGIN === undefined ? {} : { login: environment.PARANG_GITHUB_USER_LOGIN }), ...(host === undefined ? {} : { host }) };
   const runner = options.runner ?? bunCommandRunner;
   const gateway = options.seams?.gateway ?? createGhGateway(credential, runner, environment);
-  const viewer = await gateway.verifyUser(credential.login);
+  const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
+  const identityHost = host ?? "github.com";
+  let viewer: { readonly login: string };
+  try {
+    viewer = await gateway.verifyUser(credential.login);
+    options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+  } catch (error) {
+    const classified = classifyGhError(error);
+    if (!classified) throw error;
+    const cachedLogin = options.repositories.getGitHubIdentity(identityHost);
+    if (cachedLogin === undefined || (credential.login !== undefined && cachedLogin.toLowerCase() !== credential.login.toLowerCase())) {
+      throw new Error("GitHub USER identity verification is rate-limited and no matching durable identity cache exists", { cause: error });
+    }
+    if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, classified.retryAtMs);
+    const blockedUntil = startupGate.blockedUntil();
+    options.repositories.appendAudit(null, "github.identity.cached_startup", identityHost, { login: cachedLogin, rateLimitKind: classified.kind, ...(blockedUntil === undefined ? {} : { blockedUntil }) });
+    viewer = { login: cachedLogin };
+  }
   const workerPids = new Set<number>();
   const activeReviewAborters = new Map<string, AbortController>();
   const activeJobAborters = new Map<string, AbortController>();
@@ -391,7 +408,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   };
   return {
     githubLogin: viewer.login,
-    ...(gateway.rateLimitGate === undefined ? {} : { rateLimitGate: gateway.rateLimitGate }),
+    rateLimitGate: startupGate,
     async reapControllerRuntime(): Promise<void> {
       for (const aborter of activeReviewAborters.values()) aborter.abort(new DOMException("daemon shutdown", "AbortError"));
       for (const aborter of activeJobAborters.values()) aborter.abort(new DOMException("daemon shutdown", "AbortError"));

@@ -243,7 +243,7 @@ export function startDaemonLifecycle(
     } catch (error) { runtime.metrics?.reconcile("poll", "failure"); diagnose("reconciliation", error); } finally { reconciling = false; }
   };
   const discoverOpenPullRequests = async (): Promise<void> => {
-    if (stopped || discovering || !runtime.discoverOpenPullRequests) return;
+    if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
     discovering = true;
     try {
       for (const stored of repositories.listEnabledRepositories()) {
@@ -299,7 +299,7 @@ export function startDaemonLifecycle(
     runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   const refreshPendingCi = async (): Promise<void> => {
-    if (stopped || discovering || refreshingCi) return;
+    if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;
     try {
       if (runtime.refreshCiBatch) {
@@ -372,7 +372,7 @@ export function startDaemonLifecycle(
     } finally { refreshingCi = false; }
   };
   const refreshCompletedReviews = async (): Promise<void> => {
-    if (stopped || refreshingCompleted || !runtime.discoverCompletedReviews) return;
+    if (stopped || refreshingCompleted || !runtime.discoverCompletedReviews || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCompleted = true;
     try {
       for (const stored of repositories.listEnabledRepositories()) {
@@ -439,6 +439,7 @@ export function startDaemonLifecycle(
     return configuredMaxConcurrentReviews;
   };
   const review = (): void => {
+    if (runtime.rateLimitGate?.isBlocked()) return;
     while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track((async () => {

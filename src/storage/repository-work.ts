@@ -32,6 +32,10 @@ export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
 export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
+
+function validGitHubLogin(login: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login);
+}
 function terminalError(error: string): string {
   const sanitized = error.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, TERMINAL_ERROR_LIMIT);
   return sanitized || "Unknown review execution failure";
@@ -103,6 +107,18 @@ export class RepositoryWork extends RepositoryLifecycle {
         last_success_at = CASE WHEN excluded.last_success_at IS NOT NULL THEN excluded.last_success_at ELSE discovery_health.last_success_at END,
         last_error_kind = excluded.last_error_kind`)
       .run(repositoryId, component, timestamp, result === "success" ? timestamp : null, result === "success" ? null : result);
+  }
+
+  /** Stores only the non-secret authenticated GitHub login. Tokens never enter SQLite. */
+  recordGitHubIdentity(host: string, login: string): void {
+    if (host.length === 0 || !validGitHubLogin(login)) throw new TypeError("GitHub identity cache requires a valid host and login");
+    this.database.sqlite.query(`INSERT INTO github_identity_cache (host, login, verified_at) VALUES (?, ?, ?)
+      ON CONFLICT(host) DO UPDATE SET login = excluded.login, verified_at = excluded.verified_at`).run(host, login, now());
+  }
+
+  getGitHubIdentity(host: string): string | undefined {
+    if (host.length === 0) return undefined;
+    return this.database.sqlite.query<{ login: string }, [string]>("SELECT login FROM github_identity_cache WHERE host = ?").get(host)?.login;
   }
 
   setDashboardConcurrency(target: number): { readonly limit: number; readonly active: number; readonly queued: number } {

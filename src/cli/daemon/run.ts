@@ -18,6 +18,7 @@ import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, 
 import { policyReviewConfigId } from "../policy-identity.js";
 import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime } from "./lifecycle.js";
 import type { RetryReviewOutcome } from "../../storage/repository-types.js";
+import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
@@ -48,7 +49,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       ...(runtimeWithConcurrency.setConcurrencyTarget === undefined ? {} : { setConcurrencyTarget: runtimeWithConcurrency.setConcurrencyTarget }),
     };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
-    await provisionSeededRepositories(config, repositories, repositoryLifecycle);
+    await provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
@@ -396,7 +397,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
   }
 }
 
-export async function provisionSeededRepositories(config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi): Promise<void> {
+export async function provisionSeededRepositories(config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi, rateLimitGate?: RateLimitGate): Promise<void> {
   const configured = new Set(config.repositories.map((repository) => repository.id));
   for (const repository of repositories.listRepositories()) {
     if (!configured.has(repository.id) || !repository.enabled) continue;
@@ -405,6 +406,8 @@ export async function provisionSeededRepositories(config: ParangConfig, reposito
         try {
           await lifecycle.ensureWebhookEvents(policyRepository(repository));
         } catch (error) {
+          const classified = classifyGhError(error);
+          if (classified) rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
           repositories.appendAudit(repository.id, "webhook.migration_failed", String(repository.webhookId), { error: error instanceof Error ? error.message : String(error) });
         }
       }
@@ -413,6 +416,8 @@ export async function provisionSeededRepositories(config: ParangConfig, reposito
     try {
       await lifecycle.add(policyRepository(repository));
     } catch (error) {
+      const classified = classifyGhError(error);
+      if (classified) rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
       repositories.appendAudit(repository.id, "webhook.provision_failed", repository.externalId, { error: error instanceof Error ? error.message : String(error) });
     }
   }

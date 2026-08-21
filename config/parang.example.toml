@@ -12,6 +12,9 @@
 # Operate one daemon per durable database. On restart, recovery reaps abandoned
 # controller lanes, replays only current exact-head work, and observes ambiguous
 # publication attempts before it permits another action.
+# The verified GitHub login is cached (never the token) in this database. If
+# startup lands inside a GitHub rate-limit window, that cache allows the HTTP
+# dashboard and durable queue to remain available while reconciliation waits.
 # Maximum pull-request reviews executing at once. Each review runs its five
 # analysis lanes in parallel. Set this for the host's available CPU and memory.
 maxConcurrentReviews = 3
@@ -22,7 +25,10 @@ apiUrl = "https://api.github.com"
 # [gjc]
 # preset = "your-service-profile"
 
-# Add one [[repositories]] table for every repository Parang should poll.
+# Add one [[repositories]] table for every repository Parang should reconcile.
+# Webhooks (pull_request, pull_request_review, check_run, check_suite) drive
+# steady state; the bounded reconciliation interval is only missed-delivery
+# recovery. Existing hooks are migrated idempotently during daemon startup.
 # externalId is the GitHub webhook repository.full_name, exactly owner/name (not the numeric repository id).
 [[repositories]]
 id = "example-owner-example-repository"
