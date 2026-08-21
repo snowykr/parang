@@ -98,7 +98,12 @@ test("the contiguous comment fallback migration enables existing repositories", 
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 27 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 28 });
+    migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
+    expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
+    migrated.sqlite.query("DELETE FROM repositories WHERE id = ?").run(repository.id);
+    expect(migrated.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ count: 0 });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -323,6 +328,59 @@ test("dashboard history suppresses stale terminal PRs and tags only retained mer
     expect(() => repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "MERGED", reviewState: "APPROVED", submittedAt: "2026-08-20T00:00:00.000Z" })).toThrow(TypeError);
     database.sqlite.query("UPDATE completed_review_snapshots SET observed_at = '2000-01-01T00:00:00.000Z' WHERE pull_request_number = 9").run();
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("merged review dismissal is exact-epoch, idempotent, and reopens only on new evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    const mergedHead = "a".repeat(40);
+    const mergedAt = "2026-08-20T00:00:00.000Z";
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: mergedAt });
+    expect(repositories.dashboardStatus().completedReviews).toHaveLength(1);
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("dismissed");
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("dashboard.merged_review_dismissed")).toEqual({ count: 1 });
+
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: mergedAt });
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, "b".repeat(40))).toBe("conflict");
+
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "c".repeat(40), status: "STALE", staleReason: "closed" });
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("conflict");
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "d".repeat(40), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z" });
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 21, headSha: "d".repeat(40) }]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "e".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:00:00.000Z" });
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 21, headSha: "e".repeat(40), tag: "MERGED WITHOUT FIX" }]);
+    expect(repositories.dismissMergedCompletedReview(repository.id, 99, mergedHead)).toBe("not_found");
+    expect(repositories.dismissMergedCompletedReview("missing", 21, mergedHead)).toBe("not_found");
+    expect(() => repositories.dismissMergedCompletedReview(repository.id, 0, mergedHead)).toThrow(TypeError);
+    expect(() => repositories.dismissMergedCompletedReview(repository.id, 21, "bad")).toThrow(TypeError);
+  } finally {
+    database.close();
+  }
+});
+
+test("dismissed merged evidence never places its terminal job in Inactive", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    const headSha = "f".repeat(40);
+    const job = repositories.recordCiAndEnqueue(repository.id, 22, headSha, "FAILED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected queued job");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected running job");
+    repositories.failReviewJob(running.id, running.claimToken, "failed");
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 22, headSha, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z" });
+    expect(repositories.dismissMergedCompletedReview(repository.id, 22, headSha)).toBe("dismissed");
+    expect(repositories.dashboardStatus().jobs).toEqual([]);
   } finally {
     database.close();
   }

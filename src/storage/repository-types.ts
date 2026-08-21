@@ -74,6 +74,14 @@ export interface DashboardCompletedReview {
   readonly submittedAt: string;
   readonly tag?: "MERGED WITHOUT FIX";
 }
+export interface MergedReviewDismissal {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly submittedAt: string;
+  readonly dismissedAt: string;
+}
+export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;

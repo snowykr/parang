@@ -9,6 +9,7 @@ function handler(overrides: Partial<DashboardControl> = {}) {
     status: () => ({ jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
+    dismissMerged: () => "dismissed",
     concurrency: () => ({ target: 3, active: 0 }),
     setConcurrency: (value) => ({ target: value, active: 0 }),
     ...overrides,
@@ -27,7 +28,7 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
 
 test("trusted-network dashboard omits Basic authentication", async () => {
   const controls: DashboardControl = {
-    status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
+    status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", dismissMerged: () => "dismissed", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
   };
   expect((await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status).toBe(200);
 });
@@ -46,6 +47,30 @@ test("dashboard rejects cross-origin and malformed mutation bodies", async () =>
   expect((await dashboard(crossOrigin)).status).toBe(403);
   const malformed = new Request("http://localhost/dashboard/api/cancel", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify({ jobId: "job", extra: true }) });
   expect((await dashboard(malformed)).status).toBe(400);
+});
+
+test("dashboard merged-review dismissal enforces auth, origin, body, and outcomes", async () => {
+  const headSha = "a".repeat(40);
+  const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string }> = [];
+  let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
+  const dashboard = handler({ dismissMerged: (repositoryId, pullRequestNumber, headSha) => { calls.push({ repositoryId, pullRequestNumber, headSha }); return outcome; } });
+  const request = (body: unknown, origin?: string) => new Request("http://localhost/dashboard/api/dismiss", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
+    body: JSON.stringify(body),
+  });
+  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }))).status).toBe(401);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example"))).status).toBe(403);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(400);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 0, headSha }))).status).toBe(400);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha: "bad" }))).status).toBe(400);
+  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({ status: "dismissed", repositoryId: "repo", pullRequestNumber: 7, headSha });
+  outcome = "not_found";
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(404);
+  outcome = "conflict";
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
+  expect(calls).toHaveLength(3);
+  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss", { method: "GET", headers: { authorization: auth } }))).status).toBe(405);
 });
 
 test("dashboard cancellation only terminates the controller session linked to its running job", () => {
@@ -270,18 +295,19 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(5);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(7);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
   const makeRefresh = new Function("state", "$", "draw", "call", "say", `${script.slice(refreshStart, openStopStart)};return refresh;`) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
   const state: { busy: number; refreshPending: boolean } = { busy: 1, refreshPending: false };
   const stopDialog = { open: false };
+  const dismissDialog = { open: false };
   let requests = 0;
   let draws = 0;
   const refresh = makeRefresh(
     state,
-    (id: string) => id === "stop-dialog" ? stopDialog : undefined,
+    (id: string) => id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : undefined,
     () => { draws += 1; },
     async () => { requests += 1; return {}; },
     () => {},
@@ -414,6 +440,13 @@ test("dashboard renders the merged-without-fix exception as a completed tag", as
   expect(page).toContain("MERGED WITHOUT FIX");
   expect(page).toContain("state==='MERGED WITHOUT FIX'");
   expect(page).toContain("chip.classList.add('verdict-changes')");
+  expect(page).toContain("dismiss-button");
+  expect(page).toContain("dismiss-dialog");
+  expect(page).toContain("statusName(job.state)==='MERGED WITHOUT FIX'");
+  expect(page).toContain("topActions.append(dismiss)");
+  expect(page).toContain("topActions.append(link)");
+  expect(page.indexOf("topActions.append(dismiss)")).toBeLessThan(page.indexOf("topActions.append(link)"));
+  expect(page).toContain("/dashboard/api/dismiss");
 });
 
 test("dashboard separates invalid review requests from upstream failures", async () => {

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardStatus, JobState, PendingCiObservation, ReviewIdentity, ReviewJob, Verdict } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardStatus, DismissMergedReviewOutcome, JobState, PendingCiObservation, ReviewIdentity, ReviewJob, Verdict } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = { id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string };
 type DashboardJobRow = {
@@ -185,6 +185,14 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE waiting_job.repository_id = waiting.repository_id AND waiting_job.pull_request_number = waiting.pull_request_number AND waiting_job.head_sha = waiting.head_sha AND waiting_job.state IN ('RUNNING', 'QUEUED')
           )
       )
+      AND NOT EXISTS (
+        SELECT 1 FROM merged_review_dismissals AS dismissed
+        WHERE dismissed.repository_id = current.repository_id
+          AND dismissed.pull_request_number = current.pull_request_number
+          AND current.status = 'MERGED'
+          AND dismissed.head_sha = current.head_sha
+          AND dismissed.submitted_at = current.submitted_at
+      )
       ORDER BY current.rowid DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all(completedCutoff, mergedCutoff).map((row) => ({
       repositoryId: row.repository_id,
@@ -315,6 +323,34 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.submitted_at === null ? {} : { submittedAt: row.submitted_at }),
       observedAt: row.observed_at,
     }));
+  }
+  dismissMergedCompletedReview(repositoryId: string, pullRequestNumber: number, headSha: string): DismissMergedReviewOutcome {
+    if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1) throw new TypeError("merged review pull request number must be a positive safe integer");
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) throw new TypeError("merged review head SHA must be a 40-character Git commit ID");
+    return this.database.transaction((): DismissMergedReviewOutcome => {
+      const repository = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?").get(repositoryId);
+      if (!repository) return "not_found";
+      const current = this.database.sqlite.query<{ head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; submitted_at: string | null }, [string, number]>(
+        "SELECT head_sha, status, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      ).get(repositoryId, pullRequestNumber);
+      if (!current) return "not_found";
+      const submittedAt = current.submitted_at;
+      if (current.status !== "MERGED" || current.head_sha !== headSha || submittedAt === null) return "conflict";
+      const dismissal = this.database.sqlite.query<{ head_sha: string; submitted_at: string }, [string, number]>(
+        "SELECT head_sha, submitted_at FROM merged_review_dismissals WHERE repository_id = ? AND pull_request_number = ?",
+      ).get(repositoryId, pullRequestNumber);
+      if (dismissal?.head_sha === current.head_sha && dismissal.submitted_at === submittedAt) return "dismissed";
+      const dismissedAt = now();
+      this.database.sqlite.query(`INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET head_sha = excluded.head_sha, submitted_at = excluded.submitted_at, dismissed_at = excluded.dismissed_at`)
+        .run(randomUUID(), repositoryId, pullRequestNumber, current.head_sha, submittedAt, dismissedAt);
+      const detail = canonicalizeJson({ headSha: current.head_sha, submittedAt });
+      this.database.sqlite.query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+        VALUES (?, ?, 'dashboard.merged_review_dismissed', ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+        .run(randomUUID(), repositoryId, `${pullRequestNumber}:${current.head_sha}`, detail, dismissedAt, `dismissed:${repositoryId}:${pullRequestNumber}:${current.head_sha}:${submittedAt}`);
+      return "dismissed";
+    });
   }
   /** Historical terminal jobs are candidate seeds only; they never render directly. */
   listTerminalReviewCandidates(repositoryId: string): readonly { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }[] {

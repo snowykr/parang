@@ -164,3 +164,21 @@ test("terminal dashboard discovery seeding does not admit queued work or alter q
     database.close();
   }
 });
+
+test("dismissed merged reviews remain revalidation candidates and reopen evidence is visible", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const mergedHead = head("3");
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt });
+    expect(repositories.dismissMergedCompletedReview(repository.id, 30, mergedHead)).toBe("dismissed");
+    expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ pullRequestNumber: 30, status: "MERGED", headSha: mergedHead }]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: head("4"), status: "STALE", staleReason: "closed" });
+    expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ pullRequestNumber: 30, status: "STALE" }]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: head("5"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:01:00.000Z" });
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 30, headSha: head("5") }]);
+  } finally {
+    database.close();
+  }
+});

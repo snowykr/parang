@@ -128,6 +128,7 @@ interface DashboardRepositoryApi {
   readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
   readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
+  readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
 }
 
 export function createDashboardControls(
@@ -191,6 +192,7 @@ export function createDashboardControls(
     status,
     setPriority,
     cancel,
+    dismissMerged: (repositoryId, pullRequestNumber, headSha) => store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     concurrency: () => {
       const current = readConcurrency();
       return { target: current.target, active: current.active };

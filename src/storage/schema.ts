@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 27;
+export const SCHEMA_VERSION = 28;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -483,6 +483,20 @@ INSERT INTO completed_review_snapshots_v27 (id, repository_id, pull_request_numb
 DROP TABLE completed_review_snapshots;
 ALTER TABLE completed_review_snapshots_v27 RENAME TO completed_review_snapshots;
 CREATE INDEX completed_review_snapshots_current ON completed_review_snapshots(repository_id, pull_request_number, observed_at DESC, id DESC);
+`,
+  },
+  {
+    version: 28,
+    sql: `
+CREATE TABLE merged_review_dismissals (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  submitted_at TEXT NOT NULL,
+  dismissed_at TEXT NOT NULL,
+  UNIQUE (repository_id, pull_request_number)
+);
 `,
   },
 ];
