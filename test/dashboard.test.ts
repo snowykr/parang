@@ -25,6 +25,13 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
   expect((await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }))).status).toBe(200);
 });
 
+test("trusted-network dashboard omits Basic authentication", async () => {
+  const controls: DashboardControl = {
+    status: () => ({ jobs: [], waitingForCi: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
+  };
+  expect((await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status).toBe(200);
+});
+
 test("dashboard validates priority and concurrency mutations", async () => {
   const dashboard = handler();
   const request = (path: string, body: unknown) => new Request(`http://localhost${path}`, { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body) });

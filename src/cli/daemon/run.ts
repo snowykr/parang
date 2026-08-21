@@ -71,12 +71,13 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
     const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
-    const dashboard = dashboardUser === undefined || dashboardPassword === undefined || dashboardUser.length === 0 || dashboardPassword.length === 0
-      ? undefined
-      : createDashboardHandler({
-        auth: { username: dashboardUser, password: dashboardPassword },
+    const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
+    const dashboard = trustedTailnetDashboard || (dashboardUser !== undefined && dashboardPassword !== undefined && dashboardUser.length > 0 && dashboardPassword.length > 0)
+      ? createDashboardHandler({
+        ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
         controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency),
-      });
+      })
+      : undefined;
     const server = startWebhookServer({
       port,
       ...(process.env.PARANG_HTTP_HOST === undefined ? {} : { hostname: process.env.PARANG_HTTP_HOST }),

@@ -49,7 +49,7 @@ export interface DashboardAuth {
 
 export interface DashboardHandlerOptions {
   readonly controls: DashboardControl;
-  /** Credentials may be supplied as a pair for direct embedding or grouped for daemon wiring. */
+  /** Credentials may be supplied as a pair for direct embedding or grouped for daemon wiring. Omit only behind a trusted network boundary. */
   readonly auth?: DashboardAuth;
   readonly username?: string;
   readonly password?: string;
@@ -183,12 +183,12 @@ refresh();setInterval(refresh,5000);
 }
 
 export function createDashboardHandler(options: DashboardHandlerOptions): DashboardHandler {
-  const auth = options.auth ?? { username: options.username ?? "", password: options.password ?? "" };
-  if (auth.username.length === 0 || auth.password.length === 0) throw new TypeError("Dashboard credentials must not be empty");
+  const suppliedAuth = options.auth ?? (options.username === undefined && options.password === undefined ? undefined : { username: options.username ?? "", password: options.password ?? "" });
+  if (suppliedAuth !== undefined && (suppliedAuth.username.length === 0 || suppliedAuth.password.length === 0)) throw new TypeError("Dashboard credentials must not be empty");
   const maximum = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   if (!Number.isSafeInteger(maximum) || maximum < 1) throw new TypeError("Dashboard body limit must be a positive safe integer");
   return async (request: Request): Promise<Response> => {
-    if (!authenticated(request, auth)) return unauthorized();
+    if (suppliedAuth !== undefined && !authenticated(request, suppliedAuth)) return unauthorized();
     const path = new URL(request.url).pathname;
     if (path === "/dashboard" || path === "/dashboard/") {
       return request.method === "GET" ? withSecurityHeaders(new Response(renderDashboard(), { headers: { "content-type": "text/html; charset=utf-8" } })) : methodNotAllowed("GET");
