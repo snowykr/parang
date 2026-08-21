@@ -220,6 +220,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("icon-button pr-link-button");
   expect(page).toContain("link.innerHTML='<svg viewBox=\"0 0 24 24\"");
   expect(page).toContain(".status-dot{display:none}");
+  expect(page).toContain(".brand-mark{display:none}");
   expect(page).toContain("card-top-actions");
   expect(page).toContain("M6 6h12v12H6V6Z");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
