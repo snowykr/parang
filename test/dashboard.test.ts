@@ -183,3 +183,10 @@ test("dashboard separates invalid review requests from upstream failures", async
   expect(response.status).toBe(502);
   expect(await response.json()).toEqual({ error: "Unable to submit review to GitHub" });
 });
+
+test("dashboard rejects malformed controller session ids before dispatch", async () => {
+  const dashboard = handler({ sessions: { list: () => [], cancel: async (): Promise<"cancelled"> => "cancelled" } });
+  const response = await dashboard(new Request("http://localhost/dashboard/api/sessions/bad%20id/cancel", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: "{}" }));
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: "sessionId is invalid" });
+});
