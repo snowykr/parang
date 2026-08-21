@@ -180,6 +180,8 @@ test("dashboard completed lane renders only the server-projected review evidence
     expect(page).toContain("stateName.startsWith('COMPLETED')");
     expect(page).toContain("status.completedReviews");
     expect(page).toContain("state:'COMPLETED · '+item.reviewState");
+    expect(page).toContain("verdict-changes");
+    expect(page).toContain("verdict-approved");
   } finally { database.close(); }
 });
 
