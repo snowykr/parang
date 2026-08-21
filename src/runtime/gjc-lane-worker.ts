@@ -8,11 +8,13 @@ import {
   decodeGjcReviewBrokerFrame,
   encodeGjcReviewBrokerFrame,
   sanitizeBrokerText,
+  type GjcLaneFailureCategory,
   type GjcReviewBrokerData,
 } from "../providers/gjc-review-broker-protocol.js";
 import { sha256Hex } from "../contracts/canonical.js";
 import { installGjcReviewSeccompFilter } from "../providers/gjc-review-seccomp.js";
 import { composeGjcLaneUserPrompt, GJC_LANE_SYSTEM_PROMPT } from "./gjc-lane-prompt.js";
+import { classifyLaneTerminalMessage } from "./gjc-lane-diagnostics.js";
 
 const [allocationId, lane, preset, task, protocolSessionId, protocolTaskId, snapshotDigest, generation] = process.argv.slice(2);
 if (!allocationId || !task || !preset || !protocolSessionId || !protocolTaskId || !snapshotDigest || !generation || !["A1", "A2", "A3", "A4", "A5"].includes(lane ?? "")) {
@@ -127,6 +129,43 @@ const model: Model = {
   baseUrl: "http://localhost", reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 8_192,
 };
+
+type LaneTerminalEvidence = {
+  readonly eventType?: string;
+  readonly reason?: string;
+  readonly stopReason?: string;
+  readonly errorMessage?: string;
+  readonly textBytes?: number;
+  readonly totalTokens?: number;
+};
+let terminalEvidence: LaneTerminalEvidence = {};
+
+function boundedEvidence(value: unknown): string {
+  let text: string;
+  try {
+    const encoded = typeof value === "string" ? value : JSON.stringify(value);
+    text = sanitizeBrokerText(encoded === undefined ? String(value) : encoded);
+  } catch { text = "unencodable terminal stream evidence"; }
+  return text.slice(0, 768) || "terminal stream provided no diagnostic text";
+}
+
+function laneFailureDiagnostics(error: unknown): { readonly category: GjcLaneFailureCategory; readonly stopReason?: string; readonly lastEventType?: string; readonly evidence: string } {
+  const errorText = error instanceof Error ? error.message : String(error);
+  const stopReason = terminalEvidence.stopReason ?? terminalEvidence.reason;
+  let category: GjcLaneFailureCategory = "transport_error";
+  if (stopReason === "error" || stopReason === "aborted" || stopReason === "abort" || terminalEvidence.eventType === "error") category = "assistant_error";
+  else if (stopReason === "length" || terminalEvidence.reason === "length") category = "assistant_truncated";
+  else if (errorText.includes("no completion artifact") || errorText.includes("no completion text") || errorText.includes("no_completion_text")) category = "no_completion_text";
+  else if (errorText.includes("closed schema") || errorText.includes("completion contains") || (terminalEvidence.eventType === "done" && (errorText.includes("JSON") || errorText.includes("Unexpected")))) category = "completion_schema";
+  const evidence = boundedEvidence({ error: errorText, stream: terminalEvidence });
+  return {
+    category,
+    ...(stopReason === undefined ? {} : { stopReason: boundedEvidence(stopReason) }),
+    ...(terminalEvidence.eventType === undefined ? {} : { lastEventType: boundedEvidence(terminalEvidence.eventType) }),
+    evidence,
+  };
+}
+
 const agentRun = new Agent({
   initialState: { systemPrompt: [system], model, tools: [laneFactTool] },
   streamFn: async (_model, context, options) => {
@@ -175,10 +214,27 @@ const agentRun = new Agent({
             payload.protocolSessionId !== protocolSessionId || payload.protocolTaskId !== protocolTaskId || payload.requestId !== requestId ||
             payload.event === null || typeof payload.event !== "object") throw new Error("broker model event is foreign or malformed");
           const event = payload.event as Parameters<typeof stream.push>[0];
+          const eventRecord = event as unknown as Record<string, unknown>;
+          const eventMessage = eventRecord.message as Record<string, unknown> | undefined;
+          const eventUsage = eventMessage?.usage as Record<string, unknown> | undefined;
+          const eventContent = eventMessage?.content;
+          const textBytes = Array.isArray(eventContent)
+            ? eventContent.reduce((total, part) => total + (part !== null && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string" ? Buffer.byteLength((part as Record<string, unknown>).text as string) : 0), 0)
+            : undefined;
+          const errorMessage = typeof eventRecord.errorMessage === "string" ? eventRecord.errorMessage : typeof eventRecord.error === "string" ? eventRecord.error : undefined;
+          terminalEvidence = {
+            ...(typeof eventRecord.type === "string" ? { eventType: eventRecord.type } : {}),
+            ...(typeof eventRecord.reason === "string" ? { reason: eventRecord.reason } : {}),
+            ...(typeof eventMessage?.stopReason === "string" ? { stopReason: eventMessage.stopReason } : {}),
+            ...(errorMessage === undefined ? {} : { errorMessage }),
+            ...(textBytes === undefined ? {} : { textBytes }),
+            ...(typeof eventUsage?.totalTokens === "number" && Number.isFinite(eventUsage.totalTokens) ? { totalTokens: eventUsage.totalTokens } : {}),
+          };
           stream.push(event);
           if ((event as { type?: unknown }).type === "done" || (event as { type?: unknown }).type === "error") break;
         }
       } catch (error) {
+        terminalEvidence = { ...terminalEvidence, eventType: "error", errorMessage: error instanceof Error ? error.message : String(error) };
         stream.fail(error instanceof Error ? error : new Error(String(error)));
       }
     })();
@@ -202,9 +258,19 @@ try {
     },
   });
   if (!identityStarted) throw new Error("lane Agent did not accept a run");
-  const assistant = [...agentRun.state.messages].reverse().find((message) => message.role === "assistant") as { content?: Array<{ type?: string; text?: string }> } | undefined;
+  const assistant = [...agentRun.state.messages].reverse().find((message) => message.role === "assistant") as { stopReason?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
+  if (assistant?.stopReason !== undefined) terminalEvidence = { ...terminalEvidence, stopReason: assistant.stopReason };
   const text = assistant?.content?.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("");
-  if (!text) throw new Error("lane SDK produced no completion artifact");
+  const terminalCategory = classifyLaneTerminalMessage({
+    ...(assistant?.stopReason === undefined ? {} : { stopReason: assistant.stopReason }),
+    ...(text === undefined ? {} : { text }),
+  });
+  if (terminalEvidence.eventType === "error" || terminalEvidence.reason === "error" || terminalEvidence.reason === "aborted" || terminalEvidence.reason === "abort") {
+    throw new Error("lane assistant terminal assistant_error");
+  }
+  if (terminalEvidence.reason === "length") throw new Error("lane assistant terminal assistant_truncated");
+  if (terminalCategory !== undefined) throw new Error(`lane assistant terminal ${terminalCategory}`);
+  if (text === undefined) throw new Error("lane assistant terminal no_completion_text");
   const completion = JSON.parse(text) as { status?: unknown; output?: unknown; findings?: unknown; limitations?: unknown; coverage?: unknown };
   const closedText = (value: unknown, cap: number): string => {
     if (typeof value !== "string" || value.length === 0 || value.length > cap || value.trim() !== value) throw new Error("lane SDK completion contains an invalid bounded string");
@@ -230,9 +296,11 @@ try {
 } catch (error) {
   let message = "lane failed";
   try { message = sanitizeBrokerText(error instanceof Error ? error.message : String(error)); } catch { /* retain static diagnostic */ }
+  let diagnostics: ReturnType<typeof laneFailureDiagnostics> = { category: "transport_error", evidence: "lane failed before terminal diagnostics were available" };
+  try { diagnostics = laneFailureDiagnostics(error); } catch { /* retain static diagnostic */ }
   try {
     writeFrame(encodeGjcReviewBrokerFrame({ type: "broker_data", seq: outboundFrameSequence++, role: lane as "A1" | "A2" | "A3" | "A4" | "A5", promptDigest: init.promptDigest, payload: {
-      type: "lane_failed", protocolSessionId, protocolTaskId, error: message.slice(0, 1_000) || "lane failed",
+      type: "lane_failed", protocolSessionId, protocolTaskId, error: message.slice(0, 1_000) || "lane failed", diagnostics,
     } }));
   } catch {
     try {

@@ -1,4 +1,6 @@
 
+import type { JsonValue } from "../contracts/canonical.js";
+
 export type Provider = "github";
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
@@ -206,6 +208,28 @@ export interface LaneAllocation {
   readonly protocolLaneNonce: string;
   readonly snapshotDigest: string;
 }
+
+/** Host-issued identity for a durable retry; every field is checked on resume. */
+export interface LaneRetryPermit {
+  readonly allocationId: string;
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly lane: string;
+  readonly attempt: number;
+  readonly snapshotDigest: string;
+}
+
+export interface LaneResumeRequest extends LaneAllocationRequest {
+  /** A retry permit is produced only after the host records the preceding failure. */
+  readonly retryPermit?: LaneRetryPermit | true;
+}
+
+export type LaneResumeOutcome =
+  | { readonly kind: "admitted"; readonly allocation: LaneAllocation }
+  | { readonly kind: "adopted"; readonly artifact: JsonValue; readonly allocation?: LaneAllocation }
+  | { readonly kind: "owned"; readonly allocation?: LaneAllocation }
+  | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation }
+  | { readonly kind: "invalid"; readonly reason: string };
 
 
 export class DeliverySecurityError extends Error {

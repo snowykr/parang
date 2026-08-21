@@ -1,0 +1,85 @@
+import { expect, test } from "bun:test";
+import { processCiObservation } from "../src/workers/ci-gate.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import type { LaneResumeRequest, LaneRetryPermit, ReviewGeneration } from "../src/storage/repository-types.js";
+
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+const reviewConfigId = "c".repeat(64);
+const snapshotDigest = "d".repeat(64);
+
+function setup() {
+  const database = new ParangDatabase(":memory:");
+  const stores = new Repositories(database);
+  stores.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
+  processCiObservation(stores, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", baseSha, reviewConfigId });
+  const job = stores.claimNextReviewJob();
+  if (!job?.claimToken) throw new Error("test job was not claimed");
+  const reserved = stores.reserveControllerGeneration({ jobId: job.id, repositoryId: "repo-1", pullRequestNumber: 7, headSha, baseSha, presetId: "preset", sessionId: "controller-session" });
+  const generation: ReviewGeneration = { jobId: job.id, repositoryId: "repo-1", pullRequestNumber: 7, headSha, baseSha, presetId: "preset", generation: reserved.generation };
+  const request: LaneResumeRequest = {
+    ...generation, sessionId: reserved.sessionId, taskId: reserved.taskId, lane: "A1", attempt: 1, maxAttempts: 2,
+    protocolSessionNonce: "session-nonce", protocolLaneNonce: "lane-nonce", snapshotDigest,
+  };
+  return { database, stores, job, generation, request };
+}
+
+test("durable resume adopts exact-head successes and never duplicates a live lane", () => {
+  const { database, stores, request } = setup();
+  try {
+    const first = stores.resumeLaneAttempt(request);
+    expect(first.kind).toBe("admitted");
+    if (first.kind !== "admitted") return;
+    const duplicate = stores.resumeLaneAttempt(request);
+    expect(duplicate.kind).toBe("owned");
+    stores.bindLaneSdkIdentity(first.allocation.id, first.allocation.leaseToken, "sdk-session", "sdk-task");
+    const output = "exact-head completion";
+    const artifact = { schemaVersion: 1, allocationId: first.allocation.id, generation: String(request.generation), lane: "A1", status: "COMPLETE", snapshotDigest, output, outputDigest: "e".repeat(64), findings: [], limitations: [], coverage: "covered" } as const;
+    stores.recordLaneTerminal(first.allocation.id, first.allocation.leaseToken, "SUCCEEDED", artifact, undefined, first.allocation.protocolSessionNonce, first.allocation.protocolLaneNonce, "sdk-session", "sdk-task");
+    const adopted = stores.resumeLaneAttempt({ ...request, protocolSessionNonce: "new-session", protocolLaneNonce: "new-lane" });
+    expect(adopted.kind).toBe("adopted");
+    expect(database.sqlite.query<{ count: number }, [string, number, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ?").get(request.sessionId, request.generation, request.lane)?.count).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("retry requires an exact host permit and exhausts only after the finite lane budget", () => {
+  const { database, stores, request } = setup();
+  try {
+    const first = stores.resumeLaneAttempt(request);
+    if (first.kind !== "admitted") throw new Error("first lane was not admitted");
+    stores.failLaneLaunch(first.allocation.id, first.allocation.leaseToken, { category: "assistant_error", evidence: "bounded" }, "assistant error");
+    expect(stores.resumeLaneAttempt({ ...request, attempt: 2, protocolSessionNonce: "retry-session", protocolLaneNonce: "retry-lane" }).kind).toBe("invalid");
+    const permit = stores.createLaneRetryPermit(request);
+    if (!permit) throw new Error("host could not approve the durable retry");
+    const retry = stores.resumeLaneAttempt({ ...request, attempt: 2, retryPermit: permit, protocolSessionNonce: "retry-session", protocolLaneNonce: "retry-lane" });
+    expect(retry.kind).toBe("admitted");
+    if (retry.kind !== "admitted") return;
+    stores.failLaneLaunch(retry.allocation.id, retry.allocation.leaseToken, { category: "assistant_truncated", evidence: "bounded" }, "truncated");
+    const exhausted = stores.resumeLaneAttempt({ ...request, attempt: 3, retryPermit: { ...permit, allocationId: retry.allocation.id, attempt: 2 }, protocolSessionNonce: "retry2-session", protocolLaneNonce: "retry2-lane" });
+    expect(exhausted.kind).toBe("exhausted");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_lane_allocations WHERE id = ?").get(retry.allocation.id)?.state).toBe("FAILED");
+  } finally {
+    database.close();
+  }
+});
+
+test("resume rejects stale policy/session/job identity and reaps an expired lane once", () => {
+  const { database, stores, request, job } = setup();
+  try {
+    const first = stores.resumeLaneAttempt(request);
+    if (first.kind !== "admitted") throw new Error("first lane was not admitted");
+    database.sqlite.query("UPDATE review_lane_allocations SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", first.allocation.id);
+    const permit: LaneRetryPermit = { allocationId: first.allocation.id, sessionId: request.sessionId, generation: request.generation, lane: request.lane, attempt: 1, snapshotDigest };
+    expect(stores.resumeLaneAttempt({ ...request, retryPermit: permit, attempt: 2, protocolSessionNonce: "stale-session", protocolLaneNonce: "stale-lane" }).kind).toBe("admitted");
+    database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED' WHERE id = ?").run(request.sessionId);
+    expect(stores.resumeLaneAttempt({ ...request, retryPermit: permit, attempt: 2 }).kind).toBe("invalid");
+    database.sqlite.query("UPDATE review_sessions SET state = 'ADMITTED' WHERE id = ?").run(request.sessionId);
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", job.id);
+    expect(stores.resumeLaneAttempt({ ...request, retryPermit: permit, attempt: 2 }).kind).toBe("invalid");
+  } finally {
+    database.close();
+  }
+});

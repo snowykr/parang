@@ -2,10 +2,21 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
+import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, LaneResumeOutcome, LaneResumeRequest, LaneRetryPermit, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
+const LANE_DIAGNOSTIC_BYTES = 8_192;
+
+function boundedLaneError(value: string): string {
+  return value.length > 1_000 ? value.slice(0, 1_000) : value;
+}
+
+function boundedLaneDetail(detail: JsonValue): JsonValue {
+  const encoded = canonicalizeJson(detail);
+  if (Buffer.byteLength(encoded) <= LANE_DIAGNOSTIC_BYTES) return detail;
+  return { category: "bounded_diagnostic", detail: encoded.slice(0, LANE_DIAGNOSTIC_BYTES - 96) };
+}
 
 export class Repositories extends RepositoryWork {
   /** Reserves a generation/session identity before touching the workspace filesystem.
@@ -144,6 +155,154 @@ export class Repositories extends RepositoryWork {
     });
   }
 
+  /**
+   * Resumes one durable lane state machine.  The transaction is the retry
+   * permit: callers may only request a replacement after the prior attempt is
+   * durably terminal and the exact session/job/head identity is still live.
+   */
+  resumeLaneAttempt(request: LaneResumeRequest): LaneResumeOutcome {
+    return this.database.transaction(() => {
+      if (!REVIEW_LANES.has(request.lane)) return { kind: "invalid", reason: "lane admission is limited to A1-A5" };
+      if (!request.sessionId || !request.taskId || !request.protocolSessionNonce || !request.protocolLaneNonce || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) {
+        return { kind: "invalid", reason: "lane resume requires complete authority binding" };
+      }
+      const timestamp = now();
+      let session = this.database.sqlite.query<{
+        id: string; task_id: string | null; state: string; job_id: string | null;
+        repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number;
+      }, [string]>(
+        "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+      ).get(request.sessionId);
+      if (!session) {
+        if (request.attempt !== 1 || request.retryPermit !== undefined) return { kind: "invalid", reason: "retry requires an existing durable session" };
+        const exactSession = this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
+          "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+        ).get(request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation);
+        if (exactSession && exactSession.id !== request.sessionId) return { kind: "invalid", reason: "exact-head generation is already bound to another controller session" };
+        if (request.jobId !== undefined) {
+          const job = this.database.sqlite.query<{ state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; lease_expires_at: string | null }, [string]>(
+            "SELECT state, repository_id, pull_request_number, head_sha, base_sha, lease_expires_at FROM review_jobs WHERE id = ?",
+          ).get(request.jobId);
+          if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) {
+            return { kind: "invalid", reason: "owning review job is not a live exact-head claim" };
+          }
+        }
+        this.database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)")
+          .run(request.sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation, request.taskId, request.jobId ?? null, timestamp, timestamp);
+        session = this.database.sqlite.query<{
+          id: string; task_id: string | null; state: string; job_id: string | null;
+          repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number;
+        }, [string]>("SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?").get(request.sessionId);
+      }
+      if (!session || session.id !== request.sessionId || session.task_id !== request.taskId || session.repository_id !== request.repositoryId ||
+        session.pull_request_number !== request.pullRequestNumber || session.head_sha !== request.headSha || session.base_sha !== request.baseSha ||
+        session.preset_id !== request.presetId || session.generation !== request.generation) {
+        return { kind: "invalid", reason: "session identity does not match the exact-head policy binding" };
+      }
+      if (session.state !== "ADMITTED" && session.state !== "SYNTHESIZING") return { kind: "invalid", reason: "review session is terminal" };
+      if (session.job_id !== null && request.jobId === undefined) return { kind: "invalid", reason: "durable session requires its owning review job identity" };
+      if (request.jobId !== undefined) {
+        if (session.job_id !== request.jobId) return { kind: "invalid", reason: "session is not owned by the requested review job" };
+        const job = this.database.sqlite.query<{ state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; lease_expires_at: string | null }, [string]>(
+          "SELECT state, repository_id, pull_request_number, head_sha, base_sha, lease_expires_at FROM review_jobs WHERE id = ?",
+        ).get(request.jobId);
+        if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) {
+          return { kind: "invalid", reason: "owning review job lease is stale or foreign" };
+        }
+      }
+      const latest = this.database.sqlite.query<{
+        id: string; session_id: string; generation: number; lane: string; attempt: number; max_attempts: number; state: ReviewLaneState;
+        snapshot_digest: string; lease_token: string | null; lease_expires_at: string | null; protocol_session_nonce: string; protocol_lane_nonce: string; terminal_json: string | null;
+      }, [string, number, string]>(
+        "SELECT id, session_id, generation, lane, attempt, max_attempts, state, snapshot_digest, lease_token, lease_expires_at, protocol_session_nonce, protocol_lane_nonce, terminal_json FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? ORDER BY attempt DESC LIMIT 1",
+      ).get(session.id, request.generation, request.lane);
+      if (!latest) {
+        if (request.attempt !== 1 || request.retryPermit !== undefined) return { kind: "invalid", reason: "first lane admission must use attempt one without a retry permit" };
+        return this.insertResumedAllocation(request, session.id, 1, request.maxAttempts, request.snapshotDigest, undefined, timestamp);
+      }
+      if (latest.snapshot_digest !== request.snapshotDigest) return { kind: "invalid", reason: "lane snapshot digest does not match the durable exact-head attempt" };
+      const allocation: LaneAllocation = {
+        id: latest.id, sessionId: latest.session_id, generation: latest.generation, lane: latest.lane,
+        attempt: latest.attempt, maxAttempts: latest.max_attempts, state: latest.state,
+        leaseToken: latest.lease_token ?? "", protocolSessionNonce: latest.protocol_session_nonce,
+        protocolLaneNonce: latest.protocol_lane_nonce, snapshotDigest: latest.snapshot_digest,
+      };
+      if (latest.state === "SUCCEEDED") {
+        if (!latest.terminal_json) return { kind: "invalid", reason: "successful lane has no durable completion artifact" };
+        try {
+          const artifact = JSON.parse(latest.terminal_json) as Record<string, unknown>;
+          if (artifact === null || typeof artifact !== "object" || artifact.schemaVersion !== 1 || artifact.allocationId !== latest.id || artifact.generation !== String(latest.generation) || artifact.lane !== latest.lane || artifact.snapshotDigest !== latest.snapshot_digest || !["COMPLETE", "INCONCLUSIVE"].includes(artifact.status as string)) {
+            return { kind: "invalid", reason: "successful lane artifact is foreign or malformed" };
+          }
+          return { kind: "adopted", allocation, artifact: artifact as unknown as import("../contracts/canonical.js").JsonValue };
+        } catch {
+          return { kind: "invalid", reason: "successful lane has malformed durable completion artifact" };
+        }
+      }
+      if (latest.state === "ALLOCATED" || latest.state === "RUNNING") {
+        if (latest.lease_expires_at !== null && latest.lease_expires_at > timestamp) return { kind: "owned", allocation };
+        const recovery = { category: "stale_reaped", priorState: latest.state, priorAllocationId: latest.id, observedAt: timestamp } as const;
+        const reaped = this.database.sqlite.query(
+          "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('ALLOCATED', 'RUNNING') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+        ).run(canonicalizeJson(recovery), "Controller lane lease expired during durable resume", timestamp, timestamp, latest.id, timestamp);
+        if (reaped.changes !== 1) return { kind: "owned", allocation };
+        this.recordLaneEvent(latest.id, "stale_reaped", recovery);
+        latest.state = "FAILED";
+        latest.lease_token = null;
+        latest.lease_expires_at = null;
+      }
+      if (latest.attempt >= latest.max_attempts) {
+        this.recordLaneEvent(latest.id, "budget_exhausted", { attempt: latest.attempt, maxAttempts: latest.max_attempts });
+        return { kind: "exhausted", allocation: { ...allocation, state: "FAILED", leaseToken: "" } };
+      }
+      if (request.retryPermit === undefined) {
+        this.recordLaneEvent(latest.id, "resume_invalid", { reason: "retry permit required", attempt: latest.attempt });
+        return { kind: "invalid", reason: "host retry permit is required" };
+      }
+      if (request.retryPermit !== true) {
+        const permit = request.retryPermit as LaneRetryPermit;
+        if (permit.allocationId !== latest.id || permit.sessionId !== latest.session_id || permit.generation !== latest.generation || permit.lane !== latest.lane || permit.attempt !== latest.attempt || permit.snapshotDigest !== latest.snapshot_digest) {
+          this.recordLaneEvent(latest.id, "resume_invalid", { reason: "retry permit identity mismatch" });
+          return { kind: "invalid", reason: "retry permit does not bind the current exact-head lane attempt" };
+        }
+      }
+      return this.insertResumedAllocation(request, session.id, latest.attempt + 1, latest.max_attempts, latest.snapshot_digest, latest.id, timestamp);
+    });
+  }
+
+  private insertResumedAllocation(request: LaneResumeRequest, sessionId: string, attempt: number, maxAttempts: number, snapshotDigest: string, retryOf: string | undefined, timestamp: string): LaneResumeOutcome {
+    const id = randomUUID();
+    const leaseToken = randomUUID();
+    const protocolSessionNonce = retryOf === undefined ? request.protocolSessionNonce : randomUUID();
+    const protocolLaneNonce = retryOf === undefined ? request.protocolLaneNonce : randomUUID();
+    this.database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, sessionId, request.generation, request.lane, attempt, maxAttempts, protocolSessionNonce, protocolLaneNonce, snapshotDigest, leaseToken, leaseExpiry(request.leaseMs ?? DEFAULT_LEASE_MS), timestamp, timestamp);
+    this.recordLaneEvent(id, "allocated", { attempt, maxAttempts, snapshotDigest, ...(retryOf === undefined ? {} : { retryOf, retryAdopted: true }) });
+    return { kind: "admitted", allocation: { id, sessionId, generation: request.generation, lane: request.lane, attempt, maxAttempts, state: "ALLOCATED", leaseToken, protocolSessionNonce, protocolLaneNonce, snapshotDigest } };
+  }
+
+  /** Host-side approval for a retry discovered after a controller restart. */
+  createLaneRetryPermit(request: LaneAllocationRequest): LaneRetryPermit | undefined {
+    if (!REVIEW_LANES.has(request.lane) || !request.sessionId || !request.taskId || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) return undefined;
+    const session = this.database.sqlite.query<{ id: string; task_id: string | null; state: string; job_id: string | null; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number }, [string]>(
+      "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+    ).get(request.sessionId);
+    if (!session || session.task_id !== request.taskId || session.state !== "ADMITTED" && session.state !== "SYNTHESIZING" || session.repository_id !== request.repositoryId || session.pull_request_number !== request.pullRequestNumber || session.head_sha !== request.headSha || session.base_sha !== request.baseSha || session.preset_id !== request.presetId || session.generation !== request.generation) return undefined;
+    const timestamp = now();
+    if (request.jobId !== undefined) {
+      if (session.job_id !== request.jobId) return undefined;
+      const job = this.database.sqlite.query<{ state: string; lease_expires_at: string | null; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string }, [string]>(
+        "SELECT state, lease_expires_at, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?",
+      ).get(request.jobId);
+      if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) return undefined;
+    } else if (session.job_id !== null) return undefined;
+    const latest = this.database.sqlite.query<{ id: string; session_id: string; generation: number; lane: string; attempt: number; max_attempts: number; state: string; snapshot_digest: string }, [string, number, string]>(
+      "SELECT id, session_id, generation, lane, attempt, max_attempts, state, snapshot_digest FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? ORDER BY attempt DESC LIMIT 1",
+    ).get(request.sessionId, request.generation, request.lane);
+    if (!latest || (latest.state !== "FAILED" && latest.state !== "CANCELLED") || latest.attempt >= latest.max_attempts || latest.snapshot_digest !== request.snapshotDigest) return undefined;
+    return { allocationId: latest.id, sessionId: latest.session_id, generation: latest.generation, lane: latest.lane, attempt: latest.attempt, snapshotDigest: latest.snapshot_digest };
+  }
+
   /** Records the SDK-issued controller identity as audit data, never protocol authority. */
   recordControllerSdkInternalSession(sessionId: string, sdkInternalSessionId: string): void {
     if (!sdkInternalSessionId) throw new TypeError("controller SDK internal session identity is required");
@@ -220,29 +379,32 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId) throw new TypeError("protocol and SDK identities are required for terminal events");
     const query = this.database.sqlite.query("UPDATE review_lane_allocations SET state = ?, terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?");
-    const result = query.run(state, canonicalizeJson(detail), error ?? null, timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId);
+    const bounded = state === "SUCCEEDED" ? detail : boundedLaneDetail(detail);
+    const result = query.run(state, canonicalizeJson(bounded), error === undefined ? null : boundedLaneError(error), timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId);
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot transition to ${state}`);
-    this.recordLaneEvent(allocationId, state.toLowerCase(), detail);
+    this.recordLaneEvent(allocationId, state.toLowerCase(), bounded);
   }
 
   /** A launcher failure consumes an unstarted reservation without accepting any child identity. */
   failLaneLaunch(allocationId: string, leaseToken: string, detail: JsonValue, error: string): void {
     const timestamp = now();
+    const bounded = boundedLaneDetail(detail);
     const result = this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ?")
-      .run(canonicalizeJson(detail), error, timestamp, timestamp, allocationId, leaseToken, timestamp);
+      .run(canonicalizeJson(bounded), boundedLaneError(error), timestamp, timestamp, allocationId, leaseToken, timestamp);
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot record launch failure`);
-    this.recordLaneEvent(allocationId, "launch_failed", detail);
+    this.recordLaneEvent(allocationId, "launch_failed", bounded);
   }
 
   /** A bound child failed before it emitted its terminal artifact. */
   failBoundLane(allocationId: string, leaseToken: string, detail: JsonValue, error: string, protocolSessionNonce: string, protocolLaneNonce: string, sdkSessionId: string, sdkTaskId: string): void {
     const timestamp = now();
     if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId) throw new TypeError("protocol and SDK identities are required for bound failure");
+    const bounded = boundedLaneDetail(detail);
     const result = this.database.sqlite.query(
       "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?",
-    ).run(canonicalizeJson(detail), error, timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId);
+    ).run(canonicalizeJson(bounded), boundedLaneError(error), timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId);
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot record bound failure`);
-    this.recordLaneEvent(allocationId, "bound_failed", detail);
+    this.recordLaneEvent(allocationId, "bound_failed", bounded);
   }
 
   /** Consumes one failed attempt and allocates its next attempt only while its finite budget remains. */
@@ -591,10 +753,10 @@ export class Repositories extends RepositoryWork {
         .run(...leaseParameters).changes;
       const laneCondition = recoverAll ? "1 = 1" : "lease_expires_at IS NULL OR lease_expires_at <= ?";
       const reapedLaneAllocations = this.database.sqlite.query(`UPDATE review_lane_allocations
-        SET state = 'FAILED', error = 'Controller lane lease expired during recovery',
+        SET state = 'FAILED', terminal_json = ?, error = 'Controller lane lease expired during recovery',
           lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ?
         WHERE state IN ('ALLOCATED', 'RUNNING') AND (${laneCondition})`)
-        .run(at, at, ...leaseParameters).changes;
+        .run(canonicalizeJson({ category: "stale_reaped", source: "startup_recovery", observedAt: at }), at, at, ...leaseParameters).changes;
       const sessionCondition = recoverAll ? "1 = 1" : `EXISTS (
         SELECT 1 FROM review_lane_allocations AS allocation
         WHERE allocation.session_id = review_sessions.id

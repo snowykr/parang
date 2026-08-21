@@ -1,8 +1,8 @@
 import { close, read, write } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
-import { createGjcReviewBrokerHost, GjcReviewBrokerProtocolError, sanitizeBrokerText } from "../providers/gjc-review-broker-protocol.js";
-import { runGjcReviewSandbox } from "../providers/gjc-review-sandbox.js";
+import { createGjcReviewBrokerHost, GjcReviewBrokerProtocolError, parseGjcLaneFailureDiagnostics, sanitizeBrokerText, type GjcLaneFailureDiagnostics } from "../providers/gjc-review-broker-protocol.js";
+import { GjcReviewSandboxLifecycleError, runGjcReviewSandbox } from "../providers/gjc-review-sandbox.js";
 import { GjcLaneReadBroker } from "./gjc-lane-broker.js";
 import type { GjcLaneLauncher } from "./gjc-review-controller.js";
 import { sha256Hex, type JsonValue } from "../contracts/canonical.js";
@@ -53,6 +53,16 @@ export class GjcProductionLaneTimeoutError extends Error {
   }
 }
 
+/** A worker-reported terminal diagnostic survives sandbox teardown ordering. */
+export class GjcLaneFailureError extends Error {
+  readonly kind = "lane_failure" as const;
+  constructor(readonly diagnostics: GjcLaneFailureDiagnostics, message: string) {
+    super(`isolated lane failed [${diagnostics.category}]: ${message}`);
+    this.name = "GjcLaneFailureError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 /** Host-owned lane launcher. It never executes a lane outside bwrap/seccomp/FD-3. */
 export function createProductionLaneLauncher(input: {
   readonly bwrapPath: string;
@@ -63,7 +73,7 @@ export function createProductionLaneLauncher(input: {
   readonly onWorkerStarted?: (pid: number) => void;
   readonly onWorkerExited?: (pid: number) => void;
 }): GjcLaneLauncher {
-  return async ({ allocationId, lane, task, preset, protocolSessionNonce, protocolLaneNonce, snapshot, signal, onAgentRunStarted }) => {
+  return async ({ allocationId, lane, task, preset, attempt = 1, protocolSessionNonce, protocolLaneNonce, snapshot, signal, onAgentRunStarted }) => {
     const laneAborter = new AbortController();
     const laneSignal = signal === undefined ? laneAborter.signal : AbortSignal.any([laneAborter.signal, signal]);
     let timedOut = false;
@@ -78,6 +88,7 @@ export function createProductionLaneLauncher(input: {
     }, input.laneTimeoutMs);
     let workerPid: number | undefined;
     let terminal: { readonly protocolSessionId: string; readonly protocolTaskId: string; readonly sdkSessionId: string; readonly sdkTaskId: string; readonly result: unknown } | undefined;
+    let laneFailure: GjcLaneFailureError | undefined;
     let hostCoverage: ReturnType<GjcLaneReadBroker["coverageProof"]> | undefined;
     try {
       input.metrics?.sandbox("started");
@@ -149,7 +160,7 @@ export function createProductionLaneLauncher(input: {
           if (!init) throw new Error("worker closed broker before session init");
           const handshake = host.acceptSessionInit(init);
           await writeFrame(handshake.readyFrame);
-          const facts = new GjcLaneReadBroker({ id: allocationId, controllerSessionId: allocationId, generation: snapshot.generation, lane, attempt: 1, retryPermitted: false, admittedAt: new Date(), protocolLaneNonce, protocolSessionNonce }, snapshot);
+          const facts = new GjcLaneReadBroker({ id: allocationId, controllerSessionId: allocationId, generation: snapshot.generation, lane, attempt, retryPermitted: attempt > 1, admittedAt: new Date(), protocolLaneNonce, protocolSessionNonce }, snapshot);
           let agentRunStarted = false;
           let sdkSessionId: string | undefined;
           let sdkTaskId: string | undefined;
@@ -186,7 +197,13 @@ export function createProductionLaneLauncher(input: {
                 (request.type === "lane_failed" && (typeof request.error !== "string" || request.error.length === 0 || request.error.length > 1_000))) {
                 throw new Error("broker received an invalid lane terminal frame");
               }
-              if (request.type === "lane_failed") throw new Error(`isolated lane failed: ${request.error}`);
+              if (request.type === "lane_failed") {
+                const diagnostics = request.diagnostics === undefined
+                  ? { category: "transport_error" as const, evidence: "worker supplied no structured lane diagnostics" }
+                  : parseGjcLaneFailureDiagnostics(request.diagnostics);
+                laneFailure = new GjcLaneFailureError(diagnostics, request.error as string);
+                throw laneFailure;
+              }
               hostCoverage = facts.coverageProof();
               terminal = { protocolSessionId: request.protocolSessionId, protocolTaskId: request.protocolTaskId, sdkSessionId: sdkSessionId!, sdkTaskId: sdkTaskId!, result: request.result };
               continue;
@@ -266,11 +283,22 @@ export function createProductionLaneLauncher(input: {
           ]);
           throw new GjcProductionLaneTimeoutError(input.laneTimeoutMs);
         }
+        if (laneFailure && error instanceof GjcReviewSandboxLifecycleError) {
+          const evidence = `${laneFailure.diagnostics.evidence}; ${sanitizeBrokerText(error.message)}`.slice(0, 768);
+          throw new GjcLaneFailureError({ ...laneFailure.diagnostics, evidence }, laneFailure.message);
+        }
         throw error;
       }
       // The sandbox process has settled when runGjcReviewSandbox resolves.
       // Its PID is removed by the enclosing finally below.
-      if (result.exitCode !== 0) throw new Error(`isolated lane worker failed: ${result.stderr}`);
+      if (result.exitCode !== 0) {
+        if (laneFailure) {
+          const stderr = sanitizeBrokerText(result.stderr).slice(-384);
+          const evidence = `${laneFailure.diagnostics.evidence}; workerExitCode=${result.exitCode}; stderr=${stderr}`.slice(0, 768);
+          throw new GjcLaneFailureError({ ...laneFailure.diagnostics, evidence }, laneFailure.message);
+        }
+        throw new Error(`isolated lane worker failed: ${result.stderr}`);
+      }
       if (!terminal) throw new Error("isolated lane worker returned no terminal lane artifact");
       const artifact = terminal.result as Record<string, unknown>;
       if (artifact.schemaVersion !== 1 || artifact.allocationId !== allocationId || artifact.generation !== snapshot.generation ||

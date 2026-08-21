@@ -8,6 +8,7 @@ import {
   createGjcReviewBrokerSessionInit,
   decodeGjcReviewBrokerFrame,
   encodeGjcReviewBrokerFrame,
+  parseGjcLaneFailureDiagnostics,
   sanitizeBrokerText,
 } from "../src/providers/gjc-review-broker-protocol.js";
 
@@ -105,6 +106,17 @@ describe("GJC review broker FD-3 protocol composition spike", () => {
       expect.objectContaining({ diagnosticCode: "challenge_replayed" }),
     );
     expect(broker.handshakeState).toBe("failed");
+  });
+
+  test("accepts only bounded closed lane failure diagnostics", () => {
+    const diagnostics = parseGjcLaneFailureDiagnostics({ category: "assistant_error", stopReason: "error", lastEventType: "done", evidence: "terminal stream error" });
+    expect(diagnostics).toEqual({ category: "assistant_error", stopReason: "error", lastEventType: "done", evidence: "terminal stream error" });
+    expect(() => parseGjcLaneFailureDiagnostics({ category: "assistant_error", evidence: "x", extra: true })).toThrowError(
+      expect.objectContaining({ diagnosticCode: "message_invalid" }),
+    );
+    expect(() => parseGjcLaneFailureDiagnostics({ category: "assistant_error", evidence: "x".repeat(769) })).toThrowError(
+      expect.objectContaining({ diagnosticCode: "message_invalid" }),
+    );
   });
 
   test("binds the opening frame to the host allocation, generation, and immutable snapshot", () => {

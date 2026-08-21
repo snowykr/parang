@@ -2,11 +2,12 @@ import { REVIEW_LANES_V1, type ControllerLaneResultV1, type ReviewLaneV1 } from 
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { Repositories } from "../storage/repository-stores.js";
-import type { LaneAllocationRequest, ReviewGeneration } from "../storage/repository-types.js";
+import type { LaneAllocationRequest, LaneRetryPermit, ReviewGeneration } from "../storage/repository-types.js";
 import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import { GjcControllerEvents } from "./gjc-controller-events.js";
 import { createGjcControllerSession, type GjcControllerSessionFactory } from "./gjc-controller-session.js";
 import { controllerEvidenceDigest, GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults } from "./review-controller-contract.js";
+import { sha256Hex } from "../contracts/canonical.js";
 
 import { parseControllerSynthesisDecisionV1 } from "../../contracts/review-controller-v1/schemas.js";
 import { GjcControllerCapabilities } from "./gjc-controller-capabilities.js";
@@ -22,6 +23,7 @@ export interface GjcLaneLaunch {
 export type GjcLaneLauncher = (input: {
   readonly allocationId: string;
   readonly lane: ReviewLaneV1;
+  readonly attempt?: number;
   readonly task: string;
   readonly preset: string;
   readonly protocolSessionNonce: string;
@@ -45,18 +47,41 @@ export class GjcReviewController {
       throw new Error("controller requires an exact-head snapshot for its generation");
     }
     const runLane = async (lane: ReviewLaneV1, task = GJC_CONTROLLER_LANE_TASKS[lane]): Promise<ControllerLaneResultV1> => {
-      let attempt = 1;
-      let failedAllocationId: string | undefined;
+      let retryPermit: LaneRetryPermit | undefined;
       for (;;) {
         if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("review generation cancelled");
         const request: LaneAllocationRequest = {
-          ...generation, sessionId: controllerSessionId, taskId: controllerTaskId, lane, attempt, maxAttempts: this.maxAttempts,
+          ...generation, sessionId: controllerSessionId, taskId: controllerTaskId, lane,
+          attempt: retryPermit === undefined ? 1 : retryPermit.attempt + 1, maxAttempts: this.maxAttempts,
           protocolSessionNonce: randomUUID(), protocolLaneNonce: randomUUID(), snapshotDigest: snapshot.digest,
         };
-        const allocation = attempt === 1 ? this.stores.admitLaneAllocation(request) : this.stores.consumeLaneRetry(failedAllocationId ?? "");
-        if (!allocation) throw new Error(`lane ${lane} lacks a durable host admission/retry permit`);
+        const outcome = retryPermit === undefined
+          ? this.stores.resumeLaneAttempt(request)
+          : this.stores.resumeLaneAttempt({ ...request, retryPermit });
+        if (outcome.kind === "invalid") {
+          if (outcome.reason === "host retry permit is required") {
+            const approved = this.stores.createLaneRetryPermit(request);
+            if (approved !== undefined) {
+              retryPermit = approved;
+              continue;
+            }
+          }
+          throw new Error(`lane ${lane} durable resume rejected: ${outcome.reason}`);
+        }
+        if (outcome.kind === "owned") throw new Error(`lane ${lane} is owned by another live allocation`);
+        if (outcome.kind === "adopted") return outcome.artifact as ControllerLaneResultV1;
+        if (outcome.kind === "exhausted") {
+          const allocation = outcome.allocation;
+          const output = `Lane ${lane} exhausted its durable retry budget.`;
+          return {
+            schemaVersion: 1, allocationId: allocation?.id ?? retryPermit?.allocationId ?? `${controllerSessionId}:${lane}`,
+            generation: snapshot.generation, lane, status: "FAILED", snapshotDigest: snapshot.digest,
+            output, outputDigest: sha256Hex(output), findings: [], limitations: ["Durable lane retry budget exhausted."], coverage: "No complete lane artifact was produced.",
+          };
+        }
+        const allocation = outcome.allocation;
         this.metrics?.allocation("allocated");
-        if (attempt > 1) this.metrics?.retry();
+        if (allocation.attempt > 1) this.metrics?.retry();
         let consumed = false;
         let boundSdkIdentity: { readonly sessionId: string; readonly taskId: string } | undefined;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -72,6 +97,7 @@ export class GjcReviewController {
           }, 10_000);
           const launched = await this.launcher({
             allocationId: allocation.id, lane, task, preset,
+            attempt: allocation.attempt,
             protocolSessionNonce: allocation.protocolSessionNonce, protocolLaneNonce: allocation.protocolLaneNonce, snapshot,
             signal,
             onAgentRunStarted: (sdkSessionId, sdkTaskId) => {
@@ -92,34 +118,50 @@ export class GjcReviewController {
           consumed = true;
           this.metrics?.allocation(state.toLowerCase() as "succeeded" | "failed" | "cancelled");
           if (state === "SUCCEEDED") return launched.result;
-          if (attempt >= this.maxAttempts) return launched.result;
-          failedAllocationId = allocation.id;
-          attempt += 1;
+          if (state === "CANCELLED") return launched.result;
+          retryPermit = { allocationId: allocation.id, sessionId: allocation.sessionId, generation: allocation.generation, lane: allocation.lane, attempt: allocation.attempt, snapshotDigest: allocation.snapshotDigest };
         } catch (error) {
           if (consumed) throw error;
           if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("review generation cancelled");
           if (error instanceof Error && error.name === "AbortError") {
             if (boundSdkIdentity) {
-              this.events.terminal(allocation, allocation.protocolSessionNonce, allocation.protocolLaneNonce, boundSdkIdentity.sessionId, boundSdkIdentity.taskId, "CANCELLED", { error: String(error) });
+              try {
+                this.events.terminal(allocation, allocation.protocolSessionNonce, allocation.protocolLaneNonce, boundSdkIdentity.sessionId, boundSdkIdentity.taskId, "CANCELLED", { error: String(error) });
+              } catch {
+                // Preserve AbortError when teardown races the allocation lease.
+              }
               this.metrics?.allocation("cancelled");
             } else {
-              this.stores.failLaneLaunch(allocation.id, allocation.leaseToken, { error: String(error) }, String(error));
+              try {
+                this.stores.failLaneLaunch(allocation.id, allocation.leaseToken, { error: String(error) }, String(error));
+              } catch {
+                // Preserve AbortError when teardown races the allocation lease.
+              }
               this.metrics?.allocation("failed");
             }
             throw error;
           }
-          if (boundSdkIdentity) {
-            this.stores.failBoundLane(
-              allocation.id, allocation.leaseToken, { error: String(error) }, String(error),
-              allocation.protocolSessionNonce, allocation.protocolLaneNonce, boundSdkIdentity.sessionId, boundSdkIdentity.taskId,
-            );
-          } else {
-            this.stores.failLaneLaunch(allocation.id, allocation.leaseToken, { error: String(error) }, String(error));
+          const errorText = String(error);
+          const diagnostics = error !== null && typeof error === "object" && "diagnostics" in error && error.diagnostics !== null && typeof error.diagnostics === "object"
+            ? error.diagnostics as Record<string, unknown>
+            : {};
+          const detail = { error: errorText.slice(0, 1_000), ...diagnostics } as import("../contracts/canonical.js").JsonValue;
+          try {
+            if (boundSdkIdentity) {
+              this.stores.failBoundLane(
+                allocation.id, allocation.leaseToken, detail, errorText,
+                allocation.protocolSessionNonce, allocation.protocolLaneNonce, boundSdkIdentity.sessionId, boundSdkIdentity.taskId,
+              );
+            } else {
+              this.stores.failLaneLaunch(allocation.id, allocation.leaseToken, detail, errorText);
+            }
+          } catch {
+            // A lost lease must not replace the original launcher failure; the
+            // durable resume/reconciler path owns the still-live row.
+            throw error;
           }
           this.metrics?.allocation("failed");
-          if (attempt >= this.maxAttempts) throw error;
-          failedAllocationId = allocation.id;
-          attempt += 1;
+          retryPermit = { allocationId: allocation.id, sessionId: allocation.sessionId, generation: allocation.generation, lane: allocation.lane, attempt: allocation.attempt, snapshotDigest: allocation.snapshotDigest };
         } finally {
           if (heartbeat !== undefined) clearInterval(heartbeat);
         }

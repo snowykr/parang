@@ -24,6 +24,54 @@ export const GJC_REVIEW_BROKER_ROLES = Object.freeze([
 ] as const);
 export type GjcReviewBrokerRole = (typeof GJC_REVIEW_BROKER_ROLES)[number];
 
+/** Bounded categories emitted by the isolated lane worker when no structured result is available. */
+export const GJC_LANE_FAILURE_CATEGORIES = Object.freeze([
+  "assistant_error",
+  "assistant_truncated",
+  "no_completion_text",
+  "completion_schema",
+  "transport_error",
+  "timeout",
+  "sandbox_violation",
+  "protocol_violation",
+] as const);
+export type GjcLaneFailureCategory = (typeof GJC_LANE_FAILURE_CATEGORIES)[number];
+export interface GjcLaneFailureDiagnostics {
+  readonly category: GjcLaneFailureCategory;
+  readonly stopReason?: string;
+  readonly lastEventType?: string;
+  readonly evidence: string;
+}
+
+/** Validates the closed, bounded diagnostics object carried by lane_failed. */
+export function parseGjcLaneFailureDiagnostics(value: unknown): GjcLaneFailureDiagnostics {
+  if (!isRecord(value)) throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics must be an object");
+  const keys = Object.keys(value);
+  if (keys.some((key) => !["category", "stopReason", "lastEventType", "evidence"].includes(key)) || !Object.hasOwn(value, "category") || !Object.hasOwn(value, "evidence")) {
+    throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics must be a closed object");
+  }
+  const category = value.category;
+  if (typeof category !== "string" || !GJC_LANE_FAILURE_CATEGORIES.includes(category as GjcLaneFailureCategory)) {
+    throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics category is invalid");
+  }
+  const bounded = (key: string, limit: number, required = false): string | undefined => {
+    const field = value[key];
+    if (field === undefined && !required) return undefined;
+    if (typeof field !== "string" || hasLoneSurrogate(field) || field.length === 0 || field.length > limit) {
+      throw new GjcReviewBrokerProtocolError("message_invalid", `lane_failed diagnostics ${key} is not bounded`);
+    }
+    return sanitizeBrokerText(field);
+  };
+  const stopReason = bounded("stopReason", 128);
+  const lastEventType = bounded("lastEventType", 128);
+  return Object.freeze({
+    category: category as GjcLaneFailureCategory,
+    ...(stopReason === undefined ? {} : { stopReason }),
+    ...(lastEventType === undefined ? {} : { lastEventType }),
+    evidence: bounded("evidence", 768, true)!,
+  });
+}
+
 export type GjcReviewBrokerDiagnosticCode =
   | "frame_malformed"
   | "frame_oversized"

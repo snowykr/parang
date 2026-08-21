@@ -234,6 +234,8 @@ test("dashboard completed lane renders only the server-projected review evidence
     expect(page).toContain("state==='MERGED WITHOUT FIX'");
     expect(page).toContain("verdict-changes");
     expect(page).toContain("verdict-approved");
+    expect(page).toContain("verdict-ci");
+    expect(page).toContain("verdict-merged");
     expect(page).toContain("state.slice('COMPLETED · '.length)");
     expect(page).toContain("chip.textContent='CI RUNNING'");
   } finally { database.close(); }
@@ -465,7 +467,7 @@ test("dashboard renders the merged-without-fix exception as a completed tag", as
   const page = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
   expect(page).toContain("MERGED WITHOUT FIX");
   expect(page).toContain("state==='MERGED WITHOUT FIX'");
-  expect(page).toContain("chip.classList.add('verdict-changes')");
+  expect(page).toContain("chip.classList.add('verdict-merged')");
   expect(page).toContain("dismiss-button");
   expect(page).toContain("dismiss-dialog");
   expect(page).toContain("statusName(job.state)==='MERGED WITHOUT FIX'");
