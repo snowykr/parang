@@ -361,10 +361,14 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).not.toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
   expect(page).not.toContain("repo.webhookState||'disabled'");
   expect(page).toContain("input.dataset.requirePassedCi='true'");
+  expect(page).toContain('data-policy-heading="true">Require passed CI');
+  expect(page).toContain("policyCell.dataset.policyCell='true'");
   expect(page).toContain("heading.textContent='Require passed CI'");
   expect(page).not.toContain("text.textContent='Require passed CI'");
   expect(page).toContain("/dashboard/api/repositories/use-webhook");
   expect(page).toContain("input.dataset.useWebhook='true'");
+  expect(page).toContain('data-webhook-heading="true">Webhook');
+  expect(page).toContain("webhookCell.dataset.webhookCell='true'");
   expect(page).toContain("heading.textContent='Webhook'");
   expect(page).not.toContain("text.textContent=repo.useWebhook===true?'Accelerated':'Polling'");
   expect(page).toContain("label.className='check toggle-switch'");
