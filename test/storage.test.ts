@@ -190,6 +190,50 @@ test("fresh controller attempts can advance past terminal sessions without consu
   } finally { database.close(); }
 });
 
+test("legacy exhausted-budget jobs migrate once into a fresh normal attempt", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-recovery-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const headSha = "f".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 4602, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("legacy recovery job was not queued");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("legacy recovery job was not claimed");
+    const generation = repositories.reserveControllerGeneration({
+      sessionId: "legacy-session",
+      jobId: claimed.id,
+      repositoryId: configured.id,
+      pullRequestNumber: 4602,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+    });
+    database.sqlite.query("UPDATE review_sessions SET state = 'FAILED', job_id = NULL, finished_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), generation.sessionId);
+    repositories.failReviewJob(claimed.id, claimed.claimToken, `Review job ${claimed.id} exhausted its bounded controller generation restart budget`);
+    const snapshotId = repositories.recordCiSnapshot(configured.id, 4602, headSha, "PASSED");
+    expect(repositories.recoverLegacyControllerBudgetJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch: snapshotId })).toBe("legacy_recovered");
+    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED", error: null });
+    expect(database.sqlite.query<{ state: string; job_id: string | null }, [string]>("SELECT state, job_id FROM review_sessions WHERE id = ?").get(generation.sessionId)).toEqual({ state: "FAILED", job_id: null });
+    expect(repositories.recoverLegacyControllerBudgetJob(claimed.id, snapshotId, 0, reviewIdentity.baseSha, snapshotId)).toBe("legacy_recovery_already_applied");
+    const fresh = repositories.claimNextReviewJob();
+    if (!fresh?.claimToken) throw new Error("migrated job was not claimed");
+    const replacement = repositories.reserveControllerGeneration({
+      sessionId: "fresh-legacy-session",
+      jobId: fresh.id,
+      repositoryId: configured.id,
+      pullRequestNumber: 4602,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      presetId: reviewIdentity.reviewConfigId,
+    });
+    expect(replacement.generation).toBe(generation.generation + 1);
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')").get(fresh.id)).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
 test("CI schedules only a passed current head and delivery recording is idempotent", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -588,6 +632,34 @@ test("current review request projection keeps one exact-head dashboard card acro
     expect(repositories.listOpenReviewRequests("projection-repo")).toHaveLength(1);
     repositories.clearReviewRequest("projection-repo", 7, "verified removal", currentHead);
     expect(repositories.listOpenReviewRequests("projection-repo")).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("review request bootstrap preserves same-epoch failures and admits newer exact evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "bootstrap-failed-repo", reviewConfigId: reviewIdentity.reviewConfigId };
+    repositories.upsertRepository(configured);
+    const failedHead = "9".repeat(40);
+    const newerHead = "8".repeat(40);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
+    const job = repositories.recordCiAndEnqueue(configured.id, 7, failedHead, "PASSED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected queued job");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected running job");
+    repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
+    expect(repositories.listReviewRequestsNeedingCi(configured.id)).toEqual([]);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 8, headSha: newerHead, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
+    expect(repositories.listReviewRequestsNeedingCi(configured.id)).toMatchObject([{ pullRequestNumber: 8, headSha: newerHead }]);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2999-01-01T00:01:00.000Z" });
+    expect(repositories.listReviewRequestsNeedingCi(configured.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pullRequestNumber: 7, headSha: failedHead }),
+      expect.objectContaining({ pullRequestNumber: 8, headSha: newerHead }),
+    ]));
   } finally {
     database.close();
   }

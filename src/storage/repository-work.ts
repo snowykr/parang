@@ -146,7 +146,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     this.database.sqlite.query(`INSERT INTO review_requests (repository_id, pull_request_number, head_sha, requested_at, source, observed_at, cleared_at, cleared_reason)
       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
       ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET head_sha = excluded.head_sha,
-        requested_at = COALESCE(excluded.requested_at, review_requests.requested_at), source = excluded.source, observed_at = excluded.observed_at,
+        requested_at = COALESCE(excluded.requested_at, review_requests.requested_at), source = excluded.source,
+        observed_at = CASE WHEN excluded.source = 'webhook' OR excluded.head_sha <> review_requests.head_sha OR (excluded.requested_at IS NOT NULL AND excluded.requested_at <> review_requests.requested_at) THEN excluded.observed_at ELSE review_requests.observed_at END,
         cleared_at = NULL, cleared_reason = NULL`)
       .run(request.repositoryId, request.pullRequestNumber, request.headSha, request.requestedAt ?? null, request.source, timestamp);
   }
@@ -176,14 +177,28 @@ export class RepositoryWork extends RepositoryLifecycle {
     }, [string, number]>(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.source, requests.observed_at
       FROM review_requests AS requests
       WHERE requests.repository_id = ? AND requests.cleared_at IS NULL
-        -- A durable failed job is an explicit retry boundary. Refreshing CI
-        -- here would silently turn an operator-visible retry into auto-rerun.
-        AND NOT EXISTS (
-          SELECT 1 FROM review_jobs AS failed
-          WHERE failed.repository_id = requests.repository_id
-            AND failed.pull_request_number = requests.pull_request_number
-            AND failed.head_sha = requests.head_sha
-            AND failed.state = 'FAILED'
+        -- A failed job is an explicit retry boundary until a newer verified
+        -- request epoch arrives. A newer request must be allowed to re-enter
+        -- CI admission even when the old exact-head job remains FAILED.
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM review_jobs AS failed
+            WHERE failed.repository_id = requests.repository_id
+              AND failed.pull_request_number = requests.pull_request_number
+              AND failed.head_sha = requests.head_sha
+              AND failed.state = 'FAILED'
+          )
+          OR EXISTS (
+            SELECT 1 FROM review_jobs AS failed
+            WHERE failed.repository_id = requests.repository_id
+              AND failed.pull_request_number = requests.pull_request_number
+              AND failed.head_sha = requests.head_sha
+              AND failed.state = 'FAILED'
+              AND (
+                COALESCE(requests.requested_at, requests.observed_at) > failed.requested_at
+                OR requests.observed_at > COALESCE(failed.finished_at, failed.requested_at)
+              )
+          )
         )
         AND (
           -- No exact-head observation exists, or the latest exact-head
@@ -212,7 +227,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             )
           )
           OR (
-            -- A PASSED/CANCELLED snapshot can be stranded without a job when
+            -- A PASSED/FAILED/CANCELLED snapshot can be stranded without a job when
             -- request evidence arrived later. Revalidate it, but leave active
             -- CI and completed/current review evidence to their own lifecycles.
             NOT EXISTS (
@@ -242,7 +257,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                     AND latest.head_sha = requests.head_sha
                   ORDER BY latest.rowid DESC LIMIT 1
                 )
-                AND pending.status IN ('PENDING', 'FAILED')
+                AND pending.status = 'PENDING'
             )
           )
         )
@@ -730,11 +745,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       repository_id: string;
       pull_request_number: number;
       head_sha: string;
-    }, []>("SELECT current.repository_id, current.pull_request_number, current.head_sha FROM ci_snapshots AS current WHERE NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number AND newer.rowid > current.rowid) AND (current.status IN ('PENDING', 'FAILED') OR (current.status = 'PASSED' AND EXISTS (SELECT 1 FROM review_jobs AS jobs WHERE jobs.repository_id = current.repository_id AND jobs.pull_request_number = current.pull_request_number AND jobs.head_sha = current.head_sha AND jobs.state IN ('QUEUED', 'RUNNING', 'COMPLETED')))) ORDER BY current.rowid").all();
+      review_request_at: string | null;
+    }, []>("SELECT current.repository_id, current.pull_request_number, current.head_sha, CASE WHEN requests.requested_at IS NULL THEN requests.observed_at ELSE requests.requested_at END AS review_request_at FROM ci_snapshots AS current LEFT JOIN review_requests AS requests ON requests.repository_id = current.repository_id AND requests.pull_request_number = current.pull_request_number AND requests.head_sha = current.head_sha AND requests.cleared_at IS NULL WHERE NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number AND newer.rowid > current.rowid) AND (current.status IN ('PENDING', 'FAILED') OR (current.status = 'PASSED' AND EXISTS (SELECT 1 FROM review_jobs AS jobs WHERE jobs.repository_id = current.repository_id AND jobs.pull_request_number = current.pull_request_number AND jobs.head_sha = current.head_sha AND jobs.state IN ('QUEUED', 'RUNNING', 'COMPLETED')))) ORDER BY current.rowid").all();
     return rows.map((row) => ({
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
       headSha: row.head_sha,
+      ...(row.review_request_at === null ? {} : { reviewRequestAt: row.review_request_at }),
     }));
   }
   getCompletedReviewDetail(repositoryId: string, pullRequestNumber: number, headSha: string): JsonValue | undefined {

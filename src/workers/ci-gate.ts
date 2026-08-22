@@ -21,7 +21,7 @@ export interface CiObservation {
   readonly failedChecks?: readonly CiCheckFailure[];
 }
 
-/** Persists CI first, then atomically queues a review only for a passed current head. */
+/** Persists CI first, then atomically queues a review when repository policy allows the exact observation. */
 export function processCiObservation(repositories: Repositories, observation: CiObservation): ReviewJob | null {
   const identity: ReviewIdentity | undefined = observation.baseSha === undefined || observation.reviewConfigId === undefined
     ? undefined

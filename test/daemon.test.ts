@@ -365,7 +365,49 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
     const stop = startDaemonLifecycle(repositories, runtime, dispatchPassedReview(repositories));
     await stop.startupReady;
     await started;
-    expect(refreshes).toBe(2);
+    expect(refreshes).toBe(1);
+    expect(repositories.dashboardStatus().jobs).toMatchObject([{ pullRequestNumber: 7, headSha, state: "RUNNING" }]);
+    releaseExecution?.();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+test("current review request admits a failed CI observation when passed CI is disabled", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, id: "failed-ci-request-repo", requirePassedCi: false };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const prior = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, reviewIdentity);
+    if (!prior) throw new Error("expected prior failed-CI job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected prior job claim");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "prior failed attempt");
+    repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED");
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
+    let releaseExecution: (() => void) | undefined;
+    let executionStarted!: () => void;
+    const started = new Promise<void>((resolve) => { executionStarted = resolve; });
+    let refreshes = 0;
+    const runtime = {
+      discoverOpenPullRequests: async () => [{ repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2999-01-01T00:00:00.000Z", baseSha, reviewConfigId: configured.reviewConfigId }],
+      refreshCi: async () => {
+        refreshes += 1;
+        return { repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "FAILED" as const, baseSha, reviewConfigId: configured.reviewConfigId };
+      },
+      executeReview: async () => {
+        executionStarted();
+        await new Promise<void>((resolve) => { releaseExecution = resolve; });
+        return { verdict: "APPROVED" as const, detail: {} };
+      },
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    };
+    const stop = startDaemonLifecycle(repositories, runtime, dispatchPassedReview(repositories));
+    await stop.startupReady;
+    await started;
+    expect(refreshes).toBe(1);
     expect(repositories.dashboardStatus().jobs).toMatchObject([{ pullRequestNumber: 7, headSha, state: "RUNNING" }]);
     releaseExecution?.();
     await stop();
@@ -551,8 +593,8 @@ test("daemon startup refreshes discovered pull requests on every startup", async
     await stopSecond();
 
     expect(discoveries).toBe(2);
-    expect(refreshes).toBe(4);
-    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, headSha }]);
+    expect(refreshes).toBe(2);
+    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, reviewRequestAt: expect.any(String) }]);
   } finally {
     database.close();
   }
@@ -774,7 +816,7 @@ test("daemon periodically discovers newly enabled repositories without duplicati
 
     expect(discoveredRepositoryIds).toContain(addedRepository.id);
     expect(discoveredRepositoryIds).not.toContain(disabledRepository.id);
-    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: addedRepository.id, pullRequestNumber: 8, headSha }]);
+    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: addedRepository.id, pullRequestNumber: 8, headSha, reviewRequestAt: expect.any(String) }]);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
 
     await stop();

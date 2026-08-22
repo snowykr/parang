@@ -104,9 +104,15 @@ export interface MergedReviewDismissal {
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
 export type RetryReviewOutcome =
   | "requeued"
+  /** A pre-fix legacy controller-budget failure was migrated to a fresh attempt. */
+  | "legacy_recovered"
+  /** The same legacy recovery evidence epoch was already migrated. */
+  | "legacy_recovery_already_applied"
   | "not_found"
   | "terminal"
   | "blocked_publication_committed"
+  | "blocked_legacy_budget"
+  | "blocked_current_budget"
   | "blocked_cancelled"
   | "blocked_stale"
   | "ci_blocked";
@@ -120,6 +126,15 @@ export interface RetryableFailedJob {
   readonly priority: number;
   readonly error?: string;
   readonly publicationCommittedAt: boolean;
+}
+
+/**
+ * Exact error text emitted by the pre-classification controller-generation
+ * reservation guard.  Current lane retry exhaustion deliberately does not
+ * match this predicate and must never be migrated.
+ */
+export function isLegacyControllerGenerationBudgetError(error: string | undefined): boolean {
+  return error !== undefined && /exhausted(?: its)? bounded controller generation restart budget/i.test(error);
 }
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
@@ -182,6 +197,8 @@ export interface PendingCiObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Current verified request timestamp, when this exact head is requested. */
+  readonly reviewRequestAt?: string;
 }
 export interface ReviewIdentity {
   readonly baseSha: string;
@@ -246,6 +263,15 @@ export interface LegacyControllerRecoveryRequest extends ReviewGeneration {
   readonly sessionId: string;
   readonly snapshotDigest: string;
   readonly maxRestarts?: number;
+}
+
+export interface LegacyControllerBudgetRecoveryRequest {
+  readonly jobId: string;
+  readonly ciSnapshotId: string;
+  readonly priority: number;
+  readonly baseSha: string;
+  /** Stable identifier for the exact-head request/policy/CI evidence epoch. */
+  readonly evidenceEpoch: string;
 }
 
 export type LegacyControllerRecoveryOutcome =

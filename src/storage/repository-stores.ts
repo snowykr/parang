@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import type { ActionReservation, AmbiguousActionReservation, LaneAllocation, LaneAllocationRequest, LaneResumeOutcome, LaneResumeRequest, LaneRetryPermit, LegacyControllerRecoveryOutcome, LegacyControllerRecoveryRequest, OutboxMessage, ReviewGeneration, ReviewLaneState, StartupReconciliation } from "./repository-types.js";
+import { isLegacyControllerGenerationBudgetError, type ActionReservation, type AmbiguousActionReservation, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
@@ -143,6 +143,86 @@ export class Repositories extends RepositoryWork {
       ).run(sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, generation, taskId, request.jobId, timestamp, timestamp);
       this.appendAudit(request.repositoryId, "review.generation.restarted", request.jobId, { oldSessionId: session.id, oldGeneration: session.generation, newSessionId: sessionId, newGeneration: generation, reason, restartCount: count + 1 });
       return { kind: "restarted", generation, sessionId, taskId, restartCount: count + 1 };
+    });
+  }
+
+  /**
+   * Migrates a failed job produced by the pre-classification generation-budget
+   * guard.  GitHub/request/policy/CI evidence is validated by the runtime
+   * before this method is called; this transaction only applies that evidence
+   * to the exact failed job and records an idempotency key for the epoch.
+   */
+  recoverLegacyControllerBudgetJob(request: LegacyControllerBudgetRecoveryRequest): RetryReviewOutcome;
+  recoverLegacyControllerBudgetJob(jobId: string, ciSnapshotId: string, priority: number, baseSha: string, evidenceEpoch: string): RetryReviewOutcome;
+  recoverLegacyControllerBudgetJob(jobIdOrRequest: string | LegacyControllerBudgetRecoveryRequest, ciSnapshotId?: string, priority?: number, baseSha?: string, evidenceEpoch?: string): RetryReviewOutcome {
+    const request = typeof jobIdOrRequest === "string"
+      ? { jobId: jobIdOrRequest, ciSnapshotId: ciSnapshotId ?? "", priority: priority ?? Number.NaN, baseSha: baseSha ?? "", evidenceEpoch: evidenceEpoch ?? "" }
+      : jobIdOrRequest;
+    const { jobId, ciSnapshotId: snapshotId, priority: requestedPriority, baseSha: requestedBaseSha, evidenceEpoch: epoch } = request;
+    if (!jobId || !snapshotId || !epoch || !Number.isSafeInteger(requestedPriority) || requestedPriority < -100 || requestedPriority > 100) throw new TypeError("legacy recovery requires a bounded job, snapshot, epoch and priority");
+    return this.database.transaction(() => {
+      const reconciliationKey = `review.legacy_controller_budget_recovered:${jobId}:${epoch}`;
+      const prior = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM audit_log WHERE reconciliation_key = ?").get(reconciliationKey);
+      if (prior) return "legacy_recovery_already_applied";
+      const current = this.database.sqlite.query<{
+        repository_id: string;
+        pull_request_number: number;
+        head_sha: string;
+        base_sha: string;
+        review_config_id: string;
+        state: string;
+        error: string | null;
+        publication_committed_at: string | null;
+      }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, error, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
+      if (!current) return "not_found";
+      if (current.publication_committed_at !== null) return "blocked_publication_committed";
+      if (current.state !== "FAILED") return "terminal";
+      if (!isLegacyControllerGenerationBudgetError(current.error ?? undefined)) return "blocked_legacy_budget";
+      if (current.base_sha !== requestedBaseSha) return "blocked_stale";
+      const snapshot = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; running: number }, [string]>(
+        "SELECT repository_id, pull_request_number, head_sha, running FROM ci_snapshots WHERE id = ?",
+      ).get(snapshotId);
+      if (!snapshot || snapshot.repository_id !== current.repository_id || snapshot.pull_request_number !== current.pull_request_number || snapshot.head_sha.toLowerCase() !== current.head_sha.toLowerCase() || snapshot.running !== 0) return "blocked_stale";
+
+      const timestamp = now();
+      const obsoleteSessions = this.database.sqlite.query<{
+        id: string;
+        generation: number;
+        state: string;
+        job_id: string | null;
+      }, [string, number, string, string]>(
+        "SELECT id, generation, state, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?",
+      ).all(current.repository_id, current.pull_request_number, current.head_sha, current.base_sha);
+      const obsoleteSessionIds = obsoleteSessions.filter((session) => session.job_id === null || session.job_id === jobId).map((session) => session.id);
+      for (const session of obsoleteSessions) {
+        if (!obsoleteSessionIds.includes(session.id)) continue;
+        this.database.sqlite.query(
+          "UPDATE review_lane_allocations SET state = CASE WHEN state IN ('ALLOCATED', 'RUNNING') THEN 'FAILED' ELSE state END, error = CASE WHEN state IN ('ALLOCATED', 'RUNNING') THEN 'legacy controller generation migrated' ELSE error END, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE session_id = ? AND generation = ?",
+        ).run(timestamp, timestamp, session.id, session.generation);
+        this.database.sqlite.query(
+          "UPDATE review_sessions SET state = CASE WHEN state IN ('ADMITTED', 'SYNTHESIZING') THEN 'FAILED' ELSE state END, cancellation_reason = COALESCE(cancellation_reason, 'legacy controller generation migrated'), job_id = NULL, updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND generation = ?",
+        ).run(timestamp, timestamp, session.id, session.generation);
+      }
+      const updated = this.database.sqlite.query(
+        "UPDATE review_jobs SET state = 'QUEUED', priority = ?, base_sha = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ? WHERE id = ? AND state = 'FAILED' AND publication_committed_at IS NULL",
+      ).run(requestedPriority, requestedBaseSha, timestamp, snapshotId, jobId);
+      if (updated.changes !== 1) return "terminal";
+      // The legacy guard consumed the ordinary review-run retry attempts while
+      // no controller generation was admitted.  Preserve those failures in
+      // audit_log but start the migrated job at a fresh normal attempt.
+      this.database.sqlite.query("DELETE FROM review_runs WHERE job_id = ?").run(jobId);
+      const detail = canonicalizeJson({
+        jobId,
+        evidenceEpoch: epoch,
+        ciSnapshotId: snapshotId,
+        oldError: current.error,
+        detachedSessionIds: obsoleteSessionIds,
+        migratedAt: timestamp,
+      });
+      this.database.sqlite.query(
+        "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, 'review.legacy_controller_budget.recovered', ?, ?, ?, ?)",
+      ).run(randomUUID(), current.repository_id, jobId, detail, timestamp, reconciliationKey);
+      return "legacy_recovered";
     });
   }
 

@@ -180,6 +180,26 @@ test("a fresh review request requeues a failed review even when CI failed", () =
   } finally { database.close(); }
 });
 
+test("current request evidence is carried into pending FAILED CI admission", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
+    expect(processCiObservation(repositories, {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "FAILED",
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+    })).toMatchObject({ state: "QUEUED", headSha });
+    expect(repositories.listPendingCiObservations()).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, reviewRequestAt: "2999-01-01T00:00:00.000Z" }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("CI failure rendering is structured, bounded, and neutralized", () => {
   const rendered = renderCiFailureReview({
     reviewedHeadSha: headSha,

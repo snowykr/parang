@@ -215,7 +215,12 @@ export function startDaemonLifecycle(
     else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { component, error });
   };
   const inFlight = new Set<Promise<void>>();
-  const track = (work: Promise<void>): void => { inFlight.add(work); void work.finally(() => inFlight.delete(work)); };
+  const track = (work: Promise<void>): void => {
+    inFlight.add(work);
+    // Use rejection handlers rather than a bare finally chain so tracking
+    // never creates an unhandled derived rejection while stop drains work.
+    void work.then(() => inFlight.delete(work), () => inFlight.delete(work));
+  };
   const transientFailureKind = (error: unknown): "rate_limited" | "transient" | undefined => classifyGhError(error) ? "rate_limited" : isTransientGhError(error) ? "transient" : undefined;
   const recordRateMetric = (error: unknown): void => {
     const classified = classifyGhError(error);
@@ -233,6 +238,7 @@ export function startDaemonLifecycle(
       if (!stored || stored.reviewConfigId !== job.reviewConfigId) continue;
       try {
         const evidence = await runtime.retryReviewJobRequest(job, policyRepository(stored));
+        if (stopped) return;
         if (typeof evidence === "string") continue;
         const outcome = repositories.recoverLegacyControllerBudgetJob(job.id, evidence.snapshotId, job.priority, evidence.baseSha, evidence.snapshotId);
         if (outcome === "legacy_recovered") runtime.metrics?.reconcile("poll", "success");
@@ -258,6 +264,7 @@ export function startDaemonLifecycle(
         const verdict = publicationVerdict(action.actionKey);
         if (verdict && runtime.reconcileAmbiguousPublication) {
           await runtime.reconcileAmbiguousPublication(policyRepository(repository), action.pullRequestNumber, action.headSha, verdict, action.actionKey);
+          if (stopped) return;
         }
       }
     } catch (error) { runtime.metrics?.reconcile("poll", "failure"); diagnose("reconciliation", error); } finally { reconciling = false; }
@@ -268,13 +275,18 @@ export function startDaemonLifecycle(
     for (const job of repositories.listActiveReviewJobs(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
       if (stopped) break;
       if (currentHeads.has(`${job.pullRequestNumber}:${job.headSha.toLowerCase()}`)) continue;
+      // Durable verified request evidence outranks a transient/lagging gateway
+      // answer; only verified removal/close clears this protection.
+      if (repositories.listOpenReviewRequests(repository.id).some((request) => request.pullRequestNumber === job.pullRequestNumber && request.headSha.toLowerCase() === job.headSha.toLowerCase())) continue;
       let requested: boolean;
       try {
         requested = await runtime.isReviewRequested(repository, job.pullRequestNumber, job.headSha);
       } catch (error) {
+        if (stopped) return;
         diagnose("reconciliation", error);
         continue;
       }
+      if (stopped) return;
       if (requested !== false) continue;
       try {
         const cancellation = repositories.cancelDashboardJob(job.id, REVIEW_REQUEST_REMOVED_REASON);
@@ -285,7 +297,7 @@ export function startDaemonLifecycle(
       }
     }
   };
-  const discoverOpenPullRequests = async (): Promise<void> => {
+  const discoverOpenPullRequests = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || !runtime.discoverOpenPullRequests || runtime.rateLimitGate?.isBlocked()) return;
     discovering = true;
     try {
@@ -293,6 +305,7 @@ export function startDaemonLifecycle(
         if (stopped) break;
         const repository = policyRepository(stored);
         const discovered = await runtime.discoverOpenPullRequests(repository);
+        if (stopped) break;
         const unique = new Set<string>();
         const uniquePullRequests = new Set<number>();
         for (const pending of discovered) {
@@ -325,8 +338,11 @@ export function startDaemonLifecycle(
         for (const request of repositories.listReviewRequestsNeedingCi(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
           if (stopped) break;
           const key = `${request.pullRequestNumber}:${request.headSha.toLowerCase()}`;
+          if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
           bootstrapped.add(key);
+          refreshedExactHeads.add(`${request.repositoryId}:${key}`);
           const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha);
+          if (stopped) break;
           if (!observation) continue;
           if (observation.repositoryId !== request.repositoryId || observation.pullRequestNumber !== request.pullRequestNumber || observation.headSha.toLowerCase() !== request.headSha.toLowerCase()) throw new Error("CI bootstrap refresh did not return the requested exact head");
           ciBootstrapSucceeded = true;
@@ -335,26 +351,21 @@ export function startDaemonLifecycle(
         if (ciBootstrapSucceeded) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
         for (const pending of discovered) {
           if (bootstrapped.has(`${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
+          const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
+          if (refreshedExactHeads.has(key)) continue;
+          refreshedExactHeads.add(key);
           const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha);
+          if (stopped) break;
           if (!observation) continue;
           if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()) throw new Error("CI refresh did not return the discovered pull request's exact head");
-          const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
-          if (observation.status === "CANCELLED") {
-            if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
-            else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-          } else if (observation.status === "PASSED" && !observation.running) {
-            if (dispatchPassedReview) await dispatchPassedReview(observation);
-            else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-          } else processCiObservation(repositories, observation);
-          for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
-          if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
-          runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
+          await applyCiObservation(repository, pending, observation);
         }
         await reconcileUnrequestedReviewJobs(repository, discovered);
         repositories.recordDiscoveryHealth(repository.id, "open_prs", "success");
         runtime.metrics?.api("discover_open", "success");
       }
     } catch (error) {
+      if (stopped) return;
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories()) repositories.recordDiscoveryHealth(repository.id, "open_prs", kind ?? "error");
@@ -362,22 +373,33 @@ export function startDaemonLifecycle(
       diagnose("reconciliation", error);
     } finally { discovering = false; }
   };
-  const applyCiObservation = async (repository: RepositoryConfig, pending: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }, observation: CiObservation): Promise<void> => {
+  const applyCiObservation = async (repository: RepositoryConfig, pending: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string; readonly reviewRequestAt?: string }, observation: CiObservation): Promise<void> => {
     if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()) throw new Error("CI refresh did not return the pending pull request's exact head");
-    const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
-    if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
-    if (observation.status === "CANCELLED") {
-      if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
-      else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-    } else if (observation.status === "PASSED" && !observation.running) {
-      if (dispatchPassedReview) await dispatchPassedReview(observation);
-      else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-    } else processCiObservation(repositories, observation);
+    const effective: CiObservation = observation.reviewRequestAt !== undefined || pending.reviewRequestAt === undefined
+      ? observation
+      : { ...observation, reviewRequestAt: pending.reviewRequestAt };
+    const revokedJobs = requiresPassedCi(repository) && (effective.status !== "PASSED" || effective.running) ? repositories.runningReviewJobIds(effective.repositoryId, effective.pullRequestNumber, effective.headSha) : [];
+    if (effective.status === "PASSED") {
+      await runtime.clearCiFailure?.(effective);
+      if (stopped) return;
+    }
+    if (effective.status === "CANCELLED") {
+      if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
+      else repositories.recordCiSnapshot(effective.repositoryId, effective.pullRequestNumber, effective.headSha, effective.status);
+    } else if (effective.status === "PASSED" && !effective.running) {
+      if (dispatchPassedReview) {
+        await dispatchPassedReview(effective);
+        if (stopped) return;
+      } else repositories.recordCiSnapshot(effective.repositoryId, effective.pullRequestNumber, effective.headSha, effective.status);
+    } else processCiObservation(repositories, effective);
     for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
-    if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
-    runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
+    if (effective.status === "FAILED" && !effective.running) {
+      await runtime.publishCiFailure?.(effective);
+      if (stopped) return;
+    }
+    runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
-  const refreshPendingCi = async (): Promise<void> => {
+  const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
     if (stopped || discovering || refreshingCi || runtime.rateLimitGate?.isBlocked()) return;
     refreshingCi = true;
     try {
@@ -386,6 +408,7 @@ export function startDaemonLifecycle(
         for (const pending of repositories.listPendingCiObservations()) {
           const repository = repositories.getEnabledRepository(pending.repositoryId);
           if (!repository) continue;
+          if (refreshedExactHeads.has(`${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
           const group = groups.get(repository.id) ?? [];
           group.push({ repository: policyRepository(repository), pending });
           groups.set(repository.id, group);
@@ -395,7 +418,9 @@ export function startDaemonLifecycle(
           const eligible: typeof group = [];
           const cancelled: PendingCiObservation[] = [];
           for (const entry of group) {
-            if (runtime.isReviewRequested && !await runtime.isReviewRequested(entry.repository, entry.pending.pullRequestNumber, entry.pending.headSha)) {
+            const projected = repositories.listOpenReviewRequests(entry.pending.repositoryId).some((request) => request.pullRequestNumber === entry.pending.pullRequestNumber && request.headSha.toLowerCase() === entry.pending.headSha.toLowerCase());
+            if (!projected && runtime.isReviewRequested && !await runtime.isReviewRequested(entry.repository, entry.pending.pullRequestNumber, entry.pending.headSha)) {
+              if (stopped) break;
               cancelled.push(entry.pending);
               continue;
             }
@@ -409,7 +434,9 @@ export function startDaemonLifecycle(
             if (cancelled.length > 0) repositories.recordDiscoveryHealth(cancelled[0]!.repositoryId, "ci", "success");
             continue;
           }
+          for (const entry of eligible) refreshedExactHeads.add(`${entry.pending.repositoryId}:${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`);
           const refreshed = await runtime.refreshCiBatch(eligible[0]!.repository, eligible.map((entry) => ({ pullRequestNumber: entry.pending.pullRequestNumber, headSha: entry.pending.headSha })));
+          if (stopped) break;
           for (const entry of eligible) {
             const observation = refreshed.get(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`);
             if (observation) await applyCiObservation(entry.repository, entry.pending, observation);
@@ -426,31 +453,27 @@ export function startDaemonLifecycle(
         if (stopped) break;
         const repository = repositories.getEnabledRepository(pending.repositoryId);
         if (!repository) continue;
-        if (runtime.isReviewRequested && !await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha)) {
+        const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
+        if (refreshedExactHeads.has(refreshKey)) continue;
+        refreshedExactHeads.add(refreshKey);
+        const projected = repositories.listOpenReviewRequests(pending.repositoryId).some((request) => request.pullRequestNumber === pending.pullRequestNumber && request.headSha.toLowerCase() === pending.headSha.toLowerCase());
+        if (!projected && runtime.isReviewRequested && !await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha)) {
+          if (stopped) break;
           repositories.recordCiSnapshot(pending.repositoryId, pending.pullRequestNumber, pending.headSha, "CANCELLED");
           repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, "Review request is no longer active", pending.headSha);
           continue;
         }
         const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
+        if (stopped) break;
         if (!observation) continue;
         if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {
           throw new Error("CI refresh did not return the pending pull request's exact head");
         }
-        const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
-        if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
-        if (observation.status === "CANCELLED") {
-          if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
-          else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-        } else if (observation.status === "PASSED" && !observation.running) {
-          if (dispatchPassedReview) await dispatchPassedReview(observation);
-          else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-        } else processCiObservation(repositories, observation);
-        for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
-        if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
-        runtime.metrics?.finalObservation(observation.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
+        await applyCiObservation(policyRepository(repository), pending, observation);
       }
       for (const repository of repositories.listEnabledRepositories()) repositories.recordDiscoveryHealth(repository.id, "ci", "success");
     } catch (error) {
+      if (stopped) return;
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories()) repositories.recordDiscoveryHealth(repository.id, "ci", kind ?? "error");
@@ -465,6 +488,7 @@ export function startDaemonLifecycle(
         if (stopped) break;
         const repository = policyRepository(stored);
         const discovered = await runtime.discoverCompletedReviews(repository);
+        if (stopped) break;
         const unique = new Set<string>();
         for (const observation of discovered) {
           const key = `${observation.repositoryId}:${observation.pullRequestNumber}`;
@@ -479,12 +503,14 @@ export function startDaemonLifecycle(
           if (closedPullRequest) {
             repositories.clearReviewRequest(observation.repositoryId, observation.pullRequestNumber, observation.status === "MERGED" ? "Pull request was merged" : "Pull request was closed");
             await runtime.reconcileClosedPullRequest?.(repository, observation.pullRequestNumber, observation.status);
+            if (stopped) return;
           }
         }
         repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
         runtime.metrics?.api("discover_completed", "success");
       }
     } catch (error) {
+      if (stopped) return;
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories()) repositories.recordDiscoveryHealth(repository.id, "completed_reviews", kind ?? "error");
@@ -495,6 +521,7 @@ export function startDaemonLifecycle(
   const reconcilePeriodically = async (): Promise<void> => {
     if (stopped || periodicReconciliation) return;
     periodicReconciliation = true;
+    const refreshedExactHeads = new Set<string>();
     try {
       if (runtime.rateLimitGate?.isBlocked()) {
         reconcileExpiredLeases({ repositories });
@@ -508,8 +535,8 @@ export function startDaemonLifecycle(
         runtime.metrics?.reconcile("poll", "success");
         return;
       }
-      await refreshPendingCi();
-      await discoverOpenPullRequests();
+      await refreshPendingCi(refreshedExactHeads);
+      await discoverOpenPullRequests(refreshedExactHeads);
       await refreshCompletedReviews();
     } finally { periodicReconciliation = false; }
   };
@@ -570,30 +597,51 @@ export function startDaemonLifecycle(
   for (let index = 0; index < (recovered.reapedLaneAllocations ?? 0); index += 1) runtime.metrics?.allocation("reaped");
   for (let index = 0; index < (recovered.cancelledReviewSessions ?? 0); index += 1) runtime.metrics?.session("reaped");
   const startupReady = (async () => {
+    const refreshedExactHeads = new Set<string>();
     try {
       await runtime.reapControllerRuntime?.();
       await runtime.reconcileControllerWorkspaces?.();
     } catch (error) {
       diagnose("reconciliation", error);
     }
-    await discoverOpenPullRequests();
+    await discoverOpenPullRequests(refreshedExactHeads);
+    if (stopped) return;
     await refreshCompletedReviews();
+    if (stopped) return;
     await reconcile();
-    await refreshPendingCi();
+    if (stopped) return;
+    await refreshPendingCi(refreshedExactHeads);
+    if (stopped) return;
     review();
   })();
   track(startupReady);
   const reconciliationTimer = setInterval(() => {
-    track(reconcilePeriodically());
+    if (!stopped) track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
-  const reviewTimer = setInterval(() => { review(); }, runtime.reviewPollIntervalMs ?? 1_000);
+  const reviewTimer = setInterval(() => { if (!stopped) review(); }, runtime.reviewPollIntervalMs ?? 1_000);
   const stop = async (): Promise<void> => {
     stopped = true;
     clearInterval(reconciliationTimer);
     clearInterval(reviewTimer);
     // Abort/terminate controller-owned work before waiting for its promises.
-    await runtime.reapControllerRuntime?.();
-    await Promise.all([...inFlight]);
+    try {
+      await runtime.reapControllerRuntime?.();
+    } catch (error) {
+      diagnose("reconciliation", error);
+    }
+    await Promise.allSettled([startupReady]);
+    // An interval callback may already be queued when the timers are cleared,
+    // and startup/reconciliation work can add awaits after stop begins. Drain
+    // repeatedly rather than taking one snapshot of the promise set; database
+    // owners may close only after every lifecycle continuation has settled.
+    while (inFlight.size > 0) {
+      await Promise.allSettled([...inFlight]);
+      await Promise.resolve();
+    }
+    // Allow already-queued timer callbacks to observe `stopped` before the
+    // caller closes the database; they become no-ops but may still call track.
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
   };
   return Object.assign(stop, { startupReady });
 }
@@ -661,18 +709,20 @@ export async function dispatchDaemonWebhook(
             : invalidate && refreshed !== undefined ? { ...refreshed, status: "CANCELLED" as const } : refreshed;
           if (observation) {
           if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) throw new Error("CI refresh did not return the webhook pull request's exact head");
-          const revokedJobs = requiresPassedCi(repository) && (observation.status !== "PASSED" || observation.running) ? repositories.runningReviewJobIds(observation.repositoryId, observation.pullRequestNumber, observation.headSha) : [];
-          if (observation.status === "PASSED") await runtime.clearCiFailure?.(observation);
-          if (observation.status === "CANCELLED") {
-            if (requiresPassedCi(repository)) processCiObservation(repositories, observation);
-            else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-          } else if (observation.status === "PASSED" && !observation.running) {
-            if (dispatchPassedReview) await dispatchPassedReview(observation);
-            else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-          } else processCiObservation(repositories, observation);
+          const requestAt = repositories.listOpenReviewRequests(repository.id).find((request) => request.pullRequestNumber === pending.pullRequestNumber && request.headSha.toLowerCase() === pending.headSha.toLowerCase())?.requestedAt;
+          const effective = observation.reviewRequestAt !== undefined || requestAt === undefined ? observation : { ...observation, reviewRequestAt: requestAt };
+          const revokedJobs = requiresPassedCi(repository) && (effective.status !== "PASSED" || effective.running) ? repositories.runningReviewJobIds(effective.repositoryId, effective.pullRequestNumber, effective.headSha) : [];
+          if (effective.status === "PASSED") await runtime.clearCiFailure?.(effective);
+          if (effective.status === "CANCELLED") {
+            if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
+            else repositories.recordCiSnapshot(effective.repositoryId, effective.pullRequestNumber, effective.headSha, effective.status);
+          } else if (effective.status === "PASSED" && !effective.running) {
+            if (dispatchPassedReview) await dispatchPassedReview(effective);
+            else repositories.recordCiSnapshot(effective.repositoryId, effective.pullRequestNumber, effective.headSha, effective.status);
+          } else processCiObservation(repositories, effective);
           for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
-          if (observation.status === "FAILED" && !observation.running) await runtime.publishCiFailure?.(observation);
-          repositories.appendAudit(observation.repositoryId, "ci.refreshed", `${observation.pullRequestNumber}:${observation.headSha}`, { status: observation.status });
+          if (effective.status === "FAILED" && !effective.running) await runtime.publishCiFailure?.(effective);
+          repositories.appendAudit(effective.repositoryId, "ci.refreshed", `${effective.pullRequestNumber}:${effective.headSha}`, { status: effective.status });
           }
         }
       }
@@ -719,10 +769,12 @@ export async function dispatchDaemonWebhook(
               void runtime.refreshCi(item.repository, item.pullRequestNumber, item.headSha).then(async (observation) => {
                 if (!observation) return;
                 if (observation.repositoryId !== item.repository.id || observation.pullRequestNumber !== item.pullRequestNumber || observation.headSha.toLowerCase() !== item.headSha.toLowerCase()) throw new Error("CI refresh did not return the webhook check's exact head");
-                if (observation.status === "PASSED" && !observation.running) {
-                  if (dispatchPassedReview) await dispatchPassedReview(observation);
-                  else repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status, observation.sourceUrl, observation.running);
-                } else processCiObservation(repositories, observation);
+                const requestAt = repositories.listOpenReviewRequests(item.repository.id).find((request) => request.pullRequestNumber === item.pullRequestNumber && request.headSha.toLowerCase() === item.headSha.toLowerCase())?.requestedAt;
+                const effective = observation.reviewRequestAt !== undefined || requestAt === undefined ? observation : { ...observation, reviewRequestAt: requestAt };
+                if (effective.status === "PASSED" && !effective.running) {
+                  if (dispatchPassedReview) await dispatchPassedReview(effective);
+                  else repositories.recordCiSnapshot(effective.repositoryId, effective.pullRequestNumber, effective.headSha, effective.status, effective.sourceUrl, effective.running);
+                } else processCiObservation(repositories, effective);
               }).catch((error) => runtime.diagnose?.({ component: "webhook", error }));
             }, runtime.webhookDebounceMs ?? 10_000);
             state.timers.set(key, timer);

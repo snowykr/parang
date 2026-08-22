@@ -382,7 +382,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (!exactKeys(body, ["jobId"]) || !validJobId(body.jobId)) return json({ error: "jobId is required" }, 400);
       try {
         const result = await options.controls.retry(body.jobId);
-        return result === "requeued"
+        return result === "requeued" || result === "legacy_recovered"
           ? json({ status: result, jobId: body.jobId }, 202)
           : json({ error: result }, result === "not_found" ? 404 : 409);
       } catch {

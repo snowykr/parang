@@ -67,6 +67,17 @@ test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", 
   expect((await dashboard(new Request("http://localhost/dashboard/api/retry", { method: "GET", headers: { authorization: auth } }))).status).toBe(405);
 });
 
+test("dashboard retry reports legacy recovery as a successful precise outcome", async () => {
+  const dashboard = handler({ retry: () => "legacy_recovered" });
+  const response = await dashboard(new Request("http://localhost/dashboard/api/retry", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json" },
+    body: JSON.stringify({ jobId: "legacy-job" }),
+  }));
+  expect(response.status).toBe(202);
+  expect(await response.json()).toEqual({ status: "legacy_recovered", jobId: "legacy-job" });
+});
+
 test("dashboard retry control is icon-only and precedes the PR link", async () => {
   const dashboard = handler({ status: () => ({ jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
   const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
