@@ -358,6 +358,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("input.dataset.requirePassedCi='true'");
   expect(page).toContain("/dashboard/api/repositories/use-webhook");
   expect(page).toContain("input.dataset.useWebhook='true'");
+  expect(page).toContain("label.className='check toggle-switch'");
+  expect(page).toContain(".toggle-switch input:checked::after");
   expect(page).toContain("input.disabled=true");
   expect(page).not.toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("item.gate.kind");
