@@ -417,6 +417,65 @@ test("review-requested webhook persists a fallback card before CI evidence exist
     database.close();
   }
 });
+test("delayed review-requested webhook is fresh-validated and cannot resurrect consumed completion", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-21T00:00:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:01:00.000Z" });
+    repositories.clearReviewRequest(repository.id, 7, "request consumed", headSha);
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, {
+      githubLogin: "reviewer",
+      isReviewRequested: async () => false,
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+    }, {
+      deliveryId: "review-requested-delayed",
+      event: "pull_request",
+      payload: {
+        action: "review_requested",
+        repository: { full_name: repository.externalId },
+        requested_reviewer: { login: "reviewer" },
+        review_request: { created_at: "2026-08-21T00:00:00.000Z" },
+        pull_request: { number: 7, head: { sha: headSha } },
+      },
+    });
+    expect(repositories.listOpenReviewRequests()).toEqual([]);
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" }]);
+  } finally {
+    database.close();
+  }
+});
+test("completed discovery runs before request cleanup and leaves one completed card", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-21T00:00:00.000Z" });
+    const order: string[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      discoverCompletedReviews: async () => {
+        order.push("completed");
+        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "RESOLVED" as const, reviewState: "APPROVED" as const, submittedAt: "2026-08-21T00:01:00.000Z" }];
+      },
+      discoverOpenPullRequests: async () => {
+        order.push("open");
+        return [];
+      },
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    expect(order.slice(0, 2)).toEqual(["completed", "open"]);
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" }]);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
 test("request discovery bootstraps exact-head CI and admits the review", async () => {
   const database = new ParangDatabase(":memory:");
   try {

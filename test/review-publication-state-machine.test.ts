@@ -62,6 +62,7 @@ describe("typed review execution outcomes", () => {
       const outcome = completion("completed_publication", "publication_confirmed", "none", "publication");
       expect(await runOneReview(repositories, async () => ({ verdict: "APPROVED", detail: { publicationBody: "<!-- parang:epoch-1 -->" }, completion: outcome }))).toBeTrue();
       expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(jobId)).toEqual({ state: "COMPLETED", completion_code: "publication_confirmed" });
+      expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL", headSha }]);
       repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
@@ -241,6 +242,7 @@ describe("typed review execution outcomes", () => {
       repositories.updateReviewPublicationIntent(dependentIntent.id, "COMPLETED", { phase: "reconciliation", code: "publication_reconciled" });
       expect(repositories.resolvePublicationReconciledJob(dependentClaim.id)).toBe("resolved");
       expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(dependentClaim.id)).toEqual({ state: "COMPLETED" });
+      expect(repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7)).toMatchObject([{ kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_VERIFIED", headSha }]);
     } finally {
       database.close();
     }

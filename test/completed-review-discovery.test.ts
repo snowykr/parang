@@ -44,6 +44,7 @@ function gatewayFor(
   pullRequests: ReadonlyMap<number, PullRequestData>,
   reviews: ReadonlyMap<number, readonly PullRequestReview[]>,
   commits: ReadonlyMap<number, readonly string[]> = new Map(),
+  requestTimes: ReadonlyMap<number, string | undefined> = new Map(),
 ): GhGateway {
   const requested = [...pullRequests.values()].map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid }));
   return {
@@ -58,6 +59,10 @@ function gatewayFor(
     getPullRequestChecks: async () => [],
     getPullRequestReviews: async (pr) => reviews.get(pr.number) ?? [],
     getPullRequestReviewRequests: async (pr) => {
+      if (requestTimes.has(pr.number)) {
+        const requestedAt = requestTimes.get(pr.number);
+        return requestedAt === undefined ? [] : [{ login: "reviewer", requestedAt }];
+      }
       if (pr.number >= 3) throw new Error("merged PR review-request timing must not be consulted");
       return [{ login: "reviewer", requestedAt: requestAt }];
     },
@@ -145,6 +150,25 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       tag: "MERGED WITHOUT FIX",
     }]));
     expect(repositories.dashboardStatus().completedReviews?.some((item) => item.pullRequestNumber === 4)).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("consumed exact-head request remains RESOLVED without a newer request", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pullRequests = new Map<number, PullRequestData>([[11, pullRequest(11, "OPEN", head("1"))]]);
+    const reviews = new Map<number, readonly PullRequestReview[]>([[11, [review("APPROVED", head("1"))]]]);
+    const runtime = await createProductionRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-consumed-test" },
+      seams: { gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])), launchLane: async () => { throw new Error("discovery test must not launch review lanes"); } },
+    });
+    await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(expect.arrayContaining([{ repositoryId: repository.id, pullRequestNumber: 11, headSha: head("1"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: reviewAt }]));
   } finally {
     database.close();
   }

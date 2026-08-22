@@ -235,7 +235,7 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
   }
 });
 
-test("no active request removes every job-state card except MERGED WITHOUT FIX", async () => {
+test("no active request retains a locally completed publication card while hiding uncommitted terminal rows", async () => {
   const { database, repositories } = fixture(false);
   try {
     repositories.recordCiAndEnqueue(repository.id, 22, head("2"), "PASSED", undefined, identity);
@@ -260,13 +260,137 @@ test("no active request removes every job-state card except MERGED WITHOUT FIX",
     expect(queued).not.toBeNull();
 
     const noActive = cards(repositories).filter((card) => card.pullRequestNumber >= 21 && card.pullRequestNumber <= 25);
-    expect(noActive).toHaveLength(0);
+    expect(noActive).toMatchObject([{ pullRequestNumber: 25, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL" }]);
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 27, headSha: head("7"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:01:00.000Z" });
     expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 27, kind: "COMPLETED", tag: "APPROVED" }));
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 26, headSha: head("6"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:02:00.000Z" });
     expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 26, kind: "COMPLETED", tag: "MERGED WITHOUT FIX" }));
+  } finally {
+    database.close();
+  }
+});
+
+test("publication commit keeps one card across request cleanup and local completion", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("8");
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 28, headSha: sha, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
+    repositories.recordCiAndEnqueue(repository.id, 28, sha, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).not.toBeNull();
+    expect(repositories.commitDashboardPublication(claimed!.id, claimed!.claimToken!)).toBeTrue();
+    repositories.clearReviewRequest(repository.id, 28, "request consumed", sha);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 28)).toMatchObject([{ kind: "QUEUED", publicationState: "AMBIGUOUS", headSha: sha, gate: { kind: "PUBLICATION_RECONCILIATION" } }]);
+    repositories.completeReviewJob(claimed!.id, claimed!.claimToken!, "APPROVED", { publicationBody: "<!-- parang:continuity -->" }, {
+      kind: "completed_publication", code: "publication_confirmed", retry: "none", phase: "publication", detail: { phase: "publication", code: "publication_confirmed" },
+    });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 28)).toMatchObject([{ kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL", headSha: sha }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("matching remote resolved evidence upgrades a local provisional completion in place", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("a");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 32, sha, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    expect(queued).not.toBeNull();
+    expect(claimed?.claimToken).toBeTruthy();
+    repositories.completeReviewJob(claimed!.id, claimed!.claimToken!, "APPROVED", { phase: "publication", code: "publication_confirmed" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 32)).toMatchObject([{ kind: "COMPLETED", completionSource: "LOCAL_PROVISIONAL" }]);
+
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 32, headSha: sha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:32:00.000Z" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 32)).toMatchObject([{ kind: "COMPLETED", completionSource: "REMOTE_VERIFIED", submittedAt: "2026-08-22T00:32:00.000Z", reviewState: "APPROVED", headSha: sha }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("matching remote resolved evidence upgrades a locally verified completion in place", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("b");
+    const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 33, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: "epoch-33", actionKey: "publish:APPROVED:epoch-33", verdict: "APPROVED", body: "<!-- parang:verified-33 -->", state: "PENDING" });
+    repositories.updateReviewPublicationIntent(intent.id, "COMPLETED", { phase: "reconciliation", code: "publication_reconciled" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 33)).toMatchObject([{ kind: "COMPLETED", completionSource: "LOCAL_VERIFIED" }]);
+
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 33, headSha: sha, status: "RESOLVED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:33:00.000Z" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 33)).toMatchObject([{ kind: "COMPLETED", completionSource: "REMOTE_VERIFIED", submittedAt: "2026-08-22T00:33:00.000Z", reviewState: "CHANGES_REQUESTED", tag: "CHANGES REQUESTED", headSha: sha }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a live claimed job keeps its pending publication card In progress", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("c");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 34, sha, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    expect(queued).not.toBeNull();
+    expect(claimed?.claimToken).toBeTruthy();
+    repositories.admitControllerSession({ jobId: claimed!.id, repositoryId: repository.id, pullRequestNumber: 34, headSha: sha, baseSha, presetId: "test", generation: 1 }, "session-34", "task-34");
+    database.sqlite.query("UPDATE review_sessions SET state = 'SUCCEEDED', finished_at = ?, updated_at = ? WHERE id = ?").run(new Date().toISOString(), new Date().toISOString(), "session-34");
+    repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 34, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: claimed!.evidenceEpoch ?? "epoch-34", actionKey: "publish:APPROVED:epoch-34", verdict: "APPROVED", body: "<!-- parang:pending-34 -->", jobId: claimed!.id, state: "PENDING" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 34)).toMatchObject([{ kind: "RUNNING", lane: "In progress", publicationState: "PENDING", jobId: claimed!.id, headSha: sha }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("deferred publication projects an explicit retry gate and retry time", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("d");
+    const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 35, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: "epoch-35", actionKey: "publish:APPROVED:epoch-35", verdict: "APPROVED", body: "<!-- parang:deferred-35 -->", state: "PENDING" });
+    const retryNotBefore = "2026-08-22T00:35:00.000Z";
+    repositories.updateReviewPublicationIntent(intent.id, "DEFERRED", { phase: "publication", code: "github_rate_limited" }, "rate limited", retryNotBefore);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 35)).toMatchObject([{ kind: "QUEUED", publicationState: "DEFERRED", gate: { kind: "PUBLICATION_RETRY", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", retryNotBefore }, retryNotBefore }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("publication intent states retain one typed card without a request row", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("9");
+    const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 29, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: "epoch-29", actionKey: "publish:APPROVED:epoch-29", verdict: "APPROVED", body: "<!-- parang:intent-29 -->", state: "PENDING" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "PENDING" }]);
+    repositories.updateReviewPublicationIntent(intent.id, "DEFERRED");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "DEFERRED" }]);
+    repositories.updateReviewPublicationIntent(intent.id, "AMBIGUOUS");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "AMBIGUOUS", gate: { kind: "PUBLICATION_RECONCILIATION", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." } }]);
+    repositories.updateReviewPublicationIntent(intent.id, "RECONCILING");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "RECONCILING", gate: { kind: "PUBLICATION_RECONCILIATION", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." } }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("not_resolved polling cannot downgrade an exact-head resolved card", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("d");
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: sha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:01:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: sha, status: "STALE", staleReason: "not_resolved" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 30)).toMatchObject([{ kind: "COMPLETED", tag: "APPROVED", headSha: sha, completionSource: "REMOTE_VERIFIED" }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a genuinely newer request epoch supersedes the prior exact-head completion", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 31, headSha: sha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:01:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 31, headSha: sha, source: "poll", requestedAt: "2026-08-22T00:02:00.000Z" });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 31)).toMatchObject([{ kind: "REQUESTED_AWAITING_CI", headSha: sha }]);
   } finally {
     database.close();
   }
@@ -290,6 +414,32 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(html).toContain("card-top-actions");
   expect(html).toContain("Open GitHub pull request #");
   expect(html).not.toContain("link.textContent='Open'");
+  const rendererStart = html.indexOf("function renderTypedCard");
+  const rendererEnd = html.indexOf("function drawCards", rendererStart);
+  if (rendererStart < 0 || rendererEnd < 0) throw new Error("typed card renderer is missing");
+  const renderer = html.slice(rendererStart, rendererEnd);
+  expect(renderer).toContain("icon-button danger");
+  expect(renderer).toContain("icon-button retry-button");
+  expect(renderer).toContain("icon-button restart-button");
+  expect(renderer).toContain("icon-button dismiss-button");
+  expect(renderer).toContain("icon-button pr-link-button");
+  expect(html).toContain(".card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}");
+  expect(renderer).toContain("svg.setAttribute('aria-hidden','true')");
+  expect(renderer).toContain("item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')");
+  expect(renderer).toContain("item.kind==='INACTIVE'&&item.jobId&&item.retryable===true");
+  expect(renderer).toContain("item.kind==='INACTIVE'&&item.jobId&&item.restartable===true");
+  expect(renderer).toContain("item.kind==='COMPLETED'&&item.mergedWithoutFix");
+  expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
+  expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(restart)"));
+  expect(renderer.indexOf("topActions.append(restart)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));
+  expect(renderer.indexOf("topActions.append(dismiss)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
+  expect(renderer).toContain("M6 6h12v12H6V6Z");
+  expect(renderer).toContain("M12 5a7 7 0 1 1-6.7 5H3");
+  expect(renderer).toContain("m6.4 5 1.4-1.4");
+  expect(renderer).toContain("M14 3h7v7h-2V6.41");
+  expect(renderer).toContain("linkSvg.append(linkPath)");
+  expect(renderer).not.toMatch(/textContent='(?:Stop|Retry|Restart|Dismiss)'/);
+  expect(renderer).toContain("jsonOptions({jobId:item.jobId})");
   expect(html).not.toContain("startsWith");
   expect(html).not.toContain("jobsFrom(status)");
   expect(html).not.toContain("job.id");

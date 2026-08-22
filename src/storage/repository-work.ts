@@ -49,10 +49,32 @@ type DashboardCardJobRow = {
   policy_digest: string | null;
   ci_snapshot_id: string | null;
   publication_committed_at: string | null;
+  publication_state: PublicationIntentState | null;
   claim_token: string | null;
   lease_expires_at: string | null;
   require_passed_ci: number;
   completed_verdict: Verdict | null;
+  completed_action_key: string | null;
+  completed_publication_code: string | null;
+  completed_submitted_at: string | null;
+  owner: string;
+  name: string;
+  github_host: string | null;
+};
+type DashboardPublicationRow = {
+  repository_id: string;
+  pull_request_number: number;
+  head_sha: string;
+  action_key: string;
+  state: PublicationIntentState;
+  verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
+  evidence_epoch: string;
+  request_epoch: string | null;
+  job_id: string | null;
+  updated_at: string;
+  completed_at: string | null;
+  retry_not_before: string | null;
+  detail_json: string | null;
   owner: string;
   name: string;
   github_host: string | null;
@@ -301,6 +323,27 @@ export class RepositoryWork extends RepositoryLifecycle {
       const previous = this.database.sqlite.query<{ head_sha: string; request_epoch: string | null; requested_at: string | null; cleared_at: string | null }, [string, number]>(
         "SELECT head_sha, request_epoch, requested_at, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
       ).get(request.repositoryId, request.pullRequestNumber);
+      // A delayed review_requested delivery must not resurrect a consumed
+      // request after local publication already owns this exact-head card.
+      // The webhook is still accepted for a genuinely newer request epoch.
+      if (previous !== null && previous !== undefined && previous.cleared_at !== null && previous.head_sha.toLowerCase() === request.headSha.toLowerCase()) {
+        const local = this.database.sqlite.query<{ submitted_at: string | null }, [string, number, string]>(
+          "SELECT MAX(COALESCE(j.finished_at, j.requested_at)) AS submitted_at FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND (j.completion_code IN ('publication_confirmed', 'publication_reconciled') OR j.publication_committed_at IS NOT NULL)",
+        ).get(request.repositoryId, request.pullRequestNumber, request.headSha);
+        const intent = this.database.sqlite.query<{ submitted_at: string | null }, [string, number, string]>(
+          "SELECT MAX(completed_at) AS submitted_at FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND state = 'COMPLETED'",
+        ).get(request.repositoryId, request.pullRequestNumber, request.headSha);
+        const remote = this.database.sqlite.query<{ submitted_at: string | null }, [string, number, string]>(
+          "SELECT MAX(submitted_at) AS submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
+        ).get(request.repositoryId, request.pullRequestNumber, request.headSha);
+        const durableSubmittedAt = [local?.submitted_at, intent?.submitted_at, remote?.submitted_at]
+          .filter((value): value is string => value !== null && value !== undefined)
+          .sort()
+          .at(-1);
+        const requestAt = request.requestedAt === undefined ? undefined : Date.parse(request.requestedAt);
+        const durableAt = durableSubmittedAt === undefined ? Number.NaN : Date.parse(durableSubmittedAt);
+        if (durableSubmittedAt !== undefined && (requestAt === undefined || !Number.isFinite(requestAt) || !Number.isFinite(durableAt) || requestAt <= durableAt)) return;
+      }
       const timestamp = now();
       const requestEpoch = request.requestedAt ?? timestamp;
       this.database.sqlite.query(`INSERT INTO review_requests (repository_id, pull_request_number, head_sha, requested_at, request_epoch, source, observed_at, cleared_at, cleared_reason)
@@ -724,7 +767,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.policy_digest, jobs.ci_snapshot_id,
       jobs.publication_committed_at, jobs.claim_token, jobs.lease_expires_at,
+      (SELECT intents.state FROM review_publication_intents AS intents WHERE intents.job_id = jobs.id ORDER BY intents.updated_at DESC, intents.id DESC LIMIT 1) AS publication_state,
       (SELECT runs.verdict FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED' ORDER BY runs.attempt DESC LIMIT 1) AS completed_verdict,
+      (SELECT actions.action_key FROM action_reservations AS actions WHERE actions.job_id = jobs.id AND actions.state = 'COMPLETED' ORDER BY actions.completed_at DESC, actions.id DESC LIMIT 1) AS completed_action_key,
+      (SELECT json_extract(intents.detail_json, '$.code') FROM review_publication_intents AS intents WHERE intents.job_id = jobs.id AND intents.state = 'COMPLETED' ORDER BY intents.completed_at DESC, intents.id DESC LIMIT 1) AS completed_publication_code,
+      COALESCE(
+        (SELECT intents.completed_at FROM review_publication_intents AS intents WHERE intents.job_id = jobs.id AND intents.state = 'COMPLETED' ORDER BY intents.completed_at DESC, intents.id DESC LIMIT 1),
+        (SELECT actions.completed_at FROM action_reservations AS actions WHERE actions.job_id = jobs.id AND actions.state = 'COMPLETED' ORDER BY actions.completed_at DESC, actions.id DESC LIMIT 1)
+      ) AS completed_submitted_at,
       repositories.owner, repositories.name, repositories.github_host,
       repositories.require_passed_ci
       FROM review_jobs AS jobs
@@ -741,6 +791,50 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND newer.rowid > current.rowid
       )`).all();
     const ciByKey = new Map(currentCi.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
+    const publicationIntents = this.database.sqlite.query<DashboardPublicationRow, []>(`SELECT intents.repository_id, intents.pull_request_number, intents.head_sha,
+      intents.action_key, intents.state, intents.verdict, intents.evidence_epoch, intents.request_epoch,
+      intents.job_id, intents.updated_at, intents.completed_at, intents.retry_not_before, intents.detail_json,
+      repositories.owner, repositories.name, repositories.github_host
+      FROM review_publication_intents AS intents
+      JOIN repositories ON repositories.id = intents.repository_id
+      WHERE intents.state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING', 'COMPLETED')
+      ORDER BY intents.updated_at DESC, intents.id DESC
+      LIMIT ${DASHBOARD_JOB_LIMIT * 5}`).all();
+    const publicationActions = this.database.sqlite.query<{
+      repository_id: string; pull_request_number: number; head_sha: string; action_key: string;
+      state: "RESERVED" | "AMBIGUOUS" | "COMPLETED"; evidence_epoch: string | null; job_id: string | null;
+      detail_json: string | null; reserved_at: string; completed_at: string | null;
+      owner: string; name: string; github_host: string | null;
+    }, []>(`SELECT actions.repository_id, actions.pull_request_number, actions.head_sha, actions.action_key,
+      actions.state, actions.evidence_epoch, actions.job_id, actions.detail_json, actions.reserved_at, actions.completed_at,
+      repositories.owner, repositories.name, repositories.github_host
+      FROM action_reservations AS actions
+      JOIN repositories ON repositories.id = actions.repository_id
+      WHERE actions.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED')
+      ORDER BY COALESCE(actions.completed_at, actions.reserved_at) DESC, actions.id DESC
+      LIMIT ${DASHBOARD_JOB_LIMIT * 5}`).all().flatMap((row): DashboardPublicationRow[] => {
+      const verdict = publicationVerdictFromAction(row.action_key, parsedDetail(row.detail_json));
+      if (verdict === undefined) return [];
+      return [{
+        repository_id: row.repository_id, pull_request_number: row.pull_request_number, head_sha: row.head_sha,
+        action_key: row.action_key, state: row.state === "COMPLETED" ? "COMPLETED" : row.state === "AMBIGUOUS" ? "AMBIGUOUS" : "PENDING",
+        verdict, evidence_epoch: row.evidence_epoch ?? `action:${row.action_key}`, request_epoch: null, job_id: row.job_id,
+        updated_at: row.completed_at ?? row.reserved_at, completed_at: row.completed_at, retry_not_before: null, detail_json: row.detail_json,
+        owner: row.owner, name: row.name, github_host: row.github_host,
+      }];
+    });
+    const publicationStateRank = (state: PublicationIntentState): number => state === "COMPLETED" ? 4 : state === "AMBIGUOUS" ? 3 : state === "RECONCILING" ? 2 : 1;
+    const publicationEvidenceRank = (publication: DashboardPublicationRow): number => {
+      const code = detailRecord(parsedDetail(publication.detail_json))?.code;
+      return publicationStateRank(publication.state) * 10 + (code === "publication_reconciled" ? 2 : code === "publication_confirmed" ? 1 : 0);
+    };
+    const publicationByKey = new Map<string, DashboardPublicationRow>();
+    for (const candidate of [...publicationIntents, ...publicationActions]) {
+      const key = `${candidate.repository_id}:${candidate.pull_request_number}`;
+      const current = publicationByKey.get(key);
+      const exactHead = current !== undefined && candidate.head_sha.toLowerCase() === current.head_sha.toLowerCase();
+      if (current === undefined || (!exactHead && candidate.updated_at > current.updated_at) || (exactHead && (publicationEvidenceRank(candidate) > publicationEvidenceRank(current) || (publicationEvidenceRank(candidate) === publicationEvidenceRank(current) && candidate.updated_at > current.updated_at)))) publicationByKey.set(key, candidate);
+    }
     const requestByKey = new Map(requests.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
     const repositoryById = new Map(this.database.sqlite.query<{ id: string; owner: string; name: string; github_host: string | null }, []>("SELECT id, owner, name, github_host FROM repositories").all().map((row) => [row.id, row] as const));
     const cards = new Map<string, DashboardCard>();
@@ -774,9 +868,11 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
     const currentCiAuthorized = (job: DashboardCardJobRow, ci: DashboardCurrentCiRow | undefined): boolean =>
       ci !== undefined && sameHead(ci.head_sha, job.head_sha) && ci.running === 0 && (job.require_passed_ci === 0 || ci.status === "PASSED");
-    const liveClaim = (job: DashboardCardJobRow): boolean =>
+    const liveReviewRun = (job: DashboardCardJobRow): boolean =>
       job.state === "RUNNING" && job.claim_token !== null && job.lease_expires_at !== null && job.lease_expires_at > timestamp
-      && this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? AND state = 'RUNNING' LIMIT 1").get(job.id) !== null
+      && this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? AND state = 'RUNNING' LIMIT 1").get(job.id) !== null;
+    const liveClaim = (job: DashboardCardJobRow): boolean =>
+      liveReviewRun(job)
       && this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') LIMIT 1").get(job.id) !== null;
     const actionFields = (job: DashboardCardJobRow): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "retryable" | "restartable"> => ({
       jobId: job.id,
@@ -795,6 +891,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy, ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }), repositoryId: job.repository_id, pullRequestNumber: job.pull_request_number,
         pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host), headSha: job.head_sha,
         ...(requestedAt === undefined ? {} : { requestedAt }), ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }), ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }), ...actionFields(job),
+        ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
         ...(job.error === null ? {} : { error: job.error }),
       };
     };
@@ -803,16 +900,69 @@ export class RepositoryWork extends RepositoryLifecycle {
       reason: job.completion_code ?? job.error ?? job.state, repositoryId: job.repository_id, pullRequestNumber: job.pull_request_number,
       pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host), headSha: job.head_sha,
       ...(requestedAt === undefined ? {} : { requestedAt }), ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }), ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }), ...actionFields(job), ...(job.error === null ? {} : { error: job.error }),
+      ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
     });
     const completedCard = (review: {
       readonly repositoryId: string; readonly pullRequestNumber: number; readonly pullRequestUrl: string; readonly headSha: string;
-      readonly reviewState: CompletedReviewState; readonly submittedAt: string; readonly tag?: "MERGED WITHOUT FIX";
+      readonly reviewState: CompletedReviewState; readonly submittedAt: string; readonly tag?: "MERGED WITHOUT FIX"; readonly completionSource?: import("./repository-types.js").DashboardCompletionSource;
     }, requestedAt?: string): DashboardCard => ({
       kind: "COMPLETED", lane: "Completed", tag: review.tag ?? (review.reviewState === "CHANGES_REQUESTED" ? "CHANGES REQUESTED" : review.reviewState), copy: review.tag === "MERGED WITHOUT FIX" ? "Merged without a fix." : "Review completed.",
       reviewState: review.reviewState, submittedAt: review.submittedAt, ...(review.tag === "MERGED WITHOUT FIX" ? { mergedWithoutFix: true } : {}),
+      ...(review.completionSource === undefined ? {} : { completionSource: review.completionSource }),
       repositoryId: review.repositoryId, pullRequestNumber: review.pullRequestNumber, pullRequestUrl: review.pullRequestUrl, headSha: review.headSha,
       ...(requestedAt === undefined ? {} : { requestedAt }), cancellable: false,
     });
+    const publicationCard = (publication: DashboardPublicationRow, requestedAt?: string): DashboardCard => {
+      const job = publication.job_id === null ? undefined : jobs.find((candidate) => candidate.id === publication.job_id);
+      const live = job !== undefined && liveReviewRun(job);
+      const terminal = job !== undefined && (job.state === "FAILED" || job.state === "CANCELLED");
+      const identity = {
+        repositoryId: publication.repository_id, pullRequestNumber: publication.pull_request_number,
+        pullRequestUrl: urlOf(publication.repository_id, publication.pull_request_number, publication.owner, publication.name, publication.github_host),
+        headSha: publication.head_sha, ...(requestedAt === undefined ? {} : { requestedAt }),
+        ...(publication.request_epoch === null ? {} : { requestEpoch: publication.request_epoch }),
+        evidenceEpoch: publication.evidence_epoch, publicationState: publication.state,
+        ...(job === undefined
+          ? { cancellable: false }
+          : { ...actionFields(job), ...(publication.state === "AMBIGUOUS" || publication.state === "RECONCILING" ? { cancellable: false } : {}) }),
+      };
+      if (terminal && (publication.state === "PENDING" || publication.state === "DEFERRED")) return inactiveCard(job!, requestedAt);
+      if (publication.state === "PENDING" && live) return {
+        kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", copy: "Review is running.",
+        ...identity, claimEpoch: publication.evidence_epoch,
+      };
+      if (publication.state === "DEFERRED") {
+        const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
+        const gate: DashboardQueuedCard["gate"] = { kind: "PUBLICATION_RETRY", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) };
+        return {
+          kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy,
+          ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }), ...identity,
+        };
+      }
+      if (publication.state === "AMBIGUOUS" || publication.state === "RECONCILING") {
+        const gate: DashboardQueuedCard["gate"] = { kind: "PUBLICATION_RECONCILIATION", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." };
+        return { kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy, ...identity };
+      }
+      return {
+        kind: "QUEUED", lane: "Queued", gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        tag: "QUEUED", copy: "Queued for review.", ...identity,
+      };
+    };
+    const reviewStateFromVerdict = (verdict: Verdict | undefined | null): CompletedReviewState => verdict === "APPROVED" ? "APPROVED" : verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "COMMENTED";
+    const publicationCompletionSource = (publication: DashboardPublicationRow): import("./repository-types.js").DashboardCompletionSource => detailRecord(parsedDetail(publication.detail_json))?.code === "publication_reconciled" ? "LOCAL_VERIFIED" : "LOCAL_PROVISIONAL";
+    const localCompletedCard = (job: DashboardCardJobRow, requestedAt?: string): DashboardCard | undefined => {
+      const actionVerdict = job.completed_action_key === null ? undefined : publicationVerdictFromAction(job.completed_action_key);
+      const verdict = job.completed_verdict ?? actionVerdict;
+      if (verdict === null || verdict === undefined || verdict === "OWNER_CONFIRMATION_REQUIRED") return undefined;
+      const source = job.completed_action_key !== null || job.completion_code === "publication_reconciled" || job.completed_publication_code === "publication_reconciled" ? "LOCAL_VERIFIED" as const : "LOCAL_PROVISIONAL" as const;
+      return completedCard({
+        repositoryId: job.repository_id, pullRequestNumber: job.pull_request_number,
+        pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
+        headSha: job.head_sha, reviewState: reviewStateFromVerdict(verdict),
+        submittedAt: job.completed_submitted_at ?? job.publication_committed_at ?? job.finished_at ?? job.requested_at,
+        completionSource: source,
+      }, requestedAt);
+    };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
       const base = { repositoryId: request.repository_id, pullRequestNumber: request.pull_request_number, pullRequestUrl: urlOf(request.repository_id, request.pull_request_number, request.owner, request.name, request.github_host), headSha: request.head_sha, ...(request.requested_at === null ? {} : { requestedAt: request.requested_at }), ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }), cancellable: false };
       if (ci !== undefined && sameHead(ci.head_sha, request.head_sha) && ci.status !== "PASSED" && ci.status !== "PENDING" && ci.running === 0) return { ...base, kind: "CI_BLOCKED", lane: "Queued", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: ci.status };
@@ -825,12 +975,44 @@ export class RepositoryWork extends RepositoryLifecycle {
       const key = keyOf(request.repository_id, request.pull_request_number);
       const ci = ciByKey.get(key);
       const exactJobs = jobs.filter((job) => job.repository_id === request.repository_id && job.pull_request_number === request.pull_request_number && sameHead(job.head_sha, request.head_sha));
-      const currentJobs = exactJobs.filter((job) => isCurrentJob(job, ci) || (job.state === "QUEUED" && job.completion_code === "ci_running" && ci !== undefined && sameHead(ci.head_sha, request.head_sha)));
+      const currentJobs = exactJobs.filter((job) => (job.request_epoch === null || job.request_epoch === undefined || !isNewer(requestEpochOf(request), job.request_epoch)) && (isCurrentJob(job, ci) || (job.state === "QUEUED" && job.completion_code === "ci_running" && ci !== undefined && sameHead(ci.head_sha, request.head_sha))));
       const currentJob = currentJobs.find((job) => job.state === "RUNNING" || job.state === "QUEUED") ?? currentJobs[0];
       const requestedAt = request.requested_at ?? undefined;
+      const publication = publicationByKey.get(key);
+      const publicationSuperseded = publication !== undefined && sameHead(publication.head_sha, request.head_sha) && isNewer(requestEpochOf(request), publication.request_epoch ?? publication.completed_at ?? publication.updated_at);
+      const merged = completedReviews.find((review) => review.repositoryId === request.repository_id && review.pullRequestNumber === request.pull_request_number && sameHead(review.headSha, request.head_sha) && review.tag === MERGED_WITHOUT_FIX_TAG && !isNewer(requestEpochOf(request), review.submittedAt));
+      if (merged !== undefined) {
+        cards.set(key, completedCard({ ...merged, completionSource: "REMOTE_VERIFIED" }, requestedAt));
+        continue;
+      }
+      if (!publicationSuperseded && publication !== undefined && sameHead(publication.head_sha, request.head_sha) && publication.state === "COMPLETED") {
+        cards.set(key, completedCard({ repositoryId: publication.repository_id, pullRequestNumber: publication.pull_request_number, pullRequestUrl: urlOf(publication.repository_id, publication.pull_request_number, publication.owner, publication.name, publication.github_host), headSha: publication.head_sha, reviewState: reviewStateFromVerdict(publication.verdict), submittedAt: publication.completed_at ?? publication.updated_at, completionSource: publicationCompletionSource(publication) }, requestedAt));
+        continue;
+      }
+      if (!publicationSuperseded && publication !== undefined && sameHead(publication.head_sha, request.head_sha) && publication.state !== "COMPLETED") {
+        cards.set(key, publicationCard(publication, requestedAt));
+        continue;
+      }
+      const exactCompletedJob = exactJobs.find((job) => job.state === "COMPLETED");
+      const exactLocalCompleted = exactCompletedJob === undefined ? undefined : localCompletedCard(exactCompletedJob, requestedAt);
+      if (exactLocalCompleted !== undefined && (exactCompletedJob?.request_epoch === null || exactCompletedJob?.request_epoch === undefined || !isNewer(requestEpochOf(request), exactCompletedJob.request_epoch))) {
+        cards.set(key, exactLocalCompleted);
+        continue;
+      }
+      const committedJob = exactJobs.find((job) => job.publication_committed_at !== null);
+      if (committedJob !== undefined && (committedJob.request_epoch === null || committedJob.request_epoch === undefined || !isNewer(requestEpochOf(request), committedJob.request_epoch))) {
+        const committedPublication: DashboardPublicationRow = {
+          repository_id: committedJob.repository_id, pull_request_number: committedJob.pull_request_number, head_sha: committedJob.head_sha,
+          action_key: "publication:committed", state: "AMBIGUOUS", verdict: "APPROVED", evidence_epoch: committedJob.evidence_epoch ?? `job:${committedJob.id}`,
+          request_epoch: committedJob.request_epoch, job_id: committedJob.id, updated_at: committedJob.publication_committed_at ?? committedJob.requested_at,
+          completed_at: null, retry_not_before: null, detail_json: null, owner: committedJob.owner, name: committedJob.name, github_host: committedJob.github_host,
+        };
+        cards.set(key, publicationCard(committedPublication, requestedAt));
+        continue;
+      }
       if (currentJob !== undefined && (currentJob.state === "QUEUED" || currentJob.state === "RUNNING")) {
         if (currentJob.state === "RUNNING" && liveClaim(currentJob) && currentCiAuthorized(currentJob, ci)) {
-          cards.set(key, { kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", copy: "Review is running.", claimEpoch: currentJob.evidence_epoch ?? "", ...(currentJob.request_epoch === null ? {} : { requestEpoch: currentJob.request_epoch }), ...(currentJob.evidence_epoch === null ? {} : { evidenceEpoch: currentJob.evidence_epoch }), repositoryId: currentJob.repository_id, pullRequestNumber: currentJob.pull_request_number, pullRequestUrl: urlOf(currentJob.repository_id, currentJob.pull_request_number, currentJob.owner, currentJob.name, currentJob.github_host), headSha: currentJob.head_sha, ...(requestedAt === undefined ? {} : { requestedAt }), ...actionFields(currentJob) });
+          cards.set(key, { kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", copy: "Review is running.", claimEpoch: currentJob.evidence_epoch ?? "", ...(currentJob.request_epoch === null ? {} : { requestEpoch: currentJob.request_epoch }), ...(currentJob.evidence_epoch === null ? {} : { evidenceEpoch: currentJob.evidence_epoch }), ...(currentJob.publication_state === null ? {} : { publicationState: currentJob.publication_state }), repositoryId: currentJob.repository_id, pullRequestNumber: currentJob.pull_request_number, pullRequestUrl: urlOf(currentJob.repository_id, currentJob.pull_request_number, currentJob.owner, currentJob.name, currentJob.github_host), headSha: currentJob.head_sha, ...(requestedAt === undefined ? {} : { requestedAt }), ...actionFields(currentJob) });
         } else {
           cards.set(key, queuedCard(currentJob, ci, requestedAt));
         }
@@ -843,11 +1025,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       if (currentJob !== undefined && currentJob.state === "COMPLETED" && currentJob.completed_verdict !== null) {
         const reviewState: CompletedReviewState = currentJob.completed_verdict === "APPROVED" ? "APPROVED" : currentJob.completed_verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "COMMENTED";
-        cards.set(key, completedCard({ repositoryId: currentJob.repository_id, pullRequestNumber: currentJob.pull_request_number, pullRequestUrl: urlOf(currentJob.repository_id, currentJob.pull_request_number, currentJob.owner, currentJob.name, currentJob.github_host), headSha: currentJob.head_sha, reviewState, submittedAt: currentJob.finished_at ?? currentJob.requested_at }, requestedAt));
+        cards.set(key, completedCard({ repositoryId: currentJob.repository_id, pullRequestNumber: currentJob.pull_request_number, pullRequestUrl: urlOf(currentJob.repository_id, currentJob.pull_request_number, currentJob.owner, currentJob.name, currentJob.github_host), headSha: currentJob.head_sha, reviewState, submittedAt: currentJob.completed_submitted_at ?? currentJob.publication_committed_at ?? currentJob.finished_at ?? currentJob.requested_at, completionSource: currentJob.completion_code === "publication_reconciled" ? "LOCAL_VERIFIED" : "LOCAL_PROVISIONAL" }, requestedAt));
         continue;
       }
       const completed = completedReviews.find((review) => review.repositoryId === request.repository_id && review.pullRequestNumber === request.pull_request_number && sameHead(review.headSha, request.head_sha) && !isNewer(requestEpochOf(request), review.submittedAt));
-      if (completed !== undefined) cards.set(key, completedCard(completed, requestedAt));
+      if (completed !== undefined) cards.set(key, completedCard({ ...completed, completionSource: "REMOTE_VERIFIED" }, requestedAt));
       else if (ci?.running === 1 && sameHead(ci.head_sha, request.head_sha)) cards.set(key, {
         kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." }, tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", repositoryId: request.repository_id,
         pullRequestNumber: request.pull_request_number, pullRequestUrl: urlOf(request.repository_id, request.pull_request_number, request.owner, request.name, request.github_host), headSha: request.head_sha, ...(requestedAt === undefined ? {} : { requestedAt }), ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }), cancellable: false,
@@ -855,14 +1037,64 @@ export class RepositoryWork extends RepositoryLifecycle {
       else cards.set(key, requestedCard(request, ci));
     }
 
+    // A positive merged-without-fix observation closes the lifecycle even when
+    // an older publication boundary is still retained for reconciliation.
+    for (const review of completedReviews) {
+      if (review.tag !== MERGED_WITHOUT_FIX_TAG) continue;
+      const key = keyOf(review.repositoryId, review.pullRequestNumber);
+      if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
+    }
+    // Publication intents/actions and locally completed jobs remain card
+    // authorities after request cleanup.  Their identity is still the PR key,
+    // so this loop fills the no-request gap without creating a second card.
+    for (const publication of publicationByKey.values()) {
+      const key = keyOf(publication.repository_id, publication.pull_request_number);
+      if (cards.has(key)) continue;
+      if (publication.state === "COMPLETED") cards.set(key, completedCard({
+        repositoryId: publication.repository_id, pullRequestNumber: publication.pull_request_number,
+        pullRequestUrl: urlOf(publication.repository_id, publication.pull_request_number, publication.owner, publication.name, publication.github_host),
+        headSha: publication.head_sha, reviewState: reviewStateFromVerdict(publication.verdict), submittedAt: publication.completed_at ?? publication.updated_at,
+        completionSource: publicationCompletionSource(publication),
+      }));
+      else cards.set(key, publicationCard(publication));
+    }
+    for (const job of jobs) {
+      const key = keyOf(job.repository_id, job.pull_request_number);
+      if (cards.has(key)) continue;
+      const completed = localCompletedCard(job);
+      if (completed !== undefined) cards.set(key, completed);
+      else if (job.publication_committed_at !== null) {
+        const committedPublication: DashboardPublicationRow = {
+          repository_id: job.repository_id, pull_request_number: job.pull_request_number, head_sha: job.head_sha,
+          action_key: "publication:committed", state: "AMBIGUOUS", verdict: "APPROVED", evidence_epoch: job.evidence_epoch ?? `job:${job.id}`,
+          request_epoch: job.request_epoch, job_id: job.id, updated_at: job.publication_committed_at ?? job.requested_at,
+          completed_at: null, retry_not_before: null, detail_json: null, owner: job.owner, name: job.name, github_host: job.github_host,
+        };
+        cards.set(key, publicationCard(committedPublication));
+      }
+    }
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (!cards.has(key)) cards.set(key, completedCard(review));
+      if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
     }
     for (const ci of currentCi) {
       const key = keyOf(ci.repository_id, ci.pull_request_number);
       if (cards.has(key) || ci.running !== 1 || !requestByKey.has(key)) continue;
       cards.set(key, { kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." }, tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", repositoryId: ci.repository_id, pullRequestNumber: ci.pull_request_number, pullRequestUrl: urlOf(ci.repository_id, ci.pull_request_number), headSha: ci.head_sha, cancellable: false });
+    }
+    // Local completion is the continuity authority until remote evidence is
+    // available. Once a matching current exact-head RESOLVED snapshot arrives,
+    // enrich that same card in place without allowing a newer request or
+    // positive stale/merged observation to be downgraded.
+    for (const review of completedReviews) {
+      if (review.tag === MERGED_WITHOUT_FIX_TAG) continue;
+      const key = keyOf(review.repositoryId, review.pullRequestNumber);
+      const current = cards.get(key);
+      if (current === undefined || current.kind !== "COMPLETED") continue;
+      if (!sameHead(current.headSha, review.headSha) || (current.completionSource !== "LOCAL_PROVISIONAL" && current.completionSource !== "LOCAL_VERIFIED")) continue;
+      const request = requestByKey.get(key);
+      if (request !== undefined && isNewer(requestEpochOf(request), review.submittedAt)) continue;
+      cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }, request?.requested_at ?? undefined));
     }
     return [...cards.values()];
   }
@@ -981,10 +1213,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         SELECT 1 FROM completed_review_snapshots AS newer
         WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number
           AND newer.rowid > current.rowid
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM review_jobs AS pending
-        WHERE pending.repository_id = current.repository_id AND pending.pull_request_number = current.pull_request_number AND pending.state IN ('RUNNING', 'QUEUED')
+          AND (lower(newer.head_sha) <> lower(current.head_sha) OR newer.status IN ('RESOLVED', 'MERGED') OR (newer.status = 'STALE' AND newer.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed', 'new_request', 'stale_head')))
       )
       AND NOT EXISTS (
         SELECT 1 FROM ci_snapshots AS waiting
@@ -1344,17 +1573,19 @@ export class RepositoryWork extends RepositoryLifecycle {
       const current = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; state: JobState; publication_committed_at: string | null }, [string]>("SELECT repository_id, pull_request_number, head_sha, state, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
       if (current === null || current === undefined) return "not_found";
       if (current.state !== "FAILED") return "not_found";
-      const confirmedAction = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM action_reservations WHERE job_id = ? AND state = 'COMPLETED' LIMIT 1").get(jobId);
-      const confirmedIntent = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_publication_intents WHERE job_id = ? AND state = 'COMPLETED' LIMIT 1").get(jobId);
+      const confirmedAction = this.database.sqlite.query<{ id: string; action_key: string; detail_json: string | null; completed_at: string | null }, [string]>("SELECT id, action_key, detail_json, completed_at FROM action_reservations WHERE job_id = ? AND state = 'COMPLETED' LIMIT 1").get(jobId);
+      const confirmedIntent = this.database.sqlite.query<{ id: string; verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">; completed_at: string | null }, [string]>("SELECT id, verdict, completed_at FROM review_publication_intents WHERE job_id = ? AND state = 'COMPLETED' LIMIT 1").get(jobId);
       const migrated = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM audit_log WHERE reconciliation_key = ?").get(`review.legacy_publication_stale:${jobId}`);
       if (confirmedAction === null && confirmedIntent === null && (current.publication_committed_at === null || migrated !== null)) return "conflict";
+      const reconciledVerdict = confirmedIntent?.verdict ?? (confirmedAction === null ? undefined : publicationVerdictFromAction(confirmedAction.action_key, parsedDetail(confirmedAction.detail_json)));
+      const submittedAt = confirmedIntent?.completed_at ?? confirmedAction?.completed_at ?? now();
       const timestamp = now();
       const publicationProof = migrated === null ? "(publication_committed_at IS NOT NULL OR EXISTS (SELECT 1 FROM action_reservations WHERE action_reservations.job_id = review_jobs.id AND action_reservations.state = 'COMPLETED') OR EXISTS (SELECT 1 FROM review_publication_intents WHERE review_publication_intents.job_id = review_jobs.id AND review_publication_intents.state = 'COMPLETED'))" : "(EXISTS (SELECT 1 FROM action_reservations WHERE action_reservations.job_id = review_jobs.id AND action_reservations.state = 'COMPLETED') OR EXISTS (SELECT 1 FROM review_publication_intents WHERE review_publication_intents.job_id = review_jobs.id AND review_publication_intents.state = 'COMPLETED'))";
       const updated = this.database.sqlite.query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'publication_reconciled', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'FAILED' AND ${publicationProof}`)
         .run(timestamp, jobId);
       if (updated.changes !== 1) return "not_found";
-      this.database.sqlite.query("UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'reconciliation' WHERE job_id = ? AND state = 'FAILED'").run(timestamp, jobId);
-      const detail = canonicalizeJson({ headSha: current.head_sha, jobId, publicationCommitted: current.publication_committed_at !== null, outcome: "publication_reconciled" });
+      const detail = canonicalizeJson({ headSha: current.head_sha, jobId, publicationCommitted: current.publication_committed_at !== null, outcome: "publication_reconciled", submittedAt, ...(reconciledVerdict === undefined ? {} : { verdict: reconciledVerdict }) });
+      this.database.sqlite.query("UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, verdict = COALESCE(?, verdict), detail_json = COALESCE(detail_json, ?), error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'reconciliation' WHERE job_id = ? AND state = 'FAILED'").run(timestamp, reconciledVerdict ?? null, detail, jobId);
       this.database.sqlite.query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
         VALUES (?, ?, 'review.publication_reconciled', ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
         .run(randomUUID(), current.repository_id, `${current.pull_request_number}:${current.head_sha}`, detail, timestamp, `resolve:${jobId}:${current.head_sha}`);
@@ -1445,6 +1676,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!/^[0-9a-f]{40}$/i.test(snapshot.headSha)) throw new TypeError("completed review head SHA must be a 40-character Git commit ID");
     if (snapshot.status === "RESOLVED" && snapshot.reviewState === undefined) throw new TypeError("resolved completed review requires a review state");
     if (snapshot.status === "MERGED" && (snapshot.reviewState !== "CHANGES_REQUESTED" || snapshot.submittedAt === undefined)) throw new TypeError("merged completed review requires CHANGES_REQUESTED review state and submitted time");
+    if (snapshot.status === "STALE" && !/^(?:closed|merged|merged_with_fix|dismissed|new_request|stale_head)$/i.test(snapshot.staleReason ?? "")) {
+      const current = this.database.sqlite.query<{ id: string; head_sha: string; status: "RESOLVED" | "STALE" | "MERGED" }, [string, number]>(
+        "SELECT id, head_sha, status FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      ).get(snapshot.repositoryId, snapshot.pullRequestNumber);
+      if (current !== null && current !== undefined && (current.status === "RESOLVED" || current.status === "MERGED") && current.head_sha.toLowerCase() === snapshot.headSha.toLowerCase()) return current.id;
+    }
     const id = randomUUID();
     this.database.sqlite.query("INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(id, snapshot.repositoryId, snapshot.pullRequestNumber, snapshot.headSha, snapshot.status, snapshot.reviewState ?? null, snapshot.staleReason ?? null, snapshot.submittedAt ?? null, snapshot.observedAt ?? now());
@@ -1461,6 +1698,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           SELECT 1 FROM completed_review_snapshots AS newer
           WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number
             AND newer.rowid > current.rowid
+            AND (lower(newer.head_sha) <> lower(current.head_sha) OR newer.status IN ('RESOLVED', 'MERGED') OR (newer.status = 'STALE' AND newer.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed', 'new_request', 'stale_head')))
         ) ORDER BY current.rowid DESC`).all(new Date(Date.now() - maxAgeMs).toISOString())
       : this.database.sqlite.query<{
         repository_id: string; pull_request_number: number; head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; review_state: CompletedReviewState | null; stale_reason: string | null; submitted_at: string | null; observed_at: string;
@@ -1470,6 +1708,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           SELECT 1 FROM completed_review_snapshots AS newer
           WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number
             AND newer.rowid > current.rowid
+            AND (lower(newer.head_sha) <> lower(current.head_sha) OR newer.status IN ('RESOLVED', 'MERGED') OR (newer.status = 'STALE' AND newer.stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed', 'new_request', 'stale_head')))
         ) ORDER BY current.rowid DESC`).all();
     return rows.map((row) => ({
       repositoryId: row.repository_id,

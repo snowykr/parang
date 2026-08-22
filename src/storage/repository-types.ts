@@ -295,6 +295,8 @@ export interface DashboardCardBase {
   readonly cancellable: boolean;
   readonly retryable?: boolean;
   readonly restartable?: boolean;
+  /** Durable publication boundary state, when publication rather than request admission owns the card. */
+  readonly publicationState?: PublicationIntentState;
 }
 
 export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
@@ -324,7 +326,9 @@ export interface DashboardCiBlockedCard extends DashboardCardBase {
 export type DashboardQueuedGate =
   | { readonly kind: "NONE"; readonly tag: "QUEUED"; readonly copy: "Queued for review."; readonly retryNotBefore?: never }
   | { readonly kind: "CI_RUNNING"; readonly tag: "CI RUNNING"; readonly copy: "Waiting for CI checks to finish."; readonly retryNotBefore?: string }
-  | { readonly kind: "RATE_LIMITED"; readonly tag: "RATE LIMITED"; readonly copy: "Retry deferred by the controller."; readonly retryNotBefore: string };
+  | { readonly kind: "RATE_LIMITED"; readonly tag: "RATE LIMITED"; readonly copy: "Retry deferred by the controller."; readonly retryNotBefore: string }
+  | { readonly kind: "PUBLICATION_RETRY"; readonly tag: "PUBLICATION RETRY"; readonly copy: "Publication retry is deferred."; readonly retryNotBefore?: string }
+  | { readonly kind: "PUBLICATION_RECONCILIATION"; readonly tag: "PUBLICATION RECONCILIATION"; readonly copy: "Publication requires reconciliation."; readonly retryNotBefore?: never };
 
 export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
@@ -352,7 +356,11 @@ export interface DashboardCompletedCard extends DashboardCardBase {
   readonly reviewState: CompletedReviewState;
   readonly submittedAt: string;
   readonly mergedWithoutFix?: boolean;
+  /** Whether completion is locally observed before remote verification or marker-verified. */
+  readonly completionSource?: DashboardCompletionSource;
 }
+
+export type DashboardCompletionSource = "LOCAL_PROVISIONAL" | "LOCAL_VERIFIED" | "REMOTE_VERIFIED";
 
 export interface DashboardInactiveCard extends DashboardCardBase {
   readonly kind: "INACTIVE";

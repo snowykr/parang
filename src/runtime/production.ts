@@ -262,8 +262,20 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "dismissed" };
         }
-        if (latestReview === undefined || latestRequest === undefined) {
+        if (latestReview === undefined) {
           return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "not_resolved" };
+        }
+        // GitHub consumes a review request when the review is submitted.  An
+        // exact-head submitted review therefore remains RESOLVED even when no
+        // pending request is returned by the follow-up read.  Only a request
+        // positively newer than that review supersedes the completion.
+        if (latestRequest === undefined) {
+          if (latestReview.commitId.toLowerCase() !== headSha.toLowerCase()) {
+            return { repositoryId: repository.id, pullRequestNumber, headSha, status: "STALE" as const, staleReason: "stale_head" };
+          }
+          const state = latestReview.state.toUpperCase();
+          const reviewState: CompletedReviewState = state === "APPROVED" ? "APPROVED" : state === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "COMMENTED";
+          return { repositoryId: repository.id, pullRequestNumber, headSha, status: "RESOLVED" as const, reviewState, submittedAt: latestReview.submittedAt };
         }
         const submittedAt = Date.parse(latestReview.submittedAt);
         const requestedAt = Date.parse(latestRequest.requestedAt);

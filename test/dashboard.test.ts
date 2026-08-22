@@ -92,14 +92,36 @@ test("dashboard restart outcome is authenticated, precise, and accepted", async 
   expect(await rejected.json()).toEqual({ error: "restart_rejected_auth" });
 });
 
-test("dashboard retry control is icon-only and precedes the PR link", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "worker_failure", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "job", cancellable: false, retryable: true, restartable: true }], jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true, restartable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+test("dashboard restores ordered circular card controls before the PR link", async () => {
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "worker_failure", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "job", cancellable: false, retryable: true, restartable: true }], jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true, restartable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
   const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
-  expect(html).toContain("textContent='Retry'");
-  expect(html).toContain("textContent='Restart'");
-  expect(html).toContain("actions.append(retry)");
-  expect(html).toContain("actions.append(restart)");
-  expect(html).toContain("topActions.append(link)");
+  const rendererStart = html.indexOf("function renderTypedCard");
+  const rendererEnd = html.indexOf("function drawCards", rendererStart);
+  if (rendererStart < 0 || rendererEnd < 0) throw new Error("typed card renderer is missing");
+  const renderer = html.slice(rendererStart, rendererEnd);
+  expect(renderer).toContain("icon-button danger");
+  expect(renderer).toContain("icon-button retry-button");
+  expect(renderer).toContain("icon-button restart-button");
+  expect(renderer).toContain("icon-button dismiss-button");
+  expect(renderer).toContain("icon-button pr-link-button");
+  expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
+  expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(restart)"));
+  expect(renderer.indexOf("topActions.append(restart)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));
+  expect(renderer.indexOf("topActions.append(dismiss)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
+  expect(renderer).toContain("M6 6h12v12H6V6Z");
+  expect(renderer).toContain("M12 5a7 7 0 1 1-6.7 5H3");
+  expect(renderer).toContain("m6.4 5 1.4-1.4");
+  expect(renderer).toContain("linkSvg.append(linkPath)");
+  expect(renderer).not.toContain("textContent='Stop'");
+  expect(renderer).not.toContain("textContent='Retry'");
+  expect(renderer).not.toContain("textContent='Restart'");
+  expect(renderer).not.toContain("textContent='Dismiss'");
+  expect(renderer).toContain("jsonOptions({jobId:item.jobId})");
+  expect(html).toContain("jsonOptions({jobId:job.jobId})");
+  expect(html).toContain("jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})");
+  expect(html).toContain("state.focusReturn");
+  expect(html).toContain("function openRestart");
+  expect(html).toContain("function openDismiss");
   expect(html).toContain('id="restart-dialog"');
   expect(html).toContain('aria-labelledby="restart-title"');
   expect(html).toContain("restart-dialog");
@@ -380,7 +402,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(10);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");

@@ -604,9 +604,12 @@ export function startDaemonLifecycle(
         runtime.metrics?.reconcile("poll", "success");
         return;
       }
+      await refreshCompletedReviews();
+      // Completed/publication evidence owns the current card before request or
+      // CI cleanup can clear an ingress row.  Projection is then continuous
+      // even when the reviewer request has already been consumed.
       await refreshPendingCi(refreshedExactHeads);
       await discoverOpenPullRequests(refreshedExactHeads);
-      await refreshCompletedReviews();
     } finally { periodicReconciliation = false; }
   };
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
@@ -679,9 +682,9 @@ export function startDaemonLifecycle(
     // turn and never be mistaken for a fresh controller request.
     await reconcile();
     if (stopped) return;
-    await discoverOpenPullRequests(refreshedExactHeads);
-    if (stopped) return;
     await refreshCompletedReviews();
+    if (stopped) return;
+    await discoverOpenPullRequests(refreshedExactHeads);
     if (stopped) return;
     await refreshPendingCi(refreshedExactHeads);
     if (stopped) return;
@@ -757,24 +760,17 @@ export async function dispatchDaemonWebhook(
       const webhookAction = webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload)
         ? (webhook.payload as Record<string, unknown>).action
         : undefined;
-      // A viewer-filtered review_requested payload is already verified evidence
-      // and must be durable before any rate-limit gate or CI refresh can hide it.
-      if (pending && (webhookAction === "review_requested" || webhookAction === "review_request_removed" || webhookAction === "closed" || webhookAction === "converted_to_draft")) {
+      // Removal/closure events carry positive destructive evidence and may be
+      // applied before the rate-limit gate.  A review_requested event is
+      // deliberately held until its fresh request/head validation below.
+      if (pending && (webhookAction === "review_request_removed" || webhookAction === "closed" || webhookAction === "converted_to_draft")) {
         const repository = repositories.getEnabledRepository(pending.repositoryId);
         if (!repository || repository.useWebhook !== true || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) {
           assertClaim();
           repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
           return;
         }
-        if (webhookAction === "review_requested") {
-          const payload = webhook.payload as Record<string, unknown>;
-          const reviewRequest = payload.review_request;
-          const requestRecord = reviewRequest !== null && typeof reviewRequest === "object" && !Array.isArray(reviewRequest) ? reviewRequest as Record<string, unknown> : undefined;
-          const requestedAt = typeof requestRecord?.created_at === "string" ? requestRecord.created_at : typeof requestRecord?.requested_at === "string" ? requestRecord.requested_at : undefined;
-          repositories.upsertReviewRequest({ repositoryId: pending.repositoryId, pullRequestNumber: pending.pullRequestNumber, headSha: pending.headSha, ...(requestedAt === undefined ? {} : { requestedAt }), source: "webhook" });
-        } else {
-          repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, webhookAction === "closed" ? "Pull request is closed" : "Review request is no longer active");
-        }
+        repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, webhookAction === "closed" ? "Pull request is closed" : "Review request is no longer active");
       }
       if (runtime.rateLimitGate?.isBlocked()) {
         runtime.metrics?.githubBlockedSeconds(Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000));
@@ -790,10 +786,18 @@ export async function dispatchDaemonWebhook(
           return;
         }
         const action = webhookAction;
-        const requested = action === "review_requested" || action === "closed" || action === "review_request_removed" || runtime.isReviewRequested === undefined || await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
+        const requested = action === "closed" || action === "review_request_removed" || action === "converted_to_draft"
+          ? true
+          : runtime.isReviewRequested === undefined
+            ? true
+            : await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
         if (requested) {
           if (action !== "closed" && action !== "review_request_removed" && action !== "converted_to_draft" && (action === "review_requested" || runtime.isReviewRequested !== undefined)) {
-            repositories.upsertReviewRequest({ repositoryId: pending.repositoryId, pullRequestNumber: pending.pullRequestNumber, headSha: pending.headSha, source: "webhook" });
+            const payload = webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload) ? webhook.payload as Record<string, unknown> : undefined;
+            const reviewRequest = payload?.review_request;
+            const requestRecord = reviewRequest !== null && typeof reviewRequest === "object" && !Array.isArray(reviewRequest) ? reviewRequest as Record<string, unknown> : undefined;
+            const requestedAt = typeof requestRecord?.created_at === "string" ? requestRecord.created_at : typeof requestRecord?.requested_at === "string" ? requestRecord.requested_at : undefined;
+            repositories.upsertReviewRequest({ repositoryId: pending.repositoryId, pullRequestNumber: pending.pullRequestNumber, headSha: pending.headSha, ...(requestedAt === undefined ? {} : { requestedAt }), source: "webhook" });
           }
           const refreshed = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
           const invalidate = action === "closed" || action === "review_request_removed" || action === "converted_to_draft";
