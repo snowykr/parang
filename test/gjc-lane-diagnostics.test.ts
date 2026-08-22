@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyLaneTerminalMessage, isRetryableLaneFailure, prepareLaneModelContext, readLaneTerminalMessage, sanitizeLaneContextValue } from "../src/runtime/gjc-lane-diagnostics.js";
+import { sanitizeHostModelEvent } from "../src/runtime/gjc-production-lane-launcher.js";
 
 test("lane context normalization mirrors JSON handling of undefined values", () => {
   expect(sanitizeLaneContextValue({ messages: [{ role: "user", name: undefined }], optional: undefined })).toEqual({ messages: [{ role: "user" }] });
@@ -10,6 +11,11 @@ test("lane context normalization mirrors JSON handling of undefined values", () 
 test("lane model context replaces executable tools without weakening other JSON guards", () => {
   expect(prepareLaneModelContext({ messages: [], tools: [{ name: "fact", execute: () => undefined }] })).toEqual({ messages: [] });
   expect(() => prepareLaneModelContext({ messages: [], metadata: { callback: () => undefined } })).toThrow("lane context contains a non-JSON value");
+});
+
+test("host model events omit optional provenance without weakening JSON guards", () => {
+  expect(sanitizeHostModelEvent({ type: "content_delta", partial: { content: [{ type: "text", text: "ok", provenance: () => undefined }] } })).toEqual({ type: "content_delta", partial: { content: [{ type: "text", text: "ok" }] } });
+  expect(() => sanitizeHostModelEvent({ partial: { callback: () => undefined } })).toThrow("event.partial.callback is not JSON data");
 });
 
 test("lane terminal diagnostics classify error, aborted, and empty SDK messages", () => {

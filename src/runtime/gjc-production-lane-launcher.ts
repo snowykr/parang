@@ -25,20 +25,21 @@ const writeAsync = promisify(write);
 const closeAsync = promisify(close);
 const LANE_TEARDOWN_GRACE_MS = 100;
 
-function sanitizeBrokerValue(value: unknown, path = "event"): JsonValue {
+export function sanitizeHostModelEvent(value: unknown, path = "event"): JsonValue {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") return sanitizeBrokerText(value);
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new GjcReviewBrokerProtocolError("json_invalid", `${path} contains a non-finite number`);
     return value;
   }
-  if (Array.isArray(value)) return value.map((item, index) => sanitizeBrokerValue(item, `${path}[${index}]`));
+  if (Array.isArray(value)) return value.map((item, index) => item === undefined ? null : sanitizeHostModelEvent(item, `${path}[${index}]`));
   if (typeof value !== "object" || value === null) throw new GjcReviewBrokerProtocolError("json_invalid", `${path} is not JSON data`);
   const output: Record<string, JsonValue> = {};
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     const safeKey = sanitizeBrokerText(key);
+    if (safeKey === "provenance" || child === undefined) continue;
     if (Object.hasOwn(output, safeKey)) throw new GjcReviewBrokerProtocolError("json_invalid", `${path} contains colliding object keys after text sanitization`);
-    output[safeKey] = sanitizeBrokerValue(child, `${path}.${safeKey}`);
+    output[safeKey] = sanitizeHostModelEvent(child, `${path}.${safeKey}`);
   }
   return output;
 }
@@ -235,7 +236,7 @@ export function createProductionLaneLauncher(input: {
                   protocolSessionId: protocolSessionNonce, protocolTaskId: protocolLaneNonce,
                   requestId, context: request.context as JsonValue, maxTokens, signal: AbortSignal.any([laneSignal, aborter.signal]),
                 })) {
-                  const normalizedEvent = sanitizeBrokerValue(event);
+                  const normalizedEvent = sanitizeHostModelEvent(event);
                   const eventJson = JSON.stringify(normalizedEvent);
                   if (eventJson === undefined) throw new GjcReviewBrokerProtocolError("json_invalid", "host model emitted a non-JSON event");
                   const eventBytes = Buffer.byteLength(eventJson);
