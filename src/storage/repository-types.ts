@@ -350,7 +350,7 @@ export interface DashboardRunningCard extends DashboardCardBase {
 
 export interface DashboardCompletedCard extends DashboardCardBase {
   readonly kind: "COMPLETED";
-  readonly lane: "Completed";
+  readonly lane: "Completed" | "Inactive";
   readonly tag: "APPROVED" | "CHANGES REQUESTED" | "COMMENTED" | "MERGED WITHOUT FIX";
   readonly copy: "Review completed." | "Merged without a fix.";
   readonly reviewState: CompletedReviewState;

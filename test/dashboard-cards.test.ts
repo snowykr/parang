@@ -266,7 +266,7 @@ test("no active request retains a locally completed publication card while hidin
     expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 27, kind: "COMPLETED", tag: "APPROVED" }));
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 26, headSha: head("6"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:02:00.000Z" });
-    expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 26, kind: "COMPLETED", tag: "MERGED WITHOUT FIX" }));
+    expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 26, kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" }));
   } finally {
     database.close();
   }

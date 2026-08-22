@@ -601,8 +601,8 @@ test("dashboard sessions project bounded lane diagnostics without leaking termin
   expect(page).not.toContain("secret-token-must-not-cross-dashboard");
 });
 
-test("dashboard renders the merged-without-fix exception as a completed tag", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "COMPLETED", lane: "Completed", tag: "MERGED WITHOUT FIX", copy: "Merged without a fix.", reviewState: "CHANGES_REQUESTED", mergedWithoutFix: true, repositoryId: "repo", pullRequestNumber: 10, pullRequestUrl: "https://github.com/acme/widget/pull/10", headSha: "f".repeat(40), submittedAt: "2026-08-20T00:01:00.000Z", cancellable: false }], jobs: [], waitingForCi: [], completedReviews: [{
+test("dashboard renders the merged-without-fix exception in Inactive", async () => {
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX", copy: "Merged without a fix.", reviewState: "CHANGES_REQUESTED", mergedWithoutFix: true, repositoryId: "repo", pullRequestNumber: 10, pullRequestUrl: "https://github.com/acme/widget/pull/10", headSha: "f".repeat(40), submittedAt: "2026-08-20T00:01:00.000Z", cancellable: false }], jobs: [], waitingForCi: [], completedReviews: [{
     repositoryId: "repo",
     pullRequestNumber: 10,
     pullRequestUrl: "https://github.com/acme/widget/pull/10",
