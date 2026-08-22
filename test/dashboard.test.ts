@@ -386,7 +386,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("min-height:40px");
   expect(page).toContain("--bg:#010102");
   expect(page).toContain("--purple:#5e6ad2");
-  expect(page).toContain(".danger{background:#b4232f;border-color:transparent;color:#fff}");
+  expect(page).toContain(".danger{background:transparent;border-color:#b83b4b;color:#fb7185}");
+  expect(page).toContain(".card-top-actions .danger{color:#fb7185}");
   expect(page).not.toContain(".danger{background:#5e6ad2}");
   expect(page).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
   expect((await dashboard(request("/dashboard/api/reviews", "POST", { pullRequestUrl: "https://github.com/acme/widget/pull/7" }))).status).toBe(202);
