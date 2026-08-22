@@ -1,9 +1,9 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestChecks, getPullRequestCheckRollups, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestHeads, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
+import { getPullRequest, getPullRequestRestChecks, getPullRequestGraphQlChecks, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestHeads, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
-import type { PullRequestCheckRollup, PullRequestHeadObservation } from "./gh-gateway-pr.js";
+import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 
 export interface GitHubUserIdentity { readonly login: string; }
 export interface PullRequestData {
@@ -35,7 +35,9 @@ export interface GhGateway {
   listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
-  getPullRequestCheckRollups?(repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestCheckRollup>>;
+  getPullRequestRestChecks?(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
+  /** Explicit exception path; never used by routine polling. */
+  getPullRequestGraphQlChecks?(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
   getPullRequestHeads?(repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestHeadObservation>>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
   getPullRequestReviewRequests?(pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]>;
@@ -123,10 +125,13 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     },
     getPullRequest: (pr) => getPullRequest(run, pr),
     async getPullRequestChecks(pr): Promise<readonly PullRequestCheck[]> {
-      try { return await getPullRequestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+      try { return await getPullRequestRestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
     },
-    async getPullRequestCheckRollups(repository, numbers) {
-      try { return await getPullRequestCheckRollups(run, repository, numbers); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    async getPullRequestRestChecks(pr): Promise<readonly PullRequestCheck[]> {
+      try { return await getPullRequestRestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    },
+    async getPullRequestGraphQlChecks(pr): Promise<readonly PullRequestCheck[]> {
+      try { return await getPullRequestGraphQlChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
     },
     async getPullRequestHeads(repository, numbers) {
       try { return await getPullRequestHeads(run, repository, numbers); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
@@ -150,7 +155,12 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
     async removePullRequestWebhooks(repository, hookId): Promise<void> {
       if (!Number.isSafeInteger(hookId) || hookId < 1) throw new TypeError("GitHub webhook ID must be a positive safe integer");
-      await run(["api", `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks/${hookId}`, "--method", "DELETE"]);
+      try {
+        await run(["api", `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks/${hookId}`, "--method", "DELETE"]);
+      } catch (error) {
+        if (error instanceof GhApiError && (error.exitCode === 404 || /\b404\b|not found/i.test(error.stderr))) return;
+        throw error;
+      }
     },
   };
   gateway.getExactHeadObservations = async (pr, headSha) => {

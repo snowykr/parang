@@ -18,6 +18,32 @@ function boundedLaneDetail(detail: JsonValue): JsonValue {
   return { category: "bounded_diagnostic", detail: encoded.slice(0, LANE_DIAGNOSTIC_BYTES - 96) };
 }
 
+function parseStoredJson(value: string | null): JsonValue | undefined {
+  if (value === null) return undefined;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed === null || typeof parsed === "boolean" || typeof parsed === "number" || typeof parsed === "string" || Array.isArray(parsed) || typeof parsed === "object") return parsed as JsonValue;
+  } catch {
+    // A malformed historical terminal payload must not prevent bounded status
+    // or retry recovery from proceeding.
+  }
+  return undefined;
+}
+
+function laneDiagnosticProjection(state: string, terminalJson: string | null, error: string | null): JsonValue | undefined {
+  if (state !== "FAILED") return undefined;
+  const parsed = parseStoredJson(terminalJson);
+  const source = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  const projection: Record<string, JsonValue> = {};
+  for (const key of ["category", "stopReason", "lastEventType", "rootError", "rootCause", "evidence"]) {
+    const value = source?.[key];
+    if (typeof value === "string" && value.length > 0) projection[key] = value.slice(0, key === "rootCause" || key === "evidence" ? 768 : key === "rootError" ? 512 : 128);
+  }
+  if (typeof source?.retryable === "boolean") projection.retryable = source.retryable;
+  if (typeof error === "string" && error.length > 0 && projection.error === undefined) projection.error = boundedLaneError(error);
+  return Object.keys(projection).length === 0 ? undefined : boundedLaneDetail(projection);
+}
+
 export class Repositories extends RepositoryWork {
   /** Reserves a generation/session identity before touching the workspace filesystem.
    * A retry for the same running job reuses its existing non-terminal reservation;
@@ -404,7 +430,8 @@ export class Repositories extends RepositoryWork {
       }
       if (latest.attempt >= latest.max_attempts) {
         this.recordLaneEvent(latest.id, "budget_exhausted", { attempt: latest.attempt, maxAttempts: latest.max_attempts });
-        return { kind: "exhausted", allocation: { ...allocation, state: "FAILED", leaseToken: "" } };
+        const detail = parseStoredJson(latest.terminal_json);
+        return { kind: "exhausted", allocation: { ...allocation, state: "FAILED", leaseToken: "" }, ...(detail === undefined ? {} : { detail }) };
       }
       if (request.retryPermit === undefined) {
         this.recordLaneEvent(latest.id, "resume_invalid", { reason: "retry permit required", attempt: latest.attempt });
@@ -622,7 +649,7 @@ export class Repositories extends RepositoryWork {
 
   /** Terminalizes a controller generation after all lanes have exhausted their
    * bounded, transient-only retry budget; synthesis must not be attempted. */
-  failReviewGeneration(generation: ReviewGeneration, reason: string): boolean {
+  failReviewGeneration(generation: ReviewGeneration, reason: string, detail?: JsonValue): boolean {
     return this.database.transaction(() => {
       const session = generation.jobId === undefined
         ? this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
@@ -636,7 +663,7 @@ export class Repositories extends RepositoryWork {
       this.database.sqlite.query(
         "UPDATE review_sessions SET state = 'FAILED', cancellation_reason = COALESCE(cancellation_reason, ?), updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
       ).run(reason, timestamp, timestamp, session.id);
-      this.appendAudit(generation.repositoryId, "review.generation.failed", session.id, { reason });
+      this.appendAudit(generation.repositoryId, "review.generation.failed", session.id, { reason, ...(detail === undefined ? {} : { detail: boundedLaneDetail(detail) }) });
       return true;
     });
   }
@@ -673,7 +700,7 @@ export class Repositories extends RepositoryWork {
     readonly presetId: string;
     readonly generation: number;
     readonly state: string;
-    readonly lanes: readonly { readonly lane: "A1" | "A2" | "A3" | "A4" | "A5"; readonly attempt: number; readonly maxAttempts: number; readonly state: string; readonly terminal: boolean }[];
+    readonly lanes: readonly { readonly lane: "A1" | "A2" | "A3" | "A4" | "A5"; readonly attempt: number; readonly maxAttempts: number; readonly state: string; readonly terminal: boolean; readonly diagnostic?: JsonValue }[];
   }[] {
     const sessions = this.database.sqlite.query<{
       id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number; state: string;
@@ -682,8 +709,8 @@ export class Repositories extends RepositoryWork {
       WHERE (? IS NULL OR repository_id = ?)
       ORDER BY updated_at DESC, id DESC
       LIMIT ${DASHBOARD_SESSION_LIMIT}`).all(repositoryId ?? null, repositoryId ?? null);
-    const lanes = this.database.sqlite.query<{ lane: string; attempt: number; max_attempts: number; state: string }, [string]>(
-      "SELECT lane, attempt, max_attempts, state FROM review_lane_allocations WHERE session_id = ? ORDER BY lane, attempt",
+    const lanes = this.database.sqlite.query<{ lane: string; attempt: number; max_attempts: number; state: string; terminal_json: string | null; error: string | null }, [string]>(
+      "SELECT lane, attempt, max_attempts, state, terminal_json, error FROM review_lane_allocations WHERE session_id = ? ORDER BY lane, attempt",
     );
     return sessions.map((session) => ({
       sessionId: session.id, repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number,
@@ -694,7 +721,10 @@ export class Repositories extends RepositoryWork {
         const current = attempts.at(-1);
         return current === undefined
           ? { lane, attempt: 0, maxAttempts: 0, state: "PENDING", terminal: false }
-          : { lane, attempt: current.attempt, maxAttempts: current.max_attempts, state: current.state, terminal: current.state === "SUCCEEDED" || current.state === "FAILED" || current.state === "CANCELLED" };
+          : (() => {
+            const diagnostic = laneDiagnosticProjection(current.state, current.terminal_json, current.error);
+            return { lane, attempt: current.attempt, maxAttempts: current.max_attempts, state: current.state, terminal: current.state === "SUCCEEDED" || current.state === "FAILED" || current.state === "CANCELLED", ...(diagnostic === undefined ? {} : { diagnostic }) };
+          })();
       }),
     }));
   }

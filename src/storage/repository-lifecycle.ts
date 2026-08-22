@@ -4,6 +4,7 @@ import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
 const bool = (value: boolean | undefined): number => value === false ? 0 : 1;
+const webhookBool = (value: boolean | undefined): number => value === true ? 1 : 0;
 const ciChecks = (value: readonly string[] | undefined): string => canonicalizeJson([...(value ?? [])]);
 function parseCiChecks(value: string): readonly string[] {
   const parsed: unknown = JSON.parse(value);
@@ -23,15 +24,15 @@ export class RepositoryLifecycle {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
       const timestamp = now();
-      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
-        default_branch = excluded.default_branch, enabled = excluded.enabled, require_passed_ci = excluded.require_passed_ci, required_ci_checks = excluded.required_ci_checks,
+        default_branch = excluded.default_branch, enabled = excluded.enabled, use_webhook = excluded.use_webhook, ci_source = excluded.ci_source, require_passed_ci = excluded.require_passed_ci, required_ci_checks = excluded.required_ci_checks,
         comment_on_self_review = excluded.comment_on_self_review,
-        review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = excluded.webhook_url, webhook_id = excluded.webhook_id,
+        review_config_id = excluded.review_config_id, github_host = excluded.github_host, webhook_url = COALESCE(excluded.webhook_url, webhook_url), webhook_id = COALESCE(excluded.webhook_id, webhook_id),
         updated_at = excluded.updated_at`)
-        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi), ciChecks(input.requiredCiChecks),
-          bool(input.commentOnSelfReview), input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), webhookBool(input.useWebhook), input.ciSource ?? "rest_check_runs", bool(input.requirePassedCi), ciChecks(input.requiredCiChecks),
+          bool(input.commentOnSelfReview), input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, input.webhookState ?? (input.useWebhook === true ? "enabling" : input.webhookId === undefined ? "disabled" : "cleanup_pending"), input.webhookLastError ?? null, input.webhookAttempts ?? 0, input.webhookNextAttemptAt ?? null, timestamp, timestamp);
     });
   }
   /** Seeds TOML policy without overriding lifecycle changes already durable in SQLite. */
@@ -39,11 +40,11 @@ export class RepositoryLifecycle {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
       const timestamp = now();
-      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, external_id) DO NOTHING`)
-        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), bool(input.requirePassedCi), ciChecks(input.requiredCiChecks),
-          bool(input.commentOnSelfReview), input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, timestamp, timestamp);
+        .run(input.id, input.provider, input.externalId, input.owner, input.name, input.defaultBranch, bool(input.enabled), webhookBool(input.useWebhook), input.ciSource ?? "rest_check_runs", bool(input.requirePassedCi), ciChecks(input.requiredCiChecks),
+          bool(input.commentOnSelfReview), input.reviewConfigId ?? null, input.githubHost ?? null, input.webhookUrl ?? null, input.webhookId ?? null, input.webhookState ?? (input.useWebhook === true ? "enabling" : input.webhookId === undefined ? "disabled" : "cleanup_pending"), input.webhookLastError ?? null, input.webhookAttempts ?? 0, input.webhookNextAttemptAt ?? null, timestamp, timestamp);
     });
   }
   /** Replaces policy identity and rotates stale queued review work without changing repository lifecycle state. */
@@ -103,6 +104,49 @@ export class RepositoryLifecycle {
       return result.changes === 1 ? "updated" : "not_found";
     });
   }
+  setCiSource(id: string, source: "rest_check_runs" | "graphql_status_check_rollup"): "updated" | "not_found" {
+    if (source !== "rest_check_runs" && source !== "graphql_status_check_rollup") throw new TypeError("unsupported CI source");
+    const result = this.database.sqlite.query("UPDATE repositories SET ci_source = ?, updated_at = ? WHERE id = ?").run(source, now(), id);
+    return result.changes === 1 ? "updated" : "not_found";
+  }
+  /** Persists webhook intent before any external GitHub side effect. */
+  setUseWebhookIntent(id: string, useWebhook: boolean): "updated" | "not_found" {
+    if (typeof useWebhook !== "boolean") throw new TypeError("useWebhook must be a boolean");
+    return this.database.transaction(() => {
+      const row = this.database.sqlite.query<{ webhook_id: number | null; use_webhook: number }, [string]>("SELECT webhook_id, use_webhook FROM repositories WHERE id = ?").get(id);
+      if (!row) return "not_found";
+      const state = useWebhook ? "enabling" : row.webhook_id === null ? "disabled" : "disabling";
+      const result = this.database.sqlite.query("UPDATE repositories SET use_webhook = ?, webhook_state = ?, webhook_last_error = NULL, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?").run(bool(useWebhook), state, now(), id);
+      if (result.changes === 1) this.appendWebhookAudit(id, useWebhook ? "webhook.enable_requested" : "webhook.disable_requested", { useWebhook });
+      return result.changes === 1 ? "updated" : "not_found";
+    });
+  }
+  completeWebhookLifecycle(id: string, useWebhook: boolean, hook?: Readonly<{ id: number; url?: string }>): boolean {
+    if (hook !== undefined && (!Number.isSafeInteger(hook.id) || hook.id < 1)) throw new TypeError("webhook id must be a positive safe integer");
+    return this.database.transaction(() => {
+      const state = useWebhook ? "enabled" : "disabled";
+      const result = useWebhook
+        ? this.database.sqlite.query("UPDATE repositories SET use_webhook = 1, webhook_state = ?, webhook_id = COALESCE(?, webhook_id), webhook_url = COALESCE(?, webhook_url), webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?").run(state, hook?.id ?? null, hook?.url ?? null, now(), id)
+        : this.database.sqlite.query("UPDATE repositories SET use_webhook = 0, webhook_state = ?, webhook_id = NULL, webhook_url = NULL, webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?").run(state, now(), id);
+      return result.changes === 1;
+    });
+  }
+  failWebhookLifecycle(id: string, error: string, useWebhook: boolean): boolean {
+    const bounded = error.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 1_000) || "webhook lifecycle failed";
+    return this.database.transaction(() => {
+      const state = useWebhook ? "enable_retry" : "cleanup_pending";
+      const result = this.database.sqlite.query("UPDATE repositories SET use_webhook = ?, webhook_state = ?, webhook_last_error = ?, webhook_attempts = MIN(webhook_attempts + 1, 20), webhook_next_attempt_at = ?, updated_at = ? WHERE id = ?").run(bool(useWebhook), state, bounded, new Date(Date.now() + 60_000).toISOString(), now(), id);
+      if (result.changes === 1) this.appendWebhookAudit(id, "webhook.lifecycle_failed", { useWebhook, error: bounded });
+      return result.changes === 1;
+    });
+  }
+  listWebhookLifecyclePending(limit = 100): readonly RepositoryInput[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("webhook lifecycle limit must be a positive safe integer");
+    return this.listRepositories().filter((repository) => repository.webhookState !== "disabled" && repository.webhookState !== "enabled").slice(0, Math.min(limit, 500));
+  }
+  private appendWebhookAudit(repositoryId: string, eventType: string, detail: Readonly<Record<string, unknown>>): void {
+    this.database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(randomUUID(), repositoryId, eventType, repositoryId, JSON.stringify(detail), now());
+  }
   private assertRepositoryIdentity(input: RepositoryInput): void {
     const existing = this.database.sqlite.query<{ id: string }, [Provider, string]>(
       "SELECT id FROM repositories WHERE provider = ? AND external_id = ?",
@@ -113,16 +157,21 @@ export class RepositoryLifecycle {
   }
   listRepositories(): readonly RepositoryInput[] {
     const rows = this.database.sqlite.query<{
-      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number; require_passed_ci: number; required_ci_checks: string; comment_on_self_review: number;
-      review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null;
-    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id FROM repositories ORDER BY id").all();
+      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number; use_webhook: number; ci_source: "rest_check_runs" | "graphql_status_check_rollup"; require_passed_ci: number; required_ci_checks: string; comment_on_self_review: number;
+      review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null; webhook_state: RepositoryInput["webhookState"]; webhook_last_error: string | null; webhook_attempts: number; webhook_next_attempt_at: string | null;
+    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id").all();
     return rows.map((row) => ({
       id: row.id, provider: row.provider, externalId: row.external_id, owner: row.owner, name: row.name,
       defaultBranch: row.default_branch, enabled: row.enabled === 1, requirePassedCi: row.require_passed_ci === 1, requiredCiChecks: parseCiChecks(row.required_ci_checks), commentOnSelfReview: row.comment_on_self_review === 1,
+      useWebhook: row.use_webhook === 1, ciSource: row.ci_source,
       ...(row.review_config_id === null ? {} : { reviewConfigId: row.review_config_id }),
       ...(row.github_host === null ? {} : { githubHost: row.github_host }),
       ...(row.webhook_url === null ? {} : { webhookUrl: row.webhook_url }),
       ...(row.webhook_id === null ? {} : { webhookId: row.webhook_id }),
+      ...(row.webhook_state === undefined ? {} : { webhookState: row.webhook_state }),
+      ...(row.webhook_last_error === null ? {} : { webhookLastError: row.webhook_last_error }),
+      webhookAttempts: row.webhook_attempts,
+      ...(row.webhook_next_attempt_at === null ? {} : { webhookNextAttemptAt: row.webhook_next_attempt_at }),
     }));
   }
   listEnabledRepositories(): readonly RepositoryInput[] {
@@ -135,20 +184,21 @@ export class RepositoryLifecycle {
     return this.listEnabledRepositories().find((repository) => repository.provider === provider && repository.externalId === externalId);
   }
 
-  repositoryStatus(id?: string): readonly { readonly id: string; readonly enabled: boolean; readonly pendingCi: number; readonly queuedReviews: number }[] {
+  repositoryStatus(id?: string): readonly { readonly id: string; readonly enabled: boolean; readonly pendingCi: number; readonly queuedReviews: number; readonly useWebhook: boolean; readonly webhookState: string }[] {
     const rows = this.database.sqlite.query<{
-      id: string; enabled: number; pending_ci: number; queued_reviews: number;
+      id: string; enabled: number; pending_ci: number; queued_reviews: number; use_webhook: number; webhook_state: string;
     }, [string | null, string | null]>(`SELECT repositories.id, repositories.enabled,
+      repositories.use_webhook, repositories.webhook_state,
       (SELECT COUNT(*) FROM ci_snapshots AS pending WHERE pending.repository_id = repositories.id AND pending.running = 1 AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = pending.repository_id AND newer.pull_request_number = pending.pull_request_number AND newer.rowid > pending.rowid)) AS pending_ci,
       (SELECT COUNT(*) FROM review_jobs WHERE repository_id = repositories.id AND state IN ('QUEUED', 'RUNNING')) AS queued_reviews
       FROM repositories WHERE (? IS NULL OR repositories.id = ?) ORDER BY repositories.id`).all(id ?? null, id ?? null);
-    return rows.map((row) => ({ id: row.id, enabled: row.enabled === 1, pendingCi: row.pending_ci, queuedReviews: row.queued_reviews }));
+    return rows.map((row) => ({ id: row.id, enabled: row.enabled === 1, pendingCi: row.pending_ci, queuedReviews: row.queued_reviews, useWebhook: row.use_webhook === 1, webhookState: row.webhook_state }));
   }
 
   removeRepository(id: string): boolean {
     return this.database.transaction(() => {
       const timestamp = now();
-      const disabled = this.database.sqlite.query("UPDATE repositories SET enabled = 0, updated_at = ? WHERE id = ? AND enabled = 1").run(timestamp, id);
+      const disabled = this.database.sqlite.query("UPDATE repositories SET enabled = 0, use_webhook = 0, webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END, updated_at = ? WHERE id = ? AND enabled = 1").run(timestamp, id);
       if (disabled.changes !== 1) return false;
       this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'operator_stopped', completion_code = 'operator_stopped' WHERE repository_id = ? AND state = 'QUEUED'")
         .run(timestamp, id);

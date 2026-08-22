@@ -7,6 +7,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import { migrations } from "../src/storage/schema.js";
+import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
@@ -280,7 +281,7 @@ test("repository CI policy persists and permits a failing exact head without rev
     const repositories = new Repositories(database);
     const head = "a".repeat(40);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, requirePassedCi: false, requiredCiChecks: [], commentOnSelfReview: true }]);
+    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled", webhookAttempts: 0, requirePassedCi: false, requiredCiChecks: [], commentOnSelfReview: true }]);
     const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
     expect(job?.state).toBe("QUEUED");
     const running = repositories.claimNextReviewJob();
@@ -303,6 +304,20 @@ test("repository review policy persists durable comment fallback configuration",
     database.close();
   }
 });
+test("webhook intent is durable and known-hook cleanup is idempotent", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, useWebhook: true, webhookId: 17, webhookUrl: "https://parang.example/webhook", webhookState: "enabled" });
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: true, webhookId: 17, webhookState: "enabled" });
+    expect(repositories.setUseWebhookIntent(repository.id, false)).toBe("updated");
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookId: 17, webhookState: "disabling" });
+    expect(repositories.completeWebhookLifecycle(repository.id, false)).toBeTrue();
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookState: "disabled" });
+  } finally {
+    database.close();
+  }
+});
 test("the contiguous comment fallback migration enables existing repositories", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-storage-migration-"));
   const path = join(root, "parang.sqlite");
@@ -319,9 +334,9 @@ test("the contiguous comment fallback migration enables existing repositories", 
       .run("snapshot-v26", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:02:00.000Z");
     legacy.close();
     const migrated = new ParangDatabase(path);
-    expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true });
+    expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 34 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 35 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -663,4 +678,133 @@ test("review request bootstrap preserves same-epoch failures and admits newer ex
   } finally {
     database.close();
   }
+});
+
+test("legacy publication-stale migration matches only the exact signature and is idempotent", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-stale-exact", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const head = "a".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected legacy fixture job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const nearby = repositories.recordCiAndEnqueue(configured.id, 8, "b".repeat(40), "FAILED", undefined, reviewIdentity);
+    if (!nearby) throw new Error("expected nearby fixture job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'Formal review publication became stale: nearby', completion_code = NULL WHERE id = ?").run(new Date().toISOString(), nearby.id);
+    expect(repositories.listLegacyPublicationStaleCandidates()).toMatchObject([{ jobId: queued.id, error: LEGACY_PUBLICATION_STALE_ERROR }]);
+    expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(1);
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, { kind: "terminal", code: "request_not_active" })).toBe("terminal");
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, { kind: "terminal", code: "request_not_active" })).toBe("already_applied");
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE reconciliation_key = ?").get(`review.legacy_publication_stale:${queued.id}`)).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
+test("legacy publication-stale classifications never queue a controller for publication evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-stale-evidence", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const head = "c".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected legacy fixture job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const body = "review body <!-- parang:legacy-marker -->";
+    const intent = repositories.upsertReviewPublicationIntent({
+      repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId,
+      evidenceEpoch: "e".repeat(64), actionKey: `publish:APPROVED:${"e".repeat(64)}`, verdict: "APPROVED", body, jobId: queued.id, state: "AMBIGUOUS",
+    });
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate) throw new Error("expected candidate");
+    expect(repositories.classifyLegacyPublicationStaleCandidate(candidate)).toMatchObject({ kind: "reconciling", actionKey: intent.actionKey });
+    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("reconciling");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "publication_ambiguous" });
+  } finally { database.close(); }
+});
+
+test("legacy publication-stale migration resumes a durable intent without resetting controller evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-stale-resume", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const head = "d".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected legacy fixture job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const intent = repositories.upsertReviewPublicationIntent({
+      repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId,
+      evidenceEpoch: "f".repeat(64), actionKey: `publish:APPROVED:${"f".repeat(64)}`, verdict: "APPROVED", body: "body <!-- parang:resume-marker -->", jobId: queued.id, state: "DEFERRED",
+    });
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate) throw new Error("expected candidate");
+    const classification = repositories.classifyLegacyPublicationStaleCandidate(candidate);
+    expect(classification).toMatchObject({ kind: "publication_resume", intentId: intent.id });
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, classification)).toBe("publication_resume");
+    expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
+    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, intent.actionKey, intent.evidenceEpoch)?.state).toBe("DEFERRED");
+  } finally { database.close(); }
+});
+
+
+test("dashboard request projection reports observed terminal CI as awaiting admission", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "dashboard-observed-ci", requirePassedCi: true, reviewConfigId: reviewIdentity.reviewConfigId };
+    repositories.upsertRepository(configured);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: "a".repeat(40), source: "poll" });
+    repositories.recordCiSnapshot(configured.id, 7, "a".repeat(40), "FAILED", undefined, false);
+    expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, ciStatus: "FAILED", ciDisposition: "awaiting_admission" }]);
+  } finally { database.close(); }
+});
+
+
+test("legacy publication boundary without a deterministic marker is quarantined", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-stale-unprovable", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const head = "e".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected legacy fixture job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL, publication_committed_at = ? WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, new Date().toISOString(), queued.id);
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate) throw new Error("expected candidate");
+    const classification = repositories.classifyLegacyPublicationStaleCandidate(candidate);
+    expect(classification).toMatchObject({ kind: "unprovable", code: "legacy_publication_unprovable" });
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, classification)).toBe("terminal");
+    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "legacy_publication_unprovable" });
+  } finally { database.close(); }
+});
+
+
+test("completed legacy publication evidence is reconciled durably without requeue", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-stale-completed", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const head = "6".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected legacy fixture job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const actionKey = `publish:APPROVED:${"6".repeat(64)}`;
+    repositories.reserveAction(configured.id, 7, head, actionKey, { body: "body <!-- parang:completed-marker -->" }, undefined, queued.id, "6".repeat(64));
+    const reservation = repositories.actionReservationState(configured.id, 7, head, actionKey);
+    expect(reservation).toBe("RESERVED");
+    const claim = repositories.reserveAction(configured.id, 7, head, actionKey, { body: "body <!-- parang:completed-marker -->" }, undefined, queued.id, "6".repeat(64));
+    expect(claim).toBeNull();
+    database.sqlite.query("UPDATE action_reservations SET state = 'COMPLETED', completed_at = ? WHERE action_key = ?").run(new Date().toISOString(), actionKey);
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate) throw new Error("expected candidate");
+    expect(repositories.classifyLegacyPublicationStaleCandidate(candidate)).toMatchObject({ kind: "completed" });
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("resolved");
+    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "COMPLETED", completion_code: "publication_reconciled" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally { database.close(); }
 });

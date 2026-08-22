@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 import type { ReviewCompletion } from "../src/storage/repository-types.js";
 
 const headSha = "a".repeat(40);
@@ -244,4 +245,23 @@ describe("typed review execution outcomes", () => {
       database.close();
     }
   });
+});
+
+
+test("ambiguous legacy publication evidence remains reconciliation-owned and cannot claim a lane", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId });
+    if (!job) throw new Error("expected legacy job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, job.id);
+    const actionKey = `publish:APPROVED:${"e".repeat(64)}`;
+    repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId, evidenceEpoch: "e".repeat(64), actionKey, verdict: "APPROVED", body: "legacy <!-- parang:legacy-state-machine -->", jobId: job.id, state: "AMBIGUOUS" });
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate) throw new Error("expected migration candidate");
+    expect(repositories.applyLegacyPublicationStaleDecision(job.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("reconciling");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.listPublicationReconciliationActions()).toMatchObject([{ actionKey, jobId: job.id }]);
+  } finally { database.close(); }
 });

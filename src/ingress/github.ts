@@ -23,6 +23,8 @@ export interface GitHubRepositoryTarget {
   readonly githubHost?: string;
   /** Chat ingress must never target a repository explicitly disabled in policy. */
   readonly enabled?: boolean;
+  /** Webhook events are authoritative only for explicit per-repository opt-in. */
+  readonly useWebhook?: boolean;
 }
 
 /** Resolves the durable, currently configured GitHub repositories for one ingress event. */
@@ -36,6 +38,7 @@ export function durableGitHubTargets(repositories: Repositories): GitHubReposito
     reviewConfigId: repository.reviewConfigId ?? "",
     ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
     enabled: true,
+    useWebhook: repository.useWebhook === true,
   }));
 }
 
@@ -95,7 +98,7 @@ export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, target
     const review = object(payload.review);
     if (nonEmpty(review?.commit_id) !== headSha) return undefined;
   }
-  const target = repositories.find((candidate) => candidate.enabled !== false && candidate.externalId === externalId);
+  const target = repositories.find((candidate) => candidate.enabled !== false && candidate.useWebhook === true && candidate.externalId === externalId);
   if (!target) return undefined;
   const parsed = parseGitHubPullRequestUrl(url);
   if (parsed.pullRequestNumber !== number || (target.githubHost !== undefined && parsed.host !== target.githubHost)) return undefined;

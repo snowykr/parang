@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 34;
+export const SCHEMA_VERSION = 35;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -642,6 +642,23 @@ ALTER TABLE review_publication_intents_v34 RENAME TO review_publication_intents;
 CREATE INDEX review_publication_intents_reconcile ON review_publication_intents(state, retry_not_before, updated_at);
 CREATE INDEX review_publication_intents_job ON review_publication_intents(job_id, evidence_epoch, state);
 CREATE INDEX review_publication_intents_retry ON review_publication_intents(state, retry_count, retry_not_before, updated_at);
+`,
+  },
+  {
+    version: 35,
+    sql: `
+ALTER TABLE repositories ADD COLUMN use_webhook INTEGER NOT NULL DEFAULT 0 CHECK (use_webhook IN (0, 1));
+ALTER TABLE repositories ADD COLUMN ci_source TEXT NOT NULL DEFAULT 'rest_check_runs' CHECK (ci_source IN ('rest_check_runs', 'graphql_status_check_rollup'));
+ALTER TABLE repositories ADD COLUMN webhook_state TEXT NOT NULL DEFAULT 'disabled' CHECK (webhook_state IN ('disabled', 'enabling', 'enabled', 'enable_retry', 'disabling', 'cleanup_pending'));
+ALTER TABLE repositories ADD COLUMN webhook_last_error TEXT;
+ALTER TABLE repositories ADD COLUMN webhook_attempts INTEGER NOT NULL DEFAULT 0 CHECK (webhook_attempts >= 0 AND webhook_attempts <= 20);
+ALTER TABLE repositories ADD COLUMN webhook_next_attempt_at TEXT;
+UPDATE repositories
+  SET use_webhook = 0,
+      ci_source = COALESCE(ci_source, 'rest_check_runs'),
+      webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END
+  WHERE use_webhook = 0;
+CREATE INDEX IF NOT EXISTS repositories_webhook_convergence ON repositories(use_webhook, webhook_state, webhook_next_attempt_at, updated_at);
 `,
   },
 ];

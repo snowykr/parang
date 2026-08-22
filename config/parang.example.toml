@@ -26,9 +26,8 @@ apiUrl = "https://api.github.com"
 # preset = "your-service-profile"
 
 # Add one [[repositories]] table for every repository Parang should reconcile.
-# Webhooks (pull_request, pull_request_review, check_run, check_suite) drive
-# steady state; the bounded reconciliation interval is only missed-delivery
-# recovery. Existing hooks are migrated idempotently during daemon startup.
+# REST polling is the source of truth. Webhooks are optional per-repository
+# acceleration; polling continues when delivery or provisioning is unavailable.
 # externalId is the GitHub webhook repository.full_name, exactly owner/name (not the numeric repository id).
 [[repositories]]
 id = "example-owner-example-repository"
@@ -45,6 +44,13 @@ requirePassedCi = true
 requiredCiChecks = []
 # Default true. Exact-head safety rejects unbound self-review PR comments; set false to disable the fallback explicitly.
 commentOnSelfReview = true
+# Default false. Set true only when PARANG_GITHUB_WEBHOOK_URL and
+# PARANG_GITHUB_WEBHOOK_SECRET are configured. Existing durable records remain
+# polling-only until explicitly opted in.
+useWebhook = false
+# Default REST check-runs (Parang's truth; GitHub UI rollups can differ while
+# pagination is bounded). GraphQL status rollups are an explicit exception.
+ciSource = "rest_check_runs"
 
 # Disabled repositories remain configured but are not polled.
 [[repositories]]
@@ -58,6 +64,8 @@ enabled = false
 requirePassedCi = true
 requiredCiChecks = []
 commentOnSelfReview = true
+useWebhook = false
+ciSource = "rest_check_runs"
 
 # Chat ingress is optional and accepts only `review <PR URL>`, `status [id]`,
 # and `cancel <id>`. The daemon exposes fixed signed endpoints

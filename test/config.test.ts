@@ -45,6 +45,8 @@ test("configuration accepts GitHub as the only provider", () => {
   expect(config.providers.github).toEqual({ apiUrl: "https://api.github.com" });
   expect(config.repositories[0]?.requirePassedCi).toBeTrue();
   expect(config.repositories[0]?.commentOnSelfReview).toBeTrue();
+  expect(config.repositories[0]?.useWebhook).toBeFalse();
+  expect(config.repositories[0]?.ciSource).toBe("rest_check_runs");
 });
 
 test("repository CI policy defaults to passed checks and accepts only booleans", () => {
@@ -60,6 +62,11 @@ test("repository CI policy defaults to passed checks and accepts only booleans",
     .toThrow(new ConfigError("repositories[0].commentOnSelfReview: must be a boolean"));
   expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, requiredCiChecks: ["lint", "lint"] }] }))
     .toThrow(new ConfigError("repositories[0].requiredCiChecks: must be an array of unique non-empty exact check names"));
+  expect(parseConfig({ providers: { github: {} }, repositories: [{ ...repository, useWebhook: true, ciSource: "graphql_status_check_rollup" }] }).repositories[0]).toMatchObject({ useWebhook: true, ciSource: "graphql_status_check_rollup" });
+  expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, useWebhook: "true" }] }))
+    .toThrow(new ConfigError("repositories[0].useWebhook: must be a boolean"));
+  expect(() => parseConfig({ providers: { github: {} }, repositories: [{ ...repository, ciSource: "graphql" }] }))
+    .toThrow(new ConfigError("repositories[0].ciSource: must be rest_check_runs or graphql_status_check_rollup"));
 });
 
 test("required CI proof rejects absent or duplicate required checks while optional gating checks remain mandatory", () => {

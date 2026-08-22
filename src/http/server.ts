@@ -2,7 +2,10 @@ import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions }
 import { dashboardSecurityHeaders } from "./dashboard.js";
 import type { PrometheusMetrics } from "../observability/metrics.js";
 
-export interface WebhookServerOptions extends WebhookHandlerOptions {
+export interface WebhookServerOptions extends Omit<WebhookHandlerOptions, "secret" | "dispatch"> {
+  /** Optional: omit both secret and dispatch to run polling/dashboard-only. */
+  readonly secret?: string;
+  readonly dispatch?: WebhookHandlerOptions["dispatch"];
   readonly port: number;
   readonly hostname?: string;
   /** Authenticated non-GitHub ingress adapters keyed by their fixed endpoint. */
@@ -19,7 +22,11 @@ export function startWebhookServer(options: WebhookServerOptions) {
     throw new TypeError("Webhook server port must be between 1 and 65535");
   }
   const maxRequestBodySize = options.maxBodyBytes ?? defaultMaxBodyBytes;
-  const github = createWebhookHandler(options);
+  const secret = options.secret;
+  const dispatch = options.dispatch;
+  const github = secret === undefined || dispatch === undefined
+    ? undefined
+    : createWebhookHandler({ ...options, secret, dispatch });
   const fetch = async (request: Request): Promise<Response> => {
     const path = new URL(request.url).pathname;
     let response: Response;
@@ -31,7 +38,9 @@ export function startWebhookServer(options: WebhookServerOptions) {
       response = await options.dashboard(request);
     } else {
       const adapter = options.adapters?.[path];
-      response = adapter === undefined ? await github(request) : await adapter(request);
+      response = adapter === undefined
+        ? github === undefined ? new Response("Not found", { status: 404 }) : await github(request)
+        : await adapter(request);
     }
     return dashboardSecurityHeaders(response);
   };

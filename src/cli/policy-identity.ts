@@ -14,6 +14,9 @@ export interface PolicyRepositoryIdentityV1 {
   readonly name: string;
   readonly defaultBranch: string;
   readonly enabled?: boolean;
+  /** Transport acceleration is intentionally excluded from review identity. */
+  readonly useWebhook?: boolean;
+  readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
   readonly commentOnSelfReview?: boolean;
@@ -44,6 +47,7 @@ export function policyReviewConfigId(
       requirePassedCi: repository.requirePassedCi !== false,
       requiredCiChecks: repository.requiredCiChecks ?? [],
       commentOnSelfReview: repository.commentOnSelfReview !== false,
+      ciSource: repository.ciSource ?? "rest_check_runs",
     },
     providers: providerConfig,
     controllerPolicy: {

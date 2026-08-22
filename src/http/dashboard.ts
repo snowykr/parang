@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import type { JsonValue } from "../contracts/canonical.js";
 import type { RepositoryConfig } from "../config/types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 import type { RetryReviewOutcome } from "../storage/repository-types.js";
@@ -55,7 +56,10 @@ export interface DashboardStatus {
     readonly pullRequestUrl: string;
     readonly headSha: string;
     readonly requestedAt?: string;
+    readonly requestEpoch?: string;
     readonly source: "webhook" | "poll";
+    readonly ciDisposition?: "awaiting_ci" | "awaiting_admission";
+    readonly ciStatus?: "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
   }[];
   readonly queueDepth: number;
   readonly concurrency: DashboardConcurrency;
@@ -66,6 +70,15 @@ export type DashboardReviewResult =
   | "duplicate"
   | "stale"
   | { readonly status: "accepted" | "duplicate" | "stale"; readonly [key: string]: unknown };
+
+/** The bounded lane failure fields safe for dashboard presentation. */
+export interface DashboardSessionLaneDiagnostic {
+  readonly category?: string;
+  readonly rootError?: string;
+  readonly rootCause?: string;
+  readonly retryable?: boolean;
+  readonly evidence?: string;
+}
 
 export interface DashboardSession {
   readonly sessionId: string;
@@ -82,6 +95,8 @@ export interface DashboardSession {
     readonly maxAttempts: number;
     readonly state: string;
     readonly terminal: boolean;
+    /** Existing bounded diagnostic projection; other terminal fields stay server-side. */
+    readonly diagnostic?: DashboardSessionLaneDiagnostic | JsonValue;
   }[];
 }
 
@@ -90,6 +105,8 @@ export interface DashboardRepositoryStatus {
   readonly enabled: boolean;
   readonly pendingCi: number;
   readonly queuedReviews: number;
+  readonly useWebhook?: boolean;
+  readonly webhookState?: string;
 }
 
 export interface DashboardRepositories {
@@ -98,6 +115,7 @@ export interface DashboardRepositories {
   readonly add: (repository: RepositoryConfig) => Promise<void> | void;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => Promise<"updated" | "not_found"> | "updated" | "not_found";
+  readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean) => Promise<"updated" | "not_found" | "pending"> | "updated" | "not_found" | "pending";
 }
 
 export interface DashboardSessions {
@@ -256,9 +274,11 @@ function validText(value: unknown, maximum = 256): value is string {
 }
 
 function validRepository(value: Record<string, unknown>): value is Record<string, unknown> & RepositoryConfig {
-  if (!optionalKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"], ["requirePassedCi", "requiredCiChecks", "commentOnSelfReview"])) return false;
+  if (!optionalKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"], ["useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"])) return false;
   if (!validId(value.id) || value.provider !== "github" || !validText(value.externalId, 256) || !validText(value.owner, 128) || !validText(value.name, 128) || !validText(value.defaultBranch, 256) || typeof value.enabled !== "boolean") return false;
   if (value.requirePassedCi !== undefined && typeof value.requirePassedCi !== "boolean") return false;
+  if (value.useWebhook !== undefined && typeof value.useWebhook !== "boolean") return false;
+  if (value.ciSource !== undefined && value.ciSource !== "rest_check_runs" && value.ciSource !== "graphql_status_check_rollup") return false;
   if (value.commentOnSelfReview !== undefined && typeof value.commentOnSelfReview !== "boolean") return false;
   if (value.requiredCiChecks !== undefined && (!Array.isArray(value.requiredCiChecks) || value.requiredCiChecks.some((check) => !validText(check, 256)))) return false;
   return true;
@@ -268,6 +288,54 @@ function routeId(path: string, prefix: string): string | undefined {
   if (!path.startsWith(prefix)) return undefined;
   const value = path.slice(prefix.length);
   return value.length === 0 || value.includes("/") ? undefined : value;
+}
+
+function boundedDashboardDiagnosticText(value: unknown, maximum: number): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value.slice(0, maximum) : undefined;
+}
+
+/** Exposes only the closed, bounded lane diagnostic fields intended for operators. */
+function projectDashboardSessionDiagnostic(value: unknown): DashboardSessionLaneDiagnostic | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const source = value as Record<string, unknown>;
+  const category = boundedDashboardDiagnosticText(source.category, 128);
+  const rootError = boundedDashboardDiagnosticText(source.rootError, 512);
+  const rootCause = boundedDashboardDiagnosticText(source.rootCause, 768);
+  const evidence = boundedDashboardDiagnosticText(source.evidence, 768);
+  const retryable = typeof source.retryable === "boolean" ? source.retryable : undefined;
+  if (category === undefined && rootError === undefined && rootCause === undefined && evidence === undefined && retryable === undefined) return undefined;
+  return {
+    ...(category === undefined ? {} : { category }),
+    ...(rootError === undefined ? {} : { rootError }),
+    ...(rootCause === undefined ? {} : { rootCause }),
+    ...(retryable === undefined ? {} : { retryable }),
+    ...(evidence === undefined ? {} : { evidence }),
+  };
+}
+
+function projectDashboardSession(session: DashboardSession): DashboardSession {
+  const lanes = session.lanes?.map((lane) => {
+    const diagnostic = lane.state === "FAILED" ? projectDashboardSessionDiagnostic(lane.diagnostic) : undefined;
+    return {
+      lane: lane.lane,
+      attempt: lane.attempt,
+      maxAttempts: lane.maxAttempts,
+      state: lane.state,
+      terminal: lane.terminal,
+      ...(diagnostic === undefined ? {} : { diagnostic }),
+    };
+  });
+  return {
+    sessionId: session.sessionId,
+    repositoryId: session.repositoryId,
+    pullRequestNumber: session.pullRequestNumber,
+    ...(session.headSha === undefined ? {} : { headSha: session.headSha }),
+    ...(session.baseSha === undefined ? {} : { baseSha: session.baseSha }),
+    ...(session.presetId === undefined ? {} : { presetId: session.presetId }),
+    ...(session.generation === undefined ? {} : { generation: session.generation }),
+    state: session.state,
+    ...(lanes === undefined ? {} : { lanes }),
+  };
 }
 
 function renderDashboard(): string {
@@ -300,13 +368,13 @@ function enterBusy(event){if(busyElement(event.target))state.busy++}
 function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.busy=Math.max(0,state.busy-1);if(state.busy===0&&state.refreshPending&&!$('stop-dialog').open&&!$('dismiss-dialog').open){state.refreshPending=false;void refresh()}},0)}
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 function statusName(value){return String(value||'UNKNOWN').toUpperCase()}
-function laneFor(job){const stateName=statusName(job.state);if(stateName==='QUEUED'||stateName.startsWith('REVIEW REQUESTED')||stateName.startsWith('WAITING FOR CI'))return 'Queued';if(stateName==='RUNNING')return 'In progress';if(stateName.startsWith('COMPLETED')||stateName==='MERGED WITHOUT FIX'||stateName==='SUCCEEDED')return 'Completed';if(['CANCELLED','STOPPED','FAILED'].includes(stateName))return 'Inactive';return 'Needs attention'}
+function laneFor(job){const stateName=statusName(job.state);if(stateName==='QUEUED'||stateName.startsWith('REVIEW REQUESTED')||stateName.startsWith('CI OBSERVED')||stateName.startsWith('WAITING FOR CI'))return 'Queued';if(stateName==='RUNNING')return 'In progress';if(stateName.startsWith('COMPLETED')||stateName==='MERGED WITHOUT FIX'||stateName==='SUCCEEDED')return 'Completed';if(['CANCELLED','STOPPED','FAILED'].includes(stateName))return 'Inactive';return 'Needs attention'}
 function dotClass(job){const lane=laneFor(job);return lane==='Queued'?'queued':lane==='In progress'?'running':lane==='Completed'?'done':lane==='Inactive'?'stopped':''}
 function priorityLabel(value){const n=Number(value);return n>=100?'Critical':n>=50?'High':n<=-50?'Low':'Normal'}
 function card(job){const el=document.createElement('article');el.className='card';const title=document.createElement('div');title.className='card-title';const copy=document.createElement('div');const pr=document.createElement('div');pr.className='pr';pr.textContent='#'+String(job.pullRequestNumber??'—');const repo=document.createElement('div');repo.className='repo';repo.textContent=String(job.repositoryId??'Unknown repository');copy.append(pr,repo);const dot=document.createElement('span');dot.className='status-dot '+dotClass(job);dot.setAttribute('aria-hidden','true');title.append(copy,dot);el.append(title);const meta=document.createElement('div');meta.className='card-meta';const stateChip=document.createElement('span');stateChip.className='chip';stateChip.textContent=statusName(job.state);meta.append(stateChip);if(job.headSha){const sha=document.createElement('span');sha.className='chip';sha.textContent=String(job.headSha).slice(0,8);meta.append(sha)}el.append(meta);if(job.completionCode||job.publicationState){const outcome=document.createElement('div');outcome.className='inline-message';outcome.textContent=String(job.completionCode||'publication_'+String(job.publicationState).toLowerCase());el.append(outcome)}if(job.retryNotBefore){const retryAt=document.createElement('div');retryAt.className='metric-note';retryAt.textContent='Retry after '+String(job.retryNotBefore);el.append(retryAt)}if(job.error){const error=document.createElement('div');error.className='inline-message error';error.textContent=String(job.error);el.append(error)}if(job.cancellable&&statusName(job.state)==='QUEUED'){const actions=document.createElement('div');actions.className='card-actions';const select=document.createElement('select');select.className='select';select.setAttribute('aria-label','Priority for '+String(job.repositoryId)+' #'+String(job.pullRequestNumber));[['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;if(Number(job.priority)===Number(value))option.selected=true;select.append(option)});select.onchange=async()=>{try{await call('/dashboard/api/priority',jsonOptions({jobId:job.id,priority:Number(select.value)}));say(message,'Priority updated');await refresh(true)}catch(error){say(message,error.message,true)}};actions.append(select);const stop=document.createElement('button');stop.className='danger small-button';stop.type='button';stop.textContent='Stop';stop.onclick=()=>openStop(job);actions.append(stop);el.append(actions)}else if(job.cancellable&&statusName(job.state)==='RUNNING'){const actions=document.createElement('div');actions.className='card-actions';const stop=document.createElement('button');stop.className='danger small-button';stop.type='button';stop.textContent='Stop';stop.onclick=()=>openStop(job);actions.append(stop);el.append(actions)}return el}
 const renderCard=card;
 card=function(job){const el=renderCard(job);const title=el.querySelector('.card-title');const topActions=document.createElement('div');topActions.className='card-top-actions';const existingStop=el.querySelector('button.danger');if(existingStop){const formerActions=existingStop.parentElement;existingStop.className='icon-button danger';existingStop.textContent='';existingStop.title='Stop review';existingStop.setAttribute('aria-label','Stop review #'+String(job.pullRequestNumber));existingStop.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6V6Z"/></svg>';topActions.append(existingStop);if(formerActions&&formerActions.children.length===0)formerActions.remove()}if(statusName(job.state)==='MERGED WITHOUT FIX'){const dismiss=document.createElement('button');dismiss.className='icon-button dismiss-button';dismiss.type='button';dismiss.title='Dismiss merged review';dismiss.setAttribute('aria-label','Dismiss merged review #'+String(job.pullRequestNumber));dismiss.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6.4 5 1.4-1.4L12 7.8l4.2-4.2L17.6 5 13.4 9.2l4.2 4.2-1.4 1.4-4.2-4.2-4.2 4.2-1.4-1.4 4.2-4.2L6.4 5Z"/></svg>';dismiss.onclick=()=>openDismiss(job);topActions.append(dismiss)}if(job.retryable===true){const retry=document.createElement('button');retry.className='icon-button retry-button';retry.type='button';retry.title='Retry review';retry.setAttribute('aria-label','Retry review #'+String(job.pullRequestNumber));retry.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z"/></svg>';retry.onclick=async()=>{try{await call('/dashboard/api/retry',jsonOptions({jobId:job.id}));await refresh(true)}catch(error){say(message,error.message,true)}};topActions.append(retry)}const link=document.createElement('a');link.className='icon-button pr-link-button';link.href=job.pullRequestUrl;link.target='_blank';link.rel='noopener noreferrer';link.title='Open pull request';link.setAttribute('aria-label','Open GitHub pull request #'+String(job.pullRequestNumber)+' in a new tab');link.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z"/></svg>';topActions.append(link);title?.append(topActions);return el}
-function jobsFrom(status){const jobs=Array.isArray(status.jobs)?status.jobs.slice():[];const requested=Array.isArray(status.requested)?status.requested.map(item=>({id:'requested:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,pullRequestUrl:item.pullRequestUrl,state:'REVIEW REQUESTED · AWAITING CI',priority:0,cancellable:false,headSha:item.headSha,requestedAt:item.requestedAt,source:item.source})):[];const waiting=Array.isArray(status.waitingForCi)?status.waitingForCi.map(item=>({id:'waiting:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,pullRequestUrl:item.pullRequestUrl,state:'WAITING FOR CI · '+item.status,priority:0,cancellable:false,headSha:item.headSha})):[];const completed=Array.isArray(status.completedReviews)?status.completedReviews.map(item=>({id:'completed:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,pullRequestUrl:item.pullRequestUrl,state:item.tag==='MERGED WITHOUT FIX'?'MERGED WITHOUT FIX':'COMPLETED · '+item.reviewState,priority:0,cancellable:false,headSha:item.headSha,submittedAt:item.submittedAt,tag:item.tag})):[];return jobs.concat(requested,waiting,completed)}
+function jobsFrom(status){const jobs=Array.isArray(status.jobs)?status.jobs.slice():[];const requested=Array.isArray(status.requested)?status.requested.map(item=>({id:'requested:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,pullRequestUrl:item.pullRequestUrl,state:item.ciDisposition==='awaiting_admission'?'CI OBSERVED · AWAITING ADMISSION':'REVIEW REQUESTED · AWAITING CI',priority:0,cancellable:false,headSha:item.headSha,requestedAt:item.requestedAt,source:item.source,ciStatus:item.ciStatus})):[];const waiting=Array.isArray(status.waitingForCi)?status.waitingForCi.map(item=>({id:'waiting:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,pullRequestUrl:item.pullRequestUrl,state:'WAITING FOR CI · '+item.status,priority:0,cancellable:false,headSha:item.headSha})):[];const completed=Array.isArray(status.completedReviews)?status.completedReviews.map(item=>({id:'completed:'+item.repositoryId+':'+item.pullRequestNumber+':'+item.headSha,repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,pullRequestUrl:item.pullRequestUrl,state:item.tag==='MERGED WITHOUT FIX'?'MERGED WITHOUT FIX':'COMPLETED · '+item.reviewState,priority:0,cancellable:false,headSha:item.headSha,submittedAt:item.submittedAt,tag:item.tag})):[];return jobs.concat(requested,waiting,completed)}
 function draw(status){state.lastStatus=status;const jobs=jobsFrom(status),groups=new Map([['In progress',[]],['Queued',[]],['Completed',[]],['Inactive',[]]]);jobs.forEach(job=>{const lane=laneFor(job);if(!groups.has(lane))groups.set(lane,[]);groups.get(lane).push(job)});const board=$('board');board.replaceChildren();groups.forEach((items,name)=>{const lane=document.createElement('section');lane.className='lane';const head=document.createElement('div');head.className='lane-head';const label=document.createElement('span');label.textContent=name;const count=document.createElement('span');count.className='lane-count';count.textContent=String(items.length);head.append(label,count);lane.append(head);if(items.length===0){const empty=document.createElement('div');empty.className='empty';empty.textContent='Nothing here';lane.append(empty)}else items.forEach(item=>lane.append(card(item)));board.append(lane)});const concurrency=status.concurrency||{};const active=Number(concurrency.active??jobs.filter(job=>statusName(job.state)==='RUNNING').length);const queued=Number(status.queueDepth??jobs.filter(job=>statusName(job.state)==='QUEUED').length)+(Array.isArray(status.waitingForCi)?status.waitingForCi.length:0);$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-ci').textContent=String(Array.isArray(status.waitingForCi)?status.waitingForCi.length:0);$('metric-concurrency').textContent=String(concurrency.target??'—');if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;say(message,'Updated '+new Date().toLocaleTimeString())}
 async function refresh(force=false){if(!force&&(state.busy||$('stop-dialog').open||$('dismiss-dialog').open)){state.refreshPending=true;return}state.refreshPending=false;try{draw(await call('/dashboard/api/status',{method:'GET'}))}catch(error){say(message,error.message,true)}}
 function openStop(job){state.dialogJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('stop-copy').textContent='Stop review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This durable action also aborts active runtime work.';const dialog=$('stop-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('stop-close').focus(),0)}
@@ -321,11 +389,13 @@ $('review-form').onsubmit=async event=>{event.preventDefault();const url=$('revi
 function rows(value){if(Array.isArray(value))return value;if(value&&Array.isArray(value.repositories))return value.repositories;return []}
 async function refreshRepositories(){const root=$('repositories');try{const [list,status]=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);const repos=rows(list),statuses=new Map(rows(status).map(item=>[item.id,item]));if(!repos.length){root.innerHTML='<div class="empty">No repositories configured.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Repository</th><th>State</th><th>Queued</th><th>Pending CI</th><th></th></tr></thead>';const body=document.createElement('tbody');repos.forEach(repo=>{const row=document.createElement('tr'),state= statuses.get(repo.id);const name=document.createElement('td'),nameValue=document.createElement('span');nameValue.className='repo-name';nameValue.textContent=String(repo.externalId||repo.id);name.append(nameValue);const stateCell=document.createElement('td');stateCell.textContent=repo.enabled===false?'Disabled':'Enabled';const queued=document.createElement('td');queued.textContent=String(state?.queuedReviews??0);const pending=document.createElement('td');pending.textContent=String(state?.pendingCi??0);const action=document.createElement('td');const button=document.createElement('button');button.className=repo.enabled===false?'secondary small-button':'danger small-button';button.textContent=repo.enabled===false?'Enable':'Disable';button.onclick=async()=>{if(repo.enabled===false){say($('repository-message'),'Enable is available through the CLI policy flow.');return}try{await call('/dashboard/api/repositories/'+encodeURIComponent(repo.id),{method:'DELETE'});say($('repository-message'),'Repository disabled.');await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};action.append(button);row.append(name,stateCell,queued,pending,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
 $('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const body={id:String(form.get('id')||''),provider:'github',externalId:String(form.get('externalId')||''),owner:String(form.get('owner')||''),name:String(form.get('name')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');event.currentTarget.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
-async function refreshSessions(){const root=$('sessions');try{const sessions=rows(await call('/dashboard/api/sessions',{method:'GET'}));if(!sessions.length){root.innerHTML='<div class="empty">No controller sessions.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Session</th><th>Pull request</th><th>State</th><th></th></tr></thead>';const body=document.createElement('tbody');sessions.forEach(session=>{const row=document.createElement('tr'),name=document.createElement('td'),label=document.createElement('span');label.className='session-name';label.textContent=String(session.sessionId);name.append(label);const pr=document.createElement('td');pr.textContent=String(session.repositoryId)+' #'+String(session.pullRequestNumber);const stateCell=document.createElement('td');stateCell.textContent=String(session.state);const action=document.createElement('td');if(['ADMITTED','SYNTHESIZING'].includes(String(session.state))){const button=document.createElement('button');button.className='danger small-button';button.textContent='Stop';button.onclick=async()=>{try{await call('/dashboard/api/sessions/'+encodeURIComponent(session.sessionId)+'/cancel',jsonOptions({}));say($('review-message'),'Session stopped.');await refreshSessions()}catch(error){say($('review-message'),error.message,true)}};action.append(button)}row.append(name,pr,stateCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
-const baseCard=card;card=function(job){const el=baseCard(job);const state=statusName(job.state);const chip=el.querySelector('.chip');if(state.startsWith('COMPLETED · ')){if(chip)chip.textContent=state.slice('COMPLETED · '.length)}else if(state==='MERGED WITHOUT FIX'){if(chip){chip.textContent='MERGED WITHOUT FIX';chip.classList.add('verdict-merged')}}else if(state.startsWith('WAITING FOR CI')){if(chip){chip.textContent='CI RUNNING';chip.classList.add('verdict-ci')}const note=document.createElement('div');note.className='inline-message';note.textContent='Waiting for CI checks to finish.';el.append(note)}else if(state.startsWith('REVIEW REQUESTED')){if(chip){chip.textContent='REVIEW REQUESTED';chip.classList.add('verdict-ci')}const note=document.createElement('div');note.className='inline-message';note.textContent='Review requested · awaiting CI observation.';el.append(note)}else if(['QUEUED','RUNNING'].includes(state))chip?.remove();else if(state==='CANCELLED'||state==='STOPPED'){if(chip)chip.textContent='STOPPED'}else if(state==='FAILED'){if(chip)chip.textContent='FAILED'}if(state==='COMPLETED · CHANGES_REQUESTED')chip?.classList.add('verdict-changes');if(state==='COMPLETED · APPROVED')chip?.classList.add('verdict-approved');return el};
+function appendFailedLaneDiagnostics(cell,session){const lanes=Array.isArray(session.lanes)?session.lanes:[];lanes.forEach(lane=>{if(String(lane.state).toUpperCase()!=='FAILED')return;const diagnostic=lane&&lane.diagnostic;if(!diagnostic||typeof diagnostic!=='object'||Array.isArray(diagnostic))return;const root=document.createElement('div');root.className='inline-message error';const heading=document.createElement('div');heading.textContent='Lane '+String(lane.lane)+' failed';root.append(heading);[['category','Category'],['rootError','Root error'],['rootCause','Root cause'],['retryable','Retryable'],['evidence','Evidence']].forEach(([key,label])=>{const value=diagnostic[key];if(typeof value!=='string'&&typeof value!=='boolean')return;const detail=document.createElement('div');detail.textContent=label+': '+String(value);root.append(detail)});cell.append(root)})}
+async function refreshSessions(){const root=$('sessions');try{const sessions=rows(await call('/dashboard/api/sessions',{method:'GET'}));if(!sessions.length){root.innerHTML='<div class="empty">No controller sessions.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Session</th><th>Pull request</th><th>State</th><th></th></tr></thead>';const body=document.createElement('tbody');sessions.forEach(session=>{const row=document.createElement('tr'),name=document.createElement('td'),label=document.createElement('span');label.className='session-name';label.textContent=String(session.sessionId);name.append(label);const pr=document.createElement('td');pr.textContent=String(session.repositoryId)+' #'+String(session.pullRequestNumber);const stateCell=document.createElement('td');stateCell.textContent=String(session.state);appendFailedLaneDiagnostics(stateCell,session);const action=document.createElement('td');if(['ADMITTED','SYNTHESIZING'].includes(String(session.state))){const button=document.createElement('button');button.className='danger small-button';button.textContent='Stop';button.onclick=async()=>{try{await call('/dashboard/api/sessions/'+encodeURIComponent(session.sessionId)+'/cancel',jsonOptions({}));say($('review-message'),'Session stopped.');await refreshSessions()}catch(error){say($('review-message'),error.message,true)}};action.append(button)}row.append(name,pr,stateCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
+const baseCard=card;card=function(job){const el=baseCard(job);const state=statusName(job.state);const chip=el.querySelector('.chip');if(state.startsWith('COMPLETED · ')){if(chip)chip.textContent=state.slice('COMPLETED · '.length)}else if(state==='MERGED WITHOUT FIX'){if(chip){chip.textContent='MERGED WITHOUT FIX';chip.classList.add('verdict-merged')}}else if(state.startsWith('WAITING FOR CI')){if(chip){chip.textContent='CI RUNNING';chip.classList.add('verdict-ci')}const note=document.createElement('div');note.className='inline-message';note.textContent='Waiting for CI checks to finish.';el.append(note)}else if(state.startsWith('REVIEW REQUESTED')){if(chip){chip.textContent='REVIEW REQUESTED';chip.classList.add('verdict-ci')}const note=document.createElement('div');note.className='inline-message';note.textContent='Review requested · awaiting CI observation.';el.append(note)}else if(state.startsWith('CI OBSERVED')){if(chip){chip.textContent='CI OBSERVED';chip.classList.add('verdict-ci')}const note=document.createElement('div');note.className='inline-message';note.textContent='CI observed · awaiting admission'+(job.ciStatus?' ('+String(job.ciStatus)+')':'')+'.';el.append(note)}else if(['QUEUED','RUNNING'].includes(state))chip?.remove();else if(state==='CANCELLED'||state==='STOPPED'){if(chip)chip.textContent='STOPPED'}else if(state==='FAILED'){if(chip)chip.textContent='FAILED'}if(state==='COMPLETED · CHANGES_REQUESTED')chip?.classList.add('verdict-changes');if(state==='COMPLETED · APPROVED')chip?.classList.add('verdict-approved');return el};
 $('refresh-sessions').onclick=refreshSessions;refresh();setInterval(refresh,5000);
 async function syncRepositoryPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos;try{repos=rows(await call('/dashboard/api/repositories',{method:'GET'}))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-policy-heading]')){const heading=document.createElement('th');heading.dataset.policyHeading='true';heading.textContent='CI policy';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index];if(!row||row.querySelector('[data-require-passed-ci]'))return;const cell=document.createElement('td'),label=document.createElement('label');label.className='check';const input=document.createElement('input');input.type='checkbox';input.checked=repo.requirePassedCi!==false;input.dataset.requirePassedCi='true';input.dataset.repositoryId=String(repo.id);const explanation='Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.';input.setAttribute('aria-label','Require passed CI for '+String(repo.externalId||repo.id)+'. '+explanation);const text=document.createElement('span');text.textContent='Require passed CI';label.append(input,text);const help=document.createElement('div');help.className='metric-note';help.textContent=explanation;cell.append(label,help);row.insertBefore(cell,row.lastElementChild);let policyBusy=false;input.onchange=async()=>{if(policyBusy){input.checked=!input.checked;return}policyBusy=true;const value=input.checked;input.disabled=true;try{await call('/dashboard/api/repositories/require-passed-ci',jsonOptions({repositoryId:String(repo.id),requirePassedCi:value}));say($('repository-message'),value?'Reviews now require completed passing CI.':'Completed CI failures may proceed.');await Promise.all([refreshRepositories(),refresh(true)])}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{policyBusy=false;input.disabled=false}}})}
-const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await refresh(true)};$('refresh-repositories').onclick=refreshRepositories;
+async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook acceleration';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index];if(!row||row.querySelector('[data-use-webhook]'))return;const cell=document.createElement('td'),label=document.createElement('label');label.className='check';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));const text=document.createElement('span');text.textContent=repo.useWebhook===true?'Accelerated':'Polling';const state=document.createElement('div');state.className='metric-note';state.textContent=String(statuses.get(repo.id)?.webhookState||repo.webhookState||'disabled');label.append(input,text);cell.append(label,state);row.insertBefore(cell,row.lastElementChild);let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));text.textContent=value?'Accelerated':'Polling';state.textContent=String(result.status||'updated');say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await Promise.all([refreshRepositories(),refresh(true)])}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
+const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await syncWebhookPolicies();await refresh(true)};$('refresh-repositories').onclick=refreshRepositories;
 </script></body></html>`;
 }
 
@@ -355,8 +425,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       return options.controls.repositories === undefined ? json({ error: "repository_adapter_unavailable" }, 503) : json(await options.controls.repositories.status());
     }
     if (path === "/dashboard/api/repositories/require-passed-ci" && request.method !== "POST") return apiMethodNotAllowed("POST");
+    if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST") return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/sessions" && request.method === "GET") {
-      return options.controls.sessions === undefined ? json({ error: "session_adapter_unavailable" }, 503) : json(await options.controls.sessions.list());
+      if (options.controls.sessions === undefined) return json({ error: "session_adapter_unavailable" }, 503);
+      const sessions = await options.controls.sessions.list();
+      return json(sessions.map(projectDashboardSession));
     }
     if (path === "/dashboard/api/dismiss" && request.method !== "POST") return apiMethodNotAllowed("POST");
     if (request.method === "DELETE") {
@@ -435,6 +508,16 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       const result = await options.controls.repositories.setRequirePassedCi(body.repositoryId, body.requirePassedCi);
       return result === "updated"
         ? json({ status: result, repositoryId: body.repositoryId, requirePassedCi: body.requirePassedCi })
+        : json({ error: result }, 404);
+    }
+    if (path === "/dashboard/api/repositories/use-webhook") {
+      if (options.controls.repositories?.setUseWebhook === undefined) return json({ error: "repository_webhook_adapter_unavailable" }, 503);
+      if (!exactKeys(body, ["repositoryId", "useWebhook"]) || !validId(body.repositoryId) || typeof body.useWebhook !== "boolean") {
+        return json({ error: "repositoryId and useWebhook are required" }, 400);
+      }
+      const result = await options.controls.repositories.setUseWebhook(body.repositoryId, body.useWebhook);
+      return result === "updated" || result === "pending"
+        ? json({ status: result, repositoryId: body.repositoryId, useWebhook: body.useWebhook }, result === "pending" ? 202 : 200)
         : json({ error: result }, 404);
     }
     const sessionCancel = path.match(/^\/dashboard\/api\/sessions\/([^/]+)\/cancel$/);

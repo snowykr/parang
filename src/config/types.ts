@@ -1,5 +1,9 @@
 export type ConfigProvider = "github";
 
+/** Routine CI evidence source. REST check-runs is the safe default; GraphQL is
+ * an explicit per-repository exception and is never selected automatically. */
+export type CiSource = "rest_check_runs" | "graphql_status_check_rollup";
+
 export interface ProviderConfig {
   readonly apiUrl?: string;
 }
@@ -13,6 +17,10 @@ export interface RepositoryConfig {
   readonly name: string;
   readonly defaultBranch: string;
   readonly enabled: boolean;
+  /** Optional webhook acceleration. Polling remains authoritative in either mode. */
+  readonly useWebhook?: boolean;
+  /** Explicit CI evidence source; omitted configuration resolves to REST. */
+  readonly ciSource?: CiSource;
   /** Whether an exact-head review requires all current PR checks to pass. */
   readonly requirePassedCi?: boolean;
   /** Exact current check names which must each occur once and pass before review. */

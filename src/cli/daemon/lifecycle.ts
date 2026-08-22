@@ -4,7 +4,7 @@ import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob, Verdict } from "../../storage/repositories.js";
-import type { CompletedReviewObservation, PendingCiObservation, RetryableFailedJob, RetryReviewOutcome } from "../../storage/repository-types.js";
+import type { CompletedReviewObservation, LegacyPublicationStaleCandidate, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleRemoteDecision, PendingCiObservation, RetryableFailedJob, RetryReviewOutcome } from "../../storage/repository-types.js";
 import type { ReviewExecution } from "../../workers/scheduler.js";
 import { processCiObservation, type CiObservation } from "../../workers/ci-gate.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
@@ -37,6 +37,8 @@ export interface DaemonRuntime {
   readonly isReviewRequested?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<boolean>;
   /** Revalidates a failed exact-head job for an operator-triggered retry. */
   readonly retryReviewJobRequest?: (job: RetryableFailedJob, repository: RepositoryConfig) => Promise<RetryReviewRequestResult>;
+  /** Revalidates a narrowly matched pre-state-machine publication-stale row. */
+  readonly migrateLegacyPublicationStale?: (candidate: LegacyPublicationStaleCandidate, repository: RepositoryConfig) => Promise<LegacyPublicationStaleRemoteDecision>;
   /** Replays an uncertain review publication from its durable completed result. */
   readonly reconcileAmbiguousPublication?: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string, verdict: Verdict, actionKey: string) => Promise<void>;
   /** Publishes a CI failure without invoking a code-review job. */
@@ -101,7 +103,7 @@ function webhookPullRequest(repositories: readonly RepositoryConfig[], webhook: 
     const htmlUrl = (repository as Record<string, unknown>).html_url;
     try { if (typeof htmlUrl !== "string" || new URL(htmlUrl).host !== expectedHost) return undefined; } catch { return undefined; }
   }
-  const configured = repositories.find((candidate) => candidate.enabled && candidate.externalId === fullName);
+  const configured = repositories.find((candidate) => candidate.enabled && candidate.useWebhook === true && candidate.externalId === fullName);
   const pr = pullRequest as Record<string, unknown>;
   const action = typeof payload.action === "string" ? payload.action : "synchronize";
   if (!["opened", "reopened", "synchronize", "review_requested", "review_request_removed", "closed", "converted_to_draft", "ready_for_review"].includes(action)) return undefined;
@@ -158,7 +160,7 @@ function interpretGitHubCheckEvent(repositories: readonly RepositoryConfig[], we
       if (typeof repository.html_url !== "string" || new URL(repository.html_url).host !== expectedHost) return undefined;
     } catch { return undefined; }
   }
-  const configured = repositories.find((candidate) => candidate.enabled && candidate.externalId === parsed.externalId);
+  const configured = repositories.find((candidate) => candidate.enabled && candidate.useWebhook === true && candidate.externalId === parsed.externalId);
   return configured === undefined ? undefined : { repositoryId: configured.id, headSha: parsed.headSha };
 }
 
@@ -177,7 +179,7 @@ function completedReviewWebhookSnapshot(repositories: readonly RepositoryConfig[
       if (typeof htmlUrl !== "string" || new URL(htmlUrl).host !== expectedHost) return undefined;
     } catch { return undefined; }
   }
-  const configured = repositories.find((candidate) => candidate.enabled && candidate.externalId === fullName);
+  const configured = repositories.find((candidate) => candidate.enabled && candidate.useWebhook === true && candidate.externalId === fullName);
   const pr = pullRequest as Record<string, unknown>;
   const head = pr.head;
   const reviewValue = review as Record<string, unknown>;
@@ -234,6 +236,35 @@ export function startDaemonLifecycle(
       runtime.metrics?.githubBlockedSeconds(blockedUntil === undefined ? 0 : Math.max(0, (blockedUntil - Date.now()) / 1_000));
     }
   };
+  const migrateLegacyPublicationStaleJobs = async (): Promise<void> => {
+    for (const candidate of repositories.listLegacyPublicationStaleCandidates(25)) {
+      if (stopped) return;
+      const local = repositories.classifyLegacyPublicationStaleCandidate(candidate);
+      let decision: LegacyPublicationStaleLocalClassification | LegacyPublicationStaleRemoteDecision = local;
+      if (local.kind === "controller_admission") {
+        if (runtime.migrateLegacyPublicationStale === undefined) continue;
+        const stored = repositories.getEnabledRepository(candidate.repositoryId);
+        if (!stored || stored.reviewConfigId !== candidate.reviewConfigId) {
+          decision = { kind: "terminal", code: "review_config_changed", detail: { phase: "admission", code: "review_config_changed" } };
+        } else {
+          try {
+            const remote = await runtime.migrateLegacyPublicationStale(candidate, policyRepository(stored));
+            if (remote.kind === "defer") continue;
+            decision = remote;
+          } catch (error) {
+            if (transientFailureKind(error)) recordRateMetric(error);
+            diagnose("reconciliation", error);
+            continue;
+          }
+        }
+      }
+      const outcome = repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision);
+      if (decision.kind === "terminal" && (decision.code === "request_not_active" || decision.code === "head_changed")) {
+        repositories.clearReviewRequest(candidate.repositoryId, candidate.pullRequestNumber, decision.code, candidate.headSha);
+      }
+      if (outcome === "controller_requeued") runtime.metrics?.reconcile("poll", "success");
+    }
+  };
   const recoverLegacyControllerBudgetJobs = async (): Promise<void> => {
     if (runtime.retryReviewJobRequest === undefined) return;
     for (const job of repositories.listLegacyControllerBudgetJobs(25)) {
@@ -260,6 +291,7 @@ export function startDaemonLifecycle(
       reconcileExpiredLeases({ repositories });
       runtime.metrics?.reconcile("poll", "success");
       if (runtime.rateLimitGate?.isBlocked()) return;
+      await migrateLegacyPublicationStaleJobs();
       await recoverLegacyControllerBudgetJobs();
       for (const action of repositories.listPublicationReconciliationActions()) {
         if (stopped) break;
@@ -419,6 +451,7 @@ export function startDaemonLifecycle(
           if (!repository) continue;
           if (refreshedExactHeads.has(`${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
           const group = groups.get(repository.id) ?? [];
+          if (group.length >= 25) continue;
           group.push({ repository: policyRepository(repository), pending });
           groups.set(repository.id, group);
         }
@@ -692,7 +725,7 @@ export async function dispatchDaemonWebhook(
   try {
     await withWebhookClaimHeartbeat(repositories, webhook.deliveryId, claimToken, runtime.webhookHeartbeatIntervalMs ?? 10_000, async (assertClaim) => {
       repositories.appendAudit(null, "webhook.received", webhook.deliveryId, { event: webhook.event, payloadHash });
-      const configured = repositories.listEnabledRepositories().map(policyRepository);
+      const configured = repositories.listEnabledRepositories().filter((repository) => repository.useWebhook === true).map(policyRepository);
       const pending = interpretGitHubPullRequestEvent(configured, webhook, undefined, runtime.githubLogin);
       const webhookAction = webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload)
         ? (webhook.payload as Record<string, unknown>).action
@@ -701,7 +734,11 @@ export async function dispatchDaemonWebhook(
       // and must be durable before any rate-limit gate or CI refresh can hide it.
       if (pending && (webhookAction === "review_requested" || webhookAction === "review_request_removed" || webhookAction === "closed" || webhookAction === "converted_to_draft")) {
         const repository = repositories.getEnabledRepository(pending.repositoryId);
-        if (!repository || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) throw new Error(`Webhook references unknown repository ${pending.repositoryId}`);
+        if (!repository || repository.useWebhook !== true || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) {
+          assertClaim();
+          repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+          return;
+        }
         if (webhookAction === "review_requested") {
           const payload = webhook.payload as Record<string, unknown>;
           const reviewRequest = payload.review_request;
@@ -720,7 +757,11 @@ export async function dispatchDaemonWebhook(
       }
       if (pending) {
         const repository = repositories.getEnabledRepository(pending.repositoryId);
-        if (!repository || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) throw new Error(`Webhook references unknown repository ${pending.repositoryId}`);
+        if (!repository || repository.useWebhook !== true || !webhookMatchesRepositoryHost(webhook, repository.githubHost)) {
+          assertClaim();
+          repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+          return;
+        }
         const action = webhookAction;
         const requested = action === "review_requested" || action === "closed" || action === "review_request_removed" || runtime.isReviewRequested === undefined || await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
         if (requested) {
@@ -754,7 +795,7 @@ export async function dispatchDaemonWebhook(
       const review = interpretGitHubPullRequestReviewEvent(configured, webhook);
       const reviewSnapshot = completedReviewWebhookSnapshot(configured, webhook, undefined, runtime.githubLogin);
       const reviewRepository = reviewSnapshot === undefined ? undefined : repositories.getEnabledRepository(reviewSnapshot.repositoryId);
-      if (reviewSnapshot && reviewRepository && webhookMatchesRepositoryHost(webhook, reviewRepository.githubHost)) {
+      if (reviewSnapshot && reviewRepository && reviewRepository.useWebhook === true && webhookMatchesRepositoryHost(webhook, reviewRepository.githubHost)) {
         repositories.recordCompletedReviewSnapshot(reviewSnapshot);
         repositories.recordDiscoveryHealth(reviewSnapshot.repositoryId, "completed_reviews", "success");
       } else if (review) {
@@ -769,7 +810,7 @@ export async function dispatchDaemonWebhook(
         const hostMatches = repository !== undefined && webhookMatchesRepositoryHost(webhook, repository.githubHost);
         const known = hostMatches && [...repositories.listPendingCiObservations(), ...repositories.listOpenCompletedReviewSnapshots().map((snapshot) => ({ repositoryId: snapshot.repositoryId, pullRequestNumber: snapshot.pullRequestNumber, headSha: snapshot.headSha }))]
           .some((candidate) => candidate.repositoryId === check.repositoryId && candidate.headSha.toLowerCase() === check.headSha.toLowerCase());
-        if (repository && known) {
+        if (repository?.useWebhook === true && known) {
           const state = webhookRefreshStates.get(runtime as object) ?? { pending: new Map(), timers: new Map(), stopped: false };
           webhookRefreshStates.set(runtime as object, state);
           const key = `${repository.id}:${check.headSha.toLowerCase()}`;
@@ -792,8 +833,12 @@ export async function dispatchDaemonWebhook(
               const item = state.pending.get(key);
               state.pending.delete(key);
               if (!item) return;
+              const liveBeforeRefresh = repositories.getEnabledRepository(item.repository.id);
+              if (!liveBeforeRefresh || liveBeforeRefresh.useWebhook !== true) return;
               void runtime.refreshCi(item.repository, item.pullRequestNumber, item.headSha).then(async (observation) => {
                 if (state.stopped) return;
+                const liveAfterRefresh = repositories.getEnabledRepository(item.repository.id);
+                if (!liveAfterRefresh || liveAfterRefresh.useWebhook !== true) return;
                 if (!observation) return;
                 if (observation.repositoryId !== item.repository.id || observation.pullRequestNumber !== item.pullRequestNumber || observation.headSha.toLowerCase() !== item.headSha.toLowerCase()) throw new Error("CI refresh did not return the webhook check's exact head");
                 const requestAt = repositories.listOpenReviewRequests(item.repository.id).find((request) => request.pullRequestNumber === item.pullRequestNumber && request.headSha.toLowerCase() === item.headSha.toLowerCase())?.requestedAt;

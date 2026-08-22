@@ -27,7 +27,7 @@ test("a repeated same-head CI failure republishes only after PASSED re-arm", asy
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const published: unknown[] = [];
     let cleared = 0;
     const statuses: Array<"FAILED" | "PASSED"> = ["FAILED", "FAILED", "PASSED", "FAILED"];
@@ -55,22 +55,23 @@ test("a repeated same-head CI failure republishes only after PASSED re-arm", asy
       },
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
+    const config = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("failed-1"));
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("failed-2"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-1"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-2"));
     expect(published).toEqual([[{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }]]);
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed"), dispatchPassedReview(repositories));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("passed"), dispatchPassedReview(repositories));
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?").get(repository.id)?.state).toBe("QUEUED");
     expect(cleared).toBe(1);
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("failed-3"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-3"));
     expect(published).toEqual([
       [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
       [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
     ]);
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("passed-again"), dispatchPassedReview(repositories));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("passed-again"), dispatchPassedReview(repositories));
     expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
   } finally {
     database.close();
@@ -108,8 +109,9 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     let publications = 0;
+    const config = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const observations = [
       { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const },
       undefined,
@@ -121,8 +123,8 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("pending"));
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("stale"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("pending"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("stale"));
     expect(publications).toBe(0);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
@@ -134,14 +136,14 @@ test("cancelled CI observations are recorded without attempting to queue a revie
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const runtime = {
       refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED" as const }),
       executeReview: async () => { throw new Error("cancelled CI must not start a review"); },
     };
     const webhook = { deliveryId: "cancelled-ci", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, runtime, webhook);
     expect(database.sqlite.query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({ status: "CANCELLED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally { database.close(); }

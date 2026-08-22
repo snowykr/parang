@@ -23,11 +23,11 @@ import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../g
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
-  const webhookSecret = requiredEnvironment("PARANG_GITHUB_WEBHOOK_SECRET");
+  const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
   const agentDir = requiredEnvironment("PARANG_GJC_AGENT_DIR");
-  const fallbackPollIntervalMs = boundedIntervalFromEnvironment("PARANG_FALLBACK_POLL_INTERVAL_MS", 900_000, 5_000);
-  const reconciliationIntervalMs = boundedIntervalFromEnvironment("PARANG_RECONCILIATION_INTERVAL_MS", fallbackPollIntervalMs, 5_000);
+  const pollIntervalMs = boundedIntervalFromEnvironment("PARANG_POLL_INTERVAL_MS", 120_000, 30_000);
+  const reconciliationIntervalMs = pollIntervalMs;
   const prometheus = new PrometheusMetrics();
   const metrics = new ControlPlaneMetrics(prometheus);
   metrics.preset(config.gjc!.preset);
@@ -51,6 +51,9 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
     await provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
+    const webhookConvergenceTimer = setInterval(() => {
+      void provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch((error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }));
+    }, pollIntervalMs);
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
@@ -89,22 +92,26 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
         controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency, repositoryLifecycle, ingress),
       })
       : undefined;
-    const server = startWebhookServer({
+    let server: ReturnType<typeof startWebhookServer> | undefined;
+    try {
+      server = startWebhookServer({
       port,
       ...(process.env.PARANG_HTTP_HOST === undefined ? {} : { hostname: process.env.PARANG_HTTP_HOST }),
-      secret: webhookSecret,
-      dispatch: async (webhook) => {
-        await dispatchDaemonWebhook(repositories, config, daemonRuntime, webhook);
-        await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
-      },
+      ...(webhookSecret === undefined || webhookSecret.length === 0 ? {} : {
+        secret: webhookSecret,
+        dispatch: async (webhook: Parameters<typeof dispatchDaemonWebhook>[3]) => {
+          await dispatchDaemonWebhook(repositories, config, daemonRuntime, webhook);
+          await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
+        },
+      }),
       ...(Object.keys(adapters).length === 0 ? {} : { adapters }),
       ...(dashboard === undefined ? {} : { dashboard }),
       metrics: prometheus,
-    });
-    try {
+      });
       await waitForShutdown();
     } finally {
-      server.stop(true);
+      clearInterval(webhookConvergenceTimer);
+      server?.stop(true);
       await stopLifecycle();
       await stopWorkers();
       await stopCleanup();
@@ -138,6 +145,7 @@ interface DashboardRepositoryApi {
   readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
   readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
+  readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean) => "updated" | "not_found" | "pending" | Promise<"updated" | "not_found" | "pending">;
   readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
   readonly getRetryableFailedJob?: (jobId: string) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
   readonly retryFailedReviewJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha?: string) => RetryReviewOutcome;
@@ -272,6 +280,9 @@ export function createDashboardControls(
         const result = store.setRequirePassedCi?.(repositoryId, requirePassedCi);
         return result ?? "not_found";
       },
+      ...(repositoryLifecycle.setUseWebhook === undefined ? {} : {
+        setUseWebhook: async (repositoryId: string, useWebhook: boolean) => repositoryLifecycle.setUseWebhook!(repositoryId, useWebhook),
+      }),
     },
     sessions: {
       list: () => repositories.reviewControllerStatus(),
@@ -412,32 +423,33 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       reviewConfigId,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
+    repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
     repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview);
   }
 }
 
-export async function provisionSeededRepositories(config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi, rateLimitGate?: RateLimitGate): Promise<void> {
-  const configured = new Set(config.repositories.map((repository) => repository.id));
+export async function provisionSeededRepositories(_config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi, rateLimitGate?: RateLimitGate): Promise<void> {
+  if (rateLimitGate?.isBlocked()) return;
   for (const repository of repositories.listRepositories()) {
-    if (!configured.has(repository.id) || !repository.enabled) continue;
-    if (repository.webhookId !== undefined) {
-      if (lifecycle.ensureWebhookEvents) {
-        try {
-          await lifecycle.ensureWebhookEvents(policyRepository(repository));
-        } catch (error) {
-          const classified = classifyGhError(error);
-          if (classified) rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
-          repositories.appendAudit(repository.id, "webhook.migration_failed", String(repository.webhookId), { error: error instanceof Error ? error.message : String(error) });
-        }
-      }
-      continue;
-    }
     try {
-      await lifecycle.add(policyRepository(repository));
+      if (repository.useWebhook === true && repository.enabled) {
+        if (repository.webhookState === "enabled" && lifecycle.ensureWebhookEvents) await lifecycle.ensureWebhookEvents(policyRepository(repository));
+        else if (lifecycle.setUseWebhook) await lifecycle.setUseWebhook(repository.id, true);
+      } else if (repository.webhookId !== undefined && lifecycle.setUseWebhook) {
+        // Legacy records are deliberately OFF after migration. Cleanup is
+        // best-effort and never blocks polling/startup.
+        await lifecycle.setUseWebhook(repository.id, false);
+      }
     } catch (error) {
       const classified = classifyGhError(error);
-      if (classified) rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
-      repositories.appendAudit(repository.id, "webhook.provision_failed", repository.externalId, { error: error instanceof Error ? error.message : String(error) });
+      if (classified) {
+        rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
+        repositories.failWebhookLifecycle(repository.id, classified.message, repository.useWebhook === true);
+        repositories.appendAudit(repository.id, repository.useWebhook === true ? "webhook.provision_rate_limited" : "webhook.migration_rate_limited", repository.externalId, { kind: classified.kind });
+        break;
+      }
+      repositories.failWebhookLifecycle(repository.id, error instanceof Error ? error.message : String(error), repository.useWebhook === true);
+      repositories.appendAudit(repository.id, repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed", repository.externalId, { error: error instanceof Error ? error.message : String(error) });
     }
   }
 }

@@ -13,6 +13,7 @@ import { reconcileStartup } from "../src/workers/reconciler.js";
 import { cancelControllerReview } from "../src/cli/daemon/run.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -313,6 +314,8 @@ test("#4784 all lanes preserve provider root errors, retry transient failures on
     expect(attempts).toHaveLength(10);
     expect(attempts.every((attempt) => attempt.state === "FAILED")).toBeTrue();
     expect(JSON.parse(attempts[0]!.terminal_json ?? "null")).toMatchObject({ category: "assistant_error", rootError: "Provider returned HTTP 503: model overloaded", rootCause: "transportFailure=upstream_overloaded; retry-after=1", retryable: true });
+    const status = repositories.reviewControllerStatus().find((session) => session.state === "FAILED");
+    expect(status?.lanes.every((lane) => lane.diagnostic && (lane.diagnostic as { rootError?: string }).rootError === "Provider returned HTTP 503: model overloaded")).toBeTrue();
   } finally { database.close(); }
 });
 
@@ -443,5 +446,71 @@ test("a head change immediately before formal POST publishes nothing stale and q
     await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
     expect(posts).toBe(0);
     expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
+  } finally { database.close(); }
+});
+
+
+test("production legacy migration queues failed CI exactly once when passed-CI gating is disabled", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-production", requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: head, source: "webhook", requestedAt: "2026-08-22T00:00:00.000Z" });
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, { baseSha: base, reviewConfigId: configId });
+    if (!queued) throw new Error("expected legacy queue");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "parang-bot" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha: head, baseSha: base }],
+      getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-22T00:00:00.000Z" }],
+      getPullRequestReviews: async () => [],
+      getPullRequestChecks: async () => [{ name: "required", state: "FAILURE", bucket: "fail", link: null, workflow: null }],
+      run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
+    };
+    const runtime = await createProductionRuntime({ config: { ...config, repositories: [{ ...repository, id: configured.id, requirePassedCi: false }] }, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: { gateway: api, launchLane: authoritativeLauncher() } });
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate || runtime.migrateLegacyPublicationStale === undefined) throw new Error("expected migration authority");
+    const decision = await runtime.migrateLegacyPublicationStale(candidate, configured);
+    expect(decision).toMatchObject({ kind: "controller_requeued" });
+    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision)).toBe("controller_requeued");
+    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision)).toBe("already_applied");
+    expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
+  } finally { database.close(); }
+});
+
+
+test("migrated ambiguous publication marker resolves without a second POST", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-marker-reconcile", requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, { baseSha: base, reviewConfigId: configId });
+    if (!queued) throw new Error("expected legacy queue");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const body = "legacy review <!-- parang:migrated-marker -->";
+    const actionKey = `publish:APPROVED:${"4".repeat(64)}`;
+    const intent = repositories.upsertReviewPublicationIntent({ repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: base, reviewConfigId: configId, evidenceEpoch: "4".repeat(64), actionKey, verdict: "APPROVED", body, jobId: queued.id, state: "AMBIGUOUS" });
+    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
+    if (!candidate) throw new Error("expected migration candidate");
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("reconciling");
+    let posts = 0;
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "parang-bot" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: args.includes("GET") ? JSON.stringify([{ body, user: { login: "parang-bot" }, state: "APPROVED", commit_id: head }]) : "{}", stderr: "" };
+      },
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: { gateway: api, launchLane: authoritativeLauncher() } });
+    if (!runtime.reconcileAmbiguousPublication) throw new Error("expected publication reconciler");
+    await runtime.reconcileAmbiguousPublication(configured, 7, head, "APPROVED", actionKey);
+    expect(posts).toBe(0);
+    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "COMPLETED", completion_code: "publication_reconciled" });
+    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("COMPLETED");
   } finally { database.close(); }
 });

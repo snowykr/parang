@@ -13,7 +13,7 @@ function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
 }
 
 const repository: RepositoryConfig = {
-  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, requirePassedCi: true, requiredCiChecks: [], commentOnSelfReview: true,
+  id: "widget", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, useWebhook: false, ciSource: "rest_check_runs", requirePassedCi: true, requiredCiChecks: [], commentOnSelfReview: true,
 };
 
 test("CLI drives repository lifecycle with JSON output through an injected API", async () => {
@@ -94,7 +94,7 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
     }, runner);
     const output = fakeIo();
     const dependencies = { repositories: api, io: output.io };
-    expect(await runCli(["repo", "add", "--id", "widget", "--provider", "github", "--external-id", "acme/widget", "--owner", "acme", "--name", "widget", "--default-branch", "main", "--enabled", "true"], dependencies)).toBe(0);
+    expect(await runCli(["repo", "add", "--id", "widget", "--provider", "github", "--external-id", "acme/widget", "--owner", "acme", "--name", "widget", "--default-branch", "main", "--enabled", "true", "--use-webhook", "true"], dependencies)).toBe(0);
     expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
     expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();

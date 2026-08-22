@@ -50,7 +50,7 @@ test("retry requires an exact host permit and exhausts only after the finite lan
   try {
     const first = stores.resumeLaneAttempt(request);
     if (first.kind !== "admitted") throw new Error("first lane was not admitted");
-    stores.failLaneLaunch(first.allocation.id, first.allocation.leaseToken, { category: "assistant_error", evidence: "bounded" }, "assistant error");
+    stores.failLaneLaunch(first.allocation.id, first.allocation.leaseToken, { category: "assistant_error", rootError: "Provider returned HTTP 429", rootCause: "providerCode=rate_limit_exceeded", retryable: true, evidence: "bounded" }, "assistant error");
     expect(stores.resumeLaneAttempt({ ...request, attempt: 2, protocolSessionNonce: "retry-session", protocolLaneNonce: "retry-lane" }).kind).toBe("invalid");
     const permit = stores.createLaneRetryPermit(request);
     if (!permit) throw new Error("host could not approve the durable retry");
@@ -60,6 +60,8 @@ test("retry requires an exact host permit and exhausts only after the finite lan
     stores.failLaneLaunch(retry.allocation.id, retry.allocation.leaseToken, { category: "assistant_truncated", evidence: "bounded" }, "truncated");
     const exhausted = stores.resumeLaneAttempt({ ...request, attempt: 3, retryPermit: { ...permit, allocationId: retry.allocation.id, attempt: 2 }, protocolSessionNonce: "retry2-session", protocolLaneNonce: "retry2-lane" });
     expect(exhausted.kind).toBe("exhausted");
+    if (exhausted.kind === "exhausted") expect(exhausted.detail).toMatchObject({ category: "assistant_truncated", evidence: "bounded" });
+    expect(stores.reviewControllerStatus()[0]?.lanes.find((lane) => lane.lane === "A1")?.diagnostic).toMatchObject({ category: "assistant_truncated", error: "truncated" });
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_lane_allocations WHERE id = ?").get(retry.allocation.id)?.state).toBe("FAILED");
   } finally {
     database.close();

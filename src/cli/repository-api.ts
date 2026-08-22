@@ -17,6 +17,7 @@ export interface RepositoryCliApi {
   requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
   cancelReview?(sessionId: string): Promise<boolean> | boolean;
   ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
+  setUseWebhook?(repositoryId: string, useWebhook: boolean): Promise<"updated" | "not_found" | "pending"> | "updated" | "not_found" | "pending";
 }
 
 export interface ProductionRepositoryCliOptions {
@@ -40,6 +41,8 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     requirePassedCi: requiresPassedCi(repository),
     requiredCiChecks: repository.requiredCiChecks ?? [],
     commentOnSelfReview: repository.commentOnSelfReview !== false,
+    useWebhook: repository.useWebhook === true,
+    ciSource: repository.ciSource ?? "rest_check_runs",
 
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
   };
@@ -52,9 +55,6 @@ export function configuredGitHubHost(config: ParangConfig): string | undefined {
 
 /** Production repository administration backed by durable state and a GitHub USER gateway. */
 export function createProductionRepositoryCliApi(options: ProductionRepositoryCliOptions): RepositoryCliApi {
-  if (!options.gateway.preflightRepository || !options.gateway.createPullRequestWebhook || !options.gateway.removePullRequestWebhooks) {
-    throw new ConfigError("GitHub gateway does not support repository lifecycle operations");
-  }
   const preflightRepository = options.gateway.preflightRepository;
   const createPullRequestWebhook = options.gateway.createPullRequestWebhook;
   const removePullRequestWebhooks = options.gateway.removePullRequestWebhooks;
@@ -84,7 +84,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
           const pullRequest = await options.gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
           if (pullRequest.state !== "OPEN" || pullRequest.isDraft) return undefined;
-          const checks = await options.gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
+          if (repository.ciSource === "graphql_status_check_rollup" && options.gateway.getPullRequestGraphQlChecks === undefined) throw new Error("Explicit GraphQL CI source is unavailable");
+          const checks = repository.ciSource === "graphql_status_check_rollup"
+            ? await options.gateway.getPullRequestGraphQlChecks!({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber })
+            : await (options.gateway.getPullRequestRestChecks?.({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber }) ?? options.gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber }));
           if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
           const status = ciStatus(repository, checks);
           const observation = {
@@ -99,40 +102,78 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     });
     return { review: await dispatcher.dispatch(intent) };
   };
-  return {
-    async ensureWebhookEvents(repository): Promise<void> {
+  const ensureWebhookEvents = async (repository: RepositoryConfig): Promise<void> => {
       const normalized = policy(repository);
-      if (!normalized.enabled) return;
+      if (!normalized.enabled || normalized.useWebhook !== true) return;
+      if (createPullRequestWebhook === undefined) throw new ConfigError("GitHub gateway does not support webhook provisioning");
       const webhook = mutationWebhook();
       const reconciled = await createPullRequestWebhook(normalized, webhook.url, webhook.secret);
-      options.repositories.upsertRepository({ ...normalized, ...(githubHost === undefined ? {} : { githubHost }), webhookUrl: webhook.url, webhookId: reconciled.id });
-    },
+      options.repositories.completeWebhookLifecycle(normalized.id, true, { id: reconciled.id, url: webhook.url });
+      options.repositories.upsertRepository({ ...normalized, ...(githubHost === undefined ? {} : { githubHost }), useWebhook: true, webhookUrl: webhook.url, webhookId: reconciled.id, webhookState: "enabled" });
+  };
+  const webhookOperations = new Map<string, Promise<"updated" | "not_found" | "pending">>();
+  const performSetUseWebhook = async (repositoryId: string, useWebhook: boolean): Promise<"updated" | "not_found" | "pending"> => {
+      const current = options.repositories.listRepositories().find((candidate) => candidate.id === repositoryId);
+      if (!current) return "not_found";
+      const intent = options.repositories.setUseWebhookIntent(repositoryId, useWebhook);
+      if (intent === "not_found") return intent;
+      if (useWebhook) {
+        try {
+          await ensureWebhookEvents(policy({ ...current, useWebhook: true }));
+          return "updated";
+        } catch (error) {
+          options.repositories.failWebhookLifecycle(repositoryId, error instanceof Error ? error.message : String(error), true);
+          return "pending";
+        }
+      }
+      try {
+        if (current.webhookId !== undefined) {
+          if (removePullRequestWebhooks === undefined) throw new ConfigError("GitHub gateway does not support webhook removal");
+          await removePullRequestWebhooks(policy(current), current.webhookId);
+        }
+        options.repositories.completeWebhookLifecycle(repositoryId, false);
+        return "updated";
+      } catch (error) {
+        if (/\b404\b|not found/i.test(error instanceof Error ? error.message : String(error))) {
+          options.repositories.completeWebhookLifecycle(repositoryId, false);
+          return "updated";
+        }
+        // The desired OFF state is durable and polling remains usable even if
+        // GitHub cleanup is temporarily unavailable.
+        options.repositories.failWebhookLifecycle(repositoryId, error instanceof Error ? error.message : String(error), false);
+        return "pending";
+      }
+  };
+  const setUseWebhook = async (repositoryId: string, useWebhook: boolean): Promise<"updated" | "not_found" | "pending"> => {
+    const previous = webhookOperations.get(repositoryId);
+    const operation = (previous ?? Promise.resolve()).then(() => performSetUseWebhook(repositoryId, useWebhook));
+    webhookOperations.set(repositoryId, operation);
+    try {
+      return await operation;
+    } finally {
+      if (webhookOperations.get(repositoryId) === operation) webhookOperations.delete(repositoryId);
+    }
+  };
+  return {
+    ensureWebhookEvents,
+    setUseWebhook,
     async add(repository): Promise<void> {
       const normalized = policy(repository);
-      if (!normalized.enabled) {
-        options.repositories.upsertRepository({ ...normalized, ...(githubHost === undefined ? {} : { githubHost }) });
-        return;
-      }
-      const webhook = mutationWebhook();
-      await preflightRepository(normalized, options.expectedLogin);
-      const createdWebhook = await createPullRequestWebhook(normalized, webhook.url, webhook.secret);
+      options.repositories.upsertRepository({ ...normalized, ...(githubHost === undefined ? {} : { githubHost }), useWebhook: normalized.useWebhook === true });
+      if (!normalized.enabled || normalized.useWebhook !== true) return;
       try {
-        options.repositories.upsertRepository({ ...normalized, ...(githubHost === undefined ? {} : { githubHost }), webhookUrl: webhook.url, webhookId: createdWebhook.id });
+        if (preflightRepository === undefined) throw new ConfigError("GitHub gateway does not support repository preflight");
+        await preflightRepository(normalized, options.expectedLogin);
+        await setUseWebhook(normalized.id, true);
       } catch (error) {
-        try {
-          await removePullRequestWebhooks(normalized, createdWebhook.id);
-        } catch (compensationError) {
-          throw new Error("Repository persistence failed after webhook creation and webhook compensation also failed", { cause: new AggregateError([error, compensationError]) });
-        }
-        throw error;
+        options.repositories.failWebhookLifecycle(normalized.id, error instanceof Error ? error.message : String(error), true);
       }
     },
     async remove(id): Promise<boolean> {
       const repository = options.repositories.listRepositories().find((candidate) => candidate.id === id);
       if (!repository) return false;
+      await setUseWebhook(id, false);
       if (!repository.enabled) return true;
-      if (repository.webhookId === undefined) throw new ConfigError(`Repository ${id} has no durable GitHub webhook ID and cannot be safely removed`);
-      await removePullRequestWebhooks(policy(repository), repository.webhookId);
       return options.repositories.removeRepository(id) || !options.repositories.getEnabledRepository(id);
     },
     list(): readonly RepositoryConfig[] { return options.repositories.listRepositories().map(policy); },

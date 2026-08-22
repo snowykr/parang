@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { interpretGitHubCheckRunEvent, interpretGitHubCheckSuiteEvent, interpretGitHubPullRequestEvent } from "../src/cli/main.js";
 
-const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true };
+const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, useWebhook: true };
 const headSha = "a".repeat(40);
 
 test("pull-request action handling filters review requests to the configured viewer", () => {

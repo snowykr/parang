@@ -70,7 +70,7 @@ test("startup recovers active leases while periodic recovery only reclaims expir
     database.close();
   }
 });
-test("fresh enabled TOML repositories are provisioned through the lifecycle API", async () => {
+test("fresh enabled TOML repositories default to polling without webhook provisioning", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -85,20 +85,21 @@ test("fresh enabled TOML repositories are provisioned through the lifecycle API"
       status: () => ({}),
     });
 
-    expect(provisioned).toEqual([repository.id]);
+    expect(provisioned).toEqual([]);
   } finally {
     database.close();
   }
 });
 
-test("rate-limited startup webhook provisioning does not stop the daemon", async () => {
+test("rate-limited startup opt-in webhook provisioning does not stop the daemon", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const config = { providers: {}, repositories: [{ ...repository, enabled: true }] };
-    repositories.seedRepository(repository);
+    const config = { providers: {}, repositories: [{ ...repository, enabled: true, useWebhook: true }] };
+    repositories.seedRepository({ ...repository, useWebhook: true });
     await expect(provisionSeededRepositories(config, repositories, {
       add: async () => { throw new Error("GitHub API rate limit exceeded"); },
+      setUseWebhook: async () => { throw new Error("GitHub API rate limit exceeded"); },
       remove: () => false,
       list: () => [],
       status: () => ({}),
@@ -293,8 +294,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
-    "PARANG_RECONCILIATION_INTERVAL_MS",
-    "PARANG_FALLBACK_POLL_INTERVAL_MS",
+    "PARANG_POLL_INTERVAL_MS",
     "PARANG_DISCORD_PUBLIC_KEY",
     "PARANG_SLACK_SIGNING_SECRET",
     "PARANG_SLACK_BOT_TOKEN",

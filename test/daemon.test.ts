@@ -10,6 +10,7 @@ import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import type { ParangConfig } from "../src/config/types.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
+import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
@@ -88,7 +89,7 @@ test("daemon ingress target provider follows repository add, remove, and disable
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const targetRepository = { ...repository, id: "target-repo", externalId: "acme/widget", owner: "acme", name: "widget", reviewConfigId: "c".repeat(64), enabled: true };
+    const targetRepository = { ...repository, id: "target-repo", externalId: "acme/widget", owner: "acme", name: "widget", reviewConfigId: "c".repeat(64), enabled: true, useWebhook: true };
     const targets = durableGitHubTargets(repositories);
     const pullRequestUrl = "https://github.com/acme/widget/pull/7";
     const webhook = {
@@ -253,13 +254,29 @@ const dispatchPassedReview = (repositories: Repositories) => async (observation:
     { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId },
   );
 };
-test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
+test("webhook events are ignored for the default polling-only repository", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
+    let refreshes = 0;
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
+      refreshCi: async () => { refreshes += 1; return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const }; },
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    }, { deliveryId: "polling-only", event: "pull_request", payload: { repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
+    expect(refreshes).toBe(0);
+    expect(repositories.listPendingCiObservations()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("verified pull-request webhook refreshes CI and creates one durable review job", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const refreshCalls: unknown[] = [];
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, reviewConfigId: "d".repeat(64) }] };
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, reviewConfigId: "d".repeat(64), useWebhook: true }] };
     const runtime = {
       refreshCi: async (...args: unknown[]) => {
         refreshCalls.push(args);
@@ -285,8 +302,8 @@ test("review-requested webhook persists a fallback card before CI evidence exist
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
+    repositories.upsertRepository({ ...repository, useWebhook: true });
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, {
       githubLogin: "reviewer",
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
@@ -419,7 +436,7 @@ test("stale pull request webhooks preserve the current head's pending CI observa
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const currentHead = "c".repeat(40);
     repositories.recordCiAndEnqueue(repository.id, 7, currentHead, "PENDING");
     const webhook = {
@@ -431,7 +448,7 @@ test("stale pull request webhooks preserve the current head's pending CI observa
       },
     };
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
     }, webhook);
@@ -445,8 +462,8 @@ test("stale pull request webhooks preserve the current head's pending CI observa
     database.close();
   }
 });
-test("pull-request webhook identifies a configured repository by GitHub full_name", () => {
-  const config: ParangConfig = { providers: {}, repositories: [{ ...repository, externalId: "acme/widget" }] };
+test("pull-request webhook identifies an opted-in repository by GitHub full_name", () => {
+  const config: ParangConfig = { providers: {}, repositories: [{ ...repository, externalId: "acme/widget", useWebhook: true }] };
 
   expect(interpretGitHubPullRequestEvent(config.repositories, {
     deliveryId: "delivery-full-name",
@@ -458,8 +475,9 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const calls: string[] = [];
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
       refreshCi: async () => {
         calls.push("refresh");
@@ -468,12 +486,12 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("added"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("added"));
     expect(database.sqlite.query<{ status: string }, [string]>(
       "SELECT status FROM ci_snapshots WHERE repository_id = ?",
     ).get(repository.id)).toEqual({ status: "PASSED" });
     expect(repositories.removeRepository(repository.id)).toBeTrue();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook("removed"));
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook("removed"));
 
     expect(calls).toEqual(["refresh"]);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -486,9 +504,9 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     let attempts = 0;
-    const config: ParangConfig = { providers: {}, repositories: [repository] };
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
       refreshCi: async () => {
         attempts += 1;
@@ -513,9 +531,9 @@ test("PENDING webhook observation schedules no review until a PASSED observation
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const config: ParangConfig = { providers: {}, repositories: [repository] };
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
       refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED", ...reviewIdentity }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -1077,7 +1095,7 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     const complete = (): void => {
       const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       const claimed = job && repositories.claimNextReviewJob();
@@ -1089,17 +1107,18 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
       deliveryId, event: "pull_request_review", payload: { action, repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } }, review: { state, commit_id: commit } },
     });
     complete();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("approved", "submitted", "approved"));
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("approved", "submitted", "approved"));
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
+    await dispatchDaemonWebhook(repositories, config, runtime, review("approved", "submitted", "approved"));
+    await dispatchDaemonWebhook(repositories, config, runtime, review("approved", "submitted", "approved"));
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, review("dismissed", "dismissed", "dismissed"));
+    await dispatchDaemonWebhook(repositories, config, runtime, review("dismissed", "dismissed", "dismissed"));
     expect(repositories.claimNextReviewJob()).toBeNull();
     for (const event of [
       review("stale", "submitted", "approved", "c".repeat(40)),
       review("irrelevant-action", "edited", "approved"),
       review("irrelevant-state", "submitted", "commented"),
       { deliveryId: "malformed", event: "pull_request_review", payload: { action: "submitted" } },
-    ]) await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, event);
+    ]) await dispatchDaemonWebhook(repositories, config, runtime, event);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -1110,7 +1129,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, useWebhook: true });
     let beginRefresh!: () => void;
     const refreshStarted = new Promise<void>((resolve) => { beginRefresh = resolve; });
     let releaseRefresh!: () => void;
@@ -1123,14 +1142,15 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
       webhookHeartbeatIntervalMs: 1,
     };
     const webhook = { deliveryId: "heartbeated", event: "pull_request", payload: { repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
-    const dispatch = dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
+    const dispatch = dispatchDaemonWebhook(repositories, config, runtime, webhook);
     await refreshStarted;
     await Bun.sleep(20);
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
     expect(refreshes).toBe(1);
     releaseRefresh();
     await dispatch;
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, webhook);
+    await dispatchDaemonWebhook(repositories, config, runtime, webhook);
     expect(refreshes).toBe(1);
 
     const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
@@ -1139,11 +1159,84 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
       heartbeat(deliveryId, claimToken, leaseMs);
     };
     const lost = { ...webhook, deliveryId: "lost-heartbeat" };
-    await expect(dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, { ...runtime, refreshCi: async () => { await Bun.sleep(10); return undefined; } }, lost)).rejects.toThrow("claim is no longer current");
+    await expect(dispatchDaemonWebhook(repositories, config, { ...runtime, refreshCi: async () => { await Bun.sleep(10); return undefined; } }, lost)).rejects.toThrow("claim is no longer current");
     repositories.heartbeatWebhookDeliveryClaim = heartbeat;
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, runtime, lost);
+    await dispatchDaemonWebhook(repositories, config, runtime, lost);
     expect(refreshes).toBe(2);
   } finally {
     database.close();
   }
+});
+
+
+test("startup migrates the exact legacy publication-stale row before discovery", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-order", reviewConfigId: "c".repeat(64), requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId! });
+    if (!queued) throw new Error("expected legacy job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const order: string[] = [];
+    const runtime = {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
+      migrateLegacyPublicationStale: async () => { order.push("migration"); return { kind: "terminal" as const, code: "request_not_active" as const }; },
+      discoverOpenPullRequests: async () => { order.push("discovery"); return []; },
+    };
+    const stop = startDaemonLifecycle(repositories, runtime);
+    await stop.startupReady;
+    expect(order.slice(0, 2)).toEqual(["migration", "discovery"]);
+    expect(database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ completion_code: "request_not_active" });
+    await stop();
+  } finally { database.close(); }
+});
+
+test("legacy migration admits failed CI only when passed-CI gating is disabled", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-failed-ci", reviewConfigId: "c".repeat(64), requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-22T00:00:00.000Z" });
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId! });
+    if (!queued) throw new Error("expected legacy job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const runtime = {
+      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "FAILED" as const, running: false, ciFingerprint: "1".repeat(64) }),
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
+      migrateLegacyPublicationStale: async () => ({ kind: "controller_requeued" as const, snapshotId: repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED", undefined, false, "1".repeat(64)), baseSha, evidenceEpoch: "2".repeat(64), ciFingerprint: "1".repeat(64), policyDigest: "3".repeat(64) }),
+    };
+    const stop = startDaemonLifecycle(repositories, runtime);
+    await stop.startupReady;
+    const migrated = database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id);
+    if (!migrated) throw new Error("expected migrated legacy job");
+    expect(migrated.completion_code).toBeNull();
+    expect(["QUEUED", "RUNNING"]).toContain(migrated.state);
+    await stop();
+  } finally { database.close(); }
+});
+
+
+test("transient legacy migration evidence leaves the exact candidate pending", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-transient", reviewConfigId: "c".repeat(64), requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId! });
+    if (!queued) throw new Error("expected legacy job");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    const runtime = {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
+      migrateLegacyPublicationStale: async () => { throw new Error("temporary GitHub transport failure"); },
+    };
+    const stop = startDaemonLifecycle(repositories, runtime);
+    await stop.startupReady;
+    expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(1);
+    expect(database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ completion_code: null });
+    await stop();
+  } finally { database.close(); }
 });

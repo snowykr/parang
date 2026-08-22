@@ -298,10 +298,12 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
   expect(page).toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
   expect(page).toContain("input.dataset.requirePassedCi='true'");
+  expect(page).toContain("/dashboard/api/repositories/use-webhook");
+  expect(page).toContain("input.dataset.useWebhook='true'");
   expect(page).toContain("input.disabled=true");
   expect(page).toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("stateName.startsWith('WAITING FOR CI')");
-  expect(page).toContain("stateName==='QUEUED'||stateName.startsWith('REVIEW REQUESTED')||stateName.startsWith('WAITING FOR CI')");
+  expect(page).toContain("stateName==='QUEUED'||stateName.startsWith('REVIEW REQUESTED')||stateName.startsWith('CI OBSERVED')||stateName.startsWith('WAITING FOR CI')");
   expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("['Inactive',[]]");
   expect(page).not.toContain("['Needs attention',[]]");
@@ -334,6 +336,23 @@ test("dashboard require-passed-ci route validates and persists repository policy
  expect(await response.json()).toEqual({ status: "updated", repositoryId: "repo", requirePassedCi: false });
  expect(calls).toEqual([{ repositoryId: "repo", requirePassedCi: false }]);
  expect((await dashboard(request({ repositoryId: "repo", requirePassedCi: false, extra: true }))).status).toBe(400);
+});
+
+test("dashboard webhook toggle is strict, same-origin, and reports convergence", async () => {
+  const calls: Array<{ repositoryId: string; useWebhook: boolean }> = [];
+  const dashboard = handler({ repositories: {
+    list: () => [], status: () => [], add: () => {}, remove: () => false,
+    setUseWebhook: (repositoryId, useWebhook) => { calls.push({ repositoryId, useWebhook }); return "pending"; },
+  } });
+  const request = (body: unknown, headers: Record<string, string> = {}) => new Request("http://localhost/dashboard/api/repositories/use-webhook", {
+    method: "POST", headers: { authorization: auth, origin: "http://localhost", "content-type": "application/json", ...headers }, body: JSON.stringify(body),
+  });
+  const response = await dashboard(request({ repositoryId: "repo", useWebhook: true }));
+  expect(response.status).toBe(202);
+  expect(await response.json()).toEqual({ status: "pending", repositoryId: "repo", useWebhook: true });
+  expect(calls).toEqual([{ repositoryId: "repo", useWebhook: true }]);
+  expect((await dashboard(request({ repositoryId: "repo", useWebhook: true, extra: true }))).status).toBe(400);
+  expect((await dashboard(request({ repositoryId: "repo", useWebhook: false }, { origin: "https://evil.example" }))).status).toBe(403);
 });
 
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
@@ -472,6 +491,63 @@ test("dashboard session cancellation durably transitions the session before abor
   }
 });
 
+test("dashboard sessions project bounded lane diagnostics without leaking terminal error fields", async () => {
+  const dashboard = handler({ sessions: {
+    list: () => [{
+      sessionId: "failed-session",
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      state: "FAILED",
+      lanes: [{
+        lane: "A1",
+        attempt: 2,
+        maxAttempts: 2,
+        state: "FAILED",
+        terminal: true,
+        diagnostic: {
+          category: "assistant_error",
+          rootError: "Provider returned HTTP 503",
+          rootCause: "transportFailure=upstream_overloaded",
+          retryable: true,
+          evidence: "bounded terminal evidence",
+          error: "secret-token-must-not-cross-dashboard",
+        },
+      }],
+    }],
+    cancel: async (): Promise<"terminal"> => "terminal",
+  } });
+  const response = await dashboard(new Request("http://localhost/dashboard/api/sessions", { headers: { authorization: auth } }));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual([{
+    sessionId: "failed-session",
+    repositoryId: "repo",
+    pullRequestNumber: 7,
+    state: "FAILED",
+    lanes: [{
+      lane: "A1",
+      attempt: 2,
+      maxAttempts: 2,
+      state: "FAILED",
+      terminal: true,
+      diagnostic: {
+        category: "assistant_error",
+        rootError: "Provider returned HTTP 503",
+        rootCause: "transportFailure=upstream_overloaded",
+        retryable: true,
+        evidence: "bounded terminal evidence",
+      },
+    }],
+  }]);
+
+  const page = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  expect(page).toContain("appendFailedLaneDiagnostics");
+  expect(page).toContain("rootError");
+  expect(page).toContain("rootCause");
+  expect(page).toContain("retryable");
+  expect(page).toContain("evidence");
+  expect(page).not.toContain("secret-token-must-not-cross-dashboard");
+});
+
 test("dashboard renders the merged-without-fix exception as a completed tag", async () => {
   const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [{
     repositoryId: "repo",
@@ -510,4 +586,13 @@ test("dashboard rejects malformed controller session ids before dispatch", async
   const response = await dashboard(new Request("http://localhost/dashboard/api/sessions/bad%20id/cancel", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: "{}" }));
   expect(response.status).toBe(400);
   expect(await response.json()).toEqual({ error: "sessionId is invalid" });
+});
+
+
+test("dashboard distinguishes observed terminal CI from an unobserved request", async () => {
+  const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "poll", ciDisposition: "awaiting_admission", ciStatus: "FAILED" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  expect(html).toContain("CI OBSERVED · AWAITING ADMISSION");
+  expect(html).toContain("CI observed · awaiting admission");
+  expect(html).toContain("job.ciStatus");
 });

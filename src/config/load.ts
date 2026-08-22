@@ -1,7 +1,8 @@
-import type { ChatIngressConfig, ConfigProvider, NotificationConfig, ParangConfig, ProviderConfig, RepositoryConfig } from "./types.js";
+import type { ChatIngressConfig, CiSource, ConfigProvider, NotificationConfig, ParangConfig, ProviderConfig, RepositoryConfig } from "./types.js";
 import { resolveGjcPreset } from "./gjc-preset.js";
 
 const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
+const CI_SOURCES: ReadonlySet<string> = new Set(["rest_check_runs", "graphql_status_check_rollup"]);
 const SECRET_KEYS = new Set(["token", "discordWebhookUrl", "slackWebhookUrl", "telegramBotToken", "signingSecret", "publicKey"]);
 
 type UnknownRecord = Record<string, unknown>;
@@ -58,11 +59,15 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
-  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"], path);
+  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"], path);
   const provider = stringAt(value, "provider", path);
   if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
   const enabled = value.enabled;
   if (typeof enabled !== "boolean") format(`${path}.enabled`, "must be a boolean; defaults are not applied");
+  const useWebhook = value.useWebhook;
+  if (useWebhook !== undefined && typeof useWebhook !== "boolean") format(`${path}.useWebhook`, "must be a boolean");
+  const ciSource = value.ciSource;
+  if (ciSource !== undefined && (typeof ciSource !== "string" || !CI_SOURCES.has(ciSource))) format(`${path}.ciSource`, "must be rest_check_runs or graphql_status_check_rollup");
   const requirePassedCi = value.requirePassedCi;
   if (requirePassedCi !== undefined && typeof requirePassedCi !== "boolean") format(`${path}.requirePassedCi`, "must be a boolean");
   const commentOnSelfReview = value.commentOnSelfReview;
@@ -83,6 +88,8 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
     name,
     defaultBranch: stringAt(value, "defaultBranch", path),
     enabled,
+    useWebhook: useWebhook === true,
+    ciSource: (ciSource ?? "rest_check_runs") as CiSource,
     requirePassedCi: requirePassedCi !== false,
     requiredCiChecks: requiredCiChecks === undefined ? [] : requiredCiChecks as readonly string[],
     commentOnSelfReview: commentOnSelfReview !== false,

@@ -97,6 +97,82 @@ export interface ReviewPublicationIntent {
   readonly retryLimit?: number;
 }
 
+/** Exact legacy cancellation signature handled by the bounded startup migration. */
+export const LEGACY_PUBLICATION_STALE_ERROR = "Formal review publication became stale" as const;
+
+export type LegacyPublicationStaleActionState = "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED";
+
+export interface LegacyPublicationStaleAction {
+  readonly actionKey: string;
+  readonly state: LegacyPublicationStaleActionState;
+  readonly jobId?: string;
+  readonly evidenceEpoch?: string;
+  readonly detail?: JsonValue;
+}
+
+export interface LegacyPublicationStaleIntent {
+  readonly id: string;
+  readonly actionKey: string;
+  readonly state: PublicationIntentState;
+  readonly evidenceEpoch: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
+  readonly body: string;
+  readonly jobId?: string;
+  readonly retryNotBefore?: string;
+  readonly detail?: JsonValue;
+}
+
+export interface LegacyPublicationStaleCandidate {
+  readonly jobId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly priority: number;
+  readonly requestedAt: string;
+  readonly error: typeof LEGACY_PUBLICATION_STALE_ERROR;
+  readonly completionCode?: string;
+  readonly publicationCommittedAt?: string;
+  readonly requestEpoch?: string;
+  readonly evidenceEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly policyDigest?: string;
+  readonly historicalDetail?: JsonValue;
+  readonly actions: readonly LegacyPublicationStaleAction[];
+  readonly intents: readonly LegacyPublicationStaleIntent[];
+}
+
+export type LegacyPublicationStaleLocalClassification =
+  | { readonly kind: "completed"; readonly detail: JsonValue }
+  | { readonly kind: "reconciling"; readonly actionKey: string; readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">; readonly body: string; readonly evidenceEpoch: string; readonly detail: JsonValue }
+  | { readonly kind: "publication_resume"; readonly intentId: string; readonly retryNotBefore?: string; readonly detail: JsonValue }
+  | { readonly kind: "controller_admission" }
+  | { readonly kind: "unprovable"; readonly code: "legacy_publication_unprovable"; readonly detail: JsonValue };
+
+export type LegacyPublicationStaleRemoteDecision =
+  | { readonly kind: "controller_requeued"; readonly snapshotId: string; readonly baseSha: string; readonly evidenceEpoch: string; readonly requestEpoch?: string; readonly ciFingerprint?: string; readonly policyDigest?: string; readonly detail?: JsonValue }
+  | { readonly kind: "terminal"; readonly code: "request_not_active" | "head_changed" | "base_changed" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "ci_not_authorized" | "legacy_publication_unprovable"; readonly detail?: JsonValue }
+  /** The remote read was rate/transient limited; leave the candidate for a later turn. */
+  | { readonly kind: "defer" };
+
+export type LegacyPublicationStaleMigrationOutcome =
+  | "resolved"
+  | "reconciling"
+  | "publication_resume"
+  | "controller_requeued"
+  | "terminal"
+  | "already_applied"
+  | "not_found"
+  | "deferred";
+
+export type RequestedReviewCiDisposition = "awaiting_ci" | "awaiting_admission";
+
 export interface RepositoryInput {
   readonly id: string;
   readonly provider: Provider;
@@ -105,6 +181,8 @@ export interface RepositoryInput {
   readonly name: string;
   readonly defaultBranch: string;
   readonly enabled?: boolean;
+  readonly useWebhook?: boolean;
+  readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
   readonly requiredCiChecks?: readonly string[];
   readonly commentOnSelfReview?: boolean;
@@ -113,6 +191,10 @@ export interface RepositoryInput {
   readonly githubHost?: string;
   readonly webhookUrl?: string;
   readonly webhookId?: number;
+  readonly webhookState?: "disabled" | "enabling" | "enabled" | "enable_retry" | "disabling" | "cleanup_pending";
+  readonly webhookLastError?: string;
+  readonly webhookAttempts?: number;
+  readonly webhookNextAttemptAt?: string;
 }
 
 export interface ReviewJob {
@@ -197,6 +279,9 @@ export interface DashboardRequestedReview {
   readonly requestedAt?: string;
   readonly requestEpoch?: string;
   readonly source: "webhook" | "poll";
+  /** Whether exact-head CI has been observed but admission is not yet allowed. */
+  readonly ciDisposition?: RequestedReviewCiDisposition;
+  readonly ciStatus?: CiStatus;
 }
 export interface MergedReviewDismissal {
   readonly repositoryId: string;
@@ -245,7 +330,7 @@ export function isLegacyControllerGenerationBudgetError(error: string | undefine
 const NON_RETRYABLE_COMPLETION_CODES = new Set([
   "request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed",
   "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded",
-  "publication_ambiguous", "publication_duplicate_active", "publication_reconciliation", "publication_retry_exhausted",
+  "publication_ambiguous", "publication_duplicate_active", "publication_reconciliation", "publication_retry_exhausted", "legacy_publication_unprovable",
   "self_review_unpublishable", "claim_cancelled", "operator_stopped", "cancelled_by_dashboard", "cancelled_by_chat",
 ]);
 
@@ -417,7 +502,7 @@ export type LaneResumeOutcome =
   | { readonly kind: "admitted"; readonly allocation: LaneAllocation }
   | { readonly kind: "adopted"; readonly artifact: JsonValue; readonly allocation?: LaneAllocation }
   | { readonly kind: "owned"; readonly allocation?: LaneAllocation }
-  | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation }
+  | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation; readonly detail?: JsonValue }
   | { readonly kind: "invalid"; readonly reason: string };
 
 

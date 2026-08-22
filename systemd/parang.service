@@ -36,7 +36,8 @@ StateDirectoryMode=0700
 ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
 # Refresh the service-owned SDK registry and preflight the configured profile's
 # selected provider credential before the daemon opens its database or touches
-# webhooks. This deliberately does not hard-code an OpenAI/Codex provider.
+# opted-in webhook lifecycles. This deliberately does not hard-code an
+# OpenAI/Codex provider.
 ExecStartPre=/usr/bin/bun -e "import { loadConfigFile } from './src/config/load.ts'; import { createGjcHostModelTransport } from './src/runtime/gjc-host-model-transport.ts'; const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH); await createGjcHostModelTransport(config.gjc.preset, process.env.GJC_CODING_AGENT_DIR);"
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
