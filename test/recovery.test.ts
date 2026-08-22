@@ -179,10 +179,9 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(rerun?.id).toBe(first?.id);
     const pendingRerun = repositories.claimNextReviewJob();
-    expect(pendingRerun?.id).toBe(first?.id);
+    expect(pendingRerun).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
-    if (!pendingRerun?.claimToken) throw new Error("pending rerun was not claimed");
-    repositories.completeReviewJob(pendingRerun.id, pendingRerun.claimToken, "APPROVED", {});
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
     repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
     const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(failedRerun?.id).toBe(first?.id);

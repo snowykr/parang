@@ -70,6 +70,26 @@ describe("typed review execution outcomes", () => {
     }
   });
 
+  test("completed exact-head review rearms only for a genuinely newer request", async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
+      const job = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, { baseSha, reviewConfigId });
+      if (!job) throw new Error("expected completed replay fixture");
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error("expected completed replay claim");
+      repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", { publicationBody: "<!-- parang:completed-replay -->" }, completion("completed_publication", "publication_confirmed", "none", "publication"));
+      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "FAILED", undefined, { baseSha, reviewConfigId, ciFingerprint: "1".repeat(64) });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({ state: "COMPLETED" });
+      repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
+      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "FAILED", undefined, { baseSha, reviewConfigId, ciFingerprint: "2".repeat(64) });
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+    } finally { database.close(); }
+  });
+
   test("CI defer remains queued without claiming a controller lane", async () => {
     const { database, repositories, jobId } = fixture();
     try {
