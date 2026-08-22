@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
-import { classifyLaneTerminalMessage, isRetryableLaneFailure, readLaneTerminalMessage, sanitizeLaneContextValue } from "../src/runtime/gjc-lane-diagnostics.js";
+import { classifyLaneTerminalMessage, isRetryableLaneFailure, prepareLaneModelContext, readLaneTerminalMessage, sanitizeLaneContextValue } from "../src/runtime/gjc-lane-diagnostics.js";
 
 test("lane context normalization mirrors JSON handling of undefined values", () => {
   expect(sanitizeLaneContextValue({ messages: [{ role: "user", name: undefined }], optional: undefined })).toEqual({ messages: [{ role: "user" }] });
   expect(sanitizeLaneContextValue(["value", undefined])).toEqual(["value", null]);
   expect(() => sanitizeLaneContextValue({ invalid: Number.NaN })).toThrow("lane context contains a non-finite number");
+});
+
+test("lane model context replaces executable tools without weakening other JSON guards", () => {
+  expect(prepareLaneModelContext({ messages: [], tools: [{ name: "fact", execute: () => undefined }] })).toEqual({ messages: [] });
+  expect(() => prepareLaneModelContext({ messages: [], metadata: { callback: () => undefined } })).toThrow("lane context contains a non-JSON value");
 });
 
 test("lane terminal diagnostics classify error, aborted, and empty SDK messages", () => {

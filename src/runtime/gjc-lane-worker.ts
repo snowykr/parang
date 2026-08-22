@@ -14,7 +14,7 @@ import {
 import { sha256Hex } from "../contracts/canonical.js";
 import { installGjcReviewSeccompFilter } from "../providers/gjc-review-seccomp.js";
 import { composeGjcLaneUserPrompt, GJC_LANE_SYSTEM_PROMPT } from "./gjc-lane-prompt.js";
-import { classifyLaneTerminalMessage, isRetryableLaneFailure, readLaneTerminalMessage, sanitizeLaneContextValue, type LaneTerminalMessage } from "./gjc-lane-diagnostics.js";
+import { classifyLaneTerminalMessage, isRetryableLaneFailure, prepareLaneModelContext, readLaneTerminalMessage, type LaneTerminalMessage } from "./gjc-lane-diagnostics.js";
 
 const [allocationId, lane, preset, task, protocolSessionId, protocolTaskId, snapshotDigest, generation] = process.argv.slice(2);
 if (!allocationId || !task || !preset || !protocolSessionId || !protocolTaskId || !snapshotDigest || !generation || !["A1", "A2", "A3", "A4", "A5"].includes(lane ?? "")) {
@@ -226,7 +226,7 @@ const agentRun = new Agent({
     const requestId = modelRequestSequence++;
     let brokerContext: Record<string, unknown>;
     try {
-      const scrubbedContext = sanitizeLaneContextValue(context);
+      const scrubbedContext = prepareLaneModelContext(context);
       brokerContext = JSON.parse(JSON.stringify(scrubbedContext)) as Record<string, unknown>;
     } catch (error) {
       throw new Error(sanitizeBrokerText(error instanceof Error ? error.message : String(error)) || "lane context is not JSON data");

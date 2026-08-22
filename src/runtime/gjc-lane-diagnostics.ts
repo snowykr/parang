@@ -17,6 +17,13 @@ export function sanitizeLaneContextValue(value: unknown): unknown {
   return result;
 }
 
+/** Removes the executable host tool array before building broker-safe model context. */
+export function prepareLaneModelContext(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("lane context must be an object");
+  const { tools: _executableTools, ...context } = value as Record<string, unknown>;
+  return sanitizeLaneContextValue(context) as Record<string, unknown>;
+}
+
 export interface LaneTerminalMessage {
   readonly stopReason?: string;
   readonly text?: string;
