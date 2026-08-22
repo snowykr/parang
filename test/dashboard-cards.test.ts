@@ -262,8 +262,11 @@ test("no active request removes every job-state card except MERGED WITHOUT FIX",
     const noActive = cards(repositories).filter((card) => card.pullRequestNumber >= 21 && card.pullRequestNumber <= 25);
     expect(noActive).toHaveLength(0);
 
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 27, headSha: head("7"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:01:00.000Z" });
+    expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 27, kind: "COMPLETED", tag: "APPROVED" }));
+
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 26, headSha: head("6"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:02:00.000Z" });
-    expect(cards(repositories)).toMatchObject([{ pullRequestNumber: 26, kind: "COMPLETED", tag: "MERGED WITHOUT FIX" }]);
+    expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 26, kind: "COMPLETED", tag: "MERGED WITHOUT FIX" }));
   } finally {
     database.close();
   }
@@ -284,6 +287,9 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(html).toContain("drawCards");
   expect(html).toContain("renderTypedCard");
   expect(html).toContain("item.gate.tag");
+  expect(html).toContain("card-top-actions");
+  expect(html).toContain("Open GitHub pull request #");
+  expect(html).not.toContain("link.textContent='Open'");
   expect(html).not.toContain("startsWith");
   expect(html).not.toContain("jobsFrom(status)");
   expect(html).not.toContain("job.id");

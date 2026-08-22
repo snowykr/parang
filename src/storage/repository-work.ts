@@ -857,7 +857,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (!cards.has(key) && review.tag === MERGED_WITHOUT_FIX_TAG) cards.set(key, completedCard(review));
+      if (!cards.has(key)) cards.set(key, completedCard(review));
     }
     for (const ci of currentCi) {
       const key = keyOf(ci.repository_id, ci.pull_request_number);

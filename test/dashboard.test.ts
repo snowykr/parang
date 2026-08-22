@@ -97,8 +97,9 @@ test("dashboard retry control is icon-only and precedes the PR link", async () =
   const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
   expect(html).toContain("textContent='Retry'");
   expect(html).toContain("textContent='Restart'");
-  expect(html.indexOf("actions.append(retry)")).toBeLessThan(html.indexOf("link.textContent='Open'"));
-  expect(html.indexOf("actions.append(restart)")).toBeLessThan(html.indexOf("link.textContent='Open'"));
+  expect(html).toContain("actions.append(retry)");
+  expect(html).toContain("actions.append(restart)");
+  expect(html).toContain("topActions.append(link)");
   expect(html).toContain('id="restart-dialog"');
   expect(html).toContain('aria-labelledby="restart-title"');
   expect(html).toContain("restart-dialog");
@@ -309,7 +310,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("link.rel='noopener noreferrer'");
   expect(page).toContain("Open GitHub pull request #");
   expect(page).toContain("icon-button pr-link-button");
-  expect(page).toContain("link.textContent='Open'");
+  expect(page).toContain("linkSvg.append(linkPath)");
+  expect(page).not.toContain("link.textContent='Open'");
   expect(page).toContain(".status-dot{display:none}");
   expect(page).toContain(".brand-mark{display:none}");
   expect(page).toContain("card-top-actions");
