@@ -1,5 +1,22 @@
 import type { GjcLaneFailureCategory } from "../providers/gjc-review-broker-protocol.js";
 
+/** Mirrors JSON serialization while rejecting values JSON cannot represent. */
+export function sanitizeLaneContextValue(value: unknown): unknown {
+  if (typeof value === "string" || typeof value === "boolean" || value === null) return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("lane context contains a non-finite number");
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((child) => child === undefined ? null : sanitizeLaneContextValue(child));
+  if (typeof value !== "object") throw new Error("lane context contains a non-JSON value");
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (child === undefined) continue;
+    result[key] = sanitizeLaneContextValue(child);
+  }
+  return result;
+}
+
 export interface LaneTerminalMessage {
   readonly stopReason?: string;
   readonly text?: string;

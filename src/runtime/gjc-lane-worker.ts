@@ -14,7 +14,7 @@ import {
 import { sha256Hex } from "../contracts/canonical.js";
 import { installGjcReviewSeccompFilter } from "../providers/gjc-review-seccomp.js";
 import { composeGjcLaneUserPrompt, GJC_LANE_SYSTEM_PROMPT } from "./gjc-lane-prompt.js";
-import { classifyLaneTerminalMessage, isRetryableLaneFailure, readLaneTerminalMessage, type LaneTerminalMessage } from "./gjc-lane-diagnostics.js";
+import { classifyLaneTerminalMessage, isRetryableLaneFailure, readLaneTerminalMessage, sanitizeLaneContextValue, type LaneTerminalMessage } from "./gjc-lane-diagnostics.js";
 
 const [allocationId, lane, preset, task, protocolSessionId, protocolTaskId, snapshotDigest, generation] = process.argv.slice(2);
 if (!allocationId || !task || !preset || !protocolSessionId || !protocolTaskId || !snapshotDigest || !generation || !["A1", "A2", "A3", "A4", "A5"].includes(lane ?? "")) {
@@ -59,24 +59,6 @@ function writeFrame(frame: Uint8Array): void {
     offset += count;
   }
 }
-function sanitizeBrokerValue(value: unknown): unknown {
-  if (typeof value === "string") return sanitizeBrokerText(value);
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new Error("lane context contains a non-finite number");
-    return value;
-  }
-  if (value === null || typeof value === "boolean") return value;
-  if (Array.isArray(value)) return value.map(sanitizeBrokerValue);
-  if (typeof value !== "object") throw new Error("lane context contains a non-JSON value");
-  const result: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    const safeKey = sanitizeBrokerText(key);
-    if (Object.hasOwn(result, safeKey)) throw new Error("lane context contains colliding keys after sanitization");
-    result[safeKey] = sanitizeBrokerValue(child);
-  }
-  return result;
-}
-
 const challenge = decodeGjcReviewBrokerFrame(readFrame());
 if (challenge.type !== "challenge") throw new Error("broker did not begin with challenge");
 writeFrame(encodeGjcReviewBrokerFrame({ type: "challenge_response", seq: 1, response: challenge.challenge }));
@@ -244,7 +226,7 @@ const agentRun = new Agent({
     const requestId = modelRequestSequence++;
     let brokerContext: Record<string, unknown>;
     try {
-      const scrubbedContext = sanitizeBrokerValue(context);
+      const scrubbedContext = sanitizeLaneContextValue(context);
       brokerContext = JSON.parse(JSON.stringify(scrubbedContext)) as Record<string, unknown>;
     } catch (error) {
       throw new Error(sanitizeBrokerText(error instanceof Error ? error.message : String(error)) || "lane context is not JSON data");
