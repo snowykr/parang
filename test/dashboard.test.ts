@@ -319,6 +319,10 @@ test("dashboard exposes strict administration controls and renders the PR card U
     : new Request(`http://localhost${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body) });
   const page = await (await dashboard(request("/dashboard"))).text();
   expect(page).toContain("Stop this review?");
+  expect(page).not.toContain('id="refresh"');
+  expect(page).not.toContain('id="open-review"');
+  expect(page).not.toContain("$('refresh').onclick");
+  expect(page).not.toContain("$('open-review').onclick");
   expect(page).toContain("Inactive");
   expect(page).toContain("document.createElement('select')");
   expect(page).toContain('<dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title">');
