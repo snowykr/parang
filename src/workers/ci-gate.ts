@@ -32,7 +32,6 @@ export function processCiObservation(repositories: Repositories, observation: Ci
     : {
       baseSha: observation.baseSha,
       reviewConfigId: observation.reviewConfigId,
-      ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }),
       ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
     };
   return repositories.recordCiAndEnqueue(

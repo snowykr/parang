@@ -91,6 +91,7 @@ type DashboardRequestRow = {
   github_host: string | null;
   ci_status: CiStatus | null;
   ci_running: number | null;
+  require_passed_ci: number;
 };
 type DashboardCurrentCiRow = {
   repository_id: string;
@@ -972,7 +973,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
       const base = { repositoryId: request.repository_id, pullRequestNumber: request.pull_request_number, pullRequestUrl: urlOf(request.repository_id, request.pull_request_number, request.owner, request.name, request.github_host), headSha: request.head_sha, ...(request.requested_at === null ? {} : { requestedAt: request.requested_at }), ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }), cancellable: false };
-      if (ci !== undefined && sameHead(ci.head_sha, request.head_sha) && ci.status !== "PASSED" && ci.status !== "PENDING" && ci.running === 0) return { ...base, kind: "CI_BLOCKED", lane: "Queued", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: ci.status };
+      if (request.require_passed_ci === 1 && ci !== undefined && sameHead(ci.head_sha, request.head_sha) && ci.status !== "PASSED" && ci.status !== "PENDING" && ci.running === 0) return { ...base, kind: "CI_BLOCKED", lane: "Queued", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: ci.status };
       if (ci !== undefined && sameHead(ci.head_sha, request.head_sha) && ci.status === "PENDING") return { ...base, kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation.", ciStatus: ci.status };
       if (ci !== undefined && sameHead(ci.head_sha, request.head_sha)) return { ...base, kind: "REQUESTED_AWAITING_ADMISSION", lane: "Queued", tag: "CI OBSERVED", copy: "CI observed · awaiting admission.", ciStatus: ci.status };
       return { ...base, kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation.", ...(request.ci_status === null ? {} : { ciStatus: request.ci_status }) };
@@ -1261,7 +1262,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     // A current request owns one dashboard identity. Select exact-head evidence
     // once for cards; legacy feeds remain available to internal callers.
     const requestedRows = this.database.sqlite.query<DashboardRequestRow, []>(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.request_epoch, requests.source,
-      repositories.owner, repositories.name, repositories.github_host,
+      repositories.owner, repositories.name, repositories.github_host, repositories.require_passed_ci,
       (SELECT snapshots.status FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_status,
       (SELECT snapshots.running FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_running
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
