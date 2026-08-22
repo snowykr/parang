@@ -66,6 +66,17 @@ test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", 
   expect((await dashboard(new Request("http://localhost/dashboard/api/retry", { method: "GET", headers: { authorization: auth } }))).status).toBe(405);
 });
 
+test("dashboard accepts the external HTTPS origin forwarded by the trusted proxy", async () => {
+  const dashboard = handler();
+  const response = await dashboard(new Request("http://snowyserver-n100.tail6666a1.ts.net/dashboard/api/concurrency", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json", origin: "https://snowyserver-n100.tail6666a1.ts.net", "x-forwarded-proto": "https" },
+    body: JSON.stringify({ value: 4 }),
+  }));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ target: 4, active: 0 });
+});
+
 test("dashboard retry reports legacy recovery as a successful precise outcome", async () => {
   const dashboard = handler({ retry: () => "legacy_recovered" });
   const response = await dashboard(new Request("http://localhost/dashboard/api/retry", {

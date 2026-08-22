@@ -206,7 +206,10 @@ function sameOrigin(request: Request): boolean {
   const origin = request.headers.get("origin");
   if (origin === null) return true;
   try {
-    return origin === new URL(request.url).origin;
+    const expected = new URL(request.url);
+    const forwardedProtocol = request.headers.get("x-forwarded-proto")?.split(",", 1)[0]?.trim();
+    if (forwardedProtocol === "http" || forwardedProtocol === "https") expected.protocol = `${forwardedProtocol}:`;
+    return origin === expected.origin;
   } catch {
     return false;
   }
