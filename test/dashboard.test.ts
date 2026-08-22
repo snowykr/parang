@@ -340,6 +340,11 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("typeof dialog.showModal==='function'");
   expect(page).toContain("event.preventDefault();closeStop()");
   expect(page).toContain("setInterval(refresh,5000)");
+  expect(page).toContain('id="metric-completed"');
+  expect(page).not.toContain('id="metric-concurrency"');
+  expect(page.indexOf('id="metric-active"')).toBeLessThan(page.indexOf('id="metric-queued"'));
+  expect(page.indexOf('id="metric-queued"')).toBeLessThan(page.indexOf('id="metric-completed"'));
+  expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-ci"'));
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("state.focusReturn");
   expect(page).toContain("item.pullRequestUrl");
