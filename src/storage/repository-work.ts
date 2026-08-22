@@ -1581,7 +1581,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!job) return null;
       const startedAt = now();
       const claimToken = randomUUID();
-      const result = this.database.sqlite.query("UPDATE review_jobs SET state = 'RUNNING', started_at = ?, heartbeat_at = ?, lease_expires_at = ?, claim_token = ? WHERE id = ? AND state = 'QUEUED'")
+      const result = this.database.sqlite.query("UPDATE review_jobs SET state = 'RUNNING', started_at = ?, heartbeat_at = ?, lease_expires_at = ?, claim_token = ?, error = NULL, completion_code = NULL, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'")
         .run(startedAt, startedAt, leaseExpiry(leaseMs), claimToken, job.id);
       if (result.changes !== 1) return null;
       this.database.sqlite.query("INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch, request_epoch, ci_fingerprint, phase) VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?, 'controller')")
