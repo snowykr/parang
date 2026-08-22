@@ -16,6 +16,18 @@ export interface PublishedVerdict {
 
 export type PublicationMarker = `<!-- parang:${string} -->`;
 
+export class PublicationFailure extends Error {
+  readonly phase: "preflight" | "post";
+  readonly cause: unknown;
+
+  constructor(phase: "preflight" | "post", message: string, options?: { readonly cause?: unknown }) {
+    super(message, options);
+    this.name = "PublicationFailure";
+    this.phase = phase;
+    this.cause = options?.cause;
+  }
+}
+
 function publicationMarker(body: string): PublicationMarker {
   const matches = body.match(/<!-- parang:([A-Za-z0-9._:-]+) -->/g);
   if (!matches || matches.length !== 1) throw new TypeError("publication body must contain exactly one deterministic Parang marker");
@@ -56,10 +68,18 @@ interface PublicationTarget {
   readonly login: string;
 }
 
-async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, commentOnSelfReview: boolean): Promise<PublicationTarget> {
-  const [identity, current] = await Promise.all([gateway.verifyUser(), gateway.getPullRequest(pr)]);
-  if (current.state !== "OPEN" || current.isDraft || current.headRefOid.toLowerCase() !== pr.headSha.toLowerCase()) {
-    throw new Error("Pull request changed before formal review publication");
+async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, commentOnSelfReview: boolean, allowStaleHead = false): Promise<PublicationTarget> {
+  let identity: Awaited<ReturnType<GhGateway["verifyUser"]>>;
+  let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+  try {
+    [identity, current] = await Promise.all([gateway.verifyUser(), gateway.getPullRequest(pr)]);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof PublicationFailure) throw error;
+    throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
+  }
+  if (!allowStaleHead && (current.state !== "OPEN" || current.isDraft || current.headRefOid.toLowerCase() !== pr.headSha.toLowerCase())) {
+    throw new PublicationFailure("preflight", "Pull request changed before formal review publication");
   }
   return {
     login: identity.login,
@@ -70,20 +90,27 @@ async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, com
 }
 
 /** Checks GitHub for a prior mutation bearing this review's deterministic marker. */
-export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true): Promise<PublishedVerdict | null> {
+export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true, allowStaleHead = false): Promise<PublishedVerdict | null> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   const marker = publicationMarker(body);
-  const target = await publicationTarget(gateway, pr, commentOnSelfReview);
+  const target = await publicationTarget(gateway, pr, commentOnSelfReview, allowStaleHead);
   const endpoint = target.publication === "pr_comment"
     ? `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`
     : `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
-  const result = await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"]);
+  let result: Awaited<ReturnType<GhGateway["run"]>>;
+  try {
+    result = await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"]);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof PublicationFailure) throw error;
+    throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
+  }
   let records: unknown;
   try {
     records = JSON.parse(result.stdout) as unknown;
   } catch {
-    throw new Error("GitHub publication reconciliation returned invalid JSON");
+    throw new PublicationFailure("preflight", "GitHub publication reconciliation returned invalid JSON");
   }
   const matches = target.publication === "pr_comment"
     ? matchingPullRequestComment(records, marker, target.login)
@@ -97,15 +124,24 @@ export async function publishVerdict(gateway: GhGateway, verdict: Verdict, pr: H
   publicationMarker(body);
   const target = await publicationTarget(gateway, pr, commentOnSelfReview);
   if (target.publication === "pr_comment") {
-    await gateway.run(["api", `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`, "--method", "POST", "--raw-field", `body=${body}`]);
-    return { verdict, body, publication: "pr_comment" };
+    throw new PublicationFailure("preflight", "Self-review issue comments cannot be bound to an exact commit");
   }
-  await gateway.preflightFormalReview?.(pr);
-  await gateway.run([
-    "api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`, "--method", "POST",
-    "--raw-field", `event=${verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
-    "--raw-field", `body=${body}`,
-    "--raw-field", `commit_id=${pr.headSha}`,
-  ]);
+  try {
+    await gateway.preflightFormalReview?.(pr);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
+  }
+  try {
+    await gateway.run([
+      "api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`, "--method", "POST",
+      "--raw-field", `event=${verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
+      "--raw-field", `body=${body}`,
+      "--raw-field", `commit_id=${pr.headSha}`,
+    ]);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new PublicationFailure("post", error instanceof Error ? error.message : String(error), { cause: error });
+  }
   return { verdict, body, publication: "formal_review" };
 }

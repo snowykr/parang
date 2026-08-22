@@ -6,6 +6,97 @@ export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
 
+/**
+ * Stable evidence used to decide whether a requested exact-head review may
+ * enter the controller.  Observation timestamps and CI row ids are
+ * deliberately absent: rediscovery of the same request/evidence must not
+ * manufacture a new execution epoch.
+ */
+export interface ReviewEvidenceEpoch {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  /** SHA-256 digest of the canonical fields above. */
+  readonly digest: string;
+}
+
+export type ReviewCompletionKind =
+  | "completed_publication"
+  | "stale_head"
+  | "stale_base"
+  | "stale_request"
+  | "stale_policy"
+  | "ci_running"
+  | "review_request_removed"
+  | "retryable_lane_runtime_failure"
+  | "lane_exhausted"
+  | "publication_reconciliation"
+  | "publication_duplicate"
+  | "claim_cancelled"
+  | "operator_stopped";
+
+export type ReviewCompletionRetry = "none" | "controller" | "publication" | "defer";
+
+/** Closed, durable execution disposition.  `detail` is bounded by storage. */
+export interface ReviewCompletion {
+  readonly kind: ReviewCompletionKind;
+  readonly code: string;
+  readonly detail: JsonValue;
+  readonly retry: ReviewCompletionRetry;
+  readonly phase: "admission" | "controller" | "publication" | "reconciliation" | "operator";
+  readonly evidenceEpoch?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly policyDigest?: string;
+  readonly retryNotBefore?: string;
+}
+export type ReviewExecutionOutcome = ReviewCompletion;
+
+/** Rejects contradictory typed outcomes before they can become durable state. */
+export function assertReviewCompletion(outcome: ReviewCompletion): void {
+  const staleCodes = new Set(["head_changed", "base_changed", "request_not_active", "review_config_changed", "controller_policy_changed", "ci_not_authorized", "publication_marker_absent", "self_review_unpublishable"]);
+  if (outcome.kind === "completed_publication" && (outcome.retry !== "none" || !new Set(["publication_confirmed", "publication_reconciled"]).has(outcome.code))) throw new TypeError("completed publication has an invalid code or retry direction");
+  if ((outcome.kind === "stale_head" || outcome.kind === "stale_base" || outcome.kind === "stale_request" || outcome.kind === "stale_policy" || outcome.kind === "review_request_removed") && (!staleCodes.has(outcome.code) || outcome.retry !== "none")) throw new TypeError("stale review outcome has an invalid code or retry direction");
+  if (outcome.kind === "ci_running" && (outcome.code !== "ci_running" || outcome.retry !== "defer")) throw new TypeError("CI-running outcome must defer with ci_running code");
+  if (outcome.kind === "publication_reconciliation" && outcome.code !== "publication_ambiguous") throw new TypeError("publication reconciliation requires publication_ambiguous code");
+  if (outcome.kind === "publication_duplicate" && outcome.code !== "publication_duplicate_active") throw new TypeError("publication duplicate requires publication_duplicate_active code");
+  if ((outcome.kind === "publication_reconciliation" || outcome.kind === "publication_duplicate") && outcome.retry !== "publication") throw new TypeError("publication reconciliation outcome must remain publication-only");
+  if (outcome.kind === "lane_exhausted" && outcome.retry !== "none") throw new TypeError("lane exhaustion cannot retry");
+  if (outcome.kind === "operator_stopped" || outcome.kind === "claim_cancelled") {
+    if (outcome.retry !== "none") throw new TypeError("operator/claim cancellation cannot retry");
+  }
+}
+
+export type PublicationIntentState = "PENDING" | "DEFERRED" | "AMBIGUOUS" | "RECONCILING" | "COMPLETED" | "RELEASED";
+
+export interface ReviewPublicationIntent {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest?: string;
+  readonly evidenceEpoch: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly actionKey: string;
+  readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
+  readonly body: string;
+  readonly jobId?: string;
+  readonly state: PublicationIntentState;
+  readonly detail?: JsonValue;
+  readonly lastError?: string;
+  readonly retryNotBefore?: string;
+  readonly retryCount?: number;
+  readonly retryLimit?: number;
+}
+
 export interface RepositoryInput {
   readonly id: string;
   readonly provider: Provider;
@@ -35,6 +126,13 @@ export interface ReviewJob {
   readonly priority: number;
   readonly requestedAt: string;
   readonly claimToken?: string;
+  /** Stable request/evidence identity used to suppress same-epoch re-entry. */
+  readonly evidenceEpoch?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly policyDigest?: string;
+  readonly completionCode?: string;
+  readonly retryNotBefore?: string;
 }
 export interface DashboardJob {
   readonly id: string;
@@ -50,6 +148,10 @@ export interface DashboardJob {
   readonly startedAt?: string;
   readonly finishedAt?: string;
   readonly error?: string;
+  /** Stable typed terminal/deferred/reconciliation code. */
+  readonly completionCode?: string;
+  readonly retryNotBefore?: string;
+  readonly publicationState?: PublicationIntentState;
   readonly cancellable: boolean;
   /** Failed work may be retried only when no publication crossed the commit boundary. */
   readonly retryable?: boolean;
@@ -83,6 +185,7 @@ export interface ReviewRequestProjection {
   readonly pullRequestNumber: number;
   readonly headSha: string;
   readonly requestedAt?: string;
+  readonly requestEpoch?: string;
   readonly source: "webhook" | "poll";
   readonly observedAt: string;
 }
@@ -92,6 +195,7 @@ export interface DashboardRequestedReview {
   readonly pullRequestUrl: string;
   readonly headSha: string;
   readonly requestedAt?: string;
+  readonly requestEpoch?: string;
   readonly source: "webhook" | "poll";
 }
 export interface MergedReviewDismissal {
@@ -125,6 +229,7 @@ export interface RetryableFailedJob {
   readonly reviewConfigId: string;
   readonly priority: number;
   readonly error?: string;
+  readonly completionCode?: string;
   readonly publicationCommittedAt: boolean;
 }
 
@@ -135,6 +240,24 @@ export interface RetryableFailedJob {
  */
 export function isLegacyControllerGenerationBudgetError(error: string | undefined): boolean {
   return error !== undefined && /exhausted(?: its)? bounded controller generation restart budget/i.test(error);
+}
+
+const NON_RETRYABLE_COMPLETION_CODES = new Set([
+  "request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed",
+  "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded",
+  "publication_ambiguous", "publication_duplicate_active", "publication_reconciliation", "publication_retry_exhausted",
+  "self_review_unpublishable", "claim_cancelled", "operator_stopped", "cancelled_by_dashboard", "cancelled_by_chat",
+]);
+
+/** Single server-side retry allow-list shared by dashboard projection and retry controller. */
+export function isRetryableReviewFailure(error: string | undefined, completionCode?: string): boolean {
+  if (completionCode !== undefined && NON_RETRYABLE_COMPLETION_CODES.has(completionCode)) return false;
+  if (error === undefined || error.length === 0) return false;
+  if (isLegacyControllerGenerationBudgetError(error)) return true;
+  if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error)) return false;
+  if (/(?:all (?:review )?lanes exhausted|transient retry budgets|legacy controller restart budget exhausted)/i.test(error)) return false;
+  if (/(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(error)) return false;
+  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(error);
 }
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
@@ -193,16 +316,27 @@ export interface AmbiguousActionReservation {
   readonly headSha: string;
   readonly actionKey: string;
 }
+export interface PublicationReconciliationAction extends AmbiguousActionReservation {
+  readonly state: "RESERVED" | "AMBIGUOUS" | "COMPLETED";
+  readonly intentState?: PublicationIntentState;
+  readonly jobId?: string;
+  readonly evidenceEpoch?: string;
+}
 export interface PendingCiObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
   /** Current verified request timestamp, when this exact head is requested. */
   readonly reviewRequestAt?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
 }
 export interface ReviewIdentity {
   readonly baseSha: string;
   readonly reviewConfigId: string;
+  readonly policyDigest?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
 }
 
 export type ReviewSessionState = "ADMITTED" | "SYNTHESIZING" | "SUCCEEDED" | "FAILED" | "CANCELLED";

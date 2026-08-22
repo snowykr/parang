@@ -208,9 +208,9 @@ test("an oversized exact-head snapshot completes owner-confirmation once without
     expect(launched).toBe(0);
     expect(reviews).toEqual([]);
     const completed = database.sqlite.query<{ state: string; verdict: string; detail_json: string }, []>("SELECT state, verdict, detail_json FROM review_runs ORDER BY attempt DESC LIMIT 1").get();
-    expect(completed?.state).toBe("COMPLETED");
-    expect(completed?.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
-    expect(JSON.parse(completed?.detail_json ?? "null")).toEqual({ reason: "Exact-head snapshot exceeds a review authority limit.", limitation: "Exact-head snapshot changed-path limit exceeded" });
+    expect(completed?.state).toBe("FAILED");
+    expect(completed?.verdict).toBeNull();
+    expect(JSON.parse(completed?.detail_json ?? "null")).toMatchObject({ phase: "controller", code: "snapshot_capacity_exceeded", limitation: "Exact-head snapshot changed-path limit exceeded" });
     expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
   } finally { database.close(); }
 });
@@ -307,7 +307,7 @@ test("#4784 all lanes preserve provider root errors, retry transient failures on
     expect(queued).not.toBeNull();
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(invoked.value).toBe(0);
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)?.state).toBe("CANCELLED");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)?.state).toBe("FAILED");
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_sessions ORDER BY generation DESC LIMIT 1").get()?.state).toBe("FAILED");
     const attempts = database.sqlite.query<{ lane: string; attempt: number; state: string; terminal_json: string | null }, []>("SELECT lane, attempt, state, terminal_json FROM review_lane_allocations ORDER BY lane, attempt").all();
     expect(attempts).toHaveLength(10);
@@ -373,14 +373,14 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
       } });
       const old = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
       const claimed = repositories.claimNextReviewJob()!;
-      await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+      await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
       repositories.cancelReviewJob(old.id, claimed.claimToken!, "Review job became stale before controller execution.");
       expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
       expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(old.id)?.state).toBe("CANCELLED");
       if (expectedJobs === 2) {
         expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
       }
-      await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+      await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
       expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
     } finally { database.close(); }
   }
@@ -407,7 +407,7 @@ test("a head that changes while rollover checks are observed is not queued", asy
     } });
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
     const claimed = repositories.claimNextReviewJob()!;
-    await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+    await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(1);
   } finally { database.close(); }
 });
@@ -423,7 +423,7 @@ test("a head change immediately before formal POST publishes nothing stale and q
     const reviews: Array<Record<string, unknown>> = [];
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
-      listReviewRequestedPullRequests: async () => [{ number: 7, headSha: nextHead, baseSha: base }],
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha: pullReads >= 5 ? nextHead : head, baseSha: base }],
       getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
       getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads >= 5 ? nextHead : head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
@@ -440,7 +440,7 @@ test("a head change immediately before formal POST publishes nothing stale and q
     } });
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
     const claimed = repositories.claimNextReviewJob()!;
-    await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: "cancel" });
+    await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
     expect(posts).toBe(0);
     expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
   } finally { database.close(); }

@@ -74,7 +74,7 @@ export class RepositoryLifecycle {
               AND newer.rowid > authorization.rowid
           )`).all(id, reviewConfigId);
       this.database.sqlite.query(`UPDATE review_jobs
-        SET state = 'CANCELLED', finished_at = ?, error = 'Superseded by a newer review identity',
+        SET state = 'CANCELLED', finished_at = ?, error = 'review_config_changed', completion_code = 'review_config_changed',
           heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE repository_id = ? AND state = 'QUEUED' AND review_config_id != ?`)
         .run(timestamp, id, reviewConfigId);
@@ -150,7 +150,7 @@ export class RepositoryLifecycle {
       const timestamp = now();
       const disabled = this.database.sqlite.query("UPDATE repositories SET enabled = 0, updated_at = ? WHERE id = ? AND enabled = 1").run(timestamp, id);
       if (disabled.changes !== 1) return false;
-      this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'Repository disabled' WHERE repository_id = ? AND state = 'QUEUED'")
+      this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'operator_stopped', completion_code = 'operator_stopped' WHERE repository_id = ? AND state = 'QUEUED'")
         .run(timestamp, id);
       return true;
     });

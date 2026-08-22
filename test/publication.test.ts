@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { publishReview } from "../src/workers/publication.js";
+import { findPublishedVerdict } from "../src/github-user/publisher.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 
 const headSha = "a".repeat(40);
@@ -17,7 +18,7 @@ function gateway(run: GhGateway["run"], authorLogin = "another-user"): GhGateway
   };
 }
 
-test("self-authored reviews publish the canonical reserved body as an issue comment", async () => {
+test("self-authored reviews fail closed because issue comments cannot bind an exact head", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -31,11 +32,10 @@ test("self-authored reviews publish the canonical reserved body as an issue comm
 
     await expect(publishReview("APPROVED", {
       repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body,
-    })).resolves.toMatchObject({ kind: "published", publication: { publication: "pr_comment", body } });
+    })).resolves.toMatchObject({ kind: "stale", code: "self_review_unpublishable" });
 
     expect(requests).toEqual([
       ["api", "repos/acme/widget/issues/7/comments", "--method", "GET", "--paginate", "--slurp"],
-      ["api", "repos/acme/widget/issues/7/comments", "--method", "POST", "--raw-field", `body=${body}`],
     ]);
   } finally {
     database.close();
@@ -54,7 +54,7 @@ test("an aborted publication releases its reservation rather than becoming ambig
 
     await expect(publishReview("APPROVED", {
       repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body: "body\n<!-- parang:review:cancelled -->",
-    })).resolves.toEqual({ kind: "stale" });
+    })).resolves.toMatchObject({ kind: "stale", code: "request_not_active" });
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY reserved_at DESC LIMIT 1").get()).toEqual({ state: "RELEASED" });
   } finally { database.close(); }
 });
@@ -82,6 +82,24 @@ test("self-authored review comments reconcile by their deterministic marker", as
   } finally {
     database.close();
   }
+});
+
+test("old-head ambiguous publication marker reconciles after the PR advances", async () => {
+  const newHead = "c".repeat(40);
+  const body = "Review body\n<!-- parang:old-head-marker -->";
+  let posts = 0;
+  const api: GhGateway = {
+    verifyUser: async () => ({ login: "owner" }),
+    getPullRequest: async () => ({ number: pr.number, authorLogin: "another-user", headRefOid: newHead, baseRefOid: "b".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+    getPullRequestChecks: async () => [],
+    run: async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: args.includes("GET") ? JSON.stringify([{ body, user: { login: "owner" }, state: "APPROVED", commit_id: headSha }]) : "{}", stderr: "" };
+    },
+  };
+  const found = await findPublishedVerdict(api, "APPROVED", pr, body, false, true);
+  expect(found).toMatchObject({ publication: "formal_review", body });
+  expect(posts).toBe(0);
 });
 
 test("non-self and disabled self-review fallback retain formal review publication", async () => {
@@ -242,13 +260,33 @@ test("an active duplicate publication reservation is never treated as confirmati
       }),
       isCurrent: async () => true, pr, body,
     });
-    expect(outcome).toEqual({ kind: "duplicate" });
+    expect(outcome).toMatchObject({ kind: "duplicate", code: "publication_duplicate_active" });
     expect(mutations).toBe(0);
   } finally {
     database.close();
   }
 });
-test("a head change after the final currentness observation prevents the formal-review POST", async () => {
+test("unknown currentness evidence defers without declaring request removal", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "Review body\n<!-- parang:unknown-currentness -->";
+    const outcome = await publishReview("APPROVED", {
+      repositories,
+      repositoryId: repository.id,
+      gateway: gateway(async () => ({ exitCode: 0, stdout: "[]", stderr: "" })),
+      isCurrent: async () => { throw new Error("provider evidence read failed"); },
+      pr,
+      body,
+    });
+    expect(outcome).toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
+    expect(repositories.listAmbiguousActionReservations()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("a head change before the final formal-review preflight prevents the formal-review POST", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -280,24 +318,24 @@ test("a head change after the final currentness observation prevents the formal-
         return true;
       },
     });
-    expect(outcome.kind).toBe("ambiguous");
+    expect(outcome).toMatchObject({ kind: "stale", code: "head_changed" });
     expect(posts).toBe(0);
   } finally {
     database.close();
   }
 });
-test("a head change before a self-review comment prevents its POST", async () => {
+test("self-review issue comments never cross the exact-head publication boundary", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    let currentHead = headSha;
-    let observations = 0;
+    const currentHead = headSha;
+    let pullReads = 0;
     let posts = 0;
     const api: GhGateway = {
       verifyUser: async () => ({ login: "owner" }),
       getPullRequest: async () => ({
-        number: pr.number, authorLogin: "owner", headRefOid: currentHead, baseRefOid: "b".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+        number: pr.number, authorLogin: "owner", headRefOid: ++pullReads >= 2 ? "c".repeat(40) : currentHead, baseRefOid: "b".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
       }),
       getPullRequestChecks: async () => [],
       run: async (args) => {
@@ -309,12 +347,9 @@ test("a head change before a self-review comment prevents its POST", async () =>
       repositories, repositoryId: repository.id, gateway: api, pr,
       body: "Canonical review body\n<!-- parang:comment-race:test -->",
       commentOnSelfReview: true,
-      isCurrent: async () => {
-        if (++observations === 3) currentHead = "c".repeat(40);
-        return true;
-      },
+      isCurrent: async () => true,
     });
-    expect(outcome.kind).toBe("ambiguous");
+    expect(outcome).toMatchObject({ kind: "stale" });
     expect(posts).toBe(0);
   } finally {
     database.close();

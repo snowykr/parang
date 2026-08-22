@@ -65,6 +65,7 @@ export type RetryReviewRequestResult = { readonly status: "requeued"; readonly s
 interface WebhookRefreshState {
   readonly pending: Map<string, { readonly repository: RepositoryConfig; readonly pullRequestNumber: number; readonly headSha: string }>;
   readonly timers: Map<string, ReturnType<typeof setTimeout>>;
+  stopped: boolean;
 }
 const webhookRefreshStates = new WeakMap<object, WebhookRefreshState>();
 const REVIEW_REQUEST_REMOVED_REASON = "Review request is no longer active for this exact head";
@@ -203,6 +204,8 @@ export function startDaemonLifecycle(
   runtime: DaemonRuntime,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
 ): DaemonLifecycleStop {
+  const retainedWebhookState = webhookRefreshStates.get(runtime as object);
+  if (retainedWebhookState !== undefined) retainedWebhookState.stopped = false;
   let stopped = false;
   let reconciling = false; let periodicReconciliation = false;
   let activeReviewWorkers = 0;
@@ -211,6 +214,7 @@ export function startDaemonLifecycle(
   let refreshingCompleted = false;
 
   const diagnose = (component: DaemonDiagnostic["component"], error: unknown): void => {
+    if (stopped && /database (?:has )?closed|closed database/i.test(error instanceof Error ? error.message : String(error))) return;
     if (runtime.diagnose) runtime.diagnose({ component, error });
     else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { component, error });
   };
@@ -257,13 +261,18 @@ export function startDaemonLifecycle(
       runtime.metrics?.reconcile("poll", "success");
       if (runtime.rateLimitGate?.isBlocked()) return;
       await recoverLegacyControllerBudgetJobs();
-      for (const action of repositories.listAmbiguousActionReservations()) {
+      for (const action of repositories.listPublicationReconciliationActions()) {
         if (stopped) break;
         const repository = repositories.getEnabledRepository(action.repositoryId);
         if (!repository) continue;
         const verdict = publicationVerdict(action.actionKey);
         if (verdict && runtime.reconcileAmbiguousPublication) {
-          await runtime.reconcileAmbiguousPublication(policyRepository(repository), action.pullRequestNumber, action.headSha, verdict, action.actionKey);
+          try {
+            await runtime.reconcileAmbiguousPublication(policyRepository(repository), action.pullRequestNumber, action.headSha, verdict, action.actionKey);
+          } catch (error) {
+            if (!stopped) diagnose("reconciliation", error);
+            continue;
+          }
           if (stopped) return;
         }
       }
@@ -291,7 +300,7 @@ export function startDaemonLifecycle(
       try {
         const cancellation = repositories.cancelDashboardJob(job.id, REVIEW_REQUEST_REMOVED_REASON);
         repositories.clearReviewRequest(job.repositoryId, job.pullRequestNumber, REVIEW_REQUEST_REMOVED_REASON, job.headSha);
-        if (cancellation.outcome === "cancelled" && job.state === "RUNNING") runtime.abortReviewJob?.(job.id, REVIEW_REQUEST_REMOVED_REASON);
+        if (cancellation.outcome === "cancelled") runtime.abortReviewJob?.(job.id, REVIEW_REQUEST_REMOVED_REASON);
       } catch (error) {
         diagnose("reconciliation", error);
       }
@@ -545,6 +554,7 @@ export function startDaemonLifecycle(
   // The durable dashboard target is read at every scheduling turn. Lowering it
   // therefore lets active workers finish naturally while preventing new claims.
   const concurrencyTarget = (): number => {
+    if (stopped) return 0;
     const durable = repositories.getDashboardConcurrencyTarget();
     if (durable !== undefined) {
       if (!Number.isSafeInteger(durable) || durable < 1 || durable > MAX_DASHBOARD_CONCURRENCY) return configuredMaxConcurrentReviews;
@@ -553,7 +563,7 @@ export function startDaemonLifecycle(
     return configuredMaxConcurrentReviews;
   };
   const review = (): void => {
-    if (runtime.rateLimitGate?.isBlocked()) return;
+    if (stopped || runtime.rateLimitGate?.isBlocked()) return;
     while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track((async () => {
@@ -604,11 +614,14 @@ export function startDaemonLifecycle(
     } catch (error) {
       diagnose("reconciliation", error);
     }
+    // Resolve durable publication intents/action reservations before discovery
+    // can admit CI work. Publication-only continuation must win this startup
+    // turn and never be mistaken for a fresh controller request.
+    await reconcile();
+    if (stopped) return;
     await discoverOpenPullRequests(refreshedExactHeads);
     if (stopped) return;
     await refreshCompletedReviews();
-    if (stopped) return;
-    await reconcile();
     if (stopped) return;
     await refreshPendingCi(refreshedExactHeads);
     if (stopped) return;
@@ -623,6 +636,17 @@ export function startDaemonLifecycle(
     stopped = true;
     clearInterval(reconciliationTimer);
     clearInterval(reviewTimer);
+    const webhookState = webhookRefreshStates.get(runtime as object);
+    if (webhookState !== undefined) {
+      webhookState.stopped = true;
+      for (const timer of webhookState.timers.values()) clearTimeout(timer);
+      webhookState.timers.clear();
+      webhookState.pending.clear();
+    }
+    // A timer callback may already be queued in the event loop even after
+    // clearInterval. Yield one macrotask so it observes `stopped` before the
+    // owner closes its database.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     // Abort/terminate controller-owned work before waiting for its promises.
     try {
       await runtime.reapControllerRuntime?.();
@@ -641,6 +665,7 @@ export function startDaemonLifecycle(
     // Allow already-queued timer callbacks to observe `stopped` before the
     // caller closes the database; they become no-ops but may still call track.
     await new Promise<void>((resolve) => queueMicrotask(resolve));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
   };
   return Object.assign(stop, { startupReady });
@@ -648,7 +673,7 @@ export function startDaemonLifecycle(
 function publicationVerdict(actionKey: string): Verdict | undefined {
   const separator = actionKey.indexOf(":");
   if (separator < 0 || (!actionKey.startsWith("publish:") && !actionKey.startsWith("publish-ci:"))) return undefined;
-  const verdict = actionKey.slice(separator + 1);
+  const verdict = actionKey.slice(separator + 1).split(":", 1)[0];
   return verdict === "OWNER_CONFIRMATION_REQUIRED" || verdict === "CHANGES_REQUESTED" || verdict === "APPROVED" ? verdict : undefined;
 }
 export async function dispatchDaemonWebhook(
@@ -745,7 +770,7 @@ export async function dispatchDaemonWebhook(
         const known = hostMatches && [...repositories.listPendingCiObservations(), ...repositories.listOpenCompletedReviewSnapshots().map((snapshot) => ({ repositoryId: snapshot.repositoryId, pullRequestNumber: snapshot.pullRequestNumber, headSha: snapshot.headSha }))]
           .some((candidate) => candidate.repositoryId === check.repositoryId && candidate.headSha.toLowerCase() === check.headSha.toLowerCase());
         if (repository && known) {
-          const state = webhookRefreshStates.get(runtime as object) ?? { pending: new Map(), timers: new Map() };
+          const state = webhookRefreshStates.get(runtime as object) ?? { pending: new Map(), timers: new Map(), stopped: false };
           webhookRefreshStates.set(runtime as object, state);
           const key = `${repository.id}:${check.headSha.toLowerCase()}`;
           const existing = state.pending.get(key);
@@ -762,11 +787,13 @@ export async function dispatchDaemonWebhook(
             }
             state.pending.set(key, { repository: policyRepository(repository), pullRequestNumber: candidate.pullRequestNumber, headSha: check.headSha });
             const timer = setTimeout(() => {
+              if (state.stopped) return;
               state.timers.delete(key);
               const item = state.pending.get(key);
               state.pending.delete(key);
               if (!item) return;
               void runtime.refreshCi(item.repository, item.pullRequestNumber, item.headSha).then(async (observation) => {
+                if (state.stopped) return;
                 if (!observation) return;
                 if (observation.repositoryId !== item.repository.id || observation.pullRequestNumber !== item.pullRequestNumber || observation.headSha.toLowerCase() !== item.headSha.toLowerCase()) throw new Error("CI refresh did not return the webhook check's exact head");
                 const requestAt = repositories.listOpenReviewRequests(item.repository.id).find((request) => request.pullRequestNumber === item.pullRequestNumber && request.headSha.toLowerCase() === item.headSha.toLowerCase())?.requestedAt;
@@ -775,7 +802,9 @@ export async function dispatchDaemonWebhook(
                   if (dispatchPassedReview) await dispatchPassedReview(effective);
                   else repositories.recordCiSnapshot(effective.repositoryId, effective.pullRequestNumber, effective.headSha, effective.status, effective.sourceUrl, effective.running);
                 } else processCiObservation(repositories, effective);
-              }).catch((error) => runtime.diagnose?.({ component: "webhook", error }));
+              }).catch((error) => {
+                if (!state.stopped) runtime.diagnose?.({ component: "webhook", error });
+              });
             }, runtime.webhookDebounceMs ?? 10_000);
             state.timers.set(key, timer);
           }

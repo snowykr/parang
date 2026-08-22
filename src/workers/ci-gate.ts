@@ -15,6 +15,10 @@ export interface CiObservation {
   readonly running?: boolean;
   /** Timestamp of the review-request event that admitted this exact-head review. */
   readonly reviewRequestAt?: string;
+  /** Stable normalized authorization evidence digest. */
+  readonly ciFingerprint?: string;
+  /** Canonical required-check evidence used to form the authorization epoch. */
+  readonly ciEvidence?: readonly { readonly name: string; readonly state: string; readonly bucket: string; readonly running?: boolean; readonly link?: string }[];
   readonly sourceUrl?: string;
   readonly baseSha?: string;
   readonly reviewConfigId?: string;
@@ -25,7 +29,12 @@ export interface CiObservation {
 export function processCiObservation(repositories: Repositories, observation: CiObservation): ReviewJob | null {
   const identity: ReviewIdentity | undefined = observation.baseSha === undefined || observation.reviewConfigId === undefined
     ? undefined
-    : { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId };
+    : {
+      baseSha: observation.baseSha,
+      reviewConfigId: observation.reviewConfigId,
+      ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }),
+      ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+    };
   return repositories.recordCiAndEnqueue(
     observation.repositoryId,
     observation.pullRequestNumber,
@@ -34,6 +43,8 @@ export function processCiObservation(repositories: Repositories, observation: Ci
     observation.sourceUrl,
     identity,
     observation.running === true,
-    observation.reviewRequestAt !== undefined,
+    false,
+    0,
+    observation.ciFingerprint,
   );
 }

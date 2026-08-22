@@ -18,7 +18,7 @@ import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, 
 import { policyReviewConfigId } from "../policy-identity.js";
 import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime, type RetryReviewRequestResult } from "./lifecycle.js";
 import type { RetryReviewOutcome } from "../../storage/repository-types.js";
-import { isLegacyControllerGenerationBudgetError } from "../../storage/repository-types.js";
+import { isLegacyControllerGenerationBudgetError, isRetryableReviewFailure } from "../../storage/repository-types.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
@@ -144,15 +144,6 @@ interface DashboardRepositoryApi {
   readonly recoverLegacyControllerBudgetJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha: string, evidenceEpoch: string) => RetryReviewOutcome;
 }
 
-function retryFailureAllowed(error: string | undefined): boolean {
-  if (error === undefined || error.length === 0) return false;
-  if (isLegacyControllerGenerationBudgetError(error)) return true;
-  if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error)) return false;
-  if (/(?:all (?:review )?lanes exhausted|transient retry budgets|legacy controller restart budget exhausted)/i.test(error)) return false;
-  if (/(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(error)) return false;
-  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(error);
-}
-
 function retryValidationOutcome(error: unknown): RetryReviewOutcome | undefined {
   if (isTransientGhError(error) || classifyGhError(error)) return undefined;
   const message = error instanceof Error ? error.message : String(error);
@@ -224,9 +215,12 @@ export function createDashboardControls(
     if (!job) return "not_found";
     if (job.publicationCommittedAt) return "blocked_publication_committed";
     if (job.error === "cancelled_by_dashboard" || job.error === "cancelled_by_chat") return "blocked_cancelled";
+    if (["request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(job.completionCode ?? "")) {
+      return job.completionCode === "ci_running" ? "ci_blocked" : "blocked_stale";
+    }
     if (/(?:all (?:review )?lanes exhausted|transient retry budgets)/i.test(job.error ?? "")) return "blocked_current_budget";
     if (/(?:ci\b|check\b)/i.test(job.error ?? "")) return "ci_blocked";
-    if (!retryFailureAllowed(job.error)) return "blocked_stale";
+    if (!isRetryableReviewFailure(job.error, job.completionCode)) return "blocked_stale";
     const repository = repositories.getEnabledRepository(job.repositoryId);
     if (!repository || repository.reviewConfigId !== job.reviewConfigId) return "blocked_stale";
     const validateRetry = runtime.retryReviewJobRequest;

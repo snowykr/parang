@@ -618,7 +618,7 @@ test("successful request discovery durably cancels an explicitly unrequested que
     await stop();
 
     expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id))
-      .toEqual({ state: "CANCELLED", error: "Review request is no longer active for this exact head" });
+      .toEqual({ state: "CANCELLED", error: "request_not_active" });
     expect(repositories.dashboardStatus().jobs).toEqual([]);
   } finally {
     database.close();
@@ -726,7 +726,7 @@ test("request cleanup cancels only the stale exact head when a pull request is r
     await stop();
 
     expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(stale.id))
-      .toEqual({ state: "CANCELLED", error: "Review request is no longer active for this exact head" });
+      .toEqual({ state: "CANCELLED", error: "request_not_active" });
   } finally {
     database.close();
   }
@@ -754,7 +754,8 @@ test("request cleanup durably cancels and aborts a stale running job", async () 
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       abortReviewJob: (jobId, reason) => {
         expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(jobId))
-          .toEqual({ state: "CANCELLED", error: reason });
+          .toEqual({ state: "CANCELLED", error: "request_not_active" });
+        void reason;
         aborts.push(jobId);
       },
       reconciliationIntervalMs: 60_000,
@@ -768,7 +769,7 @@ test("request cleanup durably cancels and aborts a stale running job", async () 
 
     expect(aborts).toEqual([job.id]);
     expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id))
-      .toEqual({ state: "CANCELLED", error: "Review request is no longer active for this exact head" });
+      .toEqual({ state: "CANCELLED", error: "request_not_active" });
   } finally {
     database.close();
   }

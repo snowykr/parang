@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 31;
+export const SCHEMA_VERSION = 34;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -538,6 +538,110 @@ CREATE TABLE review_requests (
   PRIMARY KEY (repository_id, pull_request_number)
 );
 CREATE INDEX review_requests_open ON review_requests(repository_id, cleared_at, pull_request_number);
+`,
+  },
+  {
+    version: 32,
+    sql: `
+ALTER TABLE review_requests ADD COLUMN request_epoch TEXT;
+UPDATE review_requests SET request_epoch = COALESCE(requested_at, observed_at) WHERE request_epoch IS NULL;
+CREATE INDEX review_requests_epoch ON review_requests(repository_id, pull_request_number, head_sha, request_epoch);
+
+ALTER TABLE ci_snapshots ADD COLUMN authorization_fingerprint TEXT;
+
+ALTER TABLE review_jobs ADD COLUMN evidence_epoch TEXT;
+ALTER TABLE review_jobs ADD COLUMN request_epoch TEXT;
+ALTER TABLE review_jobs ADD COLUMN ci_fingerprint TEXT;
+ALTER TABLE review_jobs ADD COLUMN policy_digest TEXT;
+ALTER TABLE review_jobs ADD COLUMN completion_code TEXT;
+ALTER TABLE review_jobs ADD COLUMN retry_not_before TEXT;
+CREATE INDEX review_jobs_evidence_epoch ON review_jobs(repository_id, pull_request_number, head_sha, evidence_epoch, state);
+
+ALTER TABLE review_runs ADD COLUMN outcome_kind TEXT;
+ALTER TABLE review_runs ADD COLUMN outcome_code TEXT;
+ALTER TABLE review_runs ADD COLUMN evidence_epoch TEXT;
+ALTER TABLE review_runs ADD COLUMN request_epoch TEXT;
+ALTER TABLE review_runs ADD COLUMN ci_fingerprint TEXT;
+ALTER TABLE review_runs ADD COLUMN phase TEXT;
+
+ALTER TABLE action_reservations ADD COLUMN evidence_epoch TEXT;
+CREATE INDEX action_reservations_reconciliation ON action_reservations(state, repository_id, pull_request_number, head_sha);
+
+CREATE TABLE review_publication_intents (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  review_config_id TEXT NOT NULL,
+  policy_digest TEXT,
+  evidence_epoch TEXT NOT NULL,
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  action_key TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('CHANGES_REQUESTED', 'APPROVED')),
+  body TEXT NOT NULL,
+  job_id TEXT REFERENCES review_jobs(id) ON DELETE SET NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING', 'COMPLETED', 'RELEASED')),
+  detail_json TEXT,
+  last_error TEXT,
+  retry_not_before TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  UNIQUE(repository_id, pull_request_number, head_sha, action_key, evidence_epoch)
+);
+CREATE INDEX review_publication_intents_reconcile ON review_publication_intents(state, retry_not_before, updated_at);
+CREATE INDEX review_publication_intents_job ON review_publication_intents(job_id, evidence_epoch, state);
+`,
+  },
+  {
+    version: 33,
+    sql: `
+ALTER TABLE review_publication_intents ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0);
+ALTER TABLE review_publication_intents ADD COLUMN retry_limit INTEGER NOT NULL DEFAULT 3 CHECK (retry_limit > 0 AND retry_limit <= 20);
+CREATE INDEX review_publication_intents_retry ON review_publication_intents(state, retry_count, retry_not_before, updated_at);
+`,
+  },
+  {
+    version: 34,
+    sql: `
+CREATE TABLE review_publication_intents_v34 (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  review_config_id TEXT NOT NULL,
+  policy_digest TEXT,
+  evidence_epoch TEXT NOT NULL,
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  action_key TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('CHANGES_REQUESTED', 'APPROVED')),
+  body TEXT NOT NULL,
+  job_id TEXT REFERENCES review_jobs(id) ON DELETE SET NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING', 'COMPLETED', 'RELEASED')),
+  detail_json TEXT,
+  last_error TEXT,
+  retry_not_before TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+  retry_limit INTEGER NOT NULL DEFAULT 3 CHECK (retry_limit > 0 AND retry_limit <= 20),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  UNIQUE(repository_id, pull_request_number, head_sha, action_key, evidence_epoch, job_id)
+);
+INSERT INTO review_publication_intents_v34
+  SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest,
+    evidence_epoch, request_epoch, ci_fingerprint, action_key, verdict, body, job_id, state, detail_json,
+    last_error, retry_not_before, retry_count, retry_limit, created_at, updated_at, completed_at
+  FROM review_publication_intents;
+DROP TABLE review_publication_intents;
+ALTER TABLE review_publication_intents_v34 RENAME TO review_publication_intents;
+CREATE INDEX review_publication_intents_reconcile ON review_publication_intents(state, retry_not_before, updated_at);
+CREATE INDEX review_publication_intents_job ON review_publication_intents(job_id, evidence_epoch, state);
+CREATE INDEX review_publication_intents_retry ON review_publication_intents(state, retry_count, retry_not_before, updated_at);
 `,
   },
 ];

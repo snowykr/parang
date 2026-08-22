@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import { isLegacyControllerGenerationBudgetError, type ActionReservation, type AmbiguousActionReservation, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
+import { isLegacyControllerGenerationBudgetError, type ActionReservation, type AmbiguousActionReservation, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
@@ -732,12 +732,12 @@ export class Repositories extends RepositoryWork {
       .run(randomUUID(), allocationId, eventType, canonicalizeJson(detail), now());
   }
 
-  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS, jobId?: string): ActionReservation | null {
+  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS, jobId?: string, evidenceEpoch?: string): ActionReservation | null {
     return this.database.transaction(() => {
       const timestamp = now();
       const claimToken = randomUUID();
-      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json, job_id) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json, job_id = excluded.job_id WHERE action_reservations.state = 'RELEASED'")
-        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail), jobId ?? null);
+      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json, job_id, evidence_epoch) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json, job_id = excluded.job_id, evidence_epoch = excluded.evidence_epoch WHERE action_reservations.state = 'RELEASED'")
+        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail), jobId ?? null, evidenceEpoch ?? null);
       return result.changes === 1 ? { claimToken } : null;
     });
   }
@@ -789,6 +789,11 @@ export class Repositories extends RepositoryWork {
       "SELECT job_id FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?",
     ).get(repositoryId, pullRequestNumber, headSha, actionKey)?.job_id ?? undefined;
   }
+  actionReservationState(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED" | undefined {
+    return this.database.sqlite.query<{ state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED" }, [string, number, string, string]>(
+      "SELECT state FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?",
+    ).get(repositoryId, pullRequestNumber, headSha, actionKey)?.state;
+  }
   isCancelledReviewJob(jobId: string): boolean {
     return this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ? AND state = 'CANCELLED'").get(jobId) !== null;
   }
@@ -805,10 +810,12 @@ export class Repositories extends RepositoryWork {
     });
   }
 
-  markActionAmbiguous(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, claimToken: string): void {
+  markActionAmbiguous(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, claimToken: string, detail?: JsonValue): void {
     const timestamp = now();
-    const result = this.database.sqlite.query("UPDATE action_reservations SET state = 'AMBIGUOUS', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND claim_token = ? AND state = 'RESERVED' AND lease_expires_at > ?")
-      .run(repositoryId, pullRequestNumber, headSha, actionKey, claimToken, timestamp);
+    const prior = detail === undefined ? undefined : this.actionReservationDetail(repositoryId, pullRequestNumber, headSha, actionKey);
+    const merged = detail === undefined ? undefined : { ...(prior !== undefined && prior !== null && !Array.isArray(prior) && typeof prior === "object" ? prior as Record<string, JsonValue> : {}), outcome: "AMBIGUOUS", detail };
+    const result = this.database.sqlite.query("UPDATE action_reservations SET state = 'AMBIGUOUS', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = COALESCE(?, detail_json) WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND claim_token = ? AND state = 'RESERVED' AND lease_expires_at > ?")
+      .run(merged === undefined ? null : canonicalizeJson(merged), repositoryId, pullRequestNumber, headSha, actionKey, claimToken, timestamp);
     if (result.changes !== 1) throw new Error(`Action reservation ${actionKey} cannot transition to AMBIGUOUS`);
   }
   /** Returns unresolved external mutations for read-only reconciliation; it never reclaims them. */
@@ -824,6 +831,36 @@ export class Repositories extends RepositoryWork {
       pullRequestNumber: row.pull_request_number,
       headSha: row.head_sha,
       actionKey: row.action_key,
+    }));
+  }
+
+  /** Action owners/dependents that require marker reconciliation. */
+  listPublicationReconciliationActions(): readonly PublicationReconciliationAction[] {
+    const rows = this.database.sqlite.query<{
+      repository_id: string; pull_request_number: number; head_sha: string; action_key: string;
+      state: "RESERVED" | "AMBIGUOUS" | "COMPLETED"; intent_state: PublicationIntentState | null;
+      job_id: string | null; evidence_epoch: string | null;
+    }, []>(`SELECT actions.repository_id, actions.pull_request_number, actions.head_sha, actions.action_key,
+      actions.state, intents.state AS intent_state, actions.job_id, actions.evidence_epoch
+      FROM action_reservations AS actions
+      LEFT JOIN review_publication_intents AS intents
+        ON intents.repository_id = actions.repository_id
+       AND intents.pull_request_number = actions.pull_request_number
+       AND intents.head_sha = actions.head_sha
+       AND intents.action_key = actions.action_key
+       AND intents.updated_at = (SELECT MAX(latest.updated_at) FROM review_publication_intents AS latest WHERE latest.repository_id = actions.repository_id AND latest.pull_request_number = actions.pull_request_number AND latest.head_sha = actions.head_sha AND latest.action_key = actions.action_key AND latest.state IN ('RECONCILING', 'AMBIGUOUS'))
+      WHERE actions.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED')
+        AND (actions.state IN ('AMBIGUOUS', 'RESERVED') OR intents.state IN ('RECONCILING', 'AMBIGUOUS'))
+      ORDER BY actions.reserved_at, actions.id`).all();
+    return rows.map((row) => ({
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+      actionKey: row.action_key,
+      state: row.state,
+      ...(row.intent_state === null ? {} : { intentState: row.intent_state }),
+      ...(row.job_id === null ? {} : { jobId: row.job_id }),
+      ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
     }));
   }
 
@@ -905,14 +942,14 @@ export class Repositories extends RepositoryWork {
       const webhookLeaseCondition = recoverAll ? "1 = 1" : "claim_expires_at IS NULL OR claim_expires_at <= ?";
       const webhookLeaseParameters = recoverAll ? [] : [at];
       const jobError = "Worker lease expired during recovery";
-      this.database.sqlite.query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ? WHERE state = 'RUNNING' AND publication_committed_at IS NOT NULL AND (${leaseCondition})`)
-        .run(at, "Committed publication requires reconciliation", ...leaseParameters);
-      this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE publication_committed_at IS NOT NULL AND state = 'FAILED')")
-        .run(at, "Committed publication requires reconciliation");
-      this.database.sqlite.query(`UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`)
-        .run(at, jobError, ...leaseParameters);
-      const recoveredReviewJobs = this.database.sqlite.query(`UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ? WHERE state = 'RUNNING' AND (${leaseCondition})`)
-        .run(jobError, ...leaseParameters).changes;
+      this.database.sqlite.query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND publication_committed_at IS NOT NULL AND (${leaseCondition})`)
+        .run(at, "publication_reconciliation", ...leaseParameters);
+      this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, outcome_kind = 'publication_reconciliation', outcome_code = 'publication_reconciliation', phase = 'reconciliation' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE publication_committed_at IS NOT NULL AND state = 'FAILED')")
+        .run(at, "publication_reconciliation");
+      this.database.sqlite.query(`UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`)
+        .run(at, jobError, canonicalizeJson({ phase: "controller", code: "runtime_recovery", reason: jobError }), ...leaseParameters);
+      const recoveredReviewJobs = this.database.sqlite.query(`UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition})`)
+        .run(...leaseParameters).changes;
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite.query(`UPDATE outbox SET state = 'PENDING', last_error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE state = 'DISPATCHING' AND (${leaseCondition})`)
         .run(outboxError, ...leaseParameters).changes;

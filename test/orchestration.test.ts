@@ -22,7 +22,7 @@ test("a stale head prevents formal-review publication before GitHub mutation", a
     verifyUser: async () => ({ login: "owner" }), getPullRequest: async () => { throw new Error("must not read PR"); },
     getPullRequestChecks: async () => { throw new Error("must not read checks"); }, run: async () => { throw new Error("must not publish"); },
   };
-  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, body: "body" })).toEqual({ kind: "stale" });
+  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, body: "body" })).toMatchObject({ kind: "stale", code: "request_not_active" });
   expect(repositoryCalls).toEqual([]);
 });
 test("publication rechecks the exact head after reservation before mutating GitHub", async () => {
@@ -45,7 +45,7 @@ test("publication rechecks the exact head after reservation before mutating GitH
   expect(await publishReview("APPROVED", {
     repositories, repositoryId: "repo", gateway, pr, body: "body\n<!-- parang:test:APPROVED -->",
     isCurrent: async () => ++checks === 1,
-  })).toEqual({ kind: "stale" });
+  })).toMatchObject({ kind: "stale", code: "head_changed" });
   expect(calls).toEqual(["reserve", "release"]);
 });
 test("CI polling persists PENDING before scheduling exactly one PASSED current-head review", () => {

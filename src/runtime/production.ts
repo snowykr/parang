@@ -6,8 +6,9 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import type { CompletedReviewObservation, CompletedReviewState, Repositories, RetryableFailedJob } from "../storage/repositories.js";
+import type { ReviewCompletion, ReviewEvidenceEpoch } from "../storage/repository-types.js";
 import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
-import { processCiObservation, type CiObservation } from "../workers/ci-gate.js";
+import type { CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
 import type { RetryReviewRequestResult } from "../cli/daemon/lifecycle.js";
 import { StructuredLogger } from "../observability/logger.js";
@@ -30,6 +31,32 @@ import { probeGjcReviewSandboxNamespace } from "../providers/gjc-review-sandbox.
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import { classifyGhError, isTransientGhError, RateLimitGate } from "../github-user/rate-limit.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
+
+function executionCompletion(
+  job: { readonly evidenceEpoch?: string; readonly requestEpoch?: string; readonly ciFingerprint?: string; readonly policyDigest?: string },
+  kind: ReviewCompletion["kind"],
+  code: string,
+  detail: JsonValue,
+  retry: ReviewCompletion["retry"],
+  phase: ReviewCompletion["phase"],
+  retryNotBefore?: string,
+): ReviewCompletion {
+  const diagnostic = detail !== null && typeof detail === "object" && !Array.isArray(detail)
+    ? { ...(detail as Record<string, JsonValue>), phase, code, ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }), ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }), ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }), ...(job.policyDigest === undefined ? {} : { policyDigest: job.policyDigest }) }
+    : { phase, code, detail };
+  return {
+    kind,
+    code,
+    detail: diagnostic,
+    retry,
+    phase,
+    ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+    ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+    ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+    ...(job.policyDigest === undefined ? {} : { policyDigest: job.policyDigest }),
+    ...(retryNotBefore === undefined ? {} : { retryNotBefore }),
+  };
+}
 
 class ControllerWorktreeOwnershipError extends Error {
   readonly classification: "active" | "ambiguous" | "refused";
@@ -163,6 +190,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     reviewRequestListCache.set(key, { list: requestedList, expiresAt: Date.now() + 250 });
     return await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha) !== undefined;
   };
+  /** Final publication authority bypasses discovery's short-lived list cache. */
+  const hasNewReviewRequestFresh = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> => {
+    if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
+    const requestedList = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
+    return await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha) !== undefined;
+  };
   const discoverCompletedReviews = async (repository: RepositoryConfig): Promise<readonly CompletedReviewObservation[]> => {
     if (repository.provider !== "github" || !gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests || !gateway.getPullRequestCommitShas) {
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
@@ -288,7 +321,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           if (confirmed.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
           if (confirmed.state === "CLOSED" || confirmed.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
           if (confirmed.state !== "OPEN" || confirmed.isDraft) { output.set(key, undefined); continue; }
-          output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
+          output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), ciFingerprint: normalizedCiFingerprint(repository, entry.headSha, confirmed.baseRefOid, checks), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
           continue;
         }
         const before = rollups.get(entry.pullRequestNumber);
@@ -300,7 +333,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         if (confirmed.state === "CLOSED" || confirmed.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
         if (confirmed.state !== "OPEN" || confirmed.isDraft) { output.set(key, undefined); continue; }
         const checks = before.checks;
-        output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
+        output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), ciFingerprint: normalizedCiFingerprint(repository, entry.headSha, confirmed.baseRefOid, checks), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
       }
       options.metrics?.api("rollup_batch", "success");
       return output;
@@ -328,6 +361,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         headSha,
         status: ciStatus(repository, checks),
         running: checks.some((check) => check.running === true),
+        ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
         failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
@@ -344,7 +378,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       return "blocked_stale";
     }
     if (observation.status === "CANCELLED") return "blocked_stale";
-    if (!await hasNewReviewRequest(repository, job.pullRequestNumber, job.headSha)) return "blocked_stale";
+    if (!await hasNewReviewRequestFresh(repository, job.pullRequestNumber, job.headSha)) return "blocked_stale";
     if (observation.running === true || (requiresPassedCi(repository) && observation.status !== "PASSED")) return "ci_blocked";
     const snapshotId = options.repositories.recordCiSnapshot(repository.id, job.pullRequestNumber, job.headSha, observation.status, observation.sourceUrl, false);
     return { status: "requeued", snapshotId, baseSha: observation.baseSha };
@@ -458,13 +492,17 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (verdict === "OWNER_CONFIRMATION_REQUIRED") {
         throw new Error("Owner-confirmation outcomes are never publishable");
       }
+      const intents = options.repositories.listReviewPublicationIntentsForAction(repository.id, pullRequestNumber, headSha, actionKey);
+      const intent = intents[0];
+      const reservationState = options.repositories.actionReservationState(repository.id, pullRequestNumber, headSha, actionKey);
+      if (reservationState === "RESERVED") return;
       if (actionKey === "publish-ci:CHANGES_REQUESTED") {
         const body = actionBody(options.repositories.actionReservationDetail(repository.id, pullRequestNumber, headSha, actionKey));
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha };
-        const existing = await findPublishedVerdict(gateway, "CHANGES_REQUESTED", pr, body, repository.commentOnSelfReview ?? true);
+        const existing = await findPublishedVerdict(gateway, "CHANGES_REQUESTED", pr, body, repository.commentOnSelfReview ?? true, true);
         if (existing) {
           options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
-          const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body });
+          const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body }, undefined, undefined, intent?.evidenceEpoch);
           if (!recovered) throw new Error("CI publication reservation cannot be recovered");
           options.repositories.completeActionReservation(repository.id, pullRequestNumber, headSha, actionKey, recovered.claimToken);
           return;
@@ -481,15 +519,38 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const body = actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail);
       const ownerJobId = options.repositories.actionReservationJobId(repository.id, pullRequestNumber, headSha, actionKey);
       if (ownerJobId !== undefined) {
-        const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true);
+        const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true, true);
         if (existing) {
           if (options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey)) {
-            const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body }, undefined, ownerJobId);
+            const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body }, undefined, ownerJobId, intent?.evidenceEpoch);
             if (!recovered) throw new Error("Publication reservation cannot be recovered after confirmation");
             options.repositories.completeActionReservation(repository.id, pullRequestNumber, headSha, actionKey, recovered.claimToken);
           }
+          for (const candidate of intents) {
+            if (candidate.state !== "COMPLETED" && candidate.state !== "RELEASED") options.repositories.updateReviewPublicationIntent(candidate.id, "COMPLETED", { phase: "reconciliation", code: "publication_reconciled" });
+          }
           options.repositories.resolvePublicationReconciledJob(ownerJobId);
-        } else options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
+          for (const candidate of intents) {
+            if (candidate.jobId !== undefined && candidate.jobId !== ownerJobId) options.repositories.resolvePublicationReconciledJob(candidate.jobId);
+          }
+        } else if (reservationState === "COMPLETED") {
+          return;
+        } else {
+          const current = await isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET));
+          const absent = options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
+          if (absent && current) {
+            for (const candidate of intents) {
+              if (candidate.jobId !== undefined) options.repositories.requeuePublicationIntentJob(candidate.jobId, candidate.id, { phase: "reconciliation", code: "publication_marker_absent" });
+            }
+          } else if (absent) {
+            for (const candidate of intents) options.repositories.updateReviewPublicationIntent(candidate.id, "RELEASED", { phase: "reconciliation", code: "publication_marker_absent", staleHead: true }, "marker absent on stale owner head");
+            await rolloverLatestHead(repository.id, pullRequestNumber, headSha);
+          } else {
+            // If durable action state changed concurrently, leave the owner
+            // for the next reconciliation turn rather than guessing.
+            return;
+          }
+        }
         return;
       }
       const outcome = await publishReview(verdict, {
@@ -506,6 +567,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (outcome.kind === "stale") {
         options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
         await rolloverLatestHead(repository.id, pullRequestNumber, headSha);
+        if (intent !== undefined) options.repositories.updateReviewPublicationIntent(intent.id, "RELEASED", outcome.detail, outcome.code);
+      } else if (outcome.kind === "published" || outcome.kind === "reconciled") {
+        if (intent !== undefined) options.repositories.updateReviewPublicationIntent(intent.id, "COMPLETED", outcome.detail);
+      } else if (outcome.kind === "deferred") {
+        if (intent !== undefined) options.repositories.updateReviewPublicationIntent(intent.id, "DEFERRED", outcome.detail, outcome.error instanceof Error ? outcome.error.message : undefined, outcome.retryNotBefore);
+      } else if (intent !== undefined) {
+        options.repositories.updateReviewPublicationIntent(intent.id, "AMBIGUOUS", outcome.detail, outcome.kind === "ambiguous" ? boundedRuntimeError(outcome.error) : outcome.code);
       }
     },
     abortReviewJob(jobId, reason): void {
@@ -518,29 +586,130 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const repository = options.repositories.getEnabledRepository(job.repositoryId);
       if (!repository || repository.provider !== "github") throw new Error("production review requires an enabled GitHub repository");
       if (!job.reviewConfigId) throw new Error("production review requires an effective review configuration");
-      if (!await hasNewReviewRequest(repository, job.pullRequestNumber)) {
-        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { reason: "Review request is no longer active for this exact head." }, completion: "cancel" };
+      // A newer requested head is still an active request. Validate request
+      // presence first, then compare the exact PR head so rollover can create
+      // one fresh exact-head job instead of misclassifying it as removal.
+      let requestActive: boolean;
+      try {
+        requestActive = await hasNewReviewRequestFresh(repository, job.pullRequestNumber);
+      } catch (error) {
+        const detail = { phase: "admission", code: "request_evidence_unavailable", reason: boundedRuntimeError(error) } as const;
+        activeJobAborters.delete(job.id);
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "retryable_lane_runtime_failure", "request_evidence_unavailable", detail, "defer", "admission") };
+      }
+      if (!requestActive) {
+        const detail = { phase: "admission", code: "review_request_removed", reason: "Review request is no longer active for this exact head." } as const;
+        activeJobAborters.delete(job.id);
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "review_request_removed", "request_not_active", detail, "none", "admission") };
       }
       const reviewConfigId = job.reviewConfigId;
       const reviewPolicyId = controllerPolicyDigestV1(preset);
+      // Resume a durable publication intent before touching any controller
+      // worktree or lane. This path is used after safe pre-POST deferral and
+      // process restart; ambiguous intents remain owned by reconciliation.
+      const resumableIntent = (["APPROVED", "CHANGES_REQUESTED"] as const)
+        .flatMap((candidate) => [
+          options.repositories.getReviewPublicationIntentForJob(repository.id, job.pullRequestNumber, job.headSha, `publish:${candidate}:${job.evidenceEpoch ?? "legacy"}`, job.id, job.evidenceEpoch),
+          options.repositories.getReviewPublicationIntentForJob(repository.id, job.pullRequestNumber, job.headSha, `publish:${candidate}`, job.id, job.evidenceEpoch),
+        ])
+        .find((candidate) => candidate !== undefined && (candidate.state === "PENDING" || candidate.state === "DEFERRED"));
+      const blockedPublicationIntent = (["APPROVED", "CHANGES_REQUESTED"] as const)
+        .flatMap((candidate) => [
+          options.repositories.getReviewPublicationIntentForJob(repository.id, job.pullRequestNumber, job.headSha, `publish:${candidate}:${job.evidenceEpoch ?? "legacy"}`, job.id, job.evidenceEpoch),
+          options.repositories.getReviewPublicationIntentForJob(repository.id, job.pullRequestNumber, job.headSha, `publish:${candidate}`, job.id, job.evidenceEpoch),
+        ])
+        .find((candidate) => candidate !== undefined && (candidate.state === "AMBIGUOUS" || candidate.state === "RECONCILING"));
+      if (blockedPublicationIntent !== undefined) {
+        const detail = { phase: "reconciliation", code: "publication_ambiguous", publicationBody: blockedPublicationIntent.body } as const;
+        activeJobAborters.delete(job.id);
+        return { verdict: blockedPublicationIntent.verdict, detail, completion: executionCompletion(job, "publication_reconciliation", "publication_ambiguous", detail, "publication", "reconciliation") };
+      }
+      if (resumableIntent !== undefined) {
+        const publicationGateway: GhGateway = {
+          ...gateway,
+          run: async (args) => {
+            if (args.includes("POST") && (!job.claimToken || !options.repositories.commitDashboardPublication(job.id, job.claimToken))) throw new DOMException("Review job was cancelled before publication", "AbortError");
+            return gateway.run(args);
+          },
+          ...(gateway.preflightFormalReview === undefined ? {} : {
+            preflightFormalReview: async (candidatePr: Parameters<NonNullable<GhGateway["preflightFormalReview"]>>[0]) => {
+              if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) throw new DOMException("Review job was cancelled before publication", "AbortError");
+              await gateway.preflightFormalReview!(candidatePr);
+              if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) throw new DOMException("Review job was cancelled before publication", "AbortError");
+            },
+          }),
+        };
+        const resumed = await publishReview(resumableIntent.verdict, {
+          repositories: options.repositories,
+          repositoryId: repository.id,
+          gateway: publicationGateway,
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, { jobId: job.id, claimToken: job.claimToken! }),
+          currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId),
+          pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
+          body: resumableIntent.body,
+          jobId: job.id,
+          evidenceEpoch: resumableIntent.evidenceEpoch,
+          ...(resumableIntent.requestEpoch === undefined ? {} : { requestEpoch: resumableIntent.requestEpoch }),
+          ...(resumableIntent.ciFingerprint === undefined ? {} : { ciFingerprint: resumableIntent.ciFingerprint }),
+          actionKey: resumableIntent.actionKey,
+          commentOnSelfReview: repository.commentOnSelfReview ?? true,
+        });
+        if (resumed.kind === "published" || resumed.kind === "reconciled") {
+          options.repositories.updateReviewPublicationIntent(resumableIntent.id, "COMPLETED", resumed.detail);
+          const detail = { phase: "publication", code: resumed.code, publicationBody: resumableIntent.body } as const;
+          activeJobAborters.delete(job.id);
+          return { verdict: resumableIntent.verdict, detail, completion: executionCompletion(job, "completed_publication", resumed.code, detail, "none", "publication") };
+        }
+        if (resumed.kind === "deferred") {
+          options.repositories.updateReviewPublicationIntent(resumableIntent.id, "DEFERRED", resumed.detail, resumed.error instanceof Error ? resumed.error.message : undefined, resumed.retryNotBefore);
+          const detail = { phase: "publication", code: resumed.code, publicationBody: resumableIntent.body } as const;
+          activeJobAborters.delete(job.id);
+          return { verdict: resumableIntent.verdict, detail, completion: executionCompletion(job, "retryable_lane_runtime_failure", resumed.code, detail, "publication", "publication", resumed.retryNotBefore) };
+        }
+        if (resumed.kind === "ambiguous" || resumed.kind === "duplicate") {
+          options.repositories.updateReviewPublicationIntent(resumableIntent.id, "AMBIGUOUS", resumed.detail, resumed.kind === "ambiguous" ? boundedRuntimeError(resumed.error) : resumed.code);
+          const detail = { phase: "reconciliation", code: resumed.code, publicationBody: resumableIntent.body } as const;
+          activeJobAborters.delete(job.id);
+          return { verdict: resumableIntent.verdict, detail, completion: executionCompletion(job, resumed.kind === "duplicate" ? "publication_duplicate" : "publication_reconciliation", resumed.code, detail, "publication", "reconciliation") };
+        }
+        const detail = { phase: "publication", code: resumed.code, publicationBody: resumableIntent.body } as const;
+        if (resumed.code === "ci_running") {
+          options.repositories.updateReviewPublicationIntent(resumableIntent.id, "DEFERRED", detail, resumed.code);
+          activeJobAborters.delete(job.id);
+          return { verdict: resumableIntent.verdict, detail, completion: executionCompletion(job, "ci_running", "ci_running", detail, "defer", "publication") };
+        }
+        options.repositories.updateReviewPublicationIntent(resumableIntent.id, "RELEASED", resumed.detail, resumed.code);
+        const kind: ReviewCompletion["kind"] = resumed.code === "head_changed" ? "stale_head" : resumed.code === "base_changed" ? "stale_base" : resumed.code === "review_config_changed" || resumed.code === "controller_policy_changed" ? "stale_policy" : "review_request_removed";
+        activeJobAborters.delete(job.id);
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, kind, resumed.code, detail, "none", "publication") };
+      }
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       if (checks.some((check) => check.running === true)) {
-        options.repositories.recordCiAndEnqueue(job.repositoryId, job.pullRequestNumber, job.headSha, ciStatus(repository, checks), undefined, { baseSha: job.baseSha, reviewConfigId }, true);
+        options.repositories.recordCiSnapshot(job.repositoryId, job.pullRequestNumber, job.headSha, ciStatus(repository, checks), undefined, true, normalizedCiFingerprint(repository, job.headSha, job.baseSha, checks));
+        activeJobAborters.delete(job.id);
         return {
           verdict: "OWNER_CONFIRMATION_REQUIRED",
-          detail: { reason: "CI is still running for this exact head." },
-          completion: "cancel",
+          detail: { phase: "admission", code: "ci_running", reason: "CI is still running for this exact head." },
+          completion: executionCompletion(job, "ci_running", "ci_running", { phase: "admission", code: "ci_running", reason: "CI is still running for this exact head." }, "defer", "admission"),
         };
       }
-      if (repository.reviewConfigId !== reviewConfigId || pr.state !== "OPEN" || pr.isDraft || pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() || (requiresPassedCi(repository) && !ciProofPassed(repository, checks))) {
+      if (repository.reviewConfigId !== reviewConfigId || (job.policyDigest !== undefined && job.policyDigest !== reviewPolicyId) || pr.state !== "OPEN" || pr.isDraft || pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() || (requiresPassedCi(repository) && !ciProofPassed(repository, checks))) {
+        const code = pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ? "head_changed"
+          : pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ? "base_changed"
+            : repository.reviewConfigId !== reviewConfigId ? "review_config_changed"
+              : (job.policyDigest !== undefined && job.policyDigest !== reviewPolicyId) ? "controller_policy_changed"
+                : "ci_not_authorized";
+        const kind: ReviewCompletion["kind"] = code === "head_changed" ? "stale_head" : code === "base_changed" ? "stale_base" : code === "review_config_changed" || code === "controller_policy_changed" ? "stale_policy" : "stale_request";
+        const detail = { phase: "admission", code, reason: "Review job became stale before controller execution.", observedHeadSha: pr.headRefOid, observedBaseSha: pr.baseRefOid } as const;
         if (pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() || pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()) {
           await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
         }
+        activeJobAborters.delete(job.id);
         return {
           verdict: "OWNER_CONFIRMATION_REQUIRED",
-          detail: { reason: "Review job became stale before controller execution." },
-          completion: "cancel",
+          detail,
+          completion: executionCompletion(job, kind, code, detail, "none", "admission"),
         };
       }
       const requestedControllerSessionId = randomUUID();
@@ -622,7 +791,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
             // An active or unresolved owner is never canceled by the retrying
             // caller. Leave its durable reservation intact; reconciliation or
             // the owner itself must establish terminal state.
-            return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { reason: error.message }, completion: "cancel" };
+            const code = error.classification === "active" ? "worktree_owner_active" : "worktree_owner_ambiguous";
+            const detail = { phase: "controller", code, reason: error.message } as const;
+            return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "retryable_lane_runtime_failure", code, detail, "none", "controller") };
           }
           options.repositories.cancelReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message);
           throw error;
@@ -648,9 +819,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       });
       } catch (error) {
         if (isSnapshotCapacityError(error)) {
+          const detail = { phase: "controller", code: "snapshot_capacity_exceeded", reason: "Exact-head snapshot exceeds a review authority limit.", limitation: snapshotCapacityDetail(error.message) } as const;
           return {
             verdict: "OWNER_CONFIRMATION_REQUIRED",
-            detail: { reason: "Exact-head snapshot exceeds a review authority limit.", limitation: snapshotCapacityDetail(error.message) },
+            detail,
+            completion: executionCompletion(job, "lane_exhausted", "snapshot_capacity_exceeded", detail, "none", "controller"),
           };
         }
         throw error;
@@ -717,10 +890,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       });
       } catch (error) {
         if (error instanceof GjcLaneGenerationExhaustedError) {
+          const detail = { phase: "controller", code: "controller_lanes_exhausted", reason: error.message, lanes: error.results.map((result) => ({ lane: result.lane, status: result.status, output: result.output.slice(0, 1_000), outputDigest: result.outputDigest })) } as const;
           return {
             verdict: "OWNER_CONFIRMATION_REQUIRED",
-            detail: { reason: error.message, lanes: error.results.map((result) => ({ lane: result.lane, status: result.status, output: result.output.slice(0, 1_000), outputDigest: result.outputDigest })) },
-            completion: "cancel",
+            detail,
+            completion: executionCompletion(job, "lane_exhausted", "controller_lanes_exhausted", detail, "none", "controller"),
           };
         }
         if (error instanceof Error && error.name === "AbortError") {
@@ -730,16 +904,22 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
             headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation,
           }, error.message || "Review generation aborted");
           if (job.claimToken && options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
-            options.repositories.cancelReviewJob(job.id, job.claimToken, error.message || "Review generation aborted");
+            const detail = { phase: "operator", code: "claim_cancelled", reason: error.message || "Review generation aborted" } as const;
+            options.repositories.cancelReviewJob(job.id, job.claimToken, "claim_cancelled", detail, executionCompletion(job, "claim_cancelled", "claim_cancelled", detail, "none", "operator"));
           }
+        }
+        if (isTransientGhError(error) || classifyGhError(error) || /(?:timeout|timed out|network|transport|worker|sandbox|broker|ECONN|EAI_|temporar)/i.test(error instanceof Error ? error.message : String(error))) {
+          const detail = { phase: "controller", code: "controller_runtime_transient", reason: boundedRuntimeError(error) } as const;
+          return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "retryable_lane_runtime_failure", "controller_runtime_transient", detail, "controller", "controller") };
         }
         throw error;
       }
       if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+        const detail = { phase: "operator", code: "claim_cancelled", reason: "Review job was cancelled before publication." } as const;
         return {
           verdict: "OWNER_CONFIRMATION_REQUIRED",
-          detail: { reason: "Review job was cancelled before publication." },
-          completion: "cancel",
+          detail,
+          completion: executionCompletion(job, "claim_cancelled", "claim_cancelled", detail, "none", "operator"),
         };
       }
       const ciEvidence = requiresPassedCi(repository)
@@ -762,6 +942,32 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         marker: `review:${job.headSha}:${snapshot.digest.slice(0, 16)}`,
       });
       let publication: Awaited<ReturnType<typeof publishReview>> | undefined;
+      const publicationVerdict = decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED";
+      const durableEpoch: ReviewEvidenceEpoch = options.repositories.getReviewEvidenceEpoch(job.repositoryId, job.pullRequestNumber, job.headSha, {
+        baseSha: job.baseSha,
+        reviewConfigId,
+        policyDigest: job.policyDigest ?? reviewPolicyId,
+        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+      });
+      const evidenceEpoch = job.evidenceEpoch ?? durableEpoch.digest;
+      const publicationIntent = body === undefined ? undefined : options.repositories.upsertReviewPublicationIntent({
+        repositoryId: repository.id,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        reviewConfigId,
+        policyDigest: reviewPolicyId,
+        evidenceEpoch,
+        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        actionKey: `publish:${publicationVerdict}:${evidenceEpoch}`,
+        verdict: publicationVerdict,
+        body,
+        jobId: job.id,
+        state: "PENDING",
+        detail: { phase: "publication", code: "publication_intent_pending", evidenceEpoch },
+      });
       try {
       const publicationLiveClaim = job.claimToken === undefined ? undefined : { jobId: job.id, claimToken: job.claimToken };
       const publicationGateway: GhGateway = {
@@ -784,7 +990,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           },
         }),
       };
-      publication = body === undefined ? undefined : await publishReview(decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED", {
+      publication = body === undefined ? undefined : await publishReview(publicationVerdict, {
         repositories: options.repositories,
         repositoryId: repository.id,
         gateway: publicationGateway,
@@ -793,9 +999,17 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         } : {
           isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim),
         }),
+        currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
         body,
         jobId: job.id,
+        evidenceEpoch,
+        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        baseSha: job.baseSha,
+        reviewConfigId,
+        policyDigest: reviewPolicyId,
+        ...(publicationIntent === undefined ? {} : { publicationIntentId: publicationIntent.id }),
         commentOnSelfReview: repository.commentOnSelfReview ?? true,
       });
       if (body !== undefined) options.metrics?.api("publish", "success");
@@ -805,47 +1019,80 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       }
       if (publication?.kind === "ambiguous") {
         if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+          const detail = { phase: "operator", code: "claim_cancelled", reason: "Review job was cancelled before publication." } as const;
           return {
             verdict: "OWNER_CONFIRMATION_REQUIRED",
-            detail: { reason: "Review job was cancelled before publication." },
-            completion: "cancel",
+            detail,
+            completion: executionCompletion(job, "claim_cancelled", "claim_cancelled", detail, "none", "operator"),
           };
         }
-        throw publication.error instanceof Error ? publication.error : new Error("Formal review publication is ambiguous");
+        if (publicationIntent !== undefined) options.repositories.updateReviewPublicationIntent(publicationIntent.id, "AMBIGUOUS", publication.detail, publication.error instanceof Error ? publication.error.message : String(publication.error));
+        const detail = { ...decision, ...(body === undefined ? {} : { publicationBody: body }), phase: "publication", code: publication.code, publicationError: publication.error instanceof Error ? publication.error.message.slice(0, 2_000) : String(publication.error).slice(0, 2_000) } as const;
+        return {
+          verdict: publicationVerdict,
+          detail,
+          completion: executionCompletion(job, "publication_reconciliation", publication.code, detail, "publication", "reconciliation"),
+        };
       }
-      if (body !== undefined && (publication === undefined || publication.kind === "duplicate")) {
+      if (body !== undefined && publication?.kind === "duplicate") {
         // A duplicate reservation is never safe to replay. Lease reconciliation
         // demotes expired owners to AMBIGUOUS; the periodic reconciler owns the
         // marker/verdict/commit evidence check and job resolution.
         options.repositories.reconcileExpiredLeases();
+        if (publicationIntent !== undefined) options.repositories.updateReviewPublicationIntent(publicationIntent.id, "RECONCILING", publication.detail, publication.code);
+        const detail = { ...decision, ...(body === undefined ? {} : { publicationBody: body }), phase: "reconciliation", code: publication.code, reason: "Formal review publication is already owned and requires reconciliation." } as const;
         return {
-          verdict: decision.decision === "APPROVED" ? "APPROVED" : decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "OWNER_CONFIRMATION_REQUIRED",
-          detail: { ...decision, publicationBody: body, reason: "Formal review publication is already owned and requires reconciliation." },
-          completion: "cancel",
+          verdict: publicationVerdict,
+          detail,
+          completion: executionCompletion(job, "publication_duplicate", publication.code, detail, "publication", "reconciliation"),
+        };
+      }
+      if (publication?.kind === "deferred") {
+        if (publicationIntent !== undefined) options.repositories.updateReviewPublicationIntent(publicationIntent.id, "DEFERRED", publication.detail, publication.error instanceof Error ? publication.error.message : undefined, publication.retryNotBefore);
+        const detail = { ...decision, ...(body === undefined ? {} : { publicationBody: body }), phase: "publication", code: publication.code, ...(publication.retryNotBefore === undefined ? {} : { retryNotBefore: publication.retryNotBefore }) } as const;
+        return {
+          verdict: publicationVerdict,
+          detail,
+          completion: executionCompletion(job, "retryable_lane_runtime_failure", publication.code, detail, "publication", "publication", publication.retryNotBefore),
         };
       }
       if (publication?.kind === "stale") {
+        if (publication.code === "ci_running") {
+          if (publicationIntent !== undefined) options.repositories.updateReviewPublicationIntent(publicationIntent.id, "DEFERRED", publication.detail, publication.code);
+          const detail = { ...decision, ...(body === undefined ? {} : { publicationBody: body }), phase: "publication", code: "ci_running" } as const;
+          return { verdict: publicationVerdict, detail, completion: executionCompletion(job, "ci_running", "ci_running", detail, "defer", "publication") };
+        }
+        if (publicationIntent !== undefined) options.repositories.updateReviewPublicationIntent(publicationIntent.id, "RELEASED", publication.detail, publication.code);
         if (options.repositories.hasCommittedPublication(job.id)) {
           return {
-            verdict: decision.decision === "APPROVED" ? "APPROVED" : decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "OWNER_CONFIRMATION_REQUIRED",
+            verdict: publicationVerdict,
             detail: body === undefined ? decision : { ...decision, publicationBody: body },
           };
         }
         if (!job.claimToken || !options.repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+          const detail = { phase: "operator", code: "claim_cancelled", reason: "Review job was cancelled before publication." } as const;
           return {
             verdict: "OWNER_CONFIRMATION_REQUIRED",
-            detail: { reason: "Review job was cancelled before publication." },
-            completion: "cancel",
+            detail,
+            completion: executionCompletion(job, "claim_cancelled", "claim_cancelled", detail, "none", "operator"),
           };
         }
-        const observation = await refreshCi({ ...repository, enabled: repository.enabled ?? true }, job.pullRequestNumber, job.headSha);
-        if (observation && await hasNewReviewRequest(repository, job.pullRequestNumber, job.headSha)) processCiObservation(options.repositories, observation);
-        else await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
+        if (publication.code === "head_changed" || publication.code === "base_changed") await rolloverLatestHead(job.repositoryId, job.pullRequestNumber, job.headSha);
+        const detail = { ...decision, ...(body === undefined ? {} : { publicationBody: body }), phase: "publication", code: publication.code, reason: "Publication evidence became stale." } as const;
+        const kind: ReviewCompletion["kind"] = publication.code === "head_changed" ? "stale_head" : publication.code === "base_changed" ? "stale_base" : publication.code === "review_config_changed" || publication.code === "controller_policy_changed" ? "stale_policy" : publication.code === "request_not_active" ? "review_request_removed" : "stale_request";
+        return {
+          verdict: "OWNER_CONFIRMATION_REQUIRED",
+          detail,
+          completion: executionCompletion(job, kind, publication.code, detail, "none", "publication"),
+        };
       }
+      if (publicationIntent !== undefined) options.repositories.updateReviewPublicationIntent(publicationIntent.id, "COMPLETED", publication?.detail, undefined);
+      const completedDetail = body === undefined ? decision : { ...decision, publicationBody: body };
+      const completionDetail = { phase: "publication", code: publication?.code ?? "publication_confirmed", evidenceEpoch, result: completedDetail } as const;
       return {
         verdict: decision.decision === "APPROVED" ? "APPROVED" : decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "OWNER_CONFIRMATION_REQUIRED",
-        detail: body === undefined ? decision : { ...decision, publicationBody: body },
-        ...(publication?.kind === "stale" ? { completion: "cancel" as const } : {}),
+        detail: completedDetail,
+        completion: executionCompletion(job, "completed_publication", publication?.code ?? "publication_confirmed", completionDetail, "none", "publication"),
       };
       } finally {
       activeJobAborters.delete(job.id);
@@ -874,7 +1121,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) ||
       (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) ||
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return false;
-    if (!await hasNewReviewRequest(repository, pullRequestNumber, headSha)) return false;
+    if (!await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return false;
     const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     return (liveClaim === undefined || (liveClaim.claimToken !== undefined && options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) &&
@@ -884,6 +1131,25 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId &&
       !checks.some((check) => check.running === true) &&
       (!requiresPassedCi(repository) || ciProofPassed(repository, checks));
+  }
+
+  async function publicationDisposition(
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "requirePassedCi" | "requiredCiChecks">,
+    pullRequestNumber: number,
+    headSha: string,
+    baseSha: string | undefined,
+    reviewConfigId: string | undefined,
+    reviewPolicyId: string,
+  ): Promise<"head_changed" | "base_changed" | "request_not_active" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "publication_marker_absent"> {
+    const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return "head_changed";
+    if (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) return "base_changed";
+    if (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) return "review_config_changed";
+    if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return "controller_policy_changed";
+    if (observed.state !== "OPEN" || observed.isDraft || !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return "request_not_active";
+    const checks = await gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    if (checks.some((check) => check.running === true)) return "ci_running";
+    return "publication_marker_absent";
   }
 
   /** Re-observes a superseding PR head before recording its CI and scheduling a fresh exact-head review. */
@@ -899,6 +1165,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       confirmed.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
       confirmed.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
       confirmed.headRefOid.toLowerCase() === staleHeadSha.toLowerCase()) return;
+    if (!await hasNewReviewRequestFresh(repository, pullRequestNumber, confirmed.headRefOid)) return;
+    options.repositories.upsertReviewRequest({ repositoryId, pullRequestNumber, headSha: confirmed.headRefOid, source: "poll" });
     const currentRepository = options.repositories.getEnabledRepository(repositoryId);
     if (!currentRepository || currentRepository.provider !== "github" || !currentRepository.reviewConfigId) return;
     const status = ciStatus(currentRepository, checks);
@@ -943,6 +1211,23 @@ function isSnapshotCapacityError(error: unknown): error is ExactHeadSnapshotErro
 }
 function snapshotCapacityDetail(message: string): string {
   return message.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 240);
+}
+function boundedRuntimeError(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 2_000);
+}
+function normalizedCiFingerprint(
+  repository: Pick<RepositoryConfig, "requiredCiChecks">,
+  headSha: string,
+  baseSha: string,
+  checks: readonly { readonly name: string; readonly state: string; readonly bucket: string; readonly running?: boolean; readonly link: string | null }[],
+): string {
+  const required = [...(repository.requiredCiChecks ?? [])].sort();
+  const requiredSet = new Set(required);
+  const evidence = checks
+    .filter((check) => required.length === 0 || requiredSet.has(check.name))
+    .map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, running: check.running === true, ...(check.link === null ? {} : { link: check.link }) }))
+    .sort((left, right) => canonicalizeJson(left).localeCompare(canonicalizeJson(right)));
+  return sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), baseSha: baseSha.toLowerCase(), requiredChecks: required, evidence }));
 }
 
 function actionBody(detail: JsonValue | undefined): string {

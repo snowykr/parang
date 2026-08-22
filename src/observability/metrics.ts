@@ -109,6 +109,14 @@ export class ControlPlaneMetrics {
   synthesis(outcome: "succeeded" | "failed"): void { this.registry.counter("parang_synthesis_total", "Synthesis outcomes", { outcome }); }
   finalObservation(status: "pending" | "passed" | "failed" | "cancelled"): void { this.registry.counter("parang_final_observations_total", "Final exact-head observations", { status }); }
   api(operation: "refresh_ci" | "publish" | "discover_open" | "discover_completed" | "rollup_batch", outcome: "success" | "failure" | "rate_limited"): void { this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome }); }
+  completion(outcome: string, phase: string): void {
+    const boundedOutcome = outcome.replace(/[^a-z0-9_]/gi, "_").slice(0, 48) || "unknown";
+    const boundedPhase = phase.replace(/[^a-z0-9_]/gi, "_").slice(0, 24) || "unknown";
+    this.registry.counter("parang_review_completions_total", "Durable review execution dispositions", { outcome: boundedOutcome, phase: boundedPhase });
+  }
+  publicationReconciliation(outcome: "confirmed" | "absent" | "ambiguous" | "duplicate" | "deferred"): void {
+    this.registry.counter("parang_publication_reconciliation_total", "Formal publication reconciliation outcomes", { outcome });
+  }
   githubRateLimit(kind: "graphql_primary" | "rest_primary" | "secondary"): void { this.registry.counter("parang_github_rate_limits_total", "GitHub rate-limit responses", { kind }); }
   githubBlockedSeconds(value: number): void { this.registry.gauge("parang_github_rate_limit_blocked_seconds", "Seconds remaining in the GitHub rate-limit gate", value); }
   webhookEvent(event: "pull_request" | "pull_request_review" | "check_run" | "check_suite", outcome: "accepted" | "ignored" | "duplicate" | "failure"): void { this.registry.counter("parang_webhook_events_total", "GitHub webhook event outcomes", { event, outcome }); }

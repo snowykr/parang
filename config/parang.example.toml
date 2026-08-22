@@ -43,7 +43,7 @@ requirePassedCi = true
 # Exact names of checks that must appear once and pass. Empty requires at least
 # one observed non-needs-human check and requires every such check to pass.
 requiredCiChecks = []
-# Default true. Set false to keep self-review results out of PR comments.
+# Default true. Exact-head safety rejects unbound self-review PR comments; set false to disable the fallback explicitly.
 commentOnSelfReview = true
 
 # Disabled repositories remain configured but are not polled.

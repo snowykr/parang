@@ -1,5 +1,7 @@
 import type { OutboxMessage, ReviewJob } from "../storage/repositories.js";
 import type { Repositories } from "../storage/repositories.js";
+import { assertReviewCompletion, type ReviewCompletion } from "../storage/repository-types.js";
+export type { ReviewCompletion as ReviewExecutionOutcome } from "../storage/repository-types.js";
 
 export interface ScheduledWork {
   readonly review: ReviewJob | null;
@@ -7,8 +9,8 @@ export interface ScheduledWork {
 export interface ReviewExecution {
   readonly verdict: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
   readonly detail: import("../contracts/canonical.js").JsonValue;
-  /** A stale exact-head publication cancels rather than falsely completing the job. */
-  readonly completion?: "complete" | "cancel";
+  /** Explicit durable disposition; no caller reason is collapsed to generic stale text. */
+  readonly completion?: ReviewCompletion;
 }
 
 function isCancellation(error: unknown): boolean {
@@ -32,23 +34,62 @@ export async function runOneReview(
   if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
   if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
   if (!repositories.getEnabledRepository(job.repositoryId)) {
-    repositories.failReviewJob(job.id, job.claimToken, "Repository disabled");
+    const detail = { phase: "operator", code: "operator_stopped", reason: "Repository disabled" } as const;
+    repositories.failReviewJob(job.id, job.claimToken, "operator_stopped", detail, { kind: "operator_stopped", code: "operator_stopped", detail, retry: "none", phase: "operator" });
     return true;
   }
   try {
     const result = await execute(job);
     if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
-      if (result.completion === "cancel") repositories.cancelReviewJob(job.id, job.claimToken, "Formal review publication became stale");
-      else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, result.detail);
+      if (result.completion !== undefined) assertReviewCompletion(result.completion);
+      const durableDetail = result.completion?.detail ?? result.detail;
+      if (result.completion === undefined || result.completion.kind === "completed_publication") {
+        repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
+      } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
+        repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
+      } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.retry === "controller") {
+        repositories.retryReviewJob(job.id, job.claimToken, result.completion.code, 3, durableDetail, result.completion);
+      } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.retry === "publication") {
+        repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
+      } else if (result.completion.kind === "publication_reconciliation" || result.completion.kind === "publication_duplicate") {
+        // A possibly-mutating publication is terminal for controller
+        // execution. Reconciliation owns the durable intent and must not
+        // consume another controller attempt.
+        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
+      } else if (result.completion.kind === "lane_exhausted") {
+        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
+      } else {
+        repositories.cancelReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
+      }
     }
   } catch (error) {
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {
-      repositories.cancelReviewJob(job.id, job.claimToken, message || "Review generation cancelled");
+      const code = message.toLowerCase().includes("dashboard") || message.toLowerCase().includes("operator") ? "operator_stopped" : "claim_cancelled";
+      repositories.cancelReviewJob(job.id, job.claimToken, code, { phase: "operator", code, reason: message || "Review generation cancelled" }, {
+        kind: code === "operator_stopped" ? "operator_stopped" : "claim_cancelled",
+        code,
+        detail: { phase: "operator", code, reason: message || "Review generation cancelled" },
+        retry: "none",
+        phase: "operator",
+        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+      });
       return true;
     }
-    repositories.retryReviewJob(job.id, job.claimToken, message);
+    const detail = { phase: "controller", code: "runtime_failure", error: message } as const;
+    repositories.retryReviewJob(job.id, job.claimToken, message, 3, detail, {
+      kind: "retryable_lane_runtime_failure",
+      code: "runtime_failure",
+      detail,
+      retry: "controller",
+      phase: "controller",
+      ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+      ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+      ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+    });
     throw error;
   }
   return true;

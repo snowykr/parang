@@ -17,7 +17,7 @@ export interface RepositoryConfig {
   readonly requirePassedCi?: boolean;
   /** Exact current check names which must each occur once and pass before review. */
   readonly requiredCiChecks?: readonly string[];
-  /** Whether a self-review is published as a pull-request comment. */
+  /** Whether self-review publication is requested; unbound PR comments fail closed under exact-head policy. */
   readonly commentOnSelfReview?: boolean;
 
   /** Stable identifier for the complete review policy/configuration generation. */
