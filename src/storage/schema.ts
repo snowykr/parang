@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 35;
+export const SCHEMA_VERSION = 36;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -659,6 +659,109 @@ UPDATE repositories
       webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END
   WHERE use_webhook = 0;
 CREATE INDEX IF NOT EXISTS repositories_webhook_convergence ON repositories(use_webhook, webhook_state, webhook_next_attempt_at, updated_at);
+`,
+  },
+  {
+    version: 36,
+    sql: `
+WITH eligible_jobs AS (
+  SELECT j.id, j.repository_id, j.pull_request_number, j.head_sha, j.base_sha
+  FROM review_jobs AS j
+  WHERE j.state = 'FAILED'
+    AND j.completion_code = 'controller_lanes_exhausted'
+    AND j.publication_committed_at IS NULL
+    AND NOT EXISTS (
+      SELECT 1
+      FROM review_publication_intents AS p
+      WHERE (p.job_id = j.id OR (p.job_id IS NULL AND p.repository_id = j.repository_id AND p.pull_request_number = j.pull_request_number AND p.head_sha = j.head_sha))
+        AND p.state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING', 'COMPLETED')
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM action_reservations AS a
+      WHERE (a.job_id = j.id OR (a.job_id IS NULL AND a.repository_id = j.repository_id AND a.pull_request_number = j.pull_request_number AND a.head_sha = j.head_sha))
+        AND a.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED')
+    )
+), session_candidates AS (
+  SELECT j.id AS job_id, s.id AS session_id, s.generation, s.updated_at,
+    CASE WHEN s.job_id = j.id THEN 1 ELSE 0 END AS owned
+  FROM eligible_jobs AS j
+  JOIN review_sessions AS s
+    ON s.job_id = j.id
+    OR (s.job_id IS NULL AND s.repository_id = j.repository_id AND s.pull_request_number = j.pull_request_number AND s.head_sha = j.head_sha AND s.base_sha = j.base_sha)
+), latest_lane_rows AS (
+  SELECT c.job_id, c.session_id, c.generation, a.id, a.lane, a.state, a.terminal_json, a.error,
+    ROW_NUMBER() OVER (PARTITION BY c.job_id, c.session_id, c.generation, a.lane ORDER BY a.attempt DESC, a.updated_at DESC, a.rowid DESC) AS lane_rank
+  FROM session_candidates AS c
+  JOIN review_lane_allocations AS a ON a.session_id = c.session_id AND a.generation = c.generation
+), latest_lane_diagnostics AS (
+  SELECT l.*,
+    lower(COALESCE(json_extract(l.terminal_json, '$.rootCause'), '') || ' ' || COALESCE(json_extract(l.terminal_json, '$.evidence'), '') || ' ' || COALESCE(json_extract(l.terminal_json, '$.error'), '') || ' ' || COALESCE(l.error, '')) AS evidence_text
+  FROM latest_lane_rows AS l
+  WHERE l.lane_rank = 1
+), complete_generations AS (
+  SELECT job_id, session_id, generation
+  FROM latest_lane_diagnostics
+  GROUP BY job_id, session_id, generation
+  HAVING COUNT(*) = 5
+    AND COUNT(DISTINCT lane) = 5
+    AND SUM(CASE
+      WHEN state = 'FAILED'
+        AND json_valid(terminal_json) = 1
+        AND json_type(terminal_json, '$.category') = 'text'
+        AND json_extract(terminal_json, '$.category') = 'transport_error'
+        AND json_type(terminal_json, '$.rootError') = 'text'
+        AND json_extract(terminal_json, '$.rootError') = 'lane context contains a non-JSON value'
+        AND json_type(terminal_json, '$.retryable') = 'false'
+        AND (json_type(terminal_json, '$.legacySignature') IS NULL OR json_extract(terminal_json, '$.legacySignature') = 'lane_context_undefined_field_v1')
+        AND evidence_text NOT LIKE '%401%'
+        AND evidence_text NOT LIKE '%403%'
+        AND evidence_text NOT LIKE '%unauthoriz%'
+        AND evidence_text NOT LIKE '%forbidden%'
+        AND evidence_text NOT LIKE '%credential%'
+        AND evidence_text NOT LIKE '%auth%'
+        AND evidence_text NOT LIKE '%api key%'
+        AND evidence_text NOT LIKE '%api_key%'
+        AND evidence_text NOT LIKE '%apikey%'
+        AND evidence_text NOT LIKE '%token expired%'
+        AND evidence_text NOT LIKE '%schema%'
+        AND evidence_text NOT LIKE '%protocol%'
+        AND evidence_text NOT LIKE '%sandbox%'
+      THEN 1 ELSE 0 END) = 5
+), owned_latest AS (
+  SELECT job_id, session_id, generation
+  FROM (
+    SELECT c.job_id, c.session_id, c.generation,
+      ROW_NUMBER() OVER (PARTITION BY c.job_id ORDER BY c.generation DESC, c.updated_at DESC, c.session_id DESC) AS session_rank
+    FROM session_candidates AS c
+    WHERE c.owned = 1
+  )
+  WHERE session_rank = 1
+), detached_latest_complete AS (
+  SELECT c.job_id, c.session_id, c.generation
+  FROM (
+    SELECT g.job_id, g.session_id, g.generation,
+      ROW_NUMBER() OVER (PARTITION BY g.job_id ORDER BY g.generation DESC, g.session_id DESC) AS generation_rank
+    FROM complete_generations AS g
+    JOIN session_candidates AS c ON c.job_id = g.job_id AND c.session_id = g.session_id AND c.generation = g.generation
+    WHERE c.owned = 0
+      AND NOT EXISTS (SELECT 1 FROM owned_latest AS o WHERE o.job_id = g.job_id)
+  ) AS c
+  WHERE generation_rank = 1
+), target_generations AS (
+  SELECT o.job_id, o.session_id, o.generation
+  FROM owned_latest AS o
+  JOIN complete_generations AS g ON g.job_id = o.job_id AND g.session_id = o.session_id AND g.generation = o.generation
+  UNION ALL
+  SELECT job_id, session_id, generation FROM detached_latest_complete
+), target_allocations AS (
+  SELECT l.id
+  FROM latest_lane_diagnostics AS l
+  JOIN target_generations AS g ON g.job_id = l.job_id AND g.session_id = l.session_id AND g.generation = l.generation
+)
+UPDATE review_lane_allocations
+SET terminal_json = json_set(terminal_json, '$.legacySignature', 'lane_context_undefined_field_v1')
+WHERE id IN (SELECT id FROM target_allocations);
 `,
   },
 ];

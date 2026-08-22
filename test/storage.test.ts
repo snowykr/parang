@@ -7,7 +7,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import { migrations } from "../src/storage/schema.js";
-import { classifyLanesExhaustion, isControllerLanesExhaustedFailure, LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+import { classifyLanesExhaustion, isControllerLanesExhaustedFailure, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
@@ -411,7 +411,7 @@ test("webhook intent is durable and known-hook cleanup is idempotent", () => {
     database.close();
   }
 });
-test("the contiguous comment fallback migration enables existing repositories", async () => {
+test("contiguous storage migrations preserve existing repositories", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-storage-migration-"));
   const path = join(root, "parang.sqlite");
   try {
@@ -429,7 +429,7 @@ test("the contiguous comment fallback migration enables existing repositories", 
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 35 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 36 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -440,6 +440,99 @@ test("the contiguous comment fallback migration enables existing repositories", 
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("legacy lane-context migration stamps only exact preexisting complete generations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-lane-context-migration-"));
+  const path = join(root, "parang.sqlite");
+  const timestamp = "2000-01-01T00:00:00.000Z";
+  const headFor = (number: number): string => number.toString(16).padStart(2, "0").repeat(20);
+  const diagnostic = (lane: string, overrides: Record<string, unknown> = {}): string => JSON.stringify({ lane, category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false, ...overrides });
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+    for (const migration of migrations.slice(0, -1)) {
+      legacy.exec(migration.sql);
+      legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
+      .run("lane-context-repo", "lane-context-external", "acme", "lane-context", "main", timestamp, timestamp);
+    const insertJob = (jobId: string, pullRequestNumber: number): void => {
+      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'controller_lanes_exhausted', 'controller_lanes_exhausted')")
+        .run(jobId, "lane-context-repo", pullRequestNumber, headFor(pullRequestNumber), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, timestamp, timestamp);
+    };
+    const insertGeneration = (_jobId: string, pullRequestNumber: number, sessionId: string, generation: number, jobOwner: string | null, laneDiagnostics: readonly string[], state = "FAILED"): void => {
+      legacy.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(sessionId, "lane-context-repo", pullRequestNumber, headFor(pullRequestNumber), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, generation, `${sessionId}-task`, jobOwner, state, timestamp, timestamp, timestamp);
+      for (const [index, lane] of ["A1", "A2", "A3", "A4", "A5"].entries()) {
+        const terminalJson = laneDiagnostics[index];
+        if (terminalJson === undefined) continue;
+        legacy.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(`${sessionId}-${lane}`, sessionId, generation, lane, state, terminalJson, timestamp, timestamp, timestamp, `${sessionId}-protocol`, `${sessionId}-${lane}-protocol`, "d".repeat(64));
+      }
+    };
+
+    insertJob("legacy-exact", 101);
+    insertGeneration("legacy-exact", 101, "legacy-exact-session", 1, "legacy-exact", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
+
+    insertJob("legacy-mixed", 102);
+    insertGeneration("legacy-mixed", 102, "legacy-mixed-session", 1, "legacy-mixed", [
+      diagnostic("A1"), diagnostic("A2"), diagnostic("A3", { category: "assistant_error" }), diagnostic("A4", { category: "completion_schema", rootError: "schema mismatch" }), diagnostic("A5"),
+    ]);
+
+    insertJob("legacy-partial", 103);
+    insertGeneration("legacy-partial", 103, "legacy-partial-session", 1, "legacy-partial", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4")]);
+
+    insertJob("legacy-publication-owned", 104);
+    insertGeneration("legacy-publication-owned", 104, "legacy-publication-owned-session", 1, "legacy-publication-owned", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', 'legacy publication', ?, 'PENDING', ?, ?)")
+      .run("legacy-publication-intent", "lane-context-repo", 104, headFor(104), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, "e".repeat(64), "publish:APPROVED:legacy", "legacy-publication-owned", timestamp, timestamp);
+
+    insertJob("legacy-detached", 105);
+    insertGeneration("legacy-detached", 105, "legacy-detached-session", 1, null, [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
+
+    insertJob("legacy-owned-partial", 106);
+    insertGeneration("legacy-owned-partial", 106, "legacy-owned-partial-old", 1, null, [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
+    insertGeneration("legacy-owned-partial", 106, "legacy-owned-partial-current", 2, "legacy-owned-partial", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4")]);
+    legacy.close();
+
+    const migrated = new ParangDatabase(path);
+    const readSignature = (sessionId: string, lane: string): string | null => migrated.sqlite.query<{ legacy_signature: string | null }, [string, string]>("SELECT json_extract(terminal_json, '$.legacySignature') AS legacy_signature FROM review_lane_allocations WHERE session_id = ? AND lane = ?").get(sessionId, lane)?.legacy_signature ?? null;
+    expect(["A1", "A2", "A3", "A4", "A5"].map((lane) => readSignature("legacy-exact-session", lane))).toEqual([LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE]);
+    expect(["A1", "A2", "A3", "A4", "A5"].map((lane) => readSignature("legacy-detached-session", lane))).toEqual([LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE]);
+    for (const sessionId of ["legacy-mixed-session", "legacy-partial-session", "legacy-publication-owned-session", "legacy-owned-partial-old", "legacy-owned-partial-current"]) {
+      expect(migrated.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get(sessionId, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 0 });
+    }
+    migrated.close();
+
+    const reopened = new ParangDatabase(path);
+    expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 5 });
+    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 36 });
+    reopened.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("lane-context migration does not authorize generic failures created after migration", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, id: "post-migration-lane-context", reviewConfigId: reviewIdentity.reviewConfigId });
+    const timestamp = new Date().toISOString();
+    const headSha = "f".repeat(40);
+    database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'controller_lanes_exhausted', 'controller_lanes_exhausted')")
+      .run("post-migration-job", "post-migration-lane-context", 107, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, timestamp, timestamp);
+    database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 'FAILED', ?, ?, ?)")
+      .run("post-migration-session", "post-migration-lane-context", 107, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, "post-migration-session-task", "post-migration-job", timestamp, timestamp, timestamp);
+    for (const lane of ["A1", "A2", "A3", "A4", "A5"]) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, 1, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)")
+      .run(`post-migration-${lane}`, "post-migration-session", lane, JSON.stringify({ category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false }), timestamp, timestamp, timestamp, "post-migration-session-protocol", `post-migration-${lane}-protocol`, "d".repeat(64));
+    expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("post-migration-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 0 });
+    expect(repositories.controllerLanesExhaustionClassification("post-migration-job")).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
+  } finally {
+    database.close();
+  }
+});
+
 test("repository identity conflicts preserve the original row and its foreign-key work", () => {
   const database = new ParangDatabase(":memory:");
   try {
