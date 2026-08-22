@@ -429,7 +429,7 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 36 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 37 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -450,7 +450,7 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
   try {
     const legacy = new Database(path, { create: true, strict: true });
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
-    for (const migration of migrations.slice(0, -1)) {
+    for (const migration of migrations.filter((candidate) => candidate.version < 36)) {
       legacy.exec(migration.sql);
       legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
     }
@@ -506,7 +506,7 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
 
     const reopened = new ParangDatabase(path);
     expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 5 });
-    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 36 });
+    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 37 });
     reopened.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -823,7 +823,7 @@ test("current review request projection keeps one exact-head dashboard card acro
     repositories.recordCiAndEnqueue("projection-repo", 7, oldHead, "PASSED", undefined, reviewIdentity);
     repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: currentHead, source: "poll", requestedAt: "2026-08-21T00:01:00.000Z" });
     const transitioned = repositories.dashboardStatus();
-    const transitionedCards = [...transitioned.jobs, ...transitioned.waitingForCi, ...transitioned.completedReviews, ...transitioned.requested].filter((card) => card.pullRequestNumber === 7);
+    const transitionedCards = transitioned.cards.filter((card) => card.pullRequestNumber === 7);
     expect(transitionedCards).toHaveLength(1);
     expect(transitioned.requested).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
     repositories.recordCiSnapshot("projection-repo", 7, currentHead, "PENDING", undefined, true);
@@ -933,6 +933,31 @@ test("legacy publication-stale migration resumes a durable intent without resett
     expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
     expect(repositories.getReviewPublicationIntent(configured.id, 7, head, intent.actionKey, intent.evidenceEpoch)?.state).toBe("DEFERRED");
   } finally { database.close(); }
+});
+
+test("legacy publication terminal-to-live decisions return a typed live conflict", () => {
+  for (const kind of ["publication_resume", "controller_requeued"] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const configured = { ...repository, id: `legacy-live-conflict-${kind}`, reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
+      repositories.upsertRepository(configured);
+      const legacyHead = kind === "publication_resume" ? "7".repeat(40) : "8".repeat(40);
+      const currentHead = kind === "publication_resume" ? "9".repeat(40) : "a".repeat(40);
+      const legacy = repositories.recordCiAndEnqueue(configured.id, 71, legacyHead, "FAILED", undefined, reviewIdentity);
+      if (!legacy) throw new Error("expected legacy conflict fixture");
+      database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, legacy.id);
+      const live = repositories.recordCiAndEnqueue(configured.id, 71, currentHead, "PASSED", undefined, reviewIdentity);
+      if (!live) throw new Error("expected live conflict owner");
+      const decision = kind === "publication_resume"
+        ? { kind, intentId: "intent", detail: { code: kind } }
+        : { kind, snapshotId: repositories.recordCiSnapshot(configured.id, 71, legacyHead, "FAILED"), baseSha: reviewIdentity.baseSha, evidenceEpoch: "f".repeat(64), detail: { code: kind } };
+      expect(repositories.applyLegacyPublicationStaleDecision(legacy.id, decision)).toBe("live_conflict");
+      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({ state: "CANCELLED" });
+      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(live.id)).toEqual({ state: "QUEUED" });
+      expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? AND detail_json LIKE '%' || ? || '%'").get(`${configured.id}:71`, kind)).toEqual({ count: 1 });
+    } finally { database.close(); }
+  }
 });
 
 

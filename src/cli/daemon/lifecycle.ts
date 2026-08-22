@@ -631,6 +631,7 @@ export function startDaemonLifecycle(
       while (!stopped && activeReviewWorkers <= concurrencyTarget() && await runOneReview(repositories, async (job) => {
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
+          runtime.abortReviewJob?.(job.id, "review claim revoked");
           throw new Error(`Review job ${job.id} could not start with a live claim`);
         }
         const heartbeat = setInterval(() => {
@@ -638,10 +639,9 @@ export function startDaemonLifecycle(
             const outcome = repositories.heartbeatReviewJob(job.id, job.claimToken!);
             if (outcome === "renewed") return;
             clearInterval(heartbeat);
-            if (outcome === "expired") {
-              runtime.abortReviewJob?.(job.id, "review lease expired");
-              diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
-            }
+            const reason = outcome === "expired" ? "review lease expired" : "review claim revoked";
+            runtime.abortReviewJob?.(job.id, reason);
+            if (outcome === "expired") diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
           } catch (error) {
             clearInterval(heartbeat);
             runtime.abortReviewJob?.(job.id, "review lease lost");

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 36;
+export const SCHEMA_VERSION = 37;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -762,6 +762,68 @@ WITH eligible_jobs AS (
 UPDATE review_lane_allocations
 SET terminal_json = json_set(terminal_json, '$.legacySignature', 'lane_context_undefined_field_v1')
 WHERE id IN (SELECT id FROM target_allocations);
+`,
+  },
+  {
+    version: 37,
+    sql: `
+-- The product identity is repository + pull request, not the five-field
+-- evidence signature used to retain historical jobs. Reconcile legacy
+-- duplicates before installing the live-row invariant.
+CREATE TEMP TABLE dashboard_live_job_losers AS
+SELECT id
+FROM (
+  SELECT jobs.id,
+    ROW_NUMBER() OVER (
+      PARTITION BY jobs.repository_id, jobs.pull_request_number
+      ORDER BY CASE WHEN jobs.publication_committed_at IS NOT NULL THEN 0 ELSE 1 END,
+        jobs.requested_at DESC, jobs.rowid DESC, jobs.id DESC
+    ) AS live_rank
+  FROM review_jobs AS jobs
+  WHERE jobs.state IN ('QUEUED', 'RUNNING')
+)
+WHERE live_rank > 1;
+
+UPDATE review_lane_allocations
+SET state = 'CANCELLED', error = 'superseded_live_job', lease_token = NULL,
+    lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP,
+    finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+WHERE session_id IN (
+  SELECT id FROM review_sessions WHERE job_id IN (SELECT id FROM dashboard_live_job_losers)
+)
+AND state IN ('ALLOCATED', 'RUNNING');
+
+UPDATE review_sessions
+SET state = 'CANCELLED', cancellation_reason = 'superseded_live_job',
+    updated_at = CURRENT_TIMESTAMP, finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+WHERE job_id IN (SELECT id FROM dashboard_live_job_losers)
+  AND state IN ('ADMITTED', 'SYNTHESIZING');
+
+UPDATE review_runs
+SET state = 'CANCELLED', finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+    error = 'superseded_live_job', outcome_kind = 'claim_cancelled',
+    outcome_code = 'head_changed', phase = 'admission'
+WHERE job_id IN (SELECT id FROM dashboard_live_job_losers)
+  AND state = 'RUNNING';
+
+UPDATE review_jobs
+SET state = 'CANCELLED', finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+    error = 'superseded_live_job', completion_code = 'head_changed',
+    heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+WHERE id IN (SELECT id FROM dashboard_live_job_losers);
+
+INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+SELECT lower(hex(randomblob(16))), jobs.repository_id, 'review.live_constraint', jobs.id,
+  json_object('outcome', 'migration_superseded_live_job', 'jobId', jobs.id), CURRENT_TIMESTAMP,
+  'review.live_constraint:migration:' || jobs.id
+FROM review_jobs AS jobs
+WHERE jobs.id IN (SELECT id FROM dashboard_live_job_losers)
+ON CONFLICT DO NOTHING;
+
+DROP TABLE dashboard_live_job_losers;
+CREATE UNIQUE INDEX review_jobs_one_live_per_pull_request
+  ON review_jobs(repository_id, pull_request_number)
+  WHERE state IN ('QUEUED', 'RUNNING');
 `,
   },
 ];

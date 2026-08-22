@@ -377,7 +377,7 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
       const old = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
       const claimed = repositories.claimNextReviewJob()!;
       await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
-      repositories.cancelReviewJob(old.id, claimed.claimToken!, "Review job became stale before controller execution.");
+      if (repositories.hasLiveReviewClaim(old.id, claimed.claimToken!)) repositories.cancelReviewJob(old.id, claimed.claimToken!, "Review job became stale before controller execution.");
       expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
       expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(old.id)?.state).toBe("CANCELLED");
       if (expectedJobs === 2) {

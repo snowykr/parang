@@ -169,6 +169,7 @@ export type LegacyPublicationStaleMigrationOutcome =
   | "terminal"
   | "already_applied"
   | "not_found"
+  | "live_conflict"
   | "deferred";
 
 export type RequestedReviewCiDisposition = "awaiting_ci" | "awaiting_admission";
@@ -229,6 +230,7 @@ export interface DashboardJob {
   readonly requestedAt: string;
   readonly startedAt?: string;
   readonly finishedAt?: string;
+  readonly evidenceEpoch?: string;
   readonly error?: string;
   /** Stable typed terminal/deferred/reconciliation code. */
   readonly completionCode?: string;
@@ -264,6 +266,110 @@ export interface DashboardCompletedReview {
   readonly submittedAt: string;
   readonly tag?: "MERGED WITHOUT FIX";
 }
+
+/**
+ * One server-owned dashboard identity.  The discriminator is deliberately
+ * independent from durable job state so the renderer cannot reconstruct or
+ * rank competing feeds.  Every card is keyed by repository and pull request
+ * number and carries the exact head that authorised the projection.
+ */
+export type DashboardCardKind =
+  | "REQUESTED_AWAITING_CI"
+  | "REQUESTED_AWAITING_ADMISSION"
+  | "CI_BLOCKED"
+  | "QUEUED"
+  | "RUNNING"
+  | "COMPLETED"
+  | "INACTIVE";
+
+export interface DashboardCardBase {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly pullRequestUrl: string;
+  readonly headSha: string;
+  readonly requestedAt?: string;
+  readonly requestEpoch?: string;
+  readonly evidenceEpoch?: string;
+  readonly jobId?: string;
+  readonly priority?: number;
+  readonly cancellable: boolean;
+  readonly retryable?: boolean;
+  readonly restartable?: boolean;
+}
+
+export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
+  readonly kind: "REQUESTED_AWAITING_CI";
+  readonly lane: "Queued";
+  readonly tag: "REVIEW REQUESTED";
+  readonly copy: "Review requested · awaiting CI observation.";
+  readonly ciStatus?: CiStatus;
+}
+
+export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBase {
+  readonly kind: "REQUESTED_AWAITING_ADMISSION";
+  readonly lane: "Queued";
+  readonly tag: "CI OBSERVED";
+  readonly copy: "CI observed · awaiting admission.";
+  readonly ciStatus: CiStatus;
+}
+
+export interface DashboardCiBlockedCard extends DashboardCardBase {
+  readonly kind: "CI_BLOCKED";
+  readonly lane: "Queued";
+  readonly tag: "CI BLOCKED";
+  readonly copy: "CI checks are not authorized for review.";
+  readonly ciStatus: Exclude<CiStatus, "PASSED" | "PENDING">;
+}
+
+export type DashboardQueuedGate =
+  | { readonly kind: "NONE"; readonly tag: "QUEUED"; readonly copy: "Queued for review."; readonly retryNotBefore?: never }
+  | { readonly kind: "CI_RUNNING"; readonly tag: "CI RUNNING"; readonly copy: "Waiting for CI checks to finish."; readonly retryNotBefore?: string }
+  | { readonly kind: "RATE_LIMITED"; readonly tag: "RATE LIMITED"; readonly copy: "Retry deferred by the controller."; readonly retryNotBefore: string };
+
+export interface DashboardQueuedCard extends DashboardCardBase {
+  readonly kind: "QUEUED";
+  readonly lane: "Queued";
+  readonly gate: DashboardQueuedGate;
+  readonly tag: DashboardQueuedGate["tag"];
+  readonly copy: DashboardQueuedGate["copy"];
+  readonly retryNotBefore?: string;
+  readonly error?: string;
+}
+
+export interface DashboardRunningCard extends DashboardCardBase {
+  readonly kind: "RUNNING";
+  readonly lane: "In progress";
+  readonly tag: "IN PROGRESS";
+  readonly copy: "Review is running.";
+  readonly claimEpoch: string;
+}
+
+export interface DashboardCompletedCard extends DashboardCardBase {
+  readonly kind: "COMPLETED";
+  readonly lane: "Completed";
+  readonly tag: "APPROVED" | "CHANGES REQUESTED" | "COMMENTED" | "MERGED WITHOUT FIX";
+  readonly copy: "Review completed." | "Merged without a fix.";
+  readonly reviewState: CompletedReviewState;
+  readonly submittedAt: string;
+  readonly mergedWithoutFix?: boolean;
+}
+
+export interface DashboardInactiveCard extends DashboardCardBase {
+  readonly kind: "INACTIVE";
+  readonly lane: "Inactive";
+  readonly tag: "FAILED" | "STOPPED" | "CANCELLED";
+  readonly reason: string;
+  readonly error?: string;
+}
+
+export type DashboardCard =
+  | DashboardRequestedAwaitingCiCard
+  | DashboardRequestedAwaitingAdmissionCard
+  | DashboardCiBlockedCard
+  | DashboardQueuedCard
+  | DashboardRunningCard
+  | DashboardCompletedCard
+  | DashboardInactiveCard;
 export interface ReviewRequestProjection {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -525,6 +631,8 @@ export interface CompletedReviewObservation {
   readonly observedAt?: string;
 }
 export interface DashboardStatus {
+  /** Exactly one typed card per projected repository/pull-request identity. */
+  readonly cards: readonly DashboardCard[];
   /** Running and queued jobs are followed by failed and user-stopped jobs for the Inactive lane. */
   readonly jobs: readonly DashboardJob[];
   readonly waitingForCi: readonly DashboardWaitingCi[];

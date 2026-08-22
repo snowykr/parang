@@ -1070,6 +1070,7 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
     let releaseExecution!: () => void;
     const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
     const diagnostics: unknown[] = [];
+    const aborts: Array<{ jobId: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
       executeReview: async () => {
@@ -1078,6 +1079,7 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
         return { verdict: "APPROVED", detail: {} };
       },
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
+      abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
       reviewHeartbeatIntervalMs: 1,
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
@@ -1092,12 +1094,77 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
     await Bun.sleep(5);
     expect(heartbeatCalls).toBe(callsAfterRevocation);
     expect(diagnostics).toEqual([]);
+    expect(aborts).toEqual([{ jobId: queued!.id, reason: "review claim revoked" }]);
     releaseExecution();
     await stop();
 
     expect(database.sqlite.query<{ state: string; finished_at: string | null }, [string]>(
       "SELECT state, finished_at FROM review_jobs WHERE id = ?",
     ).get(queued!.id)).toMatchObject({ state: "CANCELLED" });
+  } finally {
+    database.close();
+  }
+});
+
+test("daemon heartbeat aborts held execution when the requested head supersedes its claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    expect(queued).not.toBeNull();
+    let beginExecution!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    let releaseExecution!: () => void;
+    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const aborts: Array<{ jobId: string; reason: string }> = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => { beginExecution(); await execution; return { verdict: "APPROVED", detail: {} }; },
+      abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
+      reviewHeartbeatIntervalMs: 1,
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await executionStarted;
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: "d".repeat(40), source: "poll" });
+    for (let attempt = 0; attempt < 20 && aborts.length === 0; attempt += 1) await Bun.sleep(2);
+    expect(aborts).toEqual([{ jobId: queued!.id, reason: "review claim revoked" }]);
+    releaseExecution();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("daemon heartbeat aborts held execution when its review request is cleared", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll" });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewIdentity);
+    expect(queued).not.toBeNull();
+    let beginExecution!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    let releaseExecution!: () => void;
+    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const aborts: Array<{ jobId: string; reason: string }> = [];
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => { beginExecution(); await execution; return { verdict: "APPROVED", detail: {} }; },
+      abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
+      reviewHeartbeatIntervalMs: 1,
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await executionStarted;
+    repositories.clearReviewRequest(repository.id, 8, "request removed", headSha);
+    for (let attempt = 0; attempt < 20 && aborts.length === 0; attempt += 1) await Bun.sleep(2);
+    expect(aborts).toEqual([{ jobId: queued!.id, reason: "review claim revoked" }]);
+    releaseExecution();
+    await stop();
   } finally {
     database.close();
   }

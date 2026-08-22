@@ -6,7 +6,7 @@ import { Repositories } from "../src/storage/repositories.js";
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 function handler(overrides: Partial<DashboardControl> = {}) {
   const controls: DashboardControl = {
-    status: () => ({ jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    status: () => ({ cards: [{ kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." }, tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false }], jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
     dismissMerged: () => "dismissed",
@@ -22,22 +22,21 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
   expect((await dashboard(new Request("http://localhost/dashboard"))).status).toBe(401);
   const page = await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }));
   expect(page.status).toBe(200);
-  expect(await page.text()).toContain("WAITING FOR CI");
+  expect(await page.text()).toContain("renderTypedCard");
   expect((await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }))).status).toBe(200);
 });
 
 test("trusted-network dashboard omits Basic authentication", async () => {
   const controls: DashboardControl = {
-    status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", dismissMerged: () => "dismissed", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
+    status: () => ({ cards: [], jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }), setPriority: () => "updated", cancel: async () => "cancelled", dismissMerged: () => "dismissed", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
   };
   expect((await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status).toBe(200);
 });
 
 test("dashboard renders a request-awaiting-admission card in Queued", async () => {
-  const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "webhook" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
-  const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
-  expect(html).toContain("REVIEW REQUESTED");
-  expect(html).toContain("REVIEW REQUESTED · AWAITING CI");
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation.", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false }], jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "webhook" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const response = await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }));
+  expect(await response.json()).toMatchObject({ cards: [{ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation." }] });
 });
 
 test("dashboard validates priority and concurrency mutations", async () => {
@@ -94,12 +93,12 @@ test("dashboard restart outcome is authenticated, precise, and accepted", async 
 });
 
 test("dashboard retry control is icon-only and precedes the PR link", async () => {
-  const dashboard = handler({ status: () => ({ jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true, restartable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "worker_failure", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "job", cancellable: false, retryable: true, restartable: true }], jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true, restartable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
   const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
-  expect(html).toContain("Retry review #");
-  expect(html).toContain("Restart review #");
-  expect(html.indexOf("topActions.append(retry)")).toBeLessThan(html.indexOf("topActions.append(link)"));
-  expect(html.indexOf("topActions.append(restart)")).toBeLessThan(html.indexOf("topActions.append(link)"));
+  expect(html).toContain("textContent='Retry'");
+  expect(html).toContain("textContent='Restart'");
+  expect(html.indexOf("actions.append(retry)")).toBeLessThan(html.indexOf("link.textContent='Open'"));
+  expect(html.indexOf("actions.append(restart)")).toBeLessThan(html.indexOf("link.textContent='Open'"));
   expect(html).toContain('id="restart-dialog"');
   expect(html).toContain('aria-labelledby="restart-title"');
   expect(html).toContain("restart-dialog");
@@ -266,23 +265,23 @@ test("dashboard completed lane renders only the server-projected review evidence
       submittedAt: "2026-08-20T00:01:00.000Z",
     }]);
     const page = await (await handler({ status: () => ({ ...status, concurrency: { target: 3, active: 0 } }) })(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
-    expect(page).toContain("stateName.startsWith('COMPLETED')");
-    expect(page).toContain("status.completedReviews");
-    expect(page).toContain("item.tag==='MERGED WITHOUT FIX'?'MERGED WITHOUT FIX':'COMPLETED · '+item.reviewState");
-    expect(page).toContain("state==='MERGED WITHOUT FIX'");
+    expect(page).toContain("renderTypedCard");
+    expect(page).toContain("drawCards");
+    expect(page).not.toContain("startsWith");
+    expect(page).not.toContain("jobsFrom(status)");
     expect(page).toContain("verdict-changes");
     expect(page).toContain("verdict-approved");
     expect(page).toContain("verdict-ci");
     expect(page).toContain("verdict-merged");
-    expect(page).toContain("state.slice('COMPLETED · '.length)");
-    expect(page).toContain("chip.textContent='CI RUNNING'");
+    expect(page).toContain("item.gate.tag");
+    expect(page).toContain("item.gate.copy");
   } finally { database.close(); }
 });
 
 test("dashboard exposes strict administration controls and renders the PR card UI", async () => {
   const calls: string[] = [];
   const dashboard = handler({
-    status: () => ({ jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
+    status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "STOPPED", reason: "cancelled_by_dashboard", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "stopped", cancellable: false }], jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
     submitReview: async (): Promise<"accepted"> => "accepted",
     repositories: {
       list: () => [{ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true }],
@@ -305,16 +304,15 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("setInterval(refresh,5000)");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("state.focusReturn");
-  expect(page).toContain("job.pullRequestUrl");
+  expect(page).toContain("item.pullRequestUrl");
   expect(page).toContain("link.target='_blank'");
   expect(page).toContain("link.rel='noopener noreferrer'");
   expect(page).toContain("Open GitHub pull request #");
   expect(page).toContain("icon-button pr-link-button");
-  expect(page).toContain("link.innerHTML='<svg viewBox=\"0 0 24 24\"");
+  expect(page).toContain("link.textContent='Open'");
   expect(page).toContain(".status-dot{display:none}");
   expect(page).toContain(".brand-mark{display:none}");
   expect(page).toContain("card-top-actions");
-  expect(page).toContain("M6 6h12v12H6V6Z");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
   expect(page).toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
   expect(page).toContain("input.dataset.requirePassedCi='true'");
@@ -322,8 +320,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("input.dataset.useWebhook='true'");
   expect(page).toContain("input.disabled=true");
   expect(page).toContain("Promise.all([refreshRepositories(),refresh(true)])");
-  expect(page).toContain("stateName.startsWith('WAITING FOR CI')");
-  expect(page).toContain("stateName==='QUEUED'||stateName.startsWith('REVIEW REQUESTED')||stateName.startsWith('CI OBSERVED')||stateName.startsWith('WAITING FOR CI')");
+  expect(page).toContain("item.gate.kind");
+  expect(page).not.toContain("startsWith");
   expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("['Inactive',[]]");
   expect(page).not.toContain("['Needs attention',[]]");
@@ -380,22 +378,24 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(10);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
-  const makeRefresh = new Function("state", "$", "draw", "call", "say", `${script.slice(refreshStart, openStopStart)};return refresh;`) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
+  const makeRefresh = new Function("state", "$", "drawCards", "call", "say", "message", `${script.slice(refreshStart, openStopStart)};return refresh;`) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
   const state: { busy: number; refreshPending: boolean } = { busy: 1, refreshPending: false };
   const stopDialog = { open: false };
   const dismissDialog = { open: false };
+  const restartDialog = { open: false };
   let requests = 0;
   let draws = 0;
   const refresh = makeRefresh(
     state,
-    (id: string) => id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : undefined,
+    (id: string) => id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : id === "restart-dialog" ? restartDialog : undefined,
     () => { draws += 1; },
     async () => { requests += 1; return {}; },
     () => {},
+    {},
   );
 
   await refresh();
@@ -574,7 +574,7 @@ test("dashboard sessions project bounded lane diagnostics without leaking termin
 });
 
 test("dashboard renders the merged-without-fix exception as a completed tag", async () => {
-  const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [{
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "COMPLETED", lane: "Completed", tag: "MERGED WITHOUT FIX", copy: "Merged without a fix.", reviewState: "CHANGES_REQUESTED", mergedWithoutFix: true, repositoryId: "repo", pullRequestNumber: 10, pullRequestUrl: "https://github.com/acme/widget/pull/10", headSha: "f".repeat(40), submittedAt: "2026-08-20T00:01:00.000Z", cancellable: false }], jobs: [], waitingForCi: [], completedReviews: [{
     repositoryId: "repo",
     pullRequestNumber: 10,
     pullRequestUrl: "https://github.com/acme/widget/pull/10",
@@ -584,15 +584,10 @@ test("dashboard renders the merged-without-fix exception as a completed tag", as
     tag: "MERGED WITHOUT FIX",
   }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
   const page = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
-  expect(page).toContain("MERGED WITHOUT FIX");
-  expect(page).toContain("state==='MERGED WITHOUT FIX'");
   expect(page).toContain("chip.classList.add('verdict-merged')");
-  expect(page).toContain("dismiss-button");
+  expect(page).toContain("mergedWithoutFix");
   expect(page).toContain("dismiss-dialog");
-  expect(page).toContain("statusName(job.state)==='MERGED WITHOUT FIX'");
-  expect(page).toContain("topActions.append(dismiss)");
-  expect(page).toContain("topActions.append(link)");
-  expect(page.indexOf("topActions.append(dismiss)")).toBeLessThan(page.indexOf("topActions.append(link)"));
+  expect(page).toContain("item.mergedWithoutFix");
   expect(page).toContain("/dashboard/api/dismiss");
 });
 
@@ -615,9 +610,7 @@ test("dashboard rejects malformed controller session ids before dispatch", async
 
 
 test("dashboard distinguishes observed terminal CI from an unobserved request", async () => {
-  const dashboard = handler({ status: () => ({ jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "poll", ciDisposition: "awaiting_admission", ciStatus: "FAILED" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
-  const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
-  expect(html).toContain("CI OBSERVED · AWAITING ADMISSION");
-  expect(html).toContain("CI observed · awaiting admission");
-  expect(html).toContain("job.ciStatus");
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "CI_BLOCKED", lane: "Queued", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: "FAILED", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false }], jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "poll", ciDisposition: "awaiting_admission", ciStatus: "FAILED" }], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const response = await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }));
+  expect(await response.json()).toMatchObject({ cards: [{ kind: "CI_BLOCKED", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: "FAILED" }] });
 });

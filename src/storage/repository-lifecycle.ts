@@ -20,6 +20,69 @@ export class RepositoryIdentityConflictError extends Error {
 export class RepositoryLifecycle {
   constructor(protected readonly database: ParangDatabase) {}
 
+  /**
+   * Revokes one live review job and every controller object linked to its
+   * claim. Callers use this inside their surrounding transaction so a
+   * superseded head cannot briefly coexist with a replacement.
+   */
+  protected cancelLiveReviewJob(jobId: string, reason: string, completionCode = reason): boolean {
+    const current = this.database.sqlite.query<{ repository_id: string; state: "QUEUED" | "RUNNING"; publication_committed_at: string | null }, [string]>(
+      "SELECT repository_id, state, publication_committed_at FROM review_jobs WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+    ).get(jobId);
+    if (!current) return false;
+    if (current.publication_committed_at !== null) return false;
+    const bounded = reason.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 2_000) || "superseded_live_job";
+    const timestamp = now();
+    this.database.sqlite.query(
+      "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ?, outcome_kind = 'claim_cancelled', outcome_code = ?, phase = 'admission' WHERE job_id = ? AND state = 'RUNNING'",
+    ).run(timestamp, bounded, completionCode, jobId);
+    const sessions = this.database.sqlite.query<{ id: string; generation: number }, [string]>(
+      "SELECT id, generation FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+    ).all(jobId);
+    for (const session of sessions) {
+      this.database.sqlite.query(
+        "UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
+      ).run(bounded, timestamp, timestamp, session.id, session.generation);
+      this.database.sqlite.query(
+        "UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+      ).run(bounded, timestamp, timestamp, session.id, session.generation);
+    }
+    const updated = this.database.sqlite.query(
+      "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+    ).run(timestamp, bounded, completionCode, jobId);
+    return updated.changes === 1;
+  }
+
+  /** Revokes every live job for a PR, optionally retaining one job identity. */
+  protected cancelLiveReviewJobs(repositoryId: string, pullRequestNumber: number, reason: string, exceptJobId?: string): number {
+    const rows = this.database.sqlite.query<{ id: string }, [string, number, string | null, string | null]>(
+      "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') AND (? IS NULL OR id != ?)",
+    ).all(repositoryId, pullRequestNumber, exceptJobId ?? null, exceptJobId ?? null);
+    let cancelled = 0;
+    for (const row of rows) if (this.cancelLiveReviewJob(row.id, reason)) cancelled += 1;
+    return cancelled;
+  }
+
+  /** Revokes live jobs for one exact head without touching a newer rollover. */
+  protected cancelLiveReviewJobsForHead(repositoryId: string, pullRequestNumber: number, headSha: string, reason: string): number {
+    const rows = this.database.sqlite.query<{ id: string }, [string, number, string]>(
+      "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND state IN ('QUEUED', 'RUNNING')",
+    ).all(repositoryId, pullRequestNumber, headSha);
+    let cancelled = 0;
+    for (const row of rows) if (this.cancelLiveReviewJob(row.id, reason)) cancelled += 1;
+    return cancelled;
+  }
+
+
+  protected auditLiveConstraintOutcome(repositoryId: string, pullRequestNumber: number, outcome: string, jobId?: string, conflictingJobId?: string): void {
+    const timestamp = now();
+    const detail = canonicalizeJson({ outcome, ...(jobId === undefined ? {} : { jobId }), ...(conflictingJobId === undefined ? {} : { conflictingJobId }) });
+    const subject = `${repositoryId}:${pullRequestNumber}`;
+    const key = `review.live_constraint:${subject}:${outcome}:${jobId ?? "none"}:${conflictingJobId ?? "none"}`;
+    this.database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, 'review.live_constraint', ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+      .run(randomUUID(), repositoryId, subject, detail, timestamp, key);
+  }
+
   upsertRepository(input: RepositoryInput): void {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
@@ -56,34 +119,30 @@ export class RepositoryLifecycle {
       if (current === null) return false;
       if (current.review_config_id === reviewConfigId && current.comment_on_self_review === bool(commentOnSelfReview)) return false;
       const timestamp = now();
-      const staleQueued = this.database.sqlite.query<{
+      const staleLive = this.database.sqlite.query<{
         id: string;
         pull_request_number: number;
         head_sha: string;
         base_sha: string;
         review_config_id: string;
-        ci_snapshot_id: string;
-      }, [string, string]>(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id
+        ci_snapshot_id: string | null;
+        authorization_status: "PENDING" | "PASSED" | "FAILED" | "CANCELLED" | null;
+        authorization_running: number | null;
+      }, [string, string]>(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id, authorization.status AS authorization_status, authorization.running AS authorization_running
         FROM review_jobs AS jobs
-        JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id
-        WHERE jobs.repository_id = ? AND jobs.state = 'QUEUED' AND jobs.review_config_id != ?
-          AND authorization.status = 'PASSED'
-          AND NOT EXISTS (
-            SELECT 1 FROM ci_snapshots AS newer
-            WHERE newer.repository_id = authorization.repository_id
-              AND newer.pull_request_number = authorization.pull_request_number
-              AND newer.rowid > authorization.rowid
-          )`).all(id, reviewConfigId);
-      this.database.sqlite.query(`UPDATE review_jobs
-        SET state = 'CANCELLED', finished_at = ?, error = 'review_config_changed', completion_code = 'review_config_changed',
-          heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
-        WHERE repository_id = ? AND state = 'QUEUED' AND review_config_id != ?`)
-        .run(timestamp, id, reviewConfigId);
-      for (const stale of staleQueued) {
+        LEFT JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id
+        WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED', 'RUNNING') AND jobs.review_config_id != ?`).all(id, reviewConfigId);
+      for (const stale of staleLive) {
+        this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
         if (current.enabled !== 1) continue;
+        if (stale.authorization_status !== "PASSED" || stale.authorization_running !== 0) continue;
         if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stale.base_sha)) continue;
+        const liveForPullRequest = this.database.sqlite.query<{ id: string }, [string, number]>(
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
+        ).get(id, stale.pull_request_number);
+        if (liveForPullRequest !== null && liveForPullRequest !== undefined) continue;
         const replacement = this.database.sqlite.query<{ id: string }, [string, number, string, string, string]>(
-          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ?",
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ? AND state IN ('QUEUED', 'RUNNING')",
         ).get(id, stale.pull_request_number, stale.head_sha, stale.base_sha, reviewConfigId);
         if (replacement !== null && replacement !== undefined) continue;
         this.database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)")
@@ -200,8 +259,8 @@ export class RepositoryLifecycle {
       const timestamp = now();
       const disabled = this.database.sqlite.query("UPDATE repositories SET enabled = 0, use_webhook = 0, webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END, updated_at = ? WHERE id = ? AND enabled = 1").run(timestamp, id);
       if (disabled.changes !== 1) return false;
-      this.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'operator_stopped', completion_code = 'operator_stopped' WHERE repository_id = ? AND state = 'QUEUED'")
-        .run(timestamp, id);
+      const live = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING')").all(id);
+      for (const job of live) this.cancelLiveReviewJob(job.id, "operator_stopped", "operator_stopped");
       return true;
     });
   }

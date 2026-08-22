@@ -210,6 +210,11 @@ export class Repositories extends RepositoryWork {
         "SELECT repository_id, pull_request_number, head_sha, running FROM ci_snapshots WHERE id = ?",
       ).get(snapshotId);
       if (!snapshot || snapshot.repository_id !== current.repository_id || snapshot.pull_request_number !== current.pull_request_number || snapshot.head_sha.toLowerCase() !== current.head_sha.toLowerCase() || snapshot.running !== 0) return "blocked_stale";
+      const conflicting = this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1").get(current.repository_id, current.pull_request_number, jobId);
+      if (conflicting !== null && conflicting !== undefined) {
+        this.auditLiveConstraintOutcome(current.repository_id, current.pull_request_number, "legacy_recovery_blocked_live_job", jobId, conflicting.id);
+        return "blocked_stale";
+      }
 
       const timestamp = now();
       const obsoleteSessions = this.database.sqlite.query<{
@@ -289,6 +294,11 @@ export class Repositories extends RepositoryWork {
         "SELECT repository_id, pull_request_number, head_sha, status, running, authorization_fingerprint FROM ci_snapshots WHERE id = ?",
       ).get(snapshotId);
       if (!snapshot || snapshot.repository_id !== current.repository_id || snapshot.pull_request_number !== current.pull_request_number || snapshot.head_sha.toLowerCase() !== current.head_sha.toLowerCase() || snapshot.running !== 0) return "blocked_stale";
+      const conflicting = this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1").get(current.repository_id, current.pull_request_number, jobId);
+      if (conflicting !== null && conflicting !== undefined) {
+        this.auditLiveConstraintOutcome(current.repository_id, current.pull_request_number, "restart_blocked_live_job", jobId, conflicting.id);
+        return "blocked_stale";
+      }
       const requestState = this.database.sqlite.query<{ cleared_at: string | null }, [string, number, string]>(
         "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
       ).get(current.repository_id, current.pull_request_number, current.head_sha);
@@ -1086,6 +1096,20 @@ export class Repositories extends RepositoryWork {
       const webhookLeaseCondition = recoverAll ? "1 = 1" : "claim_expires_at IS NULL OR claim_expires_at <= ?";
       const webhookLeaseParameters = recoverAll ? [] : [at];
       const jobError = "Worker lease expired during recovery";
+      // Reconcile legacy duplicate live rows before the bulk RUNNING -> QUEUED
+      // recovery update so the partial PR-liveness index cannot reject the
+      // transaction. The newest live row remains the recovery winner.
+      const superseded = this.database.sqlite.query<{ id: string }, [string]>(`SELECT stale.id
+        FROM review_jobs AS stale
+        WHERE stale.state = 'RUNNING' AND stale.publication_committed_at IS NULL AND (${leaseCondition})
+          AND EXISTS (
+            SELECT 1 FROM review_jobs AS newer
+            WHERE newer.repository_id = stale.repository_id
+              AND newer.pull_request_number = stale.pull_request_number
+              AND newer.state IN ('QUEUED', 'RUNNING')
+              AND newer.rowid > stale.rowid
+          )`).all(...leaseParameters as [string]);
+      for (const job of superseded) this.cancelLiveReviewJob(job.id, "superseded_live_job", "head_changed");
       this.database.sqlite.query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND publication_committed_at IS NOT NULL AND (${leaseCondition})`)
         .run(at, "publication_reconciliation", ...leaseParameters);
       this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, outcome_kind = 'publication_reconciliation', outcome_code = 'publication_reconciliation', phase = 'reconciliation' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE publication_committed_at IS NOT NULL AND state = 'FAILED')")
