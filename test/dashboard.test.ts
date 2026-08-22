@@ -353,7 +353,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".brand-mark{display:none}");
   expect(page).toContain("card-top-actions");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
-  expect(page).toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
+  expect(page).not.toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.");
+  expect(page).not.toContain("repo.webhookState||'disabled'");
   expect(page).toContain("input.dataset.requirePassedCi='true'");
   expect(page).toContain("/dashboard/api/repositories/use-webhook");
   expect(page).toContain("input.dataset.useWebhook='true'");
