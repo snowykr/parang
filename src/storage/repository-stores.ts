@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
+import { requiresPassedCi } from "../config/types.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import { isLegacyControllerGenerationBudgetError, type ActionReservation, type AmbiguousActionReservation, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
+import { CONTROLLER_LANES_RESTART_BUDGET, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, type ActionReservation, type AmbiguousActionReservation, type ControllerRestartRequest, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
@@ -249,6 +250,119 @@ export class Repositories extends RepositoryWork {
         "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, 'review.legacy_controller_budget.recovered', ?, ?, ?, ?)",
       ).run(randomUUID(), current.repository_id, jobId, detail, timestamp, reconciliationKey);
       return "legacy_recovered";
+    });
+  }
+
+  /**
+   * Atomically restarts an exhausted controller generation after the runtime
+   * has revalidated exact head, request, CI, and policy evidence.  The durable
+   * classifier is recomputed here so callers cannot smuggle a broader retry
+   * authority across the transaction boundary.
+   */
+  restartExhaustedControllerJob(request: ControllerRestartRequest): RetryReviewOutcome {
+    const { jobId, ciSnapshotId: snapshotId, priority, baseSha: requestedBaseSha, evidenceEpoch: epoch } = request;
+    if (!jobId || !snapshotId || !epoch || !Number.isSafeInteger(priority) || priority < -100 || priority > 100) throw new TypeError("controller restart requires a bounded job, snapshot, epoch and priority");
+    return this.database.transaction(() => {
+      const reconciliationKey = `review.controller_lanes.restart:${jobId}:${epoch}`;
+      const prior = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM audit_log WHERE reconciliation_key = ?").get(reconciliationKey);
+      if (prior) return "restart_already_applied";
+      const current = this.database.sqlite.query<{
+        repository_id: string;
+        pull_request_number: number;
+        head_sha: string;
+        base_sha: string;
+        review_config_id: string;
+        policy_digest: string | null;
+        state: string;
+        error: string | null;
+        completion_code: string | null;
+        publication_committed_at: string | null;
+      }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, state, error, completion_code, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
+      if (!current) return "not_found";
+      if (current.publication_committed_at !== null) return "blocked_publication_committed";
+      if (current.state !== "FAILED") return "terminal";
+      if (!isControllerLanesExhaustedFailure(current.error ?? undefined, current.completion_code ?? undefined)) return "restart_rejected_unclassified";
+      const repository = this.getEnabledRepository(current.repository_id);
+      if (!repository || repository.reviewConfigId !== current.review_config_id) return "blocked_stale";
+      if (current.base_sha !== requestedBaseSha) return "blocked_stale";
+      const snapshot = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; status: "PENDING" | "PASSED" | "FAILED" | "CANCELLED"; running: number; authorization_fingerprint: string | null }, [string]>(
+        "SELECT repository_id, pull_request_number, head_sha, status, running, authorization_fingerprint FROM ci_snapshots WHERE id = ?",
+      ).get(snapshotId);
+      if (!snapshot || snapshot.repository_id !== current.repository_id || snapshot.pull_request_number !== current.pull_request_number || snapshot.head_sha.toLowerCase() !== current.head_sha.toLowerCase() || snapshot.running !== 0) return "blocked_stale";
+      const requestState = this.database.sqlite.query<{ cleared_at: string | null }, [string, number, string]>(
+        "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
+      ).get(current.repository_id, current.pull_request_number, current.head_sha);
+      if (requestState?.cleared_at !== undefined && requestState.cleared_at !== null) return "blocked_stale";
+      if (snapshot.status === "CANCELLED") return "blocked_stale";
+      if (requiresPassedCi(repository) && snapshot.status !== "PASSED") return "ci_blocked";
+      const requestEvidence = this.database.sqlite.query<{ request_epoch: string | null; requested_at: string | null; observed_at: string }, [string, number, string]>(
+        "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
+      ).get(current.repository_id, current.pull_request_number, current.head_sha);
+      const requestEpoch = requestEvidence?.request_epoch ?? requestEvidence?.requested_at ?? requestEvidence?.observed_at;
+      const fingerprint = snapshot.authorization_fingerprint;
+      const expectedEpoch = this.getReviewEvidenceEpoch(current.repository_id, current.pull_request_number, current.head_sha, {
+        baseSha: requestedBaseSha,
+        reviewConfigId: current.review_config_id,
+        ...(current.policy_digest === null ? {} : { policyDigest: current.policy_digest }),
+        ...(requestEpoch === undefined || requestEpoch === null ? {} : { requestEpoch }),
+        ...(fingerprint === null ? {} : { ciFingerprint: fingerprint }),
+      }, snapshotId).digest;
+      if (epoch !== expectedEpoch) return "blocked_stale";
+      const publicationBoundary = this.database.sqlite.query<{ id: string }, [string, number, string]>(
+        "SELECT id FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING') LIMIT 1",
+      ).get(current.repository_id, current.pull_request_number, current.head_sha);
+      if (publicationBoundary) return "blocked_stale";
+      const publicationAction = this.database.sqlite.query<{ id: string }, [string, number, string]>(
+        "SELECT id FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED') LIMIT 1",
+      ).get(current.repository_id, current.pull_request_number, current.head_sha);
+      if (publicationAction) return "blocked_stale";
+      const classification = this.controllerLanesExhaustionClassification(jobId);
+      if (classification.kind === "rejected") {
+        const rejectedKey = `${reconciliationKey}:rejected:${classification.outcome}`;
+        this.database.sqlite.query(
+          "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, 'review.controller_lanes.restart_rejected', ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        ).run(randomUUID(), current.repository_id, jobId, canonicalizeJson({ jobId, evidenceEpoch: epoch, classification }), now(), rejectedKey);
+        return classification.outcome;
+      }
+      const count = this.database.sqlite.query<{ count: number }, [string, string]>(
+        "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ? AND subject = ?",
+      ).get("review.controller_lanes.restarted", jobId)?.count ?? 0;
+      if (count >= CONTROLLER_LANES_RESTART_BUDGET) return "restart_budget_exhausted";
+      const timestamp = now();
+      const obsoleteSessions = this.database.sqlite.query<{
+        id: string;
+        generation: number;
+        state: string;
+        job_id: string | null;
+      }, [string, number, string, string, string]>(
+        "SELECT id, generation, state, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND (job_id IS NULL OR job_id = ?)",
+      ).all(current.repository_id, current.pull_request_number, current.head_sha, current.base_sha, jobId);
+      const obsoleteSessionIds = obsoleteSessions.map((session) => session.id);
+      for (const session of obsoleteSessions) {
+        this.database.sqlite.query(
+          "UPDATE review_lane_allocations SET state = CASE WHEN state IN ('ALLOCATED', 'RUNNING') THEN 'FAILED' ELSE state END, error = CASE WHEN state IN ('ALLOCATED', 'RUNNING') THEN 'controller lanes restart migrated' ELSE error END, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE session_id = ? AND generation = ?",
+        ).run(timestamp, timestamp, session.id, session.generation);
+        this.database.sqlite.query(
+          "UPDATE review_sessions SET state = CASE WHEN state IN ('ADMITTED', 'SYNTHESIZING') THEN 'FAILED' ELSE state END, cancellation_reason = COALESCE(cancellation_reason, 'controller lanes restart migrated'), job_id = NULL, updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND generation = ?",
+        ).run(timestamp, timestamp, session.id, session.generation);
+      }
+      const updated = this.database.sqlite.query(
+        "UPDATE review_jobs SET state = 'QUEUED', priority = ?, base_sha = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, completion_code = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, policy_digest = COALESCE(?, policy_digest) WHERE id = ? AND state = 'FAILED' AND publication_committed_at IS NULL",
+      ).run(priority, requestedBaseSha, timestamp, snapshotId, epoch, requestEpoch ?? null, fingerprint, current.policy_digest, jobId);
+      if (updated.changes !== 1) return "terminal";
+      this.database.sqlite.query("DELETE FROM review_runs WHERE job_id = ?").run(jobId);
+      const detail = canonicalizeJson({
+        jobId,
+        evidenceEpoch: epoch,
+        ciSnapshotId: snapshotId,
+        classification,
+        detachedSessionIds: obsoleteSessionIds,
+        restartedAt: timestamp,
+      });
+      this.database.sqlite.query(
+        "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key) VALUES (?, ?, 'review.controller_lanes.restarted', ?, ?, ?, ?)",
+      ).run(randomUUID(), current.repository_id, jobId, detail, timestamp, reconciliationKey);
+      return "restart_queued";
     });
   }
 

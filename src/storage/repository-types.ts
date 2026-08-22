@@ -237,6 +237,8 @@ export interface DashboardJob {
   readonly cancellable: boolean;
   /** Failed work may be retried only when no publication crossed the commit boundary. */
   readonly retryable?: boolean;
+  /** A failed controller-lane generation has admissible evidence for a fresh restart. */
+  readonly restartable?: boolean;
 }
 export interface DashboardConcurrency {
   readonly target: number;
@@ -301,10 +303,158 @@ export type RetryReviewOutcome =
   | "terminal"
   | "blocked_publication_committed"
   | "blocked_legacy_budget"
-  | "blocked_current_budget"
   | "blocked_cancelled"
   | "blocked_stale"
-  | "ci_blocked";
+  | "ci_blocked"
+  /** A controller-lane generation restart was durably queued. */
+  | "restart_queued"
+  /** The same job/evidence epoch was already restarted. */
+  | "restart_already_applied"
+  | "restart_budget_exhausted"
+  | "restart_rejected_auth"
+  | "restart_rejected_schema"
+  | "restart_rejected_deterministic"
+  | "restart_rejected_unclassified";
+
+/** Closed categories emitted by durable controller-lane diagnostics. */
+export type LaneExhaustionCategory =
+  | "assistant_error"
+  | "assistant_truncated"
+  | "no_completion_text"
+  | "completion_schema"
+  | "transport_error"
+  | "timeout"
+  | "sandbox_violation"
+  | "protocol_violation";
+
+/** Bounded evidence copied from a failed lane allocation or completion detail. */
+export interface LaneExhaustionEvidence {
+  readonly lane: string;
+  readonly category?: string;
+  readonly errorStatus?: number;
+  /** Durable discriminator emitted only by the legacy undefined-field harness fix. */
+  readonly legacySignature?: string;
+  readonly rootError?: string;
+  readonly rootCause?: string;
+  readonly evidence?: string;
+  readonly retryable?: boolean;
+}
+
+export type ControllerRestartReason = "transient" | "known_fixed_harness_defect";
+export type ControllerRestartRejectionOutcome =
+  | "restart_rejected_auth"
+  | "restart_rejected_schema"
+  | "restart_rejected_deterministic"
+  | "restart_rejected_unclassified";
+export type ControllerRestartClassification =
+  | { readonly kind: "restartable"; readonly reason: ControllerRestartReason; readonly matchedDefects?: string[] }
+  | { readonly kind: "rejected"; readonly outcome: ControllerRestartRejectionOutcome; readonly offendingLanes: string[] };
+
+/** Stable durable marker for the audited pre-fix undefined-field harness defect. */
+export const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_field_v1" as const;
+
+/** Code-side allow-list: entries are coupled to a specific harness fix. */
+export const KNOWN_FIXED_HARNESS_DEFECTS: readonly {
+  readonly name: string;
+  readonly signature: string;
+  readonly category: LaneExhaustionCategory;
+  readonly rootErrors: readonly string[];
+}[] = Object.freeze([
+  {
+    name: "lane_context_non_json_legacy_epoch",
+    signature: LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE,
+    category: "transport_error",
+    rootErrors: ["lane context is not JSON data", "lane context contains a non-JSON value"],
+  },
+]);
+
+const AUTH_EVIDENCE_PATTERN = /(?:\b401\b|\b403\b|unauthoriz|forbidden|credential|\bauth\b|api[_ -]?key|token expired)/i;
+const GENERIC_NON_JSON_CONTEXT_PATTERN = /lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))/i;
+const SCHEMA_CATEGORIES = new Set(["completion_schema", "sandbox_violation", "protocol_violation"]);
+const TRANSIENT_CATEGORIES = new Set(["timeout", "transport_error", "assistant_error", "assistant_truncated", "no_completion_text"]);
+
+/**
+ * Classifies one complete exhausted controller epoch.  This is deliberately
+ * fail-closed: auth/schema evidence wins over transient labels, and missing
+ * diagnostics never become a restart authority.
+ */
+export function classifyLanesExhaustion(diagnostics: readonly LaneExhaustionEvidence[]): ControllerRestartClassification {
+  if (diagnostics.length === 0) return { kind: "rejected", outcome: "restart_rejected_unclassified", offendingLanes: [] };
+  const rejectedAuth: string[] = [];
+  const rejectedSchema: string[] = [];
+  const rejectedDeterministic: string[] = [];
+  const unclassified: string[] = [];
+  const transient: string[] = [];
+  const knownFixed: string[] = [];
+  for (const diagnostic of diagnostics) {
+    const lane = diagnostic.lane;
+    const category = diagnostic.category;
+    const text = [diagnostic.rootError, diagnostic.rootCause, diagnostic.evidence, diagnostic.errorStatus === undefined ? undefined : String(diagnostic.errorStatus)].filter((value): value is string => typeof value === "string").join(" ");
+    if (AUTH_EVIDENCE_PATTERN.test(text)) {
+      rejectedAuth.push(lane);
+      continue;
+    }
+    if (category !== undefined && SCHEMA_CATEGORIES.has(category)) {
+      rejectedSchema.push(lane);
+      continue;
+    }
+    const defect = KNOWN_FIXED_HARNESS_DEFECTS.find((entry) =>
+      diagnostic.legacySignature === entry.signature
+      && category === entry.category
+      && entry.rootErrors.includes(diagnostic.rootError ?? ""),
+    );
+    if (defect !== undefined) {
+      knownFixed.push(defect.name);
+      continue;
+    }
+    // The old generic serialization text is intentionally deterministic.  It
+    // does not prove the fixed undefined-field defect; functions, symbols,
+    // bigint values, and arbitrary malformed context retain a hard block.
+    if (GENERIC_NON_JSON_CONTEXT_PATTERN.test(text)) {
+      rejectedDeterministic.push(lane);
+      continue;
+    }
+    if (category !== undefined && TRANSIENT_CATEGORIES.has(category) && diagnostic.retryable === true) {
+      transient.push(lane);
+      continue;
+    }
+    if (category === undefined) {
+      unclassified.push(lane);
+      continue;
+    }
+    if (category === "bounded_diagnostic" || category === "unknown" || category === "truncated") {
+      unclassified.push(lane);
+      continue;
+    }
+    rejectedDeterministic.push(lane);
+  }
+  if (rejectedAuth.length > 0) return { kind: "rejected", outcome: "restart_rejected_auth", offendingLanes: rejectedAuth };
+  if (rejectedSchema.length > 0) return { kind: "rejected", outcome: "restart_rejected_schema", offendingLanes: rejectedSchema };
+  if (unclassified.length > 0) return { kind: "rejected", outcome: "restart_rejected_unclassified", offendingLanes: unclassified };
+  if (rejectedDeterministic.length > 0) return { kind: "rejected", outcome: "restart_rejected_deterministic", offendingLanes: rejectedDeterministic };
+  if (knownFixed.length > 0 && transient.length > 0) return { kind: "rejected", outcome: "restart_rejected_deterministic", offendingLanes: [...knownFixed, ...transient] };
+  if (knownFixed.length > 0 && transient.length === 0) return { kind: "restartable", reason: "known_fixed_harness_defect", matchedDefects: [...new Set(knownFixed)] };
+  if (transient.length > 0 && knownFixed.length === 0) return { kind: "restartable", reason: "transient" };
+  return { kind: "rejected", outcome: "restart_rejected_unclassified", offendingLanes: diagnostics.map((diagnostic) => diagnostic.lane) };
+}
+
+export const CONTROLLER_LANES_RESTART_BUDGET = 3;
+
+/** Matches both typed completion codes and legacy text-only exhausted rows. */
+export function isControllerLanesExhaustedFailure(error: string | undefined, completionCode?: string): boolean {
+  return completionCode === "controller_lanes_exhausted"
+    || /(?:controller[_ -]+)?lanes[_ -]+exhausted/i.test(error ?? "")
+    || /lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))/i.test(error ?? "");
+}
+
+export interface ControllerRestartRequest {
+  readonly jobId: string;
+  readonly ciSnapshotId: string;
+  readonly priority: number;
+  readonly baseSha: string;
+  readonly evidenceEpoch: string;
+}
+
 export interface RetryableFailedJob {
   readonly id: string;
   readonly repositoryId: string;
@@ -315,7 +465,16 @@ export interface RetryableFailedJob {
   readonly priority: number;
   readonly error?: string;
   readonly completionCode?: string;
+  readonly evidenceEpoch?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly policyDigest?: string;
   readonly publicationCommittedAt: boolean;
+}
+export interface RestartableControllerJob extends RetryableFailedJob {
+  readonly classification: Extract<ControllerRestartClassification, { readonly kind: "restartable" }>;
+  readonly restartCount: number;
+  readonly lastRestartedAt?: string;
 }
 
 /**
@@ -338,6 +497,7 @@ const NON_RETRYABLE_COMPLETION_CODES = new Set([
 export function isRetryableReviewFailure(error: string | undefined, completionCode?: string): boolean {
   if (completionCode !== undefined && NON_RETRYABLE_COMPLETION_CODES.has(completionCode)) return false;
   if (error === undefined || error.length === 0) return false;
+  if (isControllerLanesExhaustedFailure(error, completionCode)) return false;
   if (isLegacyControllerGenerationBudgetError(error)) return true;
   if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error)) return false;
   if (/(?:all (?:review )?lanes exhausted|transient retry budgets|legacy controller restart budget exhausted)/i.test(error)) return false;

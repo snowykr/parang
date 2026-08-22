@@ -7,10 +7,65 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import { migrations } from "../src/storage/schema.js";
-import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+import { classifyLanesExhaustion, isControllerLanesExhaustedFailure, LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
+
+test("controller lane exhaustion classifier is closed and precedence ordered", () => {
+  expect(isControllerLanesExhaustedFailure("controller_lanes_exhausted")).toBeTrue();
+  expect(classifyLanesExhaustion([
+    { lane: "A1", category: "timeout", retryable: true },
+    { lane: "A2", category: "transport_error", retryable: true },
+  ])).toMatchObject({ kind: "restartable", reason: "transient" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "transport_error", legacySignature: "lane_context_undefined_field_v1", rootError: "lane context is not JSON data", retryable: false }])).toMatchObject({ kind: "restartable", reason: "known_fixed_harness_defect" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "transport_error", legacySignature: "lane_context_undefined_field_v1", rootError: "lane context contains a non-JSON value", retryable: false }])).toMatchObject({ kind: "restartable", reason: "known_fixed_harness_defect" });
+  for (const rootError of ["lane context contains a non-JSON value", "lane context contains a non-finite number", "lane context contains a function", "lane context contains a symbol", "lane context contains a bigint"]) {
+    expect(classifyLanesExhaustion([{ lane: "A1", category: "transport_error", rootError, retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
+  }
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "completion_schema", retryable: true }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", rootCause: "HTTP 401 from provider", retryable: true }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_auth" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "assistant_error", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
+  expect(classifyLanesExhaustion([{ lane: "A1" }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_unclassified" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", retryable: true }, { lane: "A2", category: "protocol_violation", retryable: true }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", retryable: true }, { lane: "A2", category: "transport_error", legacySignature: "lane_context_undefined_field_v1", rootError: "lane context is not JSON data", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", retryable: true }])).toMatchObject({ kind: "restartable", reason: "transient" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_auth" });
+  expect(classifyLanesExhaustion([{ lane: "A1", category: "completion_schema", rootError: "schema mismatch", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
+});
+
+test("current job-owned generation wins over detached legacy evidence without cross-generation lane merging", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "generation-authority-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const headSha = "a".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7001, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("generation authority fixture was not queued");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("generation authority fixture was not claimed");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "controller_lanes_exhausted", { phase: "controller", code: "controller_lanes_exhausted" }, { kind: "lane_exhausted", code: "controller_lanes_exhausted", detail: { phase: "controller", code: "controller_lanes_exhausted" }, retry: "none", phase: "controller" });
+    const timestamp = new Date().toISOString();
+    const insertGeneration = (generation: number, jobId: string | null, lanes: readonly string[], diagnostic: object): void => {
+      const sessionId = `generation-${generation}`;
+      database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, ?)")
+        .run(sessionId, configured.id, 7001, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, generation, `${sessionId}-task`, jobId, timestamp, timestamp);
+      for (const lane of lanes) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, ?, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)")
+        .run(`${sessionId}-${lane}`, sessionId, generation, lane, JSON.stringify(diagnostic), timestamp, timestamp, timestamp, `${sessionId}-protocol`, `${sessionId}-${lane}-protocol`, "d".repeat(64));
+    };
+    insertGeneration(1, null, ["A1", "A2", "A3", "A4", "A5"], { category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false });
+    insertGeneration(2, claimed.id, ["A1", "A2", "A3", "A4", "A5"], { category: "timeout", rootError: "temporary provider timeout", retryable: true });
+    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "restartable", reason: "transient" });
+    database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE id = ?").run("generation-2");
+    database.sqlite.query("DELETE FROM review_lane_allocations WHERE session_id IN (?, ?) AND lane IN ('A4', 'A5')").run("generation-1", "generation-2");
+    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "rejected", outcome: "restart_rejected_unclassified" });
+    insertGeneration(3, claimed.id, ["A1", "A2", "A3", "A4", "A5"], { category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false });
+    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "rejected", outcome: "restart_rejected_auth" });
+    database.sqlite.query("UPDATE review_lane_allocations SET terminal_json = ? WHERE session_id = ?").run(JSON.stringify({ category: "completion_schema", rootError: "schema mismatch", retryable: false }), "generation-3");
+    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
+  } finally { database.close(); }
+});
 
 test("controller generation reservation and ownership evidence are durable and auditable", () => {
   const database = new ParangDatabase(":memory:");
@@ -232,6 +287,44 @@ test("legacy exhausted-budget jobs migrate once into a fresh normal attempt", ()
     });
     expect(replacement.generation).toBe(generation.generation + 1);
     expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')").get(fresh.id)).toEqual({ count: 1 });
+  } finally { database.close(); }
+});
+
+test("exhausted controller jobs restart atomically with fresh generation evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "controller-restart-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const headSha = "d".repeat(40);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 4603, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("restart fixture was not queued");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("restart fixture was not claimed");
+    const generation = repositories.reserveControllerGeneration({ jobId: claimed.id, repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, presetId: reviewIdentity.reviewConfigId, sessionId: "restart-old" });
+    for (const lane of ["A1", "A2", "A3", "A4", "A5"] as const) {
+      const allocation = repositories.resumeLaneAttempt({ jobId: claimed.id, repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, presetId: reviewIdentity.reviewConfigId, generation: generation.generation, sessionId: generation.sessionId, taskId: generation.taskId, lane, attempt: 1, maxAttempts: 2, protocolSessionNonce: `session-${lane}`, protocolLaneNonce: `lane-${lane}`, snapshotDigest: "e".repeat(64) });
+      if (allocation.kind !== "admitted") throw new Error(`lane ${lane} was not admitted`);
+      repositories.failLaneLaunch(allocation.allocation.id, allocation.allocation.leaseToken, { category: "timeout", rootError: "temporary provider timeout", retryable: true }, "temporary provider timeout");
+    }
+    const detail = { phase: "controller", code: "controller_lanes_exhausted", laneDiagnostics: ["A1", "A2", "A3", "A4", "A5"].map((lane) => ({ lane, category: "timeout", retryable: true })) } as const;
+    repositories.failReviewGeneration({ jobId: claimed.id, repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, presetId: reviewIdentity.reviewConfigId, generation: generation.generation }, "All review lanes exhausted their transient retry budgets; synthesis was not attempted", detail);
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "All review lanes exhausted their transient retry budgets; synthesis was not attempted", detail, { kind: "lane_exhausted", code: "controller_lanes_exhausted", detail, retry: "none", phase: "controller" });
+    const snapshotId = repositories.recordCiSnapshot(configured.id, 4603, headSha, "PASSED");
+    const evidenceEpoch = repositories.getControllerRestartEvidenceEpoch(claimed.id, snapshotId, reviewIdentity.baseSha);
+    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "restartable", reason: "transient" });
+    expect(repositories.dashboardStatus().jobs.find((job) => job.id === claimed.id)).toMatchObject({ restartable: true });
+    for (const intentState of ["PENDING", "DEFERRED"] as const) {
+      const intentEpoch = `${intentState.toLowerCase()}-${snapshotId}`;
+      repositories.upsertReviewPublicationIntent({ repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId, evidenceEpoch: intentEpoch, actionKey: `publish:APPROVED:${intentEpoch}`, verdict: "APPROVED", body: `restart guard <!-- parang:${intentEpoch} -->`, jobId: claimed.id, state: intentState });
+      expect(repositories.listRestartableExhaustedControllerJobs()).toHaveLength(0);
+      expect(repositories.restartExhaustedControllerJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch })).toBe("blocked_stale");
+      database.sqlite.query("DELETE FROM review_publication_intents WHERE job_id = ?").run(claimed.id);
+    }
+    expect(repositories.restartExhaustedControllerJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch })).toBe("restart_queued");
+    expect(database.sqlite.query<{ state: string; job_id: string | null }, [string]>("SELECT state, job_id FROM review_sessions WHERE id = ?").get(generation.sessionId)).toEqual({ state: "FAILED", job_id: null });
+    expect(repositories.restartExhaustedControllerJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch })).toBe("restart_already_applied");
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: claimed.id, state: "RUNNING" });
   } finally { database.close(); }
 });
 

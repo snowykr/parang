@@ -78,10 +78,12 @@ function laneFailureDiagnostic(lane: ReviewLaneV1, allocation: { readonly id: st
   const rootCause = boundedDiagnosticText(source?.rootCause, 768);
   const evidence = boundedDiagnosticText(source?.evidence, 768) ?? rootError ?? "lane failed without a bounded diagnostic";
   const retryable = typeof source?.retryable === "boolean" ? source.retryable : retryableLaneFailure(error);
+  const legacySignature = boundedDiagnosticText(source?.legacySignature, 128);
   const stopReason = boundedDiagnosticText(source?.stopReason, 128);
   const lastEventType = boundedDiagnosticText(source?.lastEventType, 128);
   return Object.freeze({
     lane, allocationId: allocation.id, attempt: allocation.attempt, maxAttempts: allocation.maxAttempts, category, evidence,
+    ...(legacySignature === undefined ? {} : { legacySignature }),
     ...(stopReason === undefined ? {} : { stopReason }),
     ...(lastEventType === undefined ? {} : { lastEventType }),
     ...(rootError === undefined ? {} : { rootError }),
@@ -257,6 +259,7 @@ export class GjcReviewController {
           const failure = laneFailureDiagnostic(lane, allocation, error);
           const failureDetail = {
             category: failure.category,
+            ...(failure.legacySignature === undefined ? {} : { legacySignature: failure.legacySignature }),
             ...(failure.stopReason === undefined ? {} : { stopReason: failure.stopReason }),
             ...(failure.lastEventType === undefined ? {} : { lastEventType: failure.lastEventType }),
             ...(failure.rootError === undefined ? {} : { rootError: failure.rootError }),

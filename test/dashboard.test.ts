@@ -78,11 +78,31 @@ test("dashboard retry reports legacy recovery as a successful precise outcome", 
   expect(await response.json()).toEqual({ status: "legacy_recovered", jobId: "legacy-job" });
 });
 
+test("dashboard restart outcome is authenticated, precise, and accepted", async () => {
+  let outcome: "restart_queued" | "restart_rejected_auth" = "restart_queued";
+  const dashboard = handler({ retry: async () => outcome });
+  const request = () => new Request("http://localhost/dashboard/api/retry", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json" },
+    body: JSON.stringify({ jobId: "restart-job" }),
+  });
+  expect((await dashboard(request())).status).toBe(202);
+  outcome = "restart_rejected_auth";
+  const rejected = await dashboard(request());
+  expect(rejected.status).toBe(409);
+  expect(await rejected.json()).toEqual({ error: "restart_rejected_auth" });
+});
+
 test("dashboard retry control is icon-only and precedes the PR link", async () => {
-  const dashboard = handler({ status: () => ({ jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const dashboard = handler({ status: () => ({ jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true, restartable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
   const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
   expect(html).toContain("Retry review #");
+  expect(html).toContain("Restart review #");
   expect(html.indexOf("topActions.append(retry)")).toBeLessThan(html.indexOf("topActions.append(link)"));
+  expect(html.indexOf("topActions.append(restart)")).toBeLessThan(html.indexOf("topActions.append(link)"));
+  expect(html).toContain('id="restart-dialog"');
+  expect(html).toContain('aria-labelledby="restart-title"');
+  expect(html).toContain("restart-dialog");
 });
 
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
@@ -360,7 +380,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(8);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(10);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
@@ -420,12 +440,17 @@ test("dashboard DOM stop dialog restores the initiating control focus", async ()
     showModal(): void { this.open = true; }
     close(): void { this.open = false; }
     setAttribute(name: string): void { if (name === "open") this.open = true; }
+    addEventListener(): void {}
   }
   const dom: { activeElement: FakeElement | null } = { activeElement: null };
   const elements = new Map<string, FakeElement>([
     ["stop-dialog", new FakeElement()],
     ["stop-copy", new FakeElement()],
     ["stop-close", new FakeElement()],
+    ["restart-dialog", new FakeElement()],
+    ["restart-copy", new FakeElement()],
+    ["restart-close", new FakeElement()],
+    ["restart-confirm", new FakeElement()],
     ["refresh", new FakeElement()],
   ]);
   const state: { dialogJob: unknown; focusReturn: FakeElement | null; refreshPending: boolean; busy: number } = { dialogJob: null, focusReturn: null, refreshPending: false, busy: 0 };

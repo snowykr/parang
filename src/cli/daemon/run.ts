@@ -17,8 +17,8 @@ import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
 import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, policyRepository, type RepositoryCliApi } from "../repository-api.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime, type RetryReviewRequestResult } from "./lifecycle.js";
-import type { RetryReviewOutcome } from "../../storage/repository-types.js";
-import { isLegacyControllerGenerationBudgetError, isRetryableReviewFailure } from "../../storage/repository-types.js";
+import type { ControllerRestartRequest, RestartableControllerJob, RetryReviewOutcome } from "../../storage/repository-types.js";
+import { isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure } from "../../storage/repository-types.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
@@ -148,8 +148,13 @@ interface DashboardRepositoryApi {
   readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean) => "updated" | "not_found" | "pending" | Promise<"updated" | "not_found" | "pending">;
   readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
   readonly getRetryableFailedJob?: (jobId: string) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
+  readonly controllerRestartAlreadyApplied?: (jobId: string) => boolean;
   readonly retryFailedReviewJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha?: string) => RetryReviewOutcome;
   readonly recoverLegacyControllerBudgetJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha: string, evidenceEpoch: string) => RetryReviewOutcome;
+  readonly controllerLanesExhaustionClassification?: (jobId: string) => import("../../storage/repository-types.js").ControllerRestartClassification;
+  readonly getControllerRestartEvidenceEpoch?: (jobId: string, snapshotId: string, baseSha: string) => string;
+  readonly listRestartableExhaustedControllerJobs?: (limit?: number) => readonly RestartableControllerJob[];
+  readonly restartExhaustedControllerJob?: (request: ControllerRestartRequest) => RetryReviewOutcome;
 }
 
 function retryValidationOutcome(error: unknown): RetryReviewOutcome | undefined {
@@ -220,13 +225,33 @@ export function createDashboardControls(
   };
   const retry = async (jobId: string): Promise<RetryReviewOutcome> => {
     const job = store.getRetryableFailedJob?.(jobId);
-    if (!job) return "not_found";
+    if (!job) return store.controllerRestartAlreadyApplied?.(jobId) ? "restart_already_applied" : "not_found";
     if (job.publicationCommittedAt) return "blocked_publication_committed";
     if (job.error === "cancelled_by_dashboard" || job.error === "cancelled_by_chat") return "blocked_cancelled";
+    if (isControllerLanesExhaustedFailure(job.error, job.completionCode)) {
+      const classification = store.controllerLanesExhaustionClassification?.(jobId);
+      if (classification === undefined) return "restart_rejected_unclassified";
+      if (classification.kind === "rejected") return classification.outcome;
+      const repository = repositories.getEnabledRepository(job.repositoryId);
+      if (!repository || repository.reviewConfigId !== job.reviewConfigId) return "blocked_stale";
+      const validateRetry = runtime.retryReviewJobRequest;
+      const restart = store.restartExhaustedControllerJob;
+      if (validateRetry === undefined || restart === undefined) return "blocked_stale";
+      let live: RetryReviewRequestResult;
+      try {
+        live = await validateRetry(job, policyRepository(repository));
+      } catch (error) {
+        const blocked = retryValidationOutcome(error);
+        if (blocked !== undefined) return blocked;
+        throw error;
+      }
+      if (typeof live === "string") return live;
+      const evidenceEpoch = store.getControllerRestartEvidenceEpoch?.(jobId, live.snapshotId, live.baseSha) ?? live.snapshotId;
+      return restart.call(store, { jobId, ciSnapshotId: live.snapshotId, priority: job.priority, baseSha: live.baseSha, evidenceEpoch });
+    }
     if (["request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(job.completionCode ?? "")) {
       return job.completionCode === "ci_running" ? "ci_blocked" : "blocked_stale";
     }
-    if (/(?:all (?:review )?lanes exhausted|transient retry budgets)/i.test(job.error ?? "")) return "blocked_current_budget";
     if (/(?:ci\b|check\b)/i.test(job.error ?? "")) return "ci_blocked";
     if (!isRetryableReviewFailure(job.error, job.completionCode)) return "blocked_stale";
     const repository = repositories.getEnabledRepository(job.repositoryId);

@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardStatus, DismissMergedReviewOutcome, JobState, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewEvidenceEpoch, ReviewPublicationIntent, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
-import { assertReviewCompletion, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
+import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = {
   id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string;
@@ -48,6 +48,9 @@ export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_c
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
+/** Maximum number of failed lane generations considered by one recovery turn. */
+export const CONTROLLER_LANES_RESTART_LIMIT = 25;
+const CONTROLLER_RESTART_EVENT = "review.controller_lanes.restarted";
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
 
 function validGitHubLogin(login: string): boolean {
@@ -685,6 +688,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
       cancellable,
       ...(row.state === "FAILED" && row.publication_committed_at === null && isRetryableReviewFailure(row.error ?? undefined, row.completion_code ?? undefined) ? { retryable: true } : {}),
+      ...(row.state === "FAILED" && row.publication_committed_at === null && this.controllerExhaustionRestartAdmissible(row.id, row.completion_code, row.error) ? { restartable: true } : {}),
     });
     const rawJobs = rows.map((row) => mapDashboardJob(row, true));
     const exactRequestedInactive = this.database.sqlite.query<DashboardJobRow, [string]>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before, (SELECT intents.state FROM review_publication_intents AS intents WHERE intents.job_id = review_jobs.id ORDER BY intents.updated_at DESC LIMIT 1) AS publication_state, review_jobs.publication_committed_at
@@ -824,6 +828,208 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Read-only authority for the dashboard retry control. */
+  private retryableFailedJobFromRow(row: {
+    id: string;
+    repository_id: string;
+    pull_request_number: number;
+    head_sha: string;
+    base_sha: string;
+    review_config_id: string;
+    priority: number;
+    error: string | null;
+    completion_code: string | null;
+    evidence_epoch?: string | null;
+    request_epoch?: string | null;
+    ci_fingerprint?: string | null;
+    policy_digest?: string | null;
+    publication_committed_at: string | null;
+  }): RetryableFailedJob {
+    return {
+      id: row.id,
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+      baseSha: row.base_sha,
+      reviewConfigId: row.review_config_id,
+      priority: row.priority,
+      ...(row.error === null ? {} : { error: row.error }),
+      ...(row.completion_code === null ? {} : { completionCode: row.completion_code }),
+      ...(row.evidence_epoch === null || row.evidence_epoch === undefined ? {} : { evidenceEpoch: row.evidence_epoch }),
+      ...(row.request_epoch === null || row.request_epoch === undefined ? {} : { requestEpoch: row.request_epoch }),
+      ...(row.ci_fingerprint === null || row.ci_fingerprint === undefined ? {} : { ciFingerprint: row.ci_fingerprint }),
+      ...(row.policy_digest === null || row.policy_digest === undefined ? {} : { policyDigest: row.policy_digest }),
+      publicationCommittedAt: row.publication_committed_at !== null,
+    };
+  }
+
+  /**
+   * Reads one complete generation of bounded lane evidence.  Current sessions
+   * owned by this failed job are authoritative; detached legacy sessions are
+   * considered only when no current owner exists, and only one latest complete
+   * generation is selected.  This prevents cross-generation lane synthesis.
+   */
+  protected controllerExhaustionEvidence(jobId: string): readonly LaneExhaustionEvidence[] {
+    const job = this.database.sqlite.query<{
+      repository_id: string;
+      pull_request_number: number;
+      head_sha: string;
+      base_sha: string;
+    }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?").get(jobId);
+    if (job === null || job === undefined) return [];
+    const diagnosticFrom = (lane: string, terminalJson: string | null, error: string | null): LaneExhaustionEvidence | undefined => {
+      const source = detailRecord(parsedDetail(terminalJson));
+      const category = typeof source?.category === "string" ? source.category : undefined;
+      const rawErrorStatus = source?.errorStatus;
+      const errorStatus = typeof rawErrorStatus === "number" && Number.isSafeInteger(rawErrorStatus) ? rawErrorStatus : undefined;
+      const legacySignature = typeof source?.legacySignature === "string" ? source.legacySignature : undefined;
+      const rootError = typeof source?.rootError === "string" ? source.rootError : (typeof source?.error === "string" ? source.error : error ?? undefined);
+      const rootCause = typeof source?.rootCause === "string" ? source.rootCause : undefined;
+      const evidence = typeof source?.evidence === "string" ? source.evidence : undefined;
+      const retryable = typeof source?.retryable === "boolean" ? source.retryable : undefined;
+      if (category === undefined && errorStatus === undefined && legacySignature === undefined && rootError === undefined && rootCause === undefined && evidence === undefined && retryable === undefined) return undefined;
+      return { lane, ...(category === undefined ? {} : { category }), ...(errorStatus === undefined ? {} : { errorStatus }), ...(legacySignature === undefined ? {} : { legacySignature }), ...(rootError === undefined ? {} : { rootError }), ...(rootCause === undefined ? {} : { rootCause }), ...(evidence === undefined ? {} : { evidence }), ...(retryable === undefined ? {} : { retryable }) };
+    };
+    const lanes = ["A1", "A2", "A3", "A4", "A5"] as const;
+    const generationEvidence = (sessionId: string, generation: number): readonly LaneExhaustionEvidence[] | undefined => {
+      const rows = this.database.sqlite.query<{ lane: string; attempt: number; terminal_json: string | null; error: string | null }, [string, number]>(
+        "SELECT lane, attempt, terminal_json, error FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND state = 'FAILED' ORDER BY lane, attempt DESC",
+      ).all(sessionId, generation);
+      const byLane = new Map<string, LaneExhaustionEvidence>();
+      for (const row of rows) {
+        if (byLane.has(row.lane)) continue;
+        const diagnostic = diagnosticFrom(row.lane, row.terminal_json, row.error);
+        if (diagnostic === undefined) return undefined;
+        byLane.set(row.lane, diagnostic);
+      }
+      if (byLane.size !== lanes.length || lanes.some((lane) => !byLane.has(lane))) return undefined;
+      return lanes.map((lane) => byLane.get(lane)!);
+    };
+    const ownedSessions = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string, string]>(
+      "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND job_id = ? ORDER BY generation DESC, updated_at DESC LIMIT 8",
+    ).all(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha, jobId);
+    // A current owner is authoritative even when its diagnostics are partial;
+    // never fall through to detached rows from an older generation.
+    if (ownedSessions.length > 0) return generationEvidence(ownedSessions[0]!.id, ownedSessions[0]!.generation) ?? [];
+    const detachedSessions = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string]>(
+      "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND job_id IS NULL ORDER BY generation DESC, updated_at DESC",
+    ).all(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha);
+    for (const session of detachedSessions) {
+      const evidence = generationEvidence(session.id, session.generation);
+      if (evidence !== undefined) return evidence;
+    }
+    // Presence of detached generations without one complete generation is
+    // authoritative evidence of a damaged/partial legacy epoch; do not merge
+    // it with a review-run detail or another generation.
+    if (detachedSessions.length > 0) return [];
+    const run = this.database.sqlite.query<{ detail_json: string | null }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ? AND state = 'FAILED' ORDER BY attempt DESC LIMIT 1").get(jobId);
+    const detail = detailRecord(parsedDetail(run?.detail_json));
+    const candidates = detail?.laneDiagnostics ?? detail?.lanes;
+    if (!Array.isArray(candidates)) return [];
+    const fallback = candidates.flatMap((candidate, index): LaneExhaustionEvidence[] => {
+      const source = detailRecord(candidate);
+      if (source === undefined) return [];
+      const lane = typeof source.lane === "string" ? source.lane : `lane-${index + 1}`;
+      const category = typeof source.category === "string" ? source.category : undefined;
+      const errorStatus = typeof source.errorStatus === "number" && Number.isSafeInteger(source.errorStatus) ? source.errorStatus : undefined;
+      const legacySignature = typeof source.legacySignature === "string" ? source.legacySignature : undefined;
+      const rootError = typeof source.rootError === "string" ? source.rootError : typeof source.output === "string" ? source.output : undefined;
+      const rootCause = typeof source.rootCause === "string" ? source.rootCause : undefined;
+      const evidence = typeof source.evidence === "string" ? source.evidence : undefined;
+      const retryable = typeof source.retryable === "boolean" ? source.retryable : undefined;
+      if (category === undefined && errorStatus === undefined && legacySignature === undefined && rootError === undefined && rootCause === undefined && evidence === undefined && retryable === undefined) return [];
+      return [{ lane, ...(category === undefined ? {} : { category }), ...(errorStatus === undefined ? {} : { errorStatus }), ...(legacySignature === undefined ? {} : { legacySignature }), ...(rootError === undefined ? {} : { rootError }), ...(rootCause === undefined ? {} : { rootCause }), ...(evidence === undefined ? {} : { evidence }), ...(retryable === undefined ? {} : { retryable }) }];
+    });
+    const fallbackByLane = new Map(fallback.map((diagnostic) => [diagnostic.lane, diagnostic] as const));
+    if (fallbackByLane.size !== lanes.length || lanes.some((lane) => !fallbackByLane.has(lane))) return [];
+    return lanes.map((lane) => fallbackByLane.get(lane)!);
+  }
+
+  /** Shared server-side classification used by projection, API, and lifecycle. */
+  controllerLanesExhaustionClassification(jobId: string): ControllerRestartClassification {
+    return classifyLanesExhaustion(this.controllerExhaustionEvidence(jobId));
+  }
+
+  /** Derives one stable restart epoch from the validated exact-head snapshot. */
+  getControllerRestartEvidenceEpoch(jobId: string, snapshotId: string, baseSha: string): string {
+    const job = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; review_config_id: string; policy_digest: string | null }, [string]>(
+      "SELECT repository_id, pull_request_number, head_sha, review_config_id, policy_digest FROM review_jobs WHERE id = ?",
+    ).get(jobId);
+    const snapshot = this.database.sqlite.query<{ authorization_fingerprint: string | null; status: CiStatus; running: number }, [string]>(
+      "SELECT authorization_fingerprint, status, running FROM ci_snapshots WHERE id = ?",
+    ).get(snapshotId);
+    if (!job || !snapshot) return snapshotId;
+    const request = this.database.sqlite.query<{ request_epoch: string | null; requested_at: string | null; observed_at: string }, [string, number, string]>(
+      "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
+    ).get(job.repository_id, job.pull_request_number, job.head_sha);
+    const requestEpoch = request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
+    const fingerprint = snapshot.authorization_fingerprint ?? ciFingerprint(job.head_sha, snapshot.status, snapshot.running === 1);
+    return this.getReviewEvidenceEpoch(job.repository_id, job.pull_request_number, job.head_sha, {
+      baseSha,
+      reviewConfigId: job.review_config_id,
+      ...(job.policy_digest === null ? {} : { policyDigest: job.policy_digest }),
+      ...(requestEpoch === undefined || requestEpoch === null ? {} : { requestEpoch }),
+      ciFingerprint: fingerprint,
+    }, snapshotId).digest;
+  }
+
+  private controllerExhaustionRestartAdmissible(jobId: string, completionCode: string | null, error: string | null): boolean {
+    if (!isControllerLanesExhaustedFailure(error ?? undefined, completionCode ?? undefined)) return false;
+    const identity = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
+      "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE id = ?",
+    ).get(jobId);
+    if (!identity) return false;
+    const boundary = this.database.sqlite.query<{ id: string }, [string, string, number, string, string, string, number, string]>(`SELECT id FROM review_publication_intents WHERE (job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?)) AND state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING')
+      UNION ALL
+      SELECT id FROM action_reservations WHERE (job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?)) AND state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED') LIMIT 1`).get(jobId, identity.repository_id, identity.pull_request_number, identity.head_sha, jobId, identity.repository_id, identity.pull_request_number, identity.head_sha);
+    if (boundary !== null && boundary !== undefined) return false;
+    const restartCount = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(jobId)?.count ?? 0;
+    if (restartCount >= CONTROLLER_LANES_RESTART_BUDGET) return false;
+    return this.controllerLanesExhaustionClassification(jobId).kind === "restartable";
+  }
+
+  /** Returns bounded, classified failed controller-lane jobs eligible for automatic recovery. */
+  listRestartableExhaustedControllerJobs(limit = CONTROLLER_LANES_RESTART_LIMIT): readonly RestartableControllerJob[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("controller restart job limit must be a positive safe integer");
+    const rows = this.database.sqlite.query<{
+      id: string;
+      repository_id: string;
+      pull_request_number: number;
+      head_sha: string;
+      base_sha: string;
+      review_config_id: string;
+      priority: number;
+      error: string | null;
+      completion_code: string | null;
+      evidence_epoch: string | null;
+      request_epoch: string | null;
+      ci_fingerprint: string | null;
+      policy_digest: string | null;
+      publication_committed_at: string | null;
+    }, [number]>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, publication_committed_at
+      FROM review_jobs
+      WHERE state = 'FAILED' AND publication_committed_at IS NULL
+        AND (completion_code = 'controller_lanes_exhausted' OR lower(COALESCE(error, '')) LIKE '%lanes%exhausted%' OR lower(COALESCE(error, '')) LIKE '%lane context%json%')
+        AND NOT EXISTS (SELECT 1 FROM review_publication_intents WHERE review_publication_intents.repository_id = review_jobs.repository_id AND review_publication_intents.pull_request_number = review_jobs.pull_request_number AND review_publication_intents.head_sha = review_jobs.head_sha AND review_publication_intents.state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING'))
+        AND NOT EXISTS (SELECT 1 FROM action_reservations WHERE action_reservations.repository_id = review_jobs.repository_id AND action_reservations.pull_request_number = review_jobs.pull_request_number AND action_reservations.head_sha = review_jobs.head_sha AND action_reservations.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED'))
+      ORDER BY finished_at, rowid, id LIMIT ?`).all(Math.min(limit, CONTROLLER_LANES_RESTART_LIMIT));
+    const result: RestartableControllerJob[] = [];
+    for (const row of rows) {
+      const classification = this.controllerLanesExhaustionClassification(row.id);
+      if (classification.kind !== "restartable") continue;
+      const audit = this.database.sqlite.query<{ count: number; last_created_at: string | null }, [string, string]>(`SELECT COUNT(*) AS count, MAX(created_at) AS last_created_at FROM audit_log WHERE event_type = ? AND subject = ?`).get(CONTROLLER_RESTART_EVENT, row.id);
+      const restartCount = audit?.count ?? 0;
+      if (restartCount >= CONTROLLER_LANES_RESTART_BUDGET) continue;
+      const lastRestartedAt = audit?.last_created_at ?? undefined;
+      if (lastRestartedAt !== undefined) {
+        const elapsed = Date.now() - Date.parse(lastRestartedAt);
+        const backoffMs = Math.min(15 * 60 * 1_000, 60 * 1_000 * 2 ** Math.max(0, restartCount - 1));
+        if (Number.isFinite(elapsed) && elapsed < backoffMs) continue;
+      }
+      result.push({ ...this.retryableFailedJobFromRow(row), classification, restartCount, ...(lastRestartedAt === undefined ? {} : { lastRestartedAt }), ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }) });
+    }
+    return result;
+  }
+
   getRetryableFailedJob(jobId: string): RetryableFailedJob | undefined {
     const row = this.database.sqlite.query<{
       id: string;
@@ -835,21 +1041,22 @@ export class RepositoryWork extends RepositoryLifecycle {
       priority: number;
       error: string | null;
       completion_code: string | null;
+      evidence_epoch: string | null;
+      request_epoch: string | null;
+      ci_fingerprint: string | null;
+      policy_digest: string | null;
       publication_committed_at: string | null;
-    }, [string]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, publication_committed_at FROM review_jobs WHERE id = ? AND state = 'FAILED'").get(jobId);
+    }, [string]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, publication_committed_at FROM review_jobs WHERE id = ? AND state = 'FAILED'").get(jobId);
     if (row === null || row === undefined) return undefined;
-    return {
-      id: row.id,
-      repositoryId: row.repository_id,
-      pullRequestNumber: row.pull_request_number,
-      headSha: row.head_sha,
-      baseSha: row.base_sha,
-      reviewConfigId: row.review_config_id,
-      priority: row.priority,
-      ...(row.error === null ? {} : { error: row.error }),
-      ...(row.completion_code === null ? {} : { completionCode: row.completion_code }),
-      publicationCommittedAt: row.publication_committed_at !== null,
-    };
+    return this.retryableFailedJobFromRow(row);
+  }
+
+  /** Idempotence probe for a manual/automatic restart submitted after requeue. */
+  controllerRestartAlreadyApplied(jobId: string): boolean {
+    const row = this.database.sqlite.query<{ id: string }, [string]>(
+      "SELECT id FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ? LIMIT 1",
+    ).get(jobId);
+    return row !== null && row !== undefined;
   }
 
   /** Returns a bounded set of failed jobs carrying the pre-fix budget error. */
@@ -865,8 +1072,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       priority: number;
       error: string | null;
       completion_code: string | null;
+      evidence_epoch: string | null;
+      request_epoch: string | null;
+      ci_fingerprint: string | null;
+      policy_digest: string | null;
       publication_committed_at: string | null;
-    }, [number]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, publication_committed_at FROM review_jobs WHERE state = 'FAILED' AND publication_committed_at IS NULL AND error LIKE '%bounded controller generation restart budget%' ORDER BY finished_at, rowid LIMIT ?").all(limit);
+    }, [number]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, publication_committed_at FROM review_jobs WHERE state = 'FAILED' AND publication_committed_at IS NULL AND error LIKE '%bounded controller generation restart budget%' ORDER BY finished_at, rowid LIMIT ?").all(limit);
     return rows.filter((row) => isLegacyControllerGenerationBudgetError(row.error ?? undefined)).map((row) => ({
       id: row.id,
       repositoryId: row.repository_id,
@@ -877,6 +1088,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       priority: row.priority,
       ...(row.error === null ? {} : { error: row.error }),
       ...(row.completion_code === null ? {} : { completionCode: row.completion_code }),
+      ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
+      ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
+      ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
+      ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }),
       publicationCommittedAt: row.publication_committed_at !== null,
     }));
   }

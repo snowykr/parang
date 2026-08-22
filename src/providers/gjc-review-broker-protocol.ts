@@ -38,6 +38,8 @@ export const GJC_LANE_FAILURE_CATEGORIES = Object.freeze([
 export type GjcLaneFailureCategory = (typeof GJC_LANE_FAILURE_CATEGORIES)[number];
 export interface GjcLaneFailureDiagnostics {
   readonly category: GjcLaneFailureCategory;
+  /** Optional durable discriminator for an audited legacy harness defect. */
+  readonly legacySignature?: string;
   readonly stopReason?: string;
   readonly lastEventType?: string;
   readonly rootError?: string;
@@ -50,7 +52,7 @@ export interface GjcLaneFailureDiagnostics {
 export function parseGjcLaneFailureDiagnostics(value: unknown): GjcLaneFailureDiagnostics {
   if (!isRecord(value)) throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics must be an object");
   const keys = Object.keys(value);
-  if (keys.some((key) => !["category", "stopReason", "lastEventType", "rootError", "rootCause", "retryable", "evidence"].includes(key)) || !Object.hasOwn(value, "category") || !Object.hasOwn(value, "evidence")) {
+  if (keys.some((key) => !["category", "legacySignature", "stopReason", "lastEventType", "rootError", "rootCause", "retryable", "evidence"].includes(key)) || !Object.hasOwn(value, "category") || !Object.hasOwn(value, "evidence")) {
     throw new GjcReviewBrokerProtocolError("message_invalid", "lane_failed diagnostics must be a closed object");
   }
   const category = value.category;
@@ -66,6 +68,7 @@ export function parseGjcLaneFailureDiagnostics(value: unknown): GjcLaneFailureDi
     return sanitizeBrokerText(field);
   };
   const stopReason = bounded("stopReason", 128);
+  const legacySignature = bounded("legacySignature", 128);
   const lastEventType = bounded("lastEventType", 128);
   const rootError = bounded("rootError", 512);
   const rootCause = bounded("rootCause", 768);
@@ -75,6 +78,7 @@ export function parseGjcLaneFailureDiagnostics(value: unknown): GjcLaneFailureDi
   }
   return Object.freeze({
     category: category as GjcLaneFailureCategory,
+    ...(legacySignature === undefined ? {} : { legacySignature }),
     ...(stopReason === undefined ? {} : { stopReason }),
     ...(lastEventType === undefined ? {} : { lastEventType }),
     ...(rootError === undefined ? {} : { rootError }),
