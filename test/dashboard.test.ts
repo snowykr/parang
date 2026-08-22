@@ -358,7 +358,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("/dashboard/api/repositories/use-webhook");
   expect(page).toContain("input.dataset.useWebhook='true'");
   expect(page).toContain("input.disabled=true");
-  expect(page).toContain("Promise.all([refreshRepositories(),refresh(true)])");
+  expect(page).not.toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("item.gate.kind");
   expect(page).not.toContain("startsWith");
   expect(page).not.toContain("['Waiting on CI',[]]");
@@ -417,7 +417,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(10);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
