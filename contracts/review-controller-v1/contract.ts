@@ -53,6 +53,41 @@ export type ControllerSynthesisDecisionV1 = Readonly<{
   evidenceDigest: string;
 }>;
 
+export type ControllerSynthesisDecisionV2 = Readonly<{
+  schemaVersion: 2;
+  decision: ControllerSynthesisDecisionV1["decision"];
+  /** Internal deterministic decision rationale; not rendered as the PR summary. */
+  reason: string;
+  /** Bounded controller-authored description of what the exact-head change does. */
+  changeSummary: string;
+  findings: readonly ControllerFindingV1[];
+  limitations: readonly string[];
+  coverage: Readonly<Record<ReviewLaneV1, string>>;
+  axisVerdicts: Readonly<Record<ReviewLaneV1, "APPROVED" | "CHANGES_REQUESTED">>;
+  evidenceDigest: string;
+}>;
+
+export type ControllerChangeSummarySubmissionV1 = Readonly<{
+  schemaVersion: 1;
+  receiptId: string;
+  snapshotDigest: string;
+  projectionDigest: string;
+  changeSummary: string;
+}>;
+
+export type ControllerChangeEvidenceV1 = Readonly<{
+  schemaVersion: 1;
+  snapshotDigest: string;
+  projectionDigest: string;
+  untrustedData: true;
+  complete: false;
+  manifest: readonly Readonly<{ status: "A" | "D" | "M" | "R"; oldPath: string | null; newPath: string | null }>[];
+  excerpts: readonly Readonly<{ path: string; kind: "text" | "binary" | "unavailable"; source: "diff" | "file" | "none"; text: string; truncated: boolean }>[];
+  malformedManifestEntryCount: number;
+  omittedManifestCount: number;
+  omittedExcerptCount: number;
+}>;
+
 export const LANE_BROKER_CAPABILITIES_V1 = Object.freeze({
   protocol: "review-lane-read-broker-v1",
   allowed: ["sealed_evidence_read", "repository_fact_read"] as const,

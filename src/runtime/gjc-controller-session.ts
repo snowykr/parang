@@ -54,7 +54,10 @@ export async function createGjcControllerSession(
   return {
     id,
     sdk,
-    drive: (task, toolName) => sdk.session.prompt(task, { toolChoice: { type: "tool", name: toolName } }),
+    drive: async (task, toolName) => {
+      sdk.session.setForcedToolChoice(toolName);
+      await sdk.session.prompt(task);
+    },
     dispose: () => sdk.session.dispose(),
   };
 }

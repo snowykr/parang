@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults } from "../src/runtime/review-controller-contract.js";
+import { buildControllerChangeEvidence, GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults, validateControllerChangeSummary } from "../src/runtime/review-controller-contract.js";
+import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 
 test("controller defines fixed A1-A5 lane tasks and closed synthesis", () => {
   expect(Object.keys(GJC_CONTROLLER_LANE_TASKS)).toEqual(["A1", "A2", "A3", "A4", "A5"]);
@@ -24,4 +25,138 @@ test("controller defines fixed A1-A5 lane tasks and closed synthesis", () => {
     axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
   });
   expect(() => synthesizeControllerResults(results.slice(0, 4))).toThrow("exactly one current result");
+});
+
+test("change evidence projection is canonical, bounded, and excludes CI metadata", () => {
+  const diff = new TextEncoder().encode("diff --git a/src/api.ts b/src/api.ts\n--- a/src/api.ts\n+++ b/src/api.ts\n@@ -1 +1 @@\n-old\n+new\n");
+  const snapshot = createReviewFactSnapshotV1({
+    repository: { owner: "acme", name: "widget" }, pullRequestNumber: 1,
+    headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "1",
+    manifest: [{ status: "M", oldPath: "src/api.ts", newPath: "src/api.ts" }, { invalid: true }],
+    diff, files: new Map(), ciSummary: { secretCiNarration: "must-not-leak" }, prMetadata: {},
+  });
+  const first = buildControllerChangeEvidence(snapshot);
+  const second = buildControllerChangeEvidence(snapshot);
+  expect(first).toEqual(second);
+  expect(first.projectionDigest).toMatch(/^[0-9a-f]{64}$/);
+  expect(first.malformedManifestEntryCount).toBe(1);
+  expect(first.excerpts[0]).toMatchObject({ path: "src/api.ts", kind: "text", truncated: false });
+  expect(JSON.stringify(first)).not.toContain("secretCiNarration");
+});
+
+test("change evidence projection discloses unavailable and binary excerpts and binds truncation", () => {
+  const manifest = [
+    { status: "M", oldPath: "src/large.ts", newPath: "src/large.ts" },
+    { status: "M", oldPath: "assets/blob.bin", newPath: "assets/blob.bin" },
+    { status: "D", oldPath: "src/deleted.ts", newPath: null },
+    { status: "A", oldPath: null, newPath: "src/fallback.ts" },
+  ];
+  const diffText = [
+    "diff --git a/src/large.ts b/src/large.ts", "--- a/src/large.ts", "+++ b/src/large.ts", "@@ -1 +1 @@", `+${"x".repeat(5_000)}`,
+    "diff --git a/assets/blob.bin b/assets/blob.bin", "GIT binary patch", "literal 1", "A",
+  ].join("\n");
+  const snapshot = createReviewFactSnapshotV1({
+    repository: { owner: "acme", name: "widget" }, pullRequestNumber: 1,
+    headSha: "c".repeat(40), baseSha: "d".repeat(40), generation: "2", manifest,
+    diff: new TextEncoder().encode(diffText), files: new Map([["src/fallback.ts", new TextEncoder().encode("export const fallback = true;\n")]]), ciSummary: {}, prMetadata: {},
+  });
+  const evidence = buildControllerChangeEvidence(snapshot);
+  expect(evidence.excerpts).toContainEqual(expect.objectContaining({ path: "src/large.ts", kind: "text", source: "diff", truncated: true }));
+  expect(evidence.excerpts).toContainEqual(expect.objectContaining({ path: "assets/blob.bin", kind: "binary", source: "diff", text: "" }));
+  expect(evidence.excerpts).toContainEqual(expect.objectContaining({ path: "src/deleted.ts", kind: "unavailable", source: "none", truncated: true }));
+  expect(evidence.excerpts).toContainEqual(expect.objectContaining({ path: "src/fallback.ts", kind: "text", source: "file", text: "export const fallback = true;\n" }));
+  const changed = buildControllerChangeEvidence(createReviewFactSnapshotV1({ ...snapshot, diff: new TextEncoder().encode(`${diffText}\n+changed`) }));
+  expect(changed.projectionDigest).not.toBe(evidence.projectionDigest);
+});
+
+test("change evidence projection enforces manifest and aggregate excerpt caps", () => {
+  const manifest = Array.from({ length: 1_002 }, (_, index) => ({ status: "A", oldPath: null, newPath: `src/file${index}.ts` }));
+  const files = new Map<string, Uint8Array>();
+  for (let index = 0; index < 20; index += 1) files.set(`src/file${index}.ts`, new TextEncoder().encode("x".repeat(5_000)));
+  const evidence = buildControllerChangeEvidence(createReviewFactSnapshotV1({
+    repository: { owner: "acme", name: "widget" }, pullRequestNumber: 1,
+    headSha: "e".repeat(40), baseSha: "f".repeat(40), generation: "3", manifest,
+    diff: new Uint8Array(), files, ciSummary: {}, prMetadata: {},
+  }));
+  expect(evidence.manifest).toHaveLength(1_000);
+  expect(evidence.omittedManifestCount).toBe(2);
+  expect(evidence.excerpts.filter((entry) => entry.source === "file")).toHaveLength(12);
+  expect(evidence.omittedExcerptCount).toBeGreaterThan(0);
+  expect(evidence.excerpts.reduce((total, entry) => total + new TextEncoder().encode(entry.text).byteLength, 0)).toBeLessThanOrEqual(49_152);
+
+  const longManifest = Array.from({ length: 100 }, (_, index) => ({ status: "A", oldPath: null, newPath: `src/${String(index).padStart(3, "0")}-${"x".repeat(4_000)}.ts` }));
+  const bounded = buildControllerChangeEvidence(createReviewFactSnapshotV1({
+    repository: { owner: "acme", name: "widget" }, pullRequestNumber: 2,
+    headSha: "1".repeat(40), baseSha: "2".repeat(40), generation: "4", manifest: longManifest,
+    diff: new Uint8Array(), files: new Map(), ciSummary: {}, prMetadata: {},
+  }));
+  expect(new TextEncoder().encode(JSON.stringify(bounded.manifest)).byteLength).toBeLessThanOrEqual(131_072);
+  expect(bounded.omittedManifestCount).toBeGreaterThan(0);
+});
+
+test("change summary validation rejects review narration and file lists without counting URLs", () => {
+  const accepted = [
+    "Adds receipt-bound semantic summaries for sealed exact-head changes.",
+    "Fixes an issue where retries reused stale evidence receipts.",
+    "Touches src/api.ts and src/worker.ts to share the validation helper.",
+    "Documents https://example.com/a.ts and https://example.com/b.ts without changing runtime behavior.",
+    "Files changed: e.g; E.G.",
+  ];
+  for (const value of accepted) expect(validateControllerChangeSummary(value)).toBe(value);
+  const rejected = [
+    "APPROVED after the exact-head review.",
+    "Files changed: src/api.ts, src/worker.ts.",
+    "Files changed: main.c; util.c.",
+    "Updates src/main.c, src/util.c, and include/api.h to share validation.",
+    "Updates src/a.ts, src/b.ts, and src/c.ts.",
+    "Adds a marker <!-- parang:review -->.",
+    "Owner confirmation is required; no findings were identified across all five axes.",
+    "The review found no problems and recommends merging the pull request.",
+    "No blocking concerns were identified, so this pull request is ready to merge.",
+  ];
+  for (const value of rejected) expect(() => validateControllerChangeSummary(value)).toThrow();
+});
+
+test("change summary scanner matches the approved root, nested, URL, and punctuation matrix", () => {
+  const accepted = [
+    "Refactors the renderer to neutralize untrusted summary text before publication.",
+    "Updates src/api.ts to reject malformed payloads at the boundary.",
+    "Touches src/api.ts and src/worker.ts to share the validation helper.",
+    "Notes from 2024.1 and release 1.0 fixed the regression.",
+    "Improves v2.5 handling of partial responses.",
+    "Calls e.g. helper workflows and keeps the public API stable.",
+    "Files changed: version 2.0.",
+    "Documents https://example.com/a.ts and https://example.com/b.ts and https://example.com/c.ts.",
+    "Wraps (https://example.com/a.ts) in parentheses without touching code.",
+    "Skips e.g./src/a.ts patterns in prose.",
+    "Files changed: E.G; e.g.",
+    "Updates src/api.ts!",
+    "Explains how main.c, util.c coordinate without presenting a changed-file list.",
+  ];
+  const rejected = [
+    "Files changed: src/api.ts and the surrounding callers.",
+    "Files changed: src/api.ts, src/worker.ts.",
+    "Changed files: a.py, b.py, tests/c.py!",
+    "Modified files: src/review/renderer.ts; src/runtime/production.ts?",
+    "Deleted files: src/old.ts; src/legacy.ts; src/stub.ts.",
+    "Updates src/config.ts, src/runtime/review.ts, and test/ci.ts to wire the feature.",
+    "Files changed: alpha.ts; beta.ts.",
+    "Replaces src/a.ts, src/b.ts, src/c.ts: behavior stays internal.",
+    "Mentions src/one.ts at start, src/two.ts mid, and src/three.ts at end?",
+    "Files changed: main.c; util.c.",
+    "Updates src/main.c, src/util.c, and include/api.h to share validation.",
+    "Changed files: app.R; helper.c.",
+
+  ];
+  for (const value of accepted) expect(validateControllerChangeSummary(value)).toBe(value);
+  for (const value of rejected) expect(() => validateControllerChangeSummary(value)).toThrow();
+});
+
+test("change summary path scanner enforces complete token and occurrence bounds", () => {
+  const nested = (length: number) => `src/${"a".repeat(length - 7)}.ts`;
+  expect(() => validateControllerChangeSummary(`${nested(255)}, src/b.ts, and src/c.ts.`)).toThrow();
+  expect(() => validateControllerChangeSummary(`${nested(256)}, src/b.ts, and src/c.ts.`)).toThrow();
+  expect(validateControllerChangeSummary(`${nested(257)}, src/b.ts, and src/c.ts.`)).toContain("src/b.ts");
+  const many = Array.from({ length: 64 }, (_, index) => `src/file${index}.ts`).join(", ");
+  expect(() => validateControllerChangeSummary(many)).toThrow("file-list narration");
 });

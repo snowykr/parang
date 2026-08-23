@@ -14,12 +14,13 @@ import type { RetryReviewRequestResult } from "../cli/daemon/lifecycle.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { bunCommandRunner, ciProofPassed, ciStatus, githubHost, isNeedsHuman, required, storedReviewConfigId } from "./production-command.js";
 import { GjcLaneGenerationExhaustedError, runGjcReviewController, type GjcLaneLauncher } from "./gjc-review-controller.js";
+import { GjcControllerSummaryRejectedError } from "./review-controller-contract.js";
 import { DEFAULT_GJC_PRESET } from "../config/gjc-preset.js";
 import { createProductionLaneLauncher } from "./gjc-production-lane-launcher.js";
 import type { GjcHostModelTransport } from "./gjc-production-lane-launcher.js";
 import { ExactHeadSnapshotError, materializeExactHeadSnapshot } from "./gjc-exact-head-snapshot.js";
 import { createReviewFactSnapshotV1, type ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
-import { controllerPolicyDigestV1, type ControllerSynthesisDecisionV1 } from "../../contracts/review-controller-v1/contract.js";
+import { controllerPolicyDigestV1, type ControllerSynthesisDecisionV2 } from "../../contracts/review-controller-v1/contract.js";
 import { publishReview } from "../workers/publication.js";
 import { renderCiFailureReview, renderFormalReview } from "../review/renderer.js";
 import { findPublishedVerdict } from "../github-user/publisher.js";
@@ -892,7 +893,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           prMetadata: snapshot.prMetadata,
         });
       }
-      let decision: ControllerSynthesisDecisionV1;
+      let decision: ControllerSynthesisDecisionV2;
       try {
       decision = await runGjcReviewController({
         stores: options.repositories,
@@ -919,6 +920,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ...(options.metrics === undefined ? {} : { metrics: options.metrics }),
       });
       } catch (error) {
+        if (error instanceof GjcControllerSummaryRejectedError) {
+          options.repositories.failReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message, { code: "controller_summary_rejected" });
+          const detail = { phase: "controller", code: "controller_summary_rejected", reason: boundedRuntimeError(error) } as const;
+          return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "retryable_lane_runtime_failure", "controller_summary_rejected", detail, "none", "controller") };
+        }
         if (error instanceof GjcLaneGenerationExhaustedError) {
           const detail = { phase: "controller", code: "controller_lanes_exhausted", reason: error.message, lanes: error.results.map((result) => ({ lane: result.lane, status: result.status, output: result.output.slice(0, 1_000), outputDigest: result.outputDigest })), laneDiagnostics: error.laneDiagnostics } as const;
           return {
@@ -959,7 +965,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           : "Repository policy permits review before all gating checks pass; the current non-passing checks are recorded above and do not establish that checks passed.";
       const body = decision.decision === "OWNER_CONFIRMATION_REQUIRED" ? undefined : renderFormalReview({
         verdict: decision.decision === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED",
-        summary: decision.reason,
+        summary: decision.changeSummary,
         findings: decision.findings,
         verification: [ciEvidence],
         ciChecks: checks,

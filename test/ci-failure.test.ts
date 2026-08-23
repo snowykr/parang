@@ -7,6 +7,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { sha256Hex } from "../src/contracts/canonical.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
@@ -218,6 +219,7 @@ test("CI failure rendering is structured, bounded, and neutralized", () => {
   expect(rendered).toContain("unit &lt;failure&gt;");
   expect(rendered).toContain("https://ci.example.test/run/1");
   expect(rendered).toContain("A1-A5 review lanes were not invoked");
+  expect(sha256Hex(rendered)).toBe("b4700ece9ce73c7f57d4f1fd37fe127fba7e0dcbeab7d62dcbc604a6e5152c3a");
 });
 test("CI failure rendering caps check count and untrusted field length", () => {
   const rendered = renderCiFailureReview({

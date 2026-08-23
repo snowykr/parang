@@ -22,7 +22,10 @@ const repository = { id: "repo-1", provider: "github" as const, externalId: "acm
 const config = { providers: {}, repositories: [repository], gjc: { preset: "lunamaxxing" } };
 
 function snapshot(generation = "1") {
-  return createReviewFactSnapshotV1({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha: head, baseSha: base, reviewPolicyId: "d".repeat(64), reviewConfigId: configId, generation, manifest: [], diff: new Uint8Array(), files: new Map(), ciSummary: { passed: true }, prMetadata: { state: "OPEN" } });
+  const path = "src/runtime/review-controller-contract.ts";
+  const source = "export function validateChangeSummary() { return 'receipt-bound semantic summaries'; }\n";
+  const diff = new TextEncoder().encode(`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+${source}`);
+  return createReviewFactSnapshotV1({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 7, headSha: head, baseSha: base, reviewPolicyId: "d".repeat(64), reviewConfigId: configId, generation, manifest: [{ status: "M", oldPath: path, newPath: path }], diff, files: new Map([[path, new TextEncoder().encode(source)]]), ciSummary: { passed: true }, prMetadata: { state: "OPEN" } });
 }
 
 function result(input: Parameters<GjcLaneLauncher>[0], output: string) {
@@ -39,19 +42,37 @@ function authoritativeLauncher(): GjcLaneLauncher {
   };
 }
 
-function fakeSessionFactory(invoked: { value: number }, malformed = false, mismatchedEvidence = false): any {
+function fakeSessionFactory(invoked: { value: number }, malformed = false, mismatchedEvidence = false, replayReceipt = false, rejectFirst = false, transportFailure = false, skipEvidenceRead = false): any {
+  let evidence: { receiptId: string; snapshotDigest: string; projectionDigest: string } | undefined;
+  let firstEvidence: typeof evidence;
+  let summaryCalls = 0;
+  let forcedToolName: string | undefined;
   return async (options: any) => ({ session: {
     sessionId: "sdk-controller", subscribe: () => () => undefined, dispose: async () => undefined,
-    prompt: async (_text: string, promptOptions: { toolChoice?: { name?: string } }) => {
-      const name = promptOptions.toolChoice?.name;
+    setForcedToolChoice: (name: string) => { forcedToolName = name; },
+    prompt: async (_text: string, promptOptions?: { toolChoice?: { name?: string } }) => {
+      const name = forcedToolName ?? promptOptions?.toolChoice?.name;
+      forcedToolName = undefined;
       const tool = options.customTools.find((candidate: any) => candidate.name === name);
       if (!tool || !name) throw new Error(`missing controller tool ${name ?? "unknown"}`);
       invoked.value += 1;
-      if (name === "parang_synthesis_submit") {
-        const artifacts = await options.customTools.find((candidate: any) => candidate.name === "parang_lane_artifacts").execute({});
-        const value = JSON.parse(artifacts.content[0].text);
-        await tool.execute(malformed ? {} : { schemaVersion: 1, decision: "APPROVED", reason: "All lanes completed.", findings: [], limitations: [], coverage: { A1: "coverage A1", A2: "coverage A2", A3: "coverage A3", A4: "coverage A4", A5: "coverage A5" }, evidenceDigest: mismatchedEvidence ? "0".repeat(64) : value.evidenceDigest });
-      } else await tool.execute({});
+      if (name === "parang_change_evidence") {
+        if (skipEvidenceRead) return;
+        const response = await tool.execute("fake", {});
+        evidence = JSON.parse(response.content[0].text);
+        firstEvidence ??= evidence;
+      } else if (name === "parang_change_summary_submit") {
+        summaryCalls += 1;
+        if (transportFailure) throw new Error("controller summary transport failure");
+        const boundEvidence = replayReceipt && summaryCalls > 1 ? firstEvidence : evidence;
+        await tool.execute("fake", malformed ? {} : {
+          schemaVersion: 1,
+          receiptId: boundEvidence?.receiptId,
+          snapshotDigest: mismatchedEvidence ? "0".repeat(64) : boundEvidence?.snapshotDigest,
+          projectionDigest: mismatchedEvidence ? "0".repeat(64) : boundEvidence?.projectionDigest,
+          changeSummary: rejectFirst && summaryCalls === 1 ? "APPROVED after review." : "This pull request adds bounded semantic change summaries backed by sealed exact-head evidence.",
+        });
+      } else await tool.execute("fake", {});
     },
   } });
 }
@@ -98,10 +119,12 @@ test("production ingress queues an exact head and ships one formal controller re
     const job = repositories.claimNextReviewJob();
     expect(job).not.toBeNull();
     await runtime.executeReview(job!);
-    expect(invoked.value).toBe(0);
+    expect(invoked.value).toBe(2);
     expect(reviews).toHaveLength(1);
     expect(reviews[0]).toMatchObject({ state: "APPROVED", commit_id: head });
     expect(String(reviews[0]!.body)).toContain("<!-- parang:review:");
+    expect(String(reviews[0]!.body)).toContain("This pull request adds bounded semantic change summaries backed by sealed exact-head evidence.");
+    expect(String(reviews[0]!.body)).not.toContain("The five-axis review completed against the exact head");
     const terminalSession = repositories.reviewControllerStatus().find((session) => session.state === "SUCCEEDED");
     if (!terminalSession) throw new Error("expected succeeded controller session");
     const jobStateBeforeTerminalCancel = database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state;
@@ -109,6 +132,130 @@ test("production ingress queues an exact head and ships one formal controller re
     expect(cancelControllerReview(repositories, runtime, terminalSession.sessionId)).toBe("terminal");
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state).toBe(jobStateBeforeTerminalCancel);
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1").get(job!.id)?.state).toBe(runStateBeforeTerminalCancel);
+  } finally { database.close(); }
+});
+
+test("a summary bound to the wrong evidence fails closed without publication", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    if (!queued) throw new Error("expected queued review");
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("expected claimed review");
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
+    expect(invoked.value).toBe(4);
+    expect(reviews).toEqual([]);
+  } finally { database.close(); }
+});
+
+test("a malformed summary submission consumes the bounded validation retry then fails closed", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("expected claimed review");
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
+    expect(invoked.value).toBe(4);
+    expect(reviews).toEqual([]);
+  } finally { database.close(); }
+});
+
+test("scheduler terminalizes the controller generation after summary rejection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database); repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    if (!queued) throw new Error("expected queued review");
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state).toBe("CANCELLED");
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_sessions ORDER BY generation DESC LIMIT 1").get()?.state).toBe("FAILED");
+    expect(reviews).toEqual([]);
+  } finally { database.close(); }
+});
+
+test("a validation rejection rereads evidence and succeeds with the new attempt receipt", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database); repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = []; const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, false, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
+    await runtime.executeReview(job);
+    expect(invoked.value).toBe(4); expect(reviews).toHaveLength(1);
+  } finally { database.close(); }
+});
+
+test("a receipt from the first attempt cannot authorize the second attempt", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database); repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = []; const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, true, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
+    expect(invoked.value).toBe(4); expect(reviews).toEqual([]);
+  } finally { database.close(); }
+});
+
+test("a summary transport failure is not retried", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database); repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = []; const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, false, false, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_runtime_transient" } });
+    expect(invoked.value).toBe(2); expect(reviews).toEqual([]);
+  } finally { database.close(); }
+});
+
+test("summary submission before the active attempt reads evidence fails closed", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database); repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = []; const invoked = { value: 0 };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, false, false, false, true),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
+    expect(invoked.value).toBe(4); expect(reviews).toEqual([]);
   } finally { database.close(); }
 });
 

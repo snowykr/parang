@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { controllerPolicyBindingV1, REVIEW_LANES_V1 } from "../contracts/review-controller-v1/contract.js";
-import { parseControllerAllocationV1, parseControllerSynthesisDecisionV1, parseControllerSynthesisInputV1 } from "../contracts/review-controller-v1/schemas.js";
+import { controllerPolicyBindingV1, controllerPolicyDigestV1, REVIEW_LANES_V1 } from "../contracts/review-controller-v1/contract.js";
+import { parseControllerAllocationV1, parseControllerChangeSummarySubmissionV1, parseControllerSynthesisDecisionV1, parseControllerSynthesisDecisionV2, parseControllerSynthesisInputV1 } from "../contracts/review-controller-v1/schemas.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 
 const allocation = { schemaVersion: 1, allocationId: "a", controllerSessionId: "c", generation: "g", lane: "A1", attempt: 1, retryPermitted: false } as const;
@@ -11,6 +11,9 @@ test("controller allocation is a closed A1 through A5 artifact", () => {
   expect(controllerPolicyBindingV1("lunamaxxing")).not.toHaveProperty("synthesisLane");
   expect(controllerPolicyBindingV1("lunamaxxing").prompts.synthesis).toContain("controller synthesizes");
   expect(controllerPolicyBindingV1("lunamaxxing").prompts.synthesis).toContain("No review lane is a synthesis lane");
+  expect(controllerPolicyBindingV1("lunamaxxing").prompts.changeSummary).toContain("receiptId");
+  expect(controllerPolicyBindingV1("lunamaxxing").prompts.schemaVersion).toBe(2);
+  expect(controllerPolicyDigestV1("lunamaxxing")).toBe("05e9f7ffb2b457d655ace86c62fa3e8a17ef657154d87795021c62ad3a470850");
   expect(parseControllerAllocationV1(allocation)).toEqual(allocation);
   expect(() => parseControllerAllocationV1({ ...allocation, route: "Challenger1" })).toThrow("not supported");
   expect(() => parseControllerAllocationV1({ ...allocation, lane: "A6" })).toThrow("A1, A2, A3, A4, A5");
@@ -51,4 +54,27 @@ test("synthesis decisions require a verdict for every axis", () => {
   expect(parseControllerSynthesisDecisionV1(decision).axisVerdicts.A5).toBe("APPROVED");
   const { axisVerdicts, ...withoutAxisVerdicts } = decision;
   expect(() => parseControllerSynthesisDecisionV1(withoutAxisVerdicts)).toThrow("axisVerdicts");
+});
+
+test("V2 synthesis separates internal reason from a bounded change summary", () => {
+  const decision = {
+    schemaVersion: 2,
+    decision: "APPROVED",
+    reason: "No blocking findings.",
+    changeSummary: "Adds receipt-bound semantic summaries for exact-head pull request changes.",
+    findings: [], limitations: [],
+    coverage: { A1: "Covered", A2: "Covered", A3: "Covered", A4: "Covered", A5: "Covered" },
+    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    evidenceDigest: "a".repeat(64),
+  } as const;
+  expect(parseControllerSynthesisDecisionV2(decision).changeSummary).toContain("receipt-bound");
+  expect(() => parseControllerSynthesisDecisionV2({ ...decision, changeSummary: ` ${decision.changeSummary}` })).toThrow("trimmed");
+  expect(() => parseControllerSynthesisDecisionV2({ ...decision, schemaVersion: 1 })).toThrow("must be 2");
+  expect(() => parseControllerSynthesisDecisionV2({ ...decision, legacySummary: "unsupported" })).toThrow("not supported");
+});
+
+test("change summary submissions bind both sealed snapshot and projection digests", () => {
+  const submission = { schemaVersion: 1, receiptId: "attempt-1", snapshotDigest: "A".repeat(64), projectionDigest: "b".repeat(64), changeSummary: "Adds bounded exact-head summaries." } as const;
+  expect(parseControllerChangeSummarySubmissionV1(submission)).toMatchObject({ snapshotDigest: "a".repeat(64), projectionDigest: "b".repeat(64) });
+  expect(() => parseControllerChangeSummarySubmissionV1({ ...submission, projectionDigest: "bad" })).toThrow("SHA-256");
 });

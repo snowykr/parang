@@ -1,4 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
 import { DEFAULT_GJC_PRESET, resolveGjcPreset, validateGjcPreset } from "../src/config/gjc-preset.js";
 import { createGjcControllerSession } from "../src/runtime/gjc-controller-session.js";
 import { GjcLaneAdmissionError, GjcLaneAdmissionRegistry, type GjcControllerSessionId, type GjcLaneAllocationId } from "../src/runtime/gjc-lane-admission.js";
@@ -36,6 +45,62 @@ describe("GJC controller/lane blocking boundary spike", () => {
     expect(received).toMatchObject({ cwd: "/worktree", agentDir: "/service/gjc", activeModelProfile: "alternate", enableMcpAutoload: false, taskDepth: 0, toolNames: ["host_git"] });
     expect(result.id).toBe(controllerId);
     await result.dispose();
+  });
+
+  test("real SDK forced-tool drives preserve evidence context across the summary boundary", async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-controller-sdk-"));
+    const authStorage = await AuthStorage.create(join(root, "auth.db"));
+    const modelRegistry = new ModelRegistry(authStorage);
+    const mock = createMockModel({ responses: [
+      { content: [{ type: "toolCall", id: "evidence-call", name: "parang_change_evidence", arguments: {} }] },
+      { content: ["Evidence received."] },
+      { content: [{ type: "toolCall", id: "summary-call", name: "parang_change_summary_submit", arguments: { receiptId: "attempt-1", changeSummary: "Adds receipt-bound semantic summaries." } }] },
+      { content: ["Summary submitted."] },
+    ] });
+    Object.defineProperty(mock, "api", { value: "anthropic-messages" });
+    Object.defineProperty(mock, "compat", { value: { toolChoiceSupport: "named" } });
+    authStorage.setRuntimeApiKey(mock.provider, "test-key");
+    let evidenceRead = false;
+    let accepted = "";
+    const tools = [
+      { name: "parang_change_evidence", label: "parang_change_evidence", description: "read", parameters: z.object({}).strict(), execute: async () => { evidenceRead = true; return { content: [{ type: "text" as const, text: JSON.stringify({ receiptId: "attempt-1" }) }] }; } },
+      { name: "parang_change_summary_submit", label: "parang_change_summary_submit", description: "submit", parameters: z.object({ receiptId: z.string(), changeSummary: z.string() }).strict(), execute: async (_id: string, input: { receiptId: string; changeSummary: string }) => { if (!evidenceRead || input.receiptId !== "attempt-1") throw new Error("stale receipt"); accepted = input.changeSummary; return { content: [{ type: "text" as const, text: "accepted" }] }; } },
+    ];
+    let controller: Awaited<ReturnType<typeof createGjcControllerSession>> | undefined;
+    try {
+      controller = await createGjcControllerSession(
+        { cwd: root, agentDir: root, preset: "mock", systemPrompt: ["trusted"], toolNames: tools.map((tool) => tool.name), customTools: tools },
+        async (factoryOptions) => {
+          if (factoryOptions === undefined) throw new Error("expected controller SDK options");
+          const { activeModelProfile: _profile, ...options } = factoryOptions;
+          const result = await createAgentSession({
+            ...options,
+            model: mock.model,
+            authStorage,
+            modelRegistry,
+            settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
+            disableExtensionDiscovery: true,
+            extensions: [], skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [],
+            workspaceTree: { rootPath: root, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+            enableMCP: false, enableLsp: false, skipPythonPreflight: true,
+          });
+          result.session.agent.streamFn = mock.stream;
+          return result;
+        },
+      );
+      await controller.drive("read evidence", "parang_change_evidence");
+      await controller.drive("submit summary", "parang_change_summary_submit");
+      expect(evidenceRead).toBeTrue();
+      expect(accepted).toBe("Adds receipt-bound semantic summaries.");
+      expect(mock.calls.map((call) => call.options?.toolChoice)).toEqual([
+        { type: "tool", name: "parang_change_evidence" }, "none",
+        { type: "tool", name: "parang_change_summary_submit" }, "none",
+      ]);
+    } finally {
+      await controller?.dispose();
+      await authStorage.close();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("requires admission before bind and rejects duplicate, foreign, stale, and unpermitted retries", () => {

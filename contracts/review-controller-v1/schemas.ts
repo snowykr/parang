@@ -1,4 +1,4 @@
-import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
+import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerChangeSummarySubmissionV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisDecisionV2, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
 import { sha256Hex } from "../../src/contracts/canonical.js";
 
 const lanes = new Set<string>(REVIEW_LANES_V1);
@@ -25,6 +25,16 @@ function lane(value: unknown, path: string): ReviewLaneV1 {
 function version(value: unknown, path: string): 1 {
   if (value !== 1) throw new TypeError(`${path} must be 1`);
   return 1;
+}
+function digest(value: unknown, path: string): string {
+  const result = text(value, path);
+  if (!/^[0-9a-f]{64}$/i.test(result)) throw new TypeError(`${path} must be a SHA-256 digest`);
+  return result.toLowerCase();
+}
+function boundedSummary(value: unknown, path: string): string {
+  const result = text(value, path);
+  if (result !== result.trim() || result.length > 2_048) throw new TypeError(`${path} must be trimmed and at most 2048 characters`);
+  return result;
 }
 
 export function parseControllerAllocationV1(value: unknown): ControllerAllocationV1 {
@@ -102,5 +112,33 @@ export function parseControllerSynthesisDecisionV1(value: unknown): ControllerSy
       if (!/^[0-9a-f]{64}$/i.test(digest)) throw new TypeError("synthesisDecision.evidenceDigest must be a SHA-256 digest");
       return digest.toLowerCase();
     })(),
+  });
+}
+
+export function parseControllerSynthesisDecisionV2(value: unknown): ControllerSynthesisDecisionV2 {
+  const source = object(value, "synthesisDecision", ["schemaVersion", "decision", "reason", "changeSummary", "findings", "limitations", "coverage", "axisVerdicts", "evidenceDigest"]);
+  if (source.schemaVersion !== 2) throw new TypeError("synthesisDecision.schemaVersion must be 2");
+  const legacy = parseControllerSynthesisDecisionV1({
+    schemaVersion: 1,
+    decision: source.decision,
+    reason: source.reason,
+    findings: source.findings,
+    limitations: source.limitations,
+    coverage: source.coverage,
+    axisVerdicts: source.axisVerdicts,
+    evidenceDigest: source.evidenceDigest,
+  });
+  return Object.freeze({ ...legacy, schemaVersion: 2, changeSummary: boundedSummary(source.changeSummary, "synthesisDecision.changeSummary") });
+}
+
+export function parseControllerChangeSummarySubmissionV1(value: unknown): ControllerChangeSummarySubmissionV1 {
+  const source = object(value, "changeSummarySubmission", ["schemaVersion", "receiptId", "snapshotDigest", "projectionDigest", "changeSummary"]);
+  if (source.schemaVersion !== 1) throw new TypeError("changeSummarySubmission.schemaVersion must be 1");
+  return Object.freeze({
+    schemaVersion: 1,
+    receiptId: text(source.receiptId, "changeSummarySubmission.receiptId"),
+    snapshotDigest: digest(source.snapshotDigest, "changeSummarySubmission.snapshotDigest"),
+    projectionDigest: digest(source.projectionDigest, "changeSummarySubmission.projectionDigest"),
+    changeSummary: boundedSummary(source.changeSummary, "changeSummarySubmission.changeSummary"),
   });
 }
