@@ -934,14 +934,17 @@ export class RepositoryWork extends RepositoryLifecycle {
           ? { cancellable: false }
           : { ...actionFields(job), ...(publication.state === "AMBIGUOUS" || publication.state === "RECONCILING" ? { cancellable: false } : {}) }),
       };
-      if (terminal && (publication.state === "PENDING" || publication.state === "DEFERRED")) return inactiveCard(job!, requestedAt);
+      if (terminal && publication.state === "PENDING") return inactiveCard(job!, requestedAt);
       if (publication.state === "PENDING" && live) return {
         kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", copy: "Review is running.",
         ...identity, claimEpoch: publication.evidence_epoch,
       };
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
-        const gate: DashboardQueuedCard["gate"] = { kind: "PUBLICATION_RETRY", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) };
+        const waitingForCi = job?.completion_code === "ci_running";
+        const gate: DashboardQueuedCard["gate"] = waitingForCi
+          ? { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) }
+          : { kind: "PUBLICATION_RETRY", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) };
         return {
           kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy,
           ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }), ...identity,

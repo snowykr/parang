@@ -355,6 +355,24 @@ test("deferred publication projects an explicit retry gate and retry time", () =
   }
 });
 
+test("terminal ci-running publication remains queued for automatic recovery", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 36, sha, "PASSED", undefined, identity);
+    expect(queued).not.toBeNull();
+    const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 36, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: queued!.evidenceEpoch ?? "epoch-36", actionKey: "publish:CHANGES_REQUESTED:epoch-36", verdict: "CHANGES_REQUESTED", body: "<!-- parang:deferred-ci-36 -->", jobId: queued!.id, state: "PENDING" });
+    repositories.updateReviewPublicationIntent(intent.id, "DEFERRED", { phase: "publication", code: "ci_running" }, "ci_running");
+    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', error = 'ci_running', completion_code = 'ci_running', finished_at = ? WHERE id = ?").run(new Date().toISOString(), queued!.id);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 36)).toMatchObject([{
+      kind: "QUEUED", lane: "Queued", publicationState: "DEFERRED",
+      gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+    }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("publication intent states retain one typed card without a request row", () => {
   const { database, repositories } = fixture(false);
   try {
