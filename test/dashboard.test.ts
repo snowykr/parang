@@ -336,6 +336,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).not.toContain("$('open-review').onclick");
   expect(page).toContain("Inactive");
   expect(page).toContain("document.createElement('select')");
+  expect(page).toContain("const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']])");
+  expect(page).toContain("relabelPriorityOptions($('board'))");
   expect(page).toContain('<dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title">');
   expect(page).toContain("typeof dialog.showModal==='function'");
   expect(page).toContain("event.preventDefault();closeStop()");
