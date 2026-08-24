@@ -378,7 +378,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("input.disabled=true");
   expect(page).not.toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("item.gate.kind");
-  expect(page).toContain("if(text&&item.lane!=='Completed')");
+  expect(page).toContain("redundantCardCopy");
+  expect(page).toContain("!redundantCardCopy.has(String(text))");
   expect(page).not.toContain("startsWith");
   expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("['Inactive',[]]");
