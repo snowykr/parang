@@ -1786,6 +1786,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         return null;
       }
       if (running) {
+        if (existingAuthority === "manual") {
+          return this.enqueueReviewForPassedHead(repositoryId, pullRequestNumber, headSha, identity, snapshotId, force, priority, "manual");
+        }
         const timestamp = now();
         const detail = canonicalizeJson({ phase: "admission", code: "ci_running", repositoryId, pullRequestNumber, headSha, ciFingerprint: ciFingerprint(headSha, status, true, authorizationFingerprint) });
         this.database.sqlite.query("UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = 'ci_running', outcome_kind = 'ci_running', outcome_code = 'ci_running', detail_json = ?, phase = 'admission' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'RUNNING' AND publication_committed_at IS NULL)")
@@ -2020,7 +2023,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const current = this.database.sqlite.query<{ id: string; head_sha: string; status: CiStatus; running: number; authorization_fingerprint: string | null }, [string, number]>(
         "SELECT id, head_sha, status, running, authorization_fingerprint FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
       ).get(repositoryId, pullRequestNumber);
-      if (!current || current.head_sha.toLowerCase() !== headSha.toLowerCase() || current.running === 1 || (requiresPassedCi(repository) && current.status !== "PASSED")) return null;
+      if (!current || current.head_sha.toLowerCase() !== headSha.toLowerCase() || (current.running === 1 && effectiveAuthority !== "manual") || (current.running === 0 && requiresPassedCi(repository) && current.status !== "PASSED")) return null;
       const request = this.database.sqlite.query<{ request_epoch: string | null; requested_at: string | null; observed_at: string }, [string, number, string]>(
         "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
       ).get(repositoryId, pullRequestNumber, headSha);

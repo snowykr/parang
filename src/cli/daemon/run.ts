@@ -352,7 +352,7 @@ export function createReviewIngress(
       const headSha = explicit?.headSha ?? discovered?.headSha;
       if (headSha === undefined) return undefined;
       const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha);
-      if (!observation || observation.running || (requiresPassedCi(repository) && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId || (explicit !== undefined && observation.baseSha.toLowerCase() !== explicit.baseSha.toLowerCase())) return undefined;
+      if (!observation || (requiresPassedCi(repository) && !observation.running && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId || (explicit !== undefined && observation.baseSha.toLowerCase() !== explicit.baseSha.toLowerCase())) return undefined;
       repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status, observation.sourceUrl, observation.running, observation.ciFingerprint);
       return {
         repositoryId: repository.id, pullRequestNumber: observation.pullRequestNumber, actor: intent.actor,
