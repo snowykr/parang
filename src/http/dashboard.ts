@@ -372,7 +372,7 @@ const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob
 const message=$('message');
 const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','Publication retry is deferred.','Publication requires reconciliation.']);
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
-function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{option.textContent=priorityLabels.get(option.value)||option.textContent})}
+function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{const label=priorityLabels.get(option.value);if(label&&option.textContent!==label)option.textContent=label})}
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
 async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok)throw new Error(body&&body.error||'Request failed ('+response.status+')');return body}
 function jsonOptions(body){return {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}}
