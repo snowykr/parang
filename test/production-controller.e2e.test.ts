@@ -685,3 +685,29 @@ test("migrated ambiguous publication marker resolves without a second POST", asy
     expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("COMPLETED");
   } finally { database.close(); }
 });
+
+test("released confirmed-absent action requeues its ambiguous publication intent", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "released-action-reconcile", requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    if (!queued) throw new Error("expected queued review");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected claimed review");
+    const body = "released action review <!-- parang:released-action -->";
+    const actionKey = `publish:CHANGES_REQUESTED:${claimed.evidenceEpoch}`;
+    const reservation = repositories.reserveAction(configured.id, 7, head, actionKey, { body }, undefined, claimed.id, claimed.evidenceEpoch);
+    if (!reservation) throw new Error("expected action reservation");
+    repositories.markActionAmbiguous(configured.id, 7, head, actionKey, reservation.claimToken, { phase: "reconciliation", code: "publication_ambiguous" });
+    expect(repositories.confirmAmbiguousActionAbsent(configured.id, 7, head, actionKey)).toBeTrue();
+    const intent = repositories.upsertReviewPublicationIntent({ repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: base, reviewConfigId: configId, evidenceEpoch: claimed.evidenceEpoch ?? "released-action", actionKey, verdict: "CHANGES_REQUESTED", body, jobId: claimed.id, state: "AMBIGUOUS" });
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "publication_duplicate_active", { phase: "reconciliation", code: "publication_duplicate_active" });
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: { gateway: gateway([]), launchLane: authoritativeLauncher() } });
+    if (!runtime.reconcileAmbiguousPublication) throw new Error("expected publication reconciler");
+    await runtime.reconcileAmbiguousPublication(configured, 7, head, "CHANGES_REQUESTED", actionKey);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED" });
+    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("DEFERRED");
+  } finally { database.close(); }
+});

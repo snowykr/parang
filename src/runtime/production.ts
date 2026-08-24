@@ -537,7 +537,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         throw new Error("Owner-confirmation outcomes are never publishable");
       }
       const intents = options.repositories.listReviewPublicationIntentsForAction(repository.id, pullRequestNumber, headSha, actionKey);
-      const intent = intents[0];
+      const ownerJobId = options.repositories.actionReservationJobId(repository.id, pullRequestNumber, headSha, actionKey);
+      const intent = intents.find((candidate) => candidate.jobId === ownerJobId && (candidate.state === "AMBIGUOUS" || candidate.state === "RECONCILING"))
+        ?? intents.find((candidate) => candidate.state === "AMBIGUOUS" || candidate.state === "RECONCILING")
+        ?? intents[0];
       const reservationState = options.repositories.actionReservationState(repository.id, pullRequestNumber, headSha, actionKey);
       if (reservationState === "RESERVED") return;
       if (actionKey === "publish-ci:CHANGES_REQUESTED") {
@@ -560,8 +563,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const completedDetail = options.repositories.getCompletedReviewDetail(repository.id, pullRequestNumber, headSha);
       const identity = options.repositories.getReviewIdentity(repository.id, pullRequestNumber, headSha);
       if (!identity) throw new Error("Ambiguous publication has no durable review identity");
-      const body = actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail);
-      const ownerJobId = options.repositories.actionReservationJobId(repository.id, pullRequestNumber, headSha, actionKey);
+      const body = intent?.body ?? (actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail));
       if (ownerJobId !== undefined) {
         const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true, true);
         if (existing) {
