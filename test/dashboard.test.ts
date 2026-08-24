@@ -381,6 +381,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).not.toContain("Promise.all([refreshRepositories(),refresh(true)])");
   expect(page).toContain("item.gate.kind");
   expect(page).toContain("redundantCardCopy");
+  expect(page).toContain("Review requested · awaiting CI observation.");
   expect(page).toContain("!redundantCardCopy.has(String(text))");
   expect(page).toContain("item.authorLogin");
   expect(page).toContain("'@'+String(item.authorLogin)");
