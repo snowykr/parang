@@ -235,7 +235,7 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
   }
 });
 
-test("no active request retains local completion and failed error cards", async () => {
+test("no active request retains local completion while hiding unrelated terminal jobs", async () => {
   const { database, repositories } = fixture(false);
   try {
     repositories.recordCiAndEnqueue(repository.id, 22, head("2"), "PASSED", undefined, identity);
@@ -246,7 +246,6 @@ test("no active request retains local completion and failed error cards", async 
     const failed = repositories.claimNextReviewJob();
     expect(failed?.pullRequestNumber).toBe(23);
     repositories.failReviewJob(failed!.id, failed!.claimToken!, "worker failure");
-    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", failed!.id);
 
     const cancelled = repositories.recordCiAndEnqueue(repository.id, 24, head("4"), "PASSED", undefined, identity);
     expect(cancelled).not.toBeNull();
@@ -261,10 +260,7 @@ test("no active request retains local completion and failed error cards", async 
     expect(queued).not.toBeNull();
 
     const noActive = cards(repositories).filter((card) => card.pullRequestNumber >= 21 && card.pullRequestNumber <= 25);
-    expect(noActive).toMatchObject([
-      { pullRequestNumber: 25, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL" },
-      { pullRequestNumber: 23, kind: "INACTIVE", tag: "FAILED", reason: "worker failure" },
-    ]);
+    expect(noActive).toMatchObject([{ pullRequestNumber: 25, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL" }]);
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 27, headSha: head("7"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:01:00.000Z" });
     expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 27, kind: "COMPLETED", tag: "APPROVED" }));
