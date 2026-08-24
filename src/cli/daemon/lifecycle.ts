@@ -54,7 +54,7 @@ export interface DaemonRuntime {
   /** Evidence-gated predicate used by the periodic workspace janitor. */
   readonly isWorktreeReclaimable?: (name: string) => boolean;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
-  readonly reconcileClosedPullRequest?: (repository: RepositoryConfig, pullRequestNumber: number, status: "MERGED" | "STALE") => Promise<void>;
+  readonly reconcileClosedPullRequest?: (repository: RepositoryConfig, pullRequestNumber: number, status: "MERGED" | "STALE", headSha: string) => Promise<void>;
   /** Aborts the in-memory generation matching a durably cancelled controller session. */
   readonly abortReviewSession?: (sessionId: string, reason: string) => void;
   readonly abortReviewJob?: (jobId: string, reason: string) => void;
@@ -573,8 +573,8 @@ export function startDaemonLifecycle(
           repositories.recordCompletedReviewSnapshot(observation);
           const closedPullRequest = observation.status === "MERGED" || (observation.status === "STALE" && (observation.staleReason === "closed" || observation.staleReason === "merged" || observation.staleReason === "merged_with_fix"));
           if (closedPullRequest) {
-            repositories.clearReviewRequest(observation.repositoryId, observation.pullRequestNumber, observation.status === "MERGED" ? "Pull request was merged" : "Pull request was closed");
-            await runtime.reconcileClosedPullRequest?.(repository, observation.pullRequestNumber, observation.status);
+            repositories.clearReviewRequest(observation.repositoryId, observation.pullRequestNumber, observation.status === "MERGED" ? "Pull request was merged" : "Pull request was closed", observation.headSha);
+            await runtime.reconcileClosedPullRequest?.(repository, observation.pullRequestNumber, observation.status, observation.headSha);
             if (stopped) return;
           }
         }
@@ -607,12 +607,11 @@ export function startDaemonLifecycle(
         runtime.metrics?.reconcile("poll", "success");
         return;
       }
-      await refreshCompletedReviews();
-      // Completed/publication evidence owns the current card before request or
-      // CI cleanup can clear an ingress row.  Projection is then continuous
-      // even when the reviewer request has already been consumed.
-      await refreshPendingCi(refreshedExactHeads);
       await discoverOpenPullRequests(refreshedExactHeads);
+      // A newer request/head must become a queued card before completed-review
+      // discovery can retire the prior exact-head completion.
+      await refreshCompletedReviews();
+      await refreshPendingCi(refreshedExactHeads);
     } finally { periodicReconciliation = false; }
   };
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;

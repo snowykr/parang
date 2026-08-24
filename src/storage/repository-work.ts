@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, CompletedReviewStatus, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
 import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = {
@@ -777,10 +777,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.author_login] as const));
     const timestamp = now();
     const localCompletionCutoff = Date.now() - LOCAL_COMPLETION_CONTINUITY_MS;
-    const latestCompletedStates = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; status: CompletedReviewStatus }, []>(`SELECT current.repository_id, current.pull_request_number, current.status
-      FROM completed_review_snapshots AS current
-      WHERE NOT EXISTS (SELECT 1 FROM completed_review_snapshots AS newer WHERE newer.repository_id = current.repository_id AND newer.pull_request_number = current.pull_request_number AND newer.rowid > current.rowid)`).all();
-    const unavailableCompletedKeys = new Set(latestCompletedStates.filter((state) => state.status !== "RESOLVED").map((state) => `${state.repository_id}:${state.pull_request_number}`));
     const remoteCompletedKeys = new Set(completedReviews.filter((review) => review.tag !== MERGED_WITHOUT_FIX_TAG).map((review) => `${review.repositoryId}:${review.pullRequestNumber}`));
     const jobs = this.database.sqlite.query<DashboardCardJobRow, []>(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
@@ -1074,7 +1070,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const publication of publicationByKey.values()) {
       const key = keyOf(publication.repository_id, publication.pull_request_number);
       if (cards.has(key)) continue;
-      if (unavailableCompletedKeys.has(key)) continue;
       if (!remoteCompletedKeys.has(key) && Date.parse(publication.completed_at ?? publication.updated_at) < localCompletionCutoff) continue;
       if (publication.state === "COMPLETED") cards.set(key, completedCard({
         repositoryId: publication.repository_id, pullRequestNumber: publication.pull_request_number,
@@ -1087,7 +1082,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const job of jobs) {
       const key = keyOf(job.repository_id, job.pull_request_number);
       if (cards.has(key)) continue;
-      if (unavailableCompletedKeys.has(key)) continue;
+      if (job.state === "FAILED") {
+        cards.set(key, inactiveCard(job));
+        continue;
+      }
       if (!remoteCompletedKeys.has(key) && Date.parse(job.completed_submitted_at ?? job.publication_committed_at ?? job.finished_at ?? job.requested_at) < localCompletionCutoff) continue;
       const ci = ciByKey.get(key);
       if (job.request_authority === "manual" && (job.state === "RUNNING" || job.state === "QUEUED")) {

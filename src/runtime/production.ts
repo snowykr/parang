@@ -459,7 +459,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const reconcileControllerWorkspacesProduction = async (): Promise<void> => {
     await reconcileControllerWorkspaces(worktreeRecoveryDependencies);
   };
-  const reconcileClosedPullRequest = async (repository: RepositoryConfig, pullRequestNumber: number, status: "MERGED" | "STALE"): Promise<void> => {
+  const reconcileClosedPullRequest = async (repository: RepositoryConfig, pullRequestNumber: number, status: "MERGED" | "STALE", headSha: string): Promise<void> => {
+    const current = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    if (current.headRefOid.toLowerCase() !== headSha.toLowerCase() || (current.state !== "CLOSED" && current.state !== "MERGED")) return;
     const reason = `Pull request ${repository.owner}/${repository.name}#${pullRequestNumber} is ${status.toLowerCase()}; controller work is no longer current`;
     for (const jobId of options.repositories.reviewJobIdsForPullRequest(repository.id, pullRequestNumber)) {
       options.repositories.cancelReviewJobById(jobId, reason);

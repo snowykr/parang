@@ -478,7 +478,7 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
     database.close();
   }
 });
-test("completed discovery runs before request cleanup and leaves one completed card", async () => {
+test("startup preserves completed-first ordering and periodic discovery publishes a new request first", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -496,12 +496,49 @@ test("completed discovery runs before request cleanup and leaves one completed c
         order.push("open");
         return [];
       },
-      reconciliationIntervalMs: 60_000,
+      reconciliationIntervalMs: 10,
       reviewPollIntervalMs: 60_000,
     });
     await stop.startupReady;
     expect(order.slice(0, 2)).toEqual(["completed", "open"]);
     expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" }]);
+    for (let attempt = 0; attempt < 20 && order.length < 4; attempt += 1) await Bun.sleep(5);
+    expect(order.slice(2, 4)).toEqual(["open", "completed"]);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+test("periodic new-head discovery survives a stale old-head closure observation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const oldHead = "1".repeat(40);
+    const newHead = "2".repeat(40);
+    let openCalls = 0;
+    let completedCalls = 0;
+    const reconciledHeads: string[] = [];
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => {
+        openCalls += 1;
+        const head = openCalls === 1 ? oldHead : newHead;
+        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha, reviewConfigId: repository.reviewConfigId, status: "PENDING" as const, reviewRequestAt: `2026-08-24T00:00:0${openCalls}Z` }];
+      },
+      discoverCompletedReviews: async () => {
+        completedCalls += 1;
+        return completedCalls === 1 ? [] : [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: oldHead, status: "STALE" as const, staleReason: "closed" as const }];
+      },
+      refreshCi: async (_configured, _pullRequestNumber, headSha) => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: repository.reviewConfigId, status: "PENDING" as const, running: true }),
+      reconcileClosedPullRequest: async (_configured, _pullRequestNumber, _status, headSha) => { reconciledHeads.push(headSha); },
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
+      reconciliationIntervalMs: 10,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    for (let attempt = 0; attempt < 30 && (openCalls < 2 || completedCalls < 2); attempt += 1) await Bun.sleep(5);
+    expect(repositories.listOpenReviewRequests()).toMatchObject([{ pullRequestNumber: 7, headSha: newHead }]);
+    expect(reconciledHeads).toContain(oldHead);
     await stop();
   } finally {
     database.close();

@@ -235,7 +235,7 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
   }
 });
 
-test("no active request retains a locally completed publication card while hiding uncommitted terminal rows", async () => {
+test("no active request retains local completion and failed error cards", async () => {
   const { database, repositories } = fixture(false);
   try {
     repositories.recordCiAndEnqueue(repository.id, 22, head("2"), "PASSED", undefined, identity);
@@ -246,6 +246,7 @@ test("no active request retains a locally completed publication card while hidin
     const failed = repositories.claimNextReviewJob();
     expect(failed?.pullRequestNumber).toBe(23);
     repositories.failReviewJob(failed!.id, failed!.claimToken!, "worker failure");
+    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", failed!.id);
 
     const cancelled = repositories.recordCiAndEnqueue(repository.id, 24, head("4"), "PASSED", undefined, identity);
     expect(cancelled).not.toBeNull();
@@ -260,7 +261,10 @@ test("no active request retains a locally completed publication card while hidin
     expect(queued).not.toBeNull();
 
     const noActive = cards(repositories).filter((card) => card.pullRequestNumber >= 21 && card.pullRequestNumber <= 25);
-    expect(noActive).toMatchObject([{ pullRequestNumber: 25, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL" }]);
+    expect(noActive).toMatchObject([
+      { pullRequestNumber: 25, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL" },
+      { pullRequestNumber: 23, kind: "INACTIVE", tag: "FAILED", reason: "worker failure" },
+    ]);
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 27, headSha: head("7"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:01:00.000Z" });
     expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 27, kind: "COMPLETED", tag: "APPROVED" }));
@@ -286,6 +290,8 @@ test("publication commit keeps one card across request cleanup and local complet
     repositories.completeReviewJob(claimed!.id, claimed!.claimToken!, "APPROVED", { publicationBody: "<!-- parang:continuity -->" }, {
       kind: "completed_publication", code: "publication_confirmed", retry: "none", phase: "publication", detail: { phase: "publication", code: "publication_confirmed" },
     });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 28)).toMatchObject([{ kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL", headSha: sha }]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 28, headSha: sha, status: "STALE", staleReason: "not_resolved" });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 28)).toMatchObject([{ kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL", headSha: sha }]);
   } finally {
     database.close();
