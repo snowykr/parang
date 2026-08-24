@@ -135,6 +135,30 @@ test("production ingress queues an exact head and ships one formal controller re
   } finally { database.close(); }
 });
 
+test("explicit manual authority reviews an open PR without a bot reviewer assignment", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const api = gateway(reviews, [], [{ login: "probepark", requestedAt: "2026-08-24T00:00:00Z" }]);
+    api.listReviewRequestedPullRequests = async () => [];
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    expect(await runtime.discoverOpenPullRequests?.(repository)).toEqual([]);
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(repository.id, 7, head, { baseSha: base, reviewConfigId: configId }, snapshotId, true, 0, "manual");
+    expect(queued?.requestAuthority).toBe("manual");
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed?.requestAuthority).toBe("manual");
+    await runtime.executeReview(claimed!);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({ commit_id: head });
+  } finally { database.close(); }
+});
+
 test("a summary bound to the wrong evidence fails closed without publication", async () => {
   const database = new ParangDatabase(":memory:");
   try {

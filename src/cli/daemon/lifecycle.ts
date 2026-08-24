@@ -31,6 +31,8 @@ export interface DaemonRuntime {
   readonly webhookHeartbeatIntervalMs?: number;
   /** Authenticated startup and periodic discovery of currently open GitHub pull requests. */
   readonly discoverOpenPullRequests?: (repository: RepositoryConfig) => Promise<readonly CiObservation[]>;
+  /** Resolves any explicitly requested open, non-draft PR without requiring a GitHub reviewer assignment. */
+  readonly resolvePullRequest?: (repository: RepositoryConfig, pullRequestNumber: number) => Promise<Readonly<{ headSha: string; baseSha: string }> | undefined>;
   /** Authenticated startup and periodic projection of currently resolved reviews. */
   readonly discoverCompletedReviews?: (repository: RepositoryConfig) => Promise<readonly CompletedReviewObservation[]>;
   /** Whether the authenticated reviewer is currently requested on this exact head. */
@@ -342,6 +344,7 @@ export function startDaemonLifecycle(
     const currentHeads = new Set(discovered.map((observation) => `${observation.pullRequestNumber}:${observation.headSha.toLowerCase()}`));
     for (const job of repositories.listActiveReviewJobs(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
       if (stopped) break;
+      if (job.requestAuthority === "manual") continue;
       if (currentHeads.has(`${job.pullRequestNumber}:${job.headSha.toLowerCase()}`)) continue;
       // Durable verified request evidence outranks a transient/lagging gateway
       // answer; only verified removal/close clears this protection.
@@ -488,7 +491,7 @@ export function startDaemonLifecycle(
           const cancelled: PendingCiObservation[] = [];
           for (const entry of group) {
             const projected = repositories.listOpenReviewRequests(entry.pending.repositoryId).some((request) => request.pullRequestNumber === entry.pending.pullRequestNumber && request.headSha.toLowerCase() === entry.pending.headSha.toLowerCase());
-            if (!projected && runtime.isReviewRequested && !await runtime.isReviewRequested(entry.repository, entry.pending.pullRequestNumber, entry.pending.headSha)) {
+            if (entry.pending.requestAuthority !== "manual" && !projected && runtime.isReviewRequested && !await runtime.isReviewRequested(entry.repository, entry.pending.pullRequestNumber, entry.pending.headSha)) {
               if (stopped) break;
               cancelled.push(entry.pending);
               continue;
@@ -526,7 +529,7 @@ export function startDaemonLifecycle(
         if (refreshedExactHeads.has(refreshKey)) continue;
         refreshedExactHeads.add(refreshKey);
         const projected = repositories.listOpenReviewRequests(pending.repositoryId).some((request) => request.pullRequestNumber === pending.pullRequestNumber && request.headSha.toLowerCase() === pending.headSha.toLowerCase());
-        if (!projected && runtime.isReviewRequested && !await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha)) {
+        if (pending.requestAuthority !== "manual" && !projected && runtime.isReviewRequested && !await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha)) {
           if (stopped) break;
           repositories.recordCiSnapshot(pending.repositoryId, pending.pullRequestNumber, pending.headSha, "CANCELLED");
           repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, "Review request is no longer active", pending.headSha);

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 37;
+export const SCHEMA_VERSION = 38;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -825,5 +825,9 @@ CREATE UNIQUE INDEX review_jobs_one_live_per_pull_request
   ON review_jobs(repository_id, pull_request_number)
   WHERE state IN ('QUEUED', 'RUNNING');
 `,
+  },
+  {
+    version: 38,
+    sql: "ALTER TABLE review_jobs ADD COLUMN request_authority TEXT NOT NULL DEFAULT 'assignment' CHECK (request_authority IN ('assignment', 'manual'));",
   },
 ];

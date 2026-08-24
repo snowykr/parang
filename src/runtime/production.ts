@@ -493,6 +493,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     publishCiFailure,
     clearCiFailure,
     discoverCompletedReviews,
+    async resolvePullRequest(repository, pullRequestNumber) {
+      if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
+      const pullRequest = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      if (pullRequest.state !== "OPEN" || pullRequest.isDraft) return undefined;
+      return { headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid };
+    },
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
       if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
       const pullRequests = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
@@ -567,7 +573,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         } else if (reservationState === "COMPLETED") {
           return;
         } else {
-          const current = await isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET));
+          const current = await isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId);
           const absent = options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
           if (absent && current) {
             for (const candidate of intents) {
@@ -588,7 +594,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         repositories: options.repositories,
         repositoryId: repository.id,
         gateway,
-        isCurrent: () => isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET)),
+        isCurrent: () => isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId),
         pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha },
         body,
         ...(ownerJobId === undefined ? {} : { jobId: ownerJobId }),
@@ -622,7 +628,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       // one fresh exact-head job instead of misclassifying it as removal.
       let requestActive: boolean;
       try {
-        requestActive = await hasNewReviewRequestFresh(repository, job.pullRequestNumber);
+        requestActive = job.requestAuthority === "manual" || await hasNewReviewRequestFresh(repository, job.pullRequestNumber);
       } catch (error) {
         const detail = { phase: "admission", code: "request_evidence_unavailable", reason: boundedRuntimeError(error) } as const;
         activeJobAborters.delete(job.id);
@@ -675,7 +681,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           repositoryId: repository.id,
           gateway: publicationGateway,
           isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, { jobId: job.id, claimToken: job.claimToken! }),
-          currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId),
+          currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, job.id),
           pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
           body: resumableIntent.body,
           jobId: job.id,
@@ -1035,7 +1041,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         } : {
           isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim),
         }),
-        currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId),
+        currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, job.id),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
         body,
         jobId: job.id,
@@ -1150,6 +1156,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     reviewConfigId: string | undefined,
     reviewPolicyId: string,
     liveClaim?: Readonly<{ jobId: string; claimToken: string }>,
+    ownerJobId?: string,
   ): Promise<boolean> {
     if (liveClaim !== undefined && (liveClaim.claimToken === undefined || !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) return false;
     const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
@@ -1157,7 +1164,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) ||
       (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) ||
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return false;
-    if (!await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return false;
+    const authorityJobId = liveClaim?.jobId ?? ownerJobId;
+    if ((authorityJobId === undefined || options.repositories.reviewJobRequestAuthority(authorityJobId) !== "manual") && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return false;
     const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     return (liveClaim === undefined || (liveClaim.claimToken !== undefined && options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) &&
@@ -1176,13 +1184,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     baseSha: string | undefined,
     reviewConfigId: string | undefined,
     reviewPolicyId: string,
+    ownerJobId?: string,
   ): Promise<"head_changed" | "base_changed" | "request_not_active" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "publication_marker_absent"> {
     const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return "head_changed";
     if (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) return "base_changed";
     if (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) return "review_config_changed";
     if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return "controller_policy_changed";
-    if (observed.state !== "OPEN" || observed.isDraft || !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return "request_not_active";
+    if (observed.state !== "OPEN" || observed.isDraft || ((ownerJobId === undefined || options.repositories.reviewJobRequestAuthority(ownerJobId) !== "manual") && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha))) return "request_not_active";
     const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (checks.some((check) => check.running === true)) return "ci_running";
     return "publication_marker_absent";

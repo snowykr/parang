@@ -22,6 +22,8 @@ export interface ExactHeadReviewRequest {
   readonly baseSha: string;
   readonly presetId: string;
   readonly pullRequestUrl: string;
+  /** Explicit manual/chat requests remain authorized without a GitHub reviewer assignment. */
+  readonly requestAuthority?: "assignment" | "manual";
 }
 
 export interface ReviewIntentResolver {

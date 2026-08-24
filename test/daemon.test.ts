@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { dispatchDaemonWebhook, interpretGitHubPullRequestEvent, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
-import { createDashboardControls } from "../src/cli/daemon/run.js";
+import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
@@ -135,6 +135,36 @@ test("daemon ingress target provider follows repository add, remove, and disable
     repositories.upsertRepository({ ...targetRepository, enabled: false });
     expect(() => manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toThrow("enabled configured repository");
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test("manual review resolves an open PR without requiring a GitHub reviewer assignment", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64), requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, requestedAt: "2026-08-23T00:00:00Z", requestEpoch: "2026-08-23T00:00:00Z", source: "poll" });
+    repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
+    let resolved = 0;
+    let discovered = 0;
+    const ingress = createReviewIngress(repositories, {
+      resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => { resolved += 1; return pullRequestNumber === 4669 ? { headSha, baseSha: "b".repeat(40) } : undefined; },
+      discoverOpenPullRequests: async () => { discovered += 1; return []; },
+      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, baseSha: "b".repeat(40), reviewConfigId: configured.reviewConfigId, status: "PASSED", running: false, ciFingerprint: "f".repeat(64) }),
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
+    } as never);
+    const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/4669", "dashboard", ingress.targets);
+    expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+    expect(resolved).toBe(1);
+    expect(discovered).toBe(0);
+    expect(database.sqlite.query<{ state: string; head_sha: string; request_authority: string }, []>("SELECT state, head_sha, request_authority FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED", head_sha: headSha, request_authority: "manual" });
+    expect(database.sqlite.query<{ status: string; running: number }, []>("SELECT status, running FROM ci_snapshots ORDER BY observed_at DESC LIMIT 1").get()).toEqual({ status: "PASSED", running: 0 });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, requestedAt: "2026-08-24T00:00:00Z", requestEpoch: "2026-08-24T00:00:00Z", source: "poll" });
+    repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED" });
   } finally {
     database.close();
   }
@@ -790,6 +820,32 @@ test("successful request discovery durably cancels an explicitly unrequested que
     expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id))
       .toEqual({ state: "CANCELLED", error: "request_not_active" });
     expect(repositories.dashboardStatus().jobs).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+test("successful request discovery does not cancel an explicitly manual job", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 4713, headSha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, 4713, headSha, reviewIdentity, snapshotId, true, 0, "manual");
+    if (!job) throw new Error("expected a manual review job");
+    let assignmentChecks = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      discoverOpenPullRequests: async () => [],
+      isReviewRequested: async () => { assignmentChecks += 1; return false; },
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await stop();
+    expect(assignmentChecks).toBe(0);
+    const stored = database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id);
+    expect(stored?.error).not.toBe("request_not_active");
   } finally {
     database.close();
   }

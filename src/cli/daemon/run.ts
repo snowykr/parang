@@ -333,7 +333,7 @@ function cancelSessionDurablyAndAbort(repositories: Repositories, runtime: Daemo
   return "cancelled";
 }
 
-function createReviewIngress(
+export function createReviewIngress(
   repositories: Repositories,
   runtime: DaemonRuntime,
 ): ReviewIngress {
@@ -342,24 +342,29 @@ function createReviewIngress(
     async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined> {
       const repository = repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
-      const discovered = (await runtime.discoverOpenPullRequests?.(policyRepository(repository)) ?? [])
-        .find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber);
-      const headSha = discovered?.headSha;
+      const policyRepositoryConfig = policyRepository(repository);
+      const explicit = intent.headSha === undefined
+        ? await runtime.resolvePullRequest?.(policyRepositoryConfig, intent.pullRequestNumber)
+        : undefined;
+      const discovered = explicit === undefined
+        ? (await runtime.discoverOpenPullRequests?.(policyRepositoryConfig) ?? []).find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber)
+        : undefined;
+      const headSha = explicit?.headSha ?? discovered?.headSha;
       if (headSha === undefined) return undefined;
       const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha);
-      if (!observation || observation.running || (requiresPassedCi(repository) && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return undefined;
-      repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
+      if (!observation || observation.running || (requiresPassedCi(repository) && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId || (explicit !== undefined && observation.baseSha.toLowerCase() !== explicit.baseSha.toLowerCase())) return undefined;
+      repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status, observation.sourceUrl, observation.running, observation.ciFingerprint);
       return {
         repositoryId: repository.id, pullRequestNumber: observation.pullRequestNumber, actor: intent.actor,
         headSha: observation.headSha, baseSha: observation.baseSha, presetId: repository.reviewConfigId,
-        pullRequestUrl: intent.pullRequestUrl,
+        pullRequestUrl: intent.pullRequestUrl, requestAuthority: intent.headSha === undefined ? "manual" : "assignment",
       };
     },
   };
   return { targets, reviews: new ReviewIngressDispatcher({
     repositories,
     resolver,
-    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }, undefined, true); },
+    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }, undefined, true, 0, request.requestAuthority ?? "assignment"); },
     ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
   }) };
 }

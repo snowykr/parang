@@ -208,6 +208,8 @@ export interface ReviewJob {
   readonly state: JobState;
   readonly priority: number;
   readonly requestedAt: string;
+  /** Durable admission authority: authenticated reviewer assignment or explicit manual request. */
+  readonly requestAuthority?: "assignment" | "manual";
   readonly claimToken?: string;
   /** Stable request/evidence identity used to suppress same-epoch re-entry. */
   readonly evidenceEpoch?: string;
@@ -691,6 +693,7 @@ export interface PendingCiObservation {
   readonly reviewRequestAt?: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
+  readonly requestAuthority?: "assignment" | "manual";
 }
 export interface ReviewIdentity {
   readonly baseSha: string;

@@ -54,10 +54,10 @@ export class RepositoryLifecycle {
   }
 
   /** Revokes every live job for a PR, optionally retaining one job identity. */
-  protected cancelLiveReviewJobs(repositoryId: string, pullRequestNumber: number, reason: string, exceptJobId?: string): number {
-    const rows = this.database.sqlite.query<{ id: string }, [string, number, string | null, string | null]>(
-      "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') AND (? IS NULL OR id != ?)",
-    ).all(repositoryId, pullRequestNumber, exceptJobId ?? null, exceptJobId ?? null);
+  protected cancelLiveReviewJobs(repositoryId: string, pullRequestNumber: number, reason: string, exceptJobId?: string, requestAuthority?: "assignment" | "manual"): number {
+    const rows = this.database.sqlite.query<{ id: string }, [string, number, string | null, string | null, string | null, string | null]>(
+      "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') AND (? IS NULL OR id != ?) AND (? IS NULL OR request_authority = ?)",
+    ).all(repositoryId, pullRequestNumber, exceptJobId ?? null, exceptJobId ?? null, requestAuthority ?? null, requestAuthority ?? null);
     let cancelled = 0;
     for (const row of rows) if (this.cancelLiveReviewJob(row.id, reason)) cancelled += 1;
     return cancelled;
