@@ -992,7 +992,7 @@ export class Repositories extends RepositoryWork {
   listPublicationReconciliationActions(): readonly PublicationReconciliationAction[] {
     const rows = this.database.sqlite.query<{
       repository_id: string; pull_request_number: number; head_sha: string; action_key: string;
-      state: "RESERVED" | "AMBIGUOUS" | "COMPLETED"; intent_state: PublicationIntentState | null;
+      state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED"; intent_state: PublicationIntentState | null;
       job_id: string | null; evidence_epoch: string | null;
     }, []>(`SELECT actions.repository_id, actions.pull_request_number, actions.head_sha, actions.action_key,
       actions.state, intents.state AS intent_state, actions.job_id, actions.evidence_epoch
@@ -1003,7 +1003,7 @@ export class Repositories extends RepositoryWork {
        AND intents.head_sha = actions.head_sha
        AND intents.action_key = actions.action_key
        AND intents.updated_at = (SELECT MAX(latest.updated_at) FROM review_publication_intents AS latest WHERE latest.repository_id = actions.repository_id AND latest.pull_request_number = actions.pull_request_number AND latest.head_sha = actions.head_sha AND latest.action_key = actions.action_key AND latest.state IN ('RECONCILING', 'AMBIGUOUS'))
-      WHERE actions.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED')
+      WHERE actions.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED', 'RELEASED')
         AND (actions.state IN ('AMBIGUOUS', 'RESERVED') OR intents.state IN ('RECONCILING', 'AMBIGUOUS'))
       ORDER BY actions.reserved_at, actions.id`).all();
     return rows.map((row) => ({

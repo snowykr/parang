@@ -234,6 +234,24 @@ describe("typed review execution outcomes", () => {
     }
   });
 
+  test("released confirmed-absent action remains reconciliation-visible while its intent is ambiguous", () => {
+    const { database, repositories, jobId } = fixture();
+    try {
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error("expected claim");
+      const actionKey = "publish:APPROVED:released-absent";
+      const reservation = repositories.reserveAction(repository.id, 7, headSha, actionKey, { body: "<!-- parang:released-absent -->" }, undefined, jobId, claimed.evidenceEpoch);
+      if (!reservation) throw new Error("expected reservation");
+      repositories.markActionAmbiguous(repository.id, 7, headSha, actionKey, reservation.claimToken, { phase: "reconciliation", code: "publication_ambiguous" });
+      expect(repositories.confirmAmbiguousActionAbsent(repository.id, 7, headSha, actionKey)).toBeTrue();
+      const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId, evidenceEpoch: claimed.evidenceEpoch ?? "released-absent", actionKey, verdict: "APPROVED", body: "<!-- parang:released-absent -->", jobId });
+      repositories.updateReviewPublicationIntent(intent.id, "AMBIGUOUS", { phase: "reconciliation", code: "publication_duplicate_active" });
+      expect(repositories.listPublicationReconciliationActions()).toContainEqual(expect.objectContaining({ state: "RELEASED", intentState: "AMBIGUOUS", jobId }));
+    } finally {
+      database.close();
+    }
+  });
+
   test("owner marker confirmation completes a dependent duplicate without controller rerun", () => {
     const database = new ParangDatabase(":memory:");
     try {

@@ -700,7 +700,7 @@ export interface AmbiguousActionReservation {
   readonly actionKey: string;
 }
 export interface PublicationReconciliationAction extends AmbiguousActionReservation {
-  readonly state: "RESERVED" | "AMBIGUOUS" | "COMPLETED";
+  readonly state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED";
   readonly intentState?: PublicationIntentState;
   readonly jobId?: string;
   readonly evidenceEpoch?: string;

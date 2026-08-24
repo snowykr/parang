@@ -581,7 +581,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           return;
         } else {
           const current = await isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId);
-          const absent = options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
+          const releasedAfterConfirmedAbsence = reservationState === "RELEASED" && actionDetail !== null && typeof actionDetail === "object" && !Array.isArray(actionDetail) && (actionDetail as Record<string, unknown>).outcome === "CONFIRMED_ABSENT";
+          const absent = releasedAfterConfirmedAbsence || options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
           if (absent && current) {
             for (const candidate of intents) {
               if (candidate.jobId !== undefined) options.repositories.requeuePublicationIntentJob(candidate.jobId, candidate.id, { phase: "reconciliation", code: "publication_marker_absent" });
