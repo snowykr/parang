@@ -119,13 +119,15 @@ describe("GJC controller/lane blocking boundary spike", () => {
     const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new Uint8Array(), files: new Map([["head", new TextEncoder().encode("abc")]]), ciSummary: {}, prMetadata: {} });
     const broker = new GjcLaneReadBroker(allocation, snapshot);
     const request = { allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "read_file" as const, path: "head", offset: 0, length: 3 };
-    expect(broker.read(request)).toEqual({ encoding: "utf8", offset: 0, bytesRead: 3, eof: true, text: "abc" });
+    expect(broker.read(request)).toEqual({ available: true, path: "head", encoding: "utf8", offset: 0, bytesRead: 3, eof: true, text: "abc" });
     expect(() => broker.read({ ...request, allocationId: "foreign" as GjcLaneAllocationId })).toThrow("foreign");
     expect(() => broker.read({ ...request, sequence: 1, path: "../../token" })).toThrow("invalid");
     expect(() => broker.read({ ...request, sequence: 0 })).toThrow("replayed");
     const limited = new GjcLaneReadBroker(allocation, snapshot, 1);
-    expect(limited.read(request)).toEqual({ encoding: "utf8", offset: 0, bytesRead: 3, eof: true, text: "abc" });
+    expect(limited.read(request)).toEqual({ available: true, path: "head", encoding: "utf8", offset: 0, bytesRead: 3, eof: true, text: "abc" });
     expect(() => limited.read({ ...request, sequence: 1 })).toThrow("budget");
+    const unavailable = new GjcLaneReadBroker(allocation, snapshot);
+    expect(unavailable.read({ ...request, path: "unchanged.ts" })).toEqual({ available: false, reason: "not_in_exact_head_snapshot", path: "unchanged.ts", encoding: "utf8", offset: 0, bytesRead: 0, eof: true, text: "" });
     expect(Object.keys(broker)).not.toContain("command");
     expect(Object.keys(broker)).not.toContain("network");
     expect(Object.keys(broker)).not.toContain("environment");

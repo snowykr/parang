@@ -99,7 +99,12 @@ export class GjcLaneReadBroker {
       case "pr_metadata": value = this.snapshot.prMetadata; break;
       case "read_file":
         if (!request.path || !/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(request.path)) throw new Error("broker file path is invalid");
-        { const bytes = this.snapshot.files.get(request.path); if (!bytes) throw new Error("broker file is unavailable"); value = textChunk(bytes, request.offset!, request.length!); }
+        {
+          const bytes = this.snapshot.files.get(request.path);
+          value = bytes === undefined
+            ? { available: false, reason: "not_in_exact_head_snapshot", path: request.path, encoding: "utf8", offset: request.offset!, bytesRead: 0, eof: true, text: "" }
+            : { available: true, path: request.path, ...textChunk(bytes, request.offset!, request.length!) };
+        }
         break;
     }
     const bytes = Buffer.byteLength(canonicalizeJson(value));
@@ -140,7 +145,7 @@ function hasCompleteDiffCoverage(ranges: readonly Readonly<{ readonly offset: nu
   return coveredThrough === byteLength && ranges.some((range) => range.eof && range.offset + range.bytesRead === byteLength);
 }
 
-function textChunk(bytes: Uint8Array, offset: number, length: number): JsonValue {
+function textChunk(bytes: Uint8Array, offset: number, length: number): { readonly encoding: "utf8"; readonly offset: number; readonly bytesRead: number; readonly eof: boolean; readonly text: string } {
   const end = Math.min(bytes.byteLength, offset + length);
   const chunk = bytes.subarray(offset, end);
   return {
