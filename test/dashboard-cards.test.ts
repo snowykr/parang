@@ -351,7 +351,7 @@ test("deferred publication projects an explicit retry gate and retry time", () =
     const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 35, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: "epoch-35", actionKey: "publish:APPROVED:epoch-35", verdict: "APPROVED", body: "<!-- parang:deferred-35 -->", state: "PENDING" });
     const retryNotBefore = "2026-08-22T00:35:00.000Z";
     repositories.updateReviewPublicationIntent(intent.id, "DEFERRED", { phase: "publication", code: "github_rate_limited" }, "rate limited", retryNotBefore);
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 35)).toMatchObject([{ kind: "QUEUED", publicationState: "DEFERRED", gate: { kind: "PUBLICATION_RETRY", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", retryNotBefore }, retryNotBefore }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 35)).toMatchObject([{ kind: "PUBLICATION_RETRYING", lane: "In progress", publicationState: "DEFERRED", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", retryNotBefore }]);
   } finally {
     database.close();
   }
@@ -382,7 +382,7 @@ test("publication intent states retain one typed card without a request row", ()
     const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 29, headSha: sha, baseSha, reviewConfigId, evidenceEpoch: "epoch-29", actionKey: "publish:APPROVED:epoch-29", verdict: "APPROVED", body: "<!-- parang:intent-29 -->", state: "PENDING" });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "PENDING" }]);
     repositories.updateReviewPublicationIntent(intent.id, "DEFERRED");
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "DEFERRED" }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "PUBLICATION_RETRYING", lane: "In progress", publicationState: "DEFERRED", tag: "PUBLICATION RETRY" }]);
     repositories.updateReviewPublicationIntent(intent.id, "AMBIGUOUS");
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "PUBLICATION_RECONCILING", lane: "In progress", publicationState: "AMBIGUOUS", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." }]);
     repositories.updateReviewPublicationIntent(intent.id, "RECONCILING");

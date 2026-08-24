@@ -282,6 +282,7 @@ export type DashboardCardKind =
   | "QUEUED"
   | "RUNNING"
   | "PUBLICATION_RECONCILING"
+  | "PUBLICATION_RETRYING"
   | "COMPLETED"
   | "INACTIVE";
 
@@ -359,6 +360,14 @@ export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
   readonly copy: "Publication requires reconciliation.";
 }
 
+export interface DashboardPublicationRetryingCard extends DashboardCardBase {
+  readonly kind: "PUBLICATION_RETRYING";
+  readonly lane: "In progress";
+  readonly tag: "PUBLICATION RETRY";
+  readonly copy: "Publication retry is deferred.";
+  readonly retryNotBefore?: string;
+}
+
 export interface DashboardCompletedCard extends DashboardCardBase {
   readonly kind: "COMPLETED";
   readonly lane: "Completed" | "Inactive";
@@ -388,6 +397,7 @@ export type DashboardCard =
   | DashboardQueuedCard
   | DashboardRunningCard
   | DashboardPublicationReconcilingCard
+  | DashboardPublicationRetryingCard
   | DashboardCompletedCard
   | DashboardInactiveCard;
 export interface ReviewRequestProjection {

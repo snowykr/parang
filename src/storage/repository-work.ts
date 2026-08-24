@@ -951,13 +951,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
         const waitingForCi = job?.completion_code === "ci_running";
-        const gate: DashboardQueuedCard["gate"] = waitingForCi
-          ? { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) }
-          : { kind: "PUBLICATION_RETRY", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) };
-        return {
-          kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy,
-          ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }), ...identity,
-        };
+        if (waitingForCi) {
+          const gate: DashboardQueuedCard["gate"] = { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }) };
+          return { kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy, ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }), ...identity };
+        }
+        return { kind: "PUBLICATION_RETRYING", lane: "In progress", tag: "PUBLICATION RETRY", copy: "Publication retry is deferred.", ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }), ...identity };
       }
       if (publication.state === "AMBIGUOUS" || publication.state === "RECONCILING") {
         return { kind: "PUBLICATION_RECONCILING", lane: "In progress", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation.", ...identity };
