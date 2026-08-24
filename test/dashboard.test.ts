@@ -384,6 +384,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("'@'+String(item.authorLogin)");
   expect(page).toContain("item.kind==='COMPLETED'&&item.submittedAt");
   expect(page).toContain("new Intl.DateTimeFormat");
+  expect(page).toContain(".card-subline span{display:block}");
+  expect(page).not.toContain(".card-subline span+span::before");
   expect(page).not.toContain("startsWith");
   expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("['Inactive',[]]");
