@@ -380,6 +380,10 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("item.gate.kind");
   expect(page).toContain("redundantCardCopy");
   expect(page).toContain("!redundantCardCopy.has(String(text))");
+  expect(page).toContain("item.authorLogin");
+  expect(page).toContain("'@'+String(item.authorLogin)");
+  expect(page).toContain("item.kind==='COMPLETED'&&item.submittedAt");
+  expect(page).toContain("new Intl.DateTimeFormat");
   expect(page).not.toContain("startsWith");
   expect(page).not.toContain("['Waiting on CI',[]]");
   expect(page).toContain("['Inactive',[]]");

@@ -233,6 +233,12 @@ export interface DashboardCancellationResult {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  recordPullRequestAuthor(repositoryId: string, pullRequestNumber: number, authorLogin: string): void {
+    if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1 || !validGitHubLogin(authorLogin)) throw new TypeError("pull request author metadata requires a valid PR number and GitHub login");
+    this.database.sqlite.query(`INSERT INTO pull_request_metadata (repository_id, pull_request_number, author_login, observed_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET author_login = excluded.author_login, observed_at = excluded.observed_at`)
+      .run(repositoryId, pullRequestNumber, authorLogin, now());
+  }
   reviewJobRequestAuthority(jobId: string): "assignment" | "manual" {
     return this.database.sqlite.query<{ request_authority: "assignment" | "manual" }, [string]>("SELECT request_authority FROM review_jobs WHERE id = ?").get(jobId)?.request_authority ?? "assignment";
   }
@@ -767,6 +773,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly tag?: "MERGED WITHOUT FIX";
     }[],
   ): readonly DashboardCard[] {
+    const authorByKey = new Map<string, string>(this.database.sqlite.query<{ repository_id: string; pull_request_number: number; author_login: string }, []>("SELECT repository_id, pull_request_number, author_login FROM pull_request_metadata").all()
+      .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.author_login] as const));
     const timestamp = now();
     const localCompletionCutoff = Date.now() - LOCAL_COMPLETION_CONTINUITY_MS;
     const latestCompletedStates = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; status: CompletedReviewStatus }, []>(`SELECT current.repository_id, current.pull_request_number, current.status
@@ -1125,7 +1133,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (request !== undefined && isNewer(requestEpochOf(request), review.submittedAt)) continue;
       cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }, request?.requested_at ?? undefined));
     }
-    return [...cards.values()];
+    return [...cards.values()].map((card) => {
+      const authorLogin = authorByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
+      return authorLogin === undefined ? card : { ...card, authorLogin };
+    });
   }
 
   /**

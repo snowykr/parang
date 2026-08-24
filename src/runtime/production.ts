@@ -237,6 +237,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       try {
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
         const current = await gateway.getPullRequest(pr);
+        options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, current.authorLogin);
         const headSha = current.headRefOid;
         if (current.state.toUpperCase() === "MERGED") {
           const reviews = await gateway.getPullRequestReviews!(pr);
@@ -346,11 +347,13 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     try {
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin);
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (pr.state === "CLOSED" || pr.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || pr.isDraft) return undefined;
       const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (observed.state !== "OPEN" || observed.isDraft) return undefined;
@@ -497,6 +500,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const pullRequest = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       if (pullRequest.state !== "OPEN" || pullRequest.isDraft) return undefined;
+      options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
       return { headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid };
     },
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
@@ -510,6 +514,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           const pr = pullRequests[index];
           if (pr === undefined) return;
           const current = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pr.number });
+          options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
           const exactOpen = current.state.toUpperCase() === "OPEN" && !current.isDraft && current.headRefOid.toLowerCase() === pr.headSha.toLowerCase() && current.baseRefOid.toLowerCase() === pr.baseSha.toLowerCase();
           requested.push({ pr, requestedAt: exactOpen ? await newReviewRequestAt(repository, pr.number, pullRequests, pr.headSha) : undefined });
         }
@@ -721,6 +726,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, kind, resumed.code, detail, "none", "publication") };
       }
       const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
+      options.repositories.recordPullRequestAuthor(repository.id, job.pullRequestNumber, pr.authorLogin);
       const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       if (checks.some((check) => check.running === true)) {
         options.repositories.recordCiSnapshot(job.repositoryId, job.pullRequestNumber, job.headSha, ciStatus(repository, checks), undefined, true, normalizedCiFingerprint(repository, job.headSha, job.baseSha, checks));

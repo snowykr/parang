@@ -390,6 +390,20 @@ test("publication intent states retain one typed card without a request row", ()
   }
 });
 
+test("cards include the observed pull request author handle", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("f");
+    repositories.recordPullRequestAuthor(repository.id, 37, "octocat");
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 37, headSha: sha, source: "poll" });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 37, sha, "PASSED", undefined, identity);
+    expect(queued).not.toBeNull();
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 37)).toMatchObject([{ authorLogin: "octocat" }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("not_resolved polling cannot downgrade an exact-head resolved card", () => {
   const { database, repositories } = fixture(false);
   try {

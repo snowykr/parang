@@ -289,6 +289,7 @@ export interface DashboardCardBase {
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;
+  readonly authorLogin?: string;
   readonly requestedAt?: string;
   readonly requestEpoch?: string;
   readonly evidenceEpoch?: string;
