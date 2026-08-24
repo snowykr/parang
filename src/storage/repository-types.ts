@@ -281,6 +281,7 @@ export type DashboardCardKind =
   | "CI_BLOCKED"
   | "QUEUED"
   | "RUNNING"
+  | "PUBLICATION_RECONCILING"
   | "COMPLETED"
   | "INACTIVE";
 
@@ -351,6 +352,13 @@ export interface DashboardRunningCard extends DashboardCardBase {
   readonly claimEpoch: string;
 }
 
+export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
+  readonly kind: "PUBLICATION_RECONCILING";
+  readonly lane: "In progress";
+  readonly tag: "PUBLICATION RECONCILIATION";
+  readonly copy: "Publication requires reconciliation.";
+}
+
 export interface DashboardCompletedCard extends DashboardCardBase {
   readonly kind: "COMPLETED";
   readonly lane: "Completed" | "Inactive";
@@ -379,6 +387,7 @@ export type DashboardCard =
   | DashboardCiBlockedCard
   | DashboardQueuedCard
   | DashboardRunningCard
+  | DashboardPublicationReconcilingCard
   | DashboardCompletedCard
   | DashboardInactiveCard;
 export interface ReviewRequestProjection {

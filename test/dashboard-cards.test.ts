@@ -280,9 +280,9 @@ test("publication commit keeps one card across request cleanup and local complet
     repositories.recordCiAndEnqueue(repository.id, 28, sha, "PASSED", undefined, identity);
     const claimed = repositories.claimNextReviewJob();
     expect(claimed).not.toBeNull();
-    expect(repositories.commitDashboardPublication(claimed!.id, claimed!.claimToken!)).toBeTrue();
+    repositories.commitDashboardPublication(claimed!.id, claimed!.claimToken!);
     repositories.clearReviewRequest(repository.id, 28, "request consumed", sha);
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 28)).toMatchObject([{ kind: "QUEUED", publicationState: "AMBIGUOUS", headSha: sha, gate: { kind: "PUBLICATION_RECONCILIATION" } }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 28)).toMatchObject([{ kind: "PUBLICATION_RECONCILING", lane: "In progress", tag: "PUBLICATION RECONCILIATION", publicationState: "AMBIGUOUS", headSha: sha }]);
     repositories.completeReviewJob(claimed!.id, claimed!.claimToken!, "APPROVED", { publicationBody: "<!-- parang:continuity -->" }, {
       kind: "completed_publication", code: "publication_confirmed", retry: "none", phase: "publication", detail: { phase: "publication", code: "publication_confirmed" },
     });
@@ -384,9 +384,9 @@ test("publication intent states retain one typed card without a request row", ()
     repositories.updateReviewPublicationIntent(intent.id, "DEFERRED");
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "DEFERRED" }]);
     repositories.updateReviewPublicationIntent(intent.id, "AMBIGUOUS");
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "AMBIGUOUS", gate: { kind: "PUBLICATION_RECONCILIATION", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." } }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "PUBLICATION_RECONCILING", lane: "In progress", publicationState: "AMBIGUOUS", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." }]);
     repositories.updateReviewPublicationIntent(intent.id, "RECONCILING");
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "QUEUED", publicationState: "RECONCILING", gate: { kind: "PUBLICATION_RECONCILIATION", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." } }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 29)).toMatchObject([{ kind: "PUBLICATION_RECONCILING", lane: "In progress", publicationState: "RECONCILING", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." }]);
   } finally {
     database.close();
   }

@@ -960,8 +960,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         };
       }
       if (publication.state === "AMBIGUOUS" || publication.state === "RECONCILING") {
-        const gate: DashboardQueuedCard["gate"] = { kind: "PUBLICATION_RECONCILIATION", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation." };
-        return { kind: "QUEUED", lane: "Queued", gate, tag: gate.tag, copy: gate.copy, ...identity };
+        return { kind: "PUBLICATION_RECONCILING", lane: "In progress", tag: "PUBLICATION RECONCILIATION", copy: "Publication requires reconciliation.", ...identity };
       }
       return {
         kind: "QUEUED", lane: "Queued", gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
