@@ -772,6 +772,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly submittedAt: string;
       readonly tag?: "MERGED WITHOUT FIX";
     }[],
+    visibleInactiveJobIds: ReadonlySet<string>,
   ): readonly DashboardCard[] {
     const authorByKey = new Map<string, string>(this.database.sqlite.query<{ repository_id: string; pull_request_number: number; author_login: string }, []>("SELECT repository_id, pull_request_number, author_login FROM pull_request_metadata").all()
       .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.author_login] as const));
@@ -1082,7 +1083,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const job of jobs) {
       const key = keyOf(job.repository_id, job.pull_request_number);
       if (cards.has(key)) continue;
-      if (job.state === "FAILED") {
+      if (job.state === "FAILED" && visibleInactiveJobIds.has(job.id)) {
         cards.set(key, inactiveCard(job));
         continue;
       }
@@ -1294,7 +1295,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
       WHERE requests.cleared_at IS NULL ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
-    const cards = this.dashboardCards(requestedRows, rawCompletedReviews);
+    const cards = this.dashboardCards(requestedRows, rawCompletedReviews, new Set(rawInactive.map((job) => job.id)));
     const cardByKey = new Map(cards.map((card) => [`${card.repositoryId}:${card.pullRequestNumber}`, card]));
     const jobs = [...new Map([...rawJobs, ...rawInactive].map((job) => [job.id, job] as const)).values()];
     const waitingForCi = rawWaitingForCi;
