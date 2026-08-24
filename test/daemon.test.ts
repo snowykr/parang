@@ -162,6 +162,7 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
     expect(discovered).toBe(0);
     expect(database.sqlite.query<{ state: string; head_sha: string; request_authority: string }, []>("SELECT state, head_sha, request_authority FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED", head_sha: headSha, request_authority: "manual" });
     expect(database.sqlite.query<{ status: string; running: number }, []>("SELECT status, running FROM ci_snapshots ORDER BY observed_at DESC LIMIT 1").get()).toEqual({ status: "FAILED", running: 1 });
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "CI_RUNNING" } }]);
     repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, requestedAt: "2026-08-24T00:00:00Z", requestEpoch: "2026-08-24T00:00:00Z", source: "poll" });
     repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED" });

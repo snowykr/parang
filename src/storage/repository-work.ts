@@ -52,6 +52,7 @@ type DashboardCardJobRow = {
   publication_state: PublicationIntentState | null;
   claim_token: string | null;
   lease_expires_at: string | null;
+  request_authority: "assignment" | "manual";
   require_passed_ci: number;
   completed_verdict: Verdict | null;
   completed_action_key: string | null;
@@ -777,7 +778,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
-      jobs.request_epoch, jobs.policy_digest, jobs.ci_snapshot_id,
+      jobs.request_epoch, jobs.policy_digest, jobs.ci_snapshot_id, jobs.request_authority,
       jobs.publication_committed_at, jobs.claim_token, jobs.lease_expires_at,
       (SELECT intents.state FROM review_publication_intents AS intents WHERE intents.job_id = jobs.id ORDER BY intents.updated_at DESC, intents.id DESC LIMIT 1) AS publication_state,
       (SELECT runs.verdict FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED' ORDER BY runs.attempt DESC LIMIT 1) AS completed_verdict,
@@ -1080,6 +1081,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (cards.has(key)) continue;
       if (unavailableCompletedKeys.has(key)) continue;
       if (!remoteCompletedKeys.has(key) && Date.parse(job.completed_submitted_at ?? job.publication_committed_at ?? job.finished_at ?? job.requested_at) < localCompletionCutoff) continue;
+      const ci = ciByKey.get(key);
+      if (job.request_authority === "manual" && (job.state === "RUNNING" || job.state === "QUEUED")) {
+        if (job.state === "RUNNING" && liveClaim(job) && currentCiAuthorized(job, ci)) {
+          cards.set(key, { kind: "RUNNING", lane: "In progress", tag: "IN PROGRESS", copy: "Review is running.", claimEpoch: job.evidence_epoch ?? "", ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }), ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }), ...(job.publication_state === null ? {} : { publicationState: job.publication_state }), repositoryId: job.repository_id, pullRequestNumber: job.pull_request_number, pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host), headSha: job.head_sha, ...actionFields(job) });
+        } else {
+          cards.set(key, queuedCard(job, ci));
+        }
+        continue;
+      }
       const completed = localCompletedCard(job);
       if (completed !== undefined) cards.set(key, completed);
       else if (job.publication_committed_at !== null) {
