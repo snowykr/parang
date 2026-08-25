@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { controllerPolicyBindingV1, controllerPolicyDigestV1, REVIEW_CONTROLLER_PROTOCOL_V1 } from "../contracts/review-controller-v1/contract.js";
+import { controllerPolicyBindingV1, controllerPolicyDigestV1, effectiveGlobalPreset, REVIEW_CONTROLLER_PROTOCOL_V1 } from "../contracts/review-controller-v1/contract.js";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../src/contracts/canonical.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { DEFAULT_GJC_PRESET } from "../src/config/gjc-preset.js";
@@ -8,6 +8,7 @@ const repository = { id: "widget", provider: "github", externalId: "acme/widget"
 
 test("omitted and explicit review-luna have identical controller policy identities", () => {
   expect(policyReviewConfigId(repository)).toBe(policyReviewConfigId(repository, {}, DEFAULT_GJC_PRESET));
+  expect(effectiveGlobalPreset(undefined)).toBe(DEFAULT_GJC_PRESET);
 });
 
 test("policy identity binds effective preset, protocol, lane broker and renderer", () => {

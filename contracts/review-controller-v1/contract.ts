@@ -1,4 +1,5 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../../src/contracts/canonical.js";
+import { DEFAULT_GJC_PRESET } from "../../src/config/gjc-preset.js";
 import { CONTROLLER_PROMPT_BINDING_V1, CONTROLLER_PROMPT_DIGEST_V1 } from "./prompts.js";
 
 export const REVIEW_CONTROLLER_PROTOCOL_V1 = "review-controller-v1" as const;
@@ -101,7 +102,7 @@ export const REVIEW_RENDERER_CAPABILITIES_V1 = Object.freeze({
 });
 
 export function effectiveGlobalPreset(value: string | undefined): string {
-  return value ?? "lunamaxxing";
+  return value ?? DEFAULT_GJC_PRESET;
 }
 
 export function controllerPolicyBindingV1(preset: string) {
