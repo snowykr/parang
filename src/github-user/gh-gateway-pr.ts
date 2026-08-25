@@ -335,7 +335,7 @@ export async function getPullRequestReviewRequests(run: Run, pr: PullRequestRef)
 }
 
 /** Explicit opt-in GraphQL exception path. Routine callers must use REST. */
-export async function getPullRequestGraphQlChecks(run: Run, pr: PullRequestRef): Promise<readonly PullRequestCheck[]> {
+export async function getPullRequestGraphQlChecks(run: Run, pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]> {
   assertPullRequestRef(pr);
   const first = graphQlPayload((await run([
     "api", "graphql",
@@ -348,6 +348,7 @@ export async function getPullRequestGraphQlChecks(run: Run, pr: PullRequestRef):
   const pullRequest = object(repository.pullRequest);
   const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
   assertHeadSha(headRefOid);
+  if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase()) throw new Error("Pull request head does not match the requested exact SHA");
   const commits = object(pullRequest.commits);
   const commitNodes = array(commits.nodes, "gh GraphQL pull request commits.nodes must be an array");
   if (commitNodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
@@ -385,8 +386,8 @@ export async function getPullRequestGraphQlChecks(run: Run, pr: PullRequestRef):
 }
 
 /** Routine CI observation always uses bounded REST check-runs. */
-export async function getPullRequestChecks(run: Run, pr: PullRequestRef): Promise<readonly PullRequestCheck[]> {
-  return getPullRequestRestChecks(run, pr);
+export async function getPullRequestChecks(run: Run, pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]> {
+  return getPullRequestRestChecks(run, pr, expectedHeadSha);
 }
 
 export interface PullRequestHeadObservation {

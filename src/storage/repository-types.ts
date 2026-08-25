@@ -723,6 +723,57 @@ export interface ReviewIdentity {
   readonly ciFingerprint?: string;
 }
 
+/** Maximum UTF-8 size of one canonical bounded PR-description projection. */
+export const MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES = 65_536;
+
+/** Exact-head identity used by the durable PR-description evidence store. */
+export interface ReviewDescriptionSnapshotIdentity {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly observedDescriptionDigest: string;
+}
+
+export interface ReviewDescriptionProjectionField {
+  readonly text: string;
+  readonly retainedUtf8Bytes: number;
+  readonly totalUtf8Bytes: number;
+  readonly omittedUtf8Bytes: number;
+}
+
+/** Canonical bounded projection; title/body text is limited to retained prefixes. */
+export interface ReviewDescriptionProjection {
+  readonly schemaVersion: 1;
+  readonly untrustedData: true;
+  readonly title: ReviewDescriptionProjectionField;
+  readonly body: ReviewDescriptionProjectionField;
+  readonly projectionDigest: string;
+}
+
+/** Storage input deliberately contains no raw title or body fields. */
+export interface ReviewDescriptionSnapshotInput extends ReviewDescriptionSnapshotIdentity {
+  readonly projectionDigest: string;
+  readonly projection: ReviewDescriptionProjection;
+  readonly observedAt?: string;
+}
+
+/** Bounded PR-description evidence retained for one exact-head identity. */
+export interface ReviewDescriptionSnapshot extends ReviewDescriptionSnapshotIdentity {
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+  readonly projection: ReviewDescriptionProjection;
+  readonly observedAt: string;
+}
+
+/** Raised when one exact-head identity is presented with different evidence. */
+export class ReviewDescriptionSnapshotConflictError extends Error {
+  constructor(identity: ReviewDescriptionSnapshotIdentity) {
+    super(`Review description snapshot conflicts for ${identity.repositoryId}:${identity.pullRequestNumber}:${identity.headSha}:${identity.baseSha}`);
+    this.name = "ReviewDescriptionSnapshotConflictError";
+  }
+}
+
 export type ReviewSessionState = "ADMITTED" | "SYNTHESIZING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 export type ReviewLaneState = "ALLOCATED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 export interface ReviewGeneration {

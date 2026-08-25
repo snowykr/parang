@@ -1,5 +1,6 @@
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
+import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
 import { createReviewFactSnapshotV1, type ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 
 export class ExactHeadSnapshotError extends Error {
@@ -66,6 +67,7 @@ export async function materializeExactHeadSnapshot(input: {
   readonly generation: string;
   readonly checks: JsonValue;
   readonly protection: JsonValue;
+  readonly intentProjection?: PullRequestIntentProjectionV1;
 }): Promise<ReviewFactSnapshotV1> {
   const request = (args: readonly string[], maxStdoutBytes?: number) => ({
     command: "git",
@@ -110,5 +112,6 @@ export async function materializeExactHeadSnapshot(input: {
     files,
     ciSummary: input.checks,
     prMetadata: input.protection,
+    ...(input.intentProjection === undefined ? {} : { intentProjection: input.intentProjection }),
   });
 }

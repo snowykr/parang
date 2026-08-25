@@ -34,10 +34,10 @@ export interface GhGateway {
   listReviewRequestedPullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
-  getPullRequestChecks(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
-  getPullRequestRestChecks?(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
+  getPullRequestChecks(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
+  getPullRequestRestChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
   /** Explicit exception path; never used by routine polling. */
-  getPullRequestGraphQlChecks?(pr: PullRequestRef): Promise<readonly PullRequestCheck[]>;
+  getPullRequestGraphQlChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
   getPullRequestHeads?(repository: RepositoryRef, numbers: readonly number[]): Promise<ReadonlyMap<number, PullRequestHeadObservation>>;
   getPullRequestReviews?(pr: PullRequestRef): Promise<readonly PullRequestReview[]>;
   getPullRequestReviewRequests?(pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]>;
@@ -127,11 +127,11 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
     async getPullRequestChecks(pr): Promise<readonly PullRequestCheck[]> {
       try { return await getPullRequestRestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
     },
-    async getPullRequestRestChecks(pr): Promise<readonly PullRequestCheck[]> {
-      try { return await getPullRequestRestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    async getPullRequestRestChecks(pr, expectedHeadSha): Promise<readonly PullRequestCheck[]> {
+      try { return await getPullRequestRestChecks(run, pr, expectedHeadSha); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
     },
-    async getPullRequestGraphQlChecks(pr): Promise<readonly PullRequestCheck[]> {
-      try { return await getPullRequestGraphQlChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
+    async getPullRequestGraphQlChecks(pr, expectedHeadSha): Promise<readonly PullRequestCheck[]> {
+      try { return await getPullRequestGraphQlChecks(run, pr, expectedHeadSha); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
     },
     async getPullRequestHeads(repository, numbers) {
       try { return await getPullRequestHeads(run, repository, numbers); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }

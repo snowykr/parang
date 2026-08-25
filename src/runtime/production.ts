@@ -1,6 +1,7 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
 import { createGhGateway, type GhGateway, type PullRequestCheck } from "../github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -92,11 +93,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const credential: GitHubUserCredential = { kind: "github_user", token: required(environment, "PARANG_GITHUB_USER_TOKEN"), ...(environment.PARANG_GITHUB_USER_LOGIN === undefined ? {} : { login: environment.PARANG_GITHUB_USER_LOGIN }), ...(host === undefined ? {} : { host }) };
   const runner = options.runner ?? bunCommandRunner;
   const gateway = options.seams?.gateway ?? createGhGateway(credential, runner, environment);
-  const observeChecks = async (repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">, pr: { readonly owner: string; readonly repo: string; readonly number: number }): Promise<readonly PullRequestCheck[]> => {
+  const observeChecks = async (repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">, pr: { readonly owner: string; readonly repo: string; readonly number: number }, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]> => {
     const explicitGraphQl = repository.ciSource === "graphql_status_check_rollup";
     if (explicitGraphQl && gateway.getPullRequestGraphQlChecks === undefined) throw new Error("Explicit GraphQL CI source is unavailable");
     try {
-      const checks = explicitGraphQl ? await gateway.getPullRequestGraphQlChecks!(pr) : await (gateway.getPullRequestRestChecks?.(pr) ?? gateway.getPullRequestChecks(pr));
+      const checks = explicitGraphQl ? await gateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha) : await (gateway.getPullRequestRestChecks?.(pr, expectedHeadSha) ?? gateway.getPullRequestChecks(pr, expectedHeadSha));
       options.metrics?.api(explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs", "success");
       return checks;
     } catch (error) {
@@ -734,9 +735,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         activeJobAborters.delete(job.id);
         return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, kind, resumed.code, detail, "none", "publication") };
       }
-      const pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
+      let pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
+      const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber }, job.headSha);
+      if (pr.headRefOid.toLowerCase() === job.headSha.toLowerCase() && pr.baseRefOid.toLowerCase() === job.baseSha.toLowerCase()) {
+        pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
+      }
       options.repositories.recordPullRequestAuthor(repository.id, job.pullRequestNumber, pr.authorLogin);
-      const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       if (checks.some((check) => check.running === true)) {
         options.repositories.recordCiSnapshot(job.repositoryId, job.pullRequestNumber, job.headSha, ciStatus(repository, checks), undefined, true, normalizedCiFingerprint(repository, job.headSha, job.baseSha, checks));
         activeJobAborters.delete(job.id);
@@ -856,6 +860,20 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       try {
       let snapshot: ReviewFactSnapshotV1;
       try {
+      const descriptionSnapshot = typeof pr.title === "string" && typeof pr.body === "string"
+        ? (() => {
+          const observation = createDescriptionObservationV1({ title: pr.title, body: pr.body });
+          return options.repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha: job.headSha,
+            baseSha: job.baseSha,
+            observedDescriptionDigest: observation.observedDescriptionDigest,
+            projectionDigest: observation.projection.projectionDigest,
+            projection: observation.projection,
+          });
+        })()
+        : undefined;
       snapshot = await (options.seams?.materializeSnapshot ?? materializeExactHeadSnapshot)({
         workspacePath: worktree.path,
         runner,
@@ -868,6 +886,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         generation: String(generation),
         checks: checks as unknown as JsonValue,
         protection: { state: pr.state, headSha: pr.headRefOid, baseSha: pr.baseRefOid },
+        ...(descriptionSnapshot === undefined ? {} : { intentProjection: descriptionSnapshot.projection }),
       });
       } catch (error) {
         if (isSnapshotCapacityError(error)) {
@@ -912,6 +931,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           files: snapshot.files,
           ciSummary: snapshot.ciSummary,
           prMetadata: snapshot.prMetadata,
+          ...(snapshot.intentProjection === undefined ? {} : { intentProjection: snapshot.intentProjection }),
         });
       }
       let decision: ControllerSynthesisDecisionV2;

@@ -83,7 +83,7 @@ const laneFactTool: AgentTool = {
   description: "Read one immutable exact-head review fact from the host broker.",
   strict: true,
   parameters: z.object({
-    operation: z.enum(["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata"]),
+    operation: z.enum(["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata", "intent_projection"]),
     path: z.string().max(4096).optional(),
     offset: z.number().int().min(0).optional(),
     length: z.number().int().min(1).max(1_000_000).optional(),
@@ -237,7 +237,7 @@ const agentRun = new Agent({
       parameters: {
         type: "object",
         properties: {
-          operation: { type: "string", enum: ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata"] },
+          operation: { type: "string", enum: ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata", "intent_projection"] },
           path: { type: "string", maxLength: 4096 },
           offset: { type: "integer", minimum: 0 },
           length: { type: "integer", minimum: 1, maximum: 1_000_000 },

@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { DEFAULT_GJC_PRESET, resolveGjcPreset, validateGjcPreset } from "../src/config/gjc-preset.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createGjcControllerSession } from "../src/runtime/gjc-controller-session.js";
 import { GjcLaneAdmissionError, GjcLaneAdmissionRegistry, type GjcControllerSessionId, type GjcLaneAllocationId } from "../src/runtime/gjc-lane-admission.js";
 import { createReviewFactSnapshotV1, GjcLaneReadBroker } from "../src/runtime/gjc-lane-broker.js";
@@ -131,6 +132,23 @@ describe("GJC controller/lane blocking boundary spike", () => {
     expect(Object.keys(broker)).not.toContain("command");
     expect(Object.keys(broker)).not.toContain("network");
     expect(Object.keys(broker)).not.toContain("environment");
+  });
+
+  test("lane broker exposes PR intent only to the bound A1 allocation", () => {
+    const intentProjection = createDescriptionObservationV1({ title: "Add cache", body: "Adds cache invalidation after writes." }).projection;
+    const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new Uint8Array(), files: new Map(), ciSummary: {}, prMetadata: { state: "OPEN" }, intentProjection });
+    const { registry } = admitted();
+    const a1 = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+    const a1Broker = new GjcLaneReadBroker(a1, snapshot);
+    expect(a1Broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "intent_projection" })).toEqual(intentProjection);
+    expect(a1Broker.coverageProof().intentProjectionRead).toBeTrue();
+
+    const a2Id = "allocation-2" as GjcLaneAllocationId;
+    registry.admit({ id: a2Id, controllerSessionId: controllerId, generation: "g1", lane: "A2", attempt: 1, retryPermitted: false, admittedAt: new Date(0) });
+    const a2 = registry.bind(a2Id, "lane-nonce-2", "session-nonce-2");
+    const a2Broker = new GjcLaneReadBroker(a2, snapshot);
+    expect(() => a2Broker.read({ allocationId: a2Id, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "intent_projection" })).toThrow("restricted to A1");
+    expect(a2Broker.read({ allocationId: a2Id, generation: "g1", snapshotDigest: snapshot.digest, sequence: 1, operation: "pr_metadata" })).toEqual({ state: "OPEN" });
   });
 
   test("host coverage proof rejects no core reads and diff gaps", () => {

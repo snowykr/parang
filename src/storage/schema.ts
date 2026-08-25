@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 39;
+export const SCHEMA_VERSION = 40;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -839,5 +839,20 @@ CREATE UNIQUE INDEX review_jobs_one_live_per_pull_request
   observed_at TEXT NOT NULL,
   PRIMARY KEY (repository_id, pull_request_number)
 );`,
+  },
+  {
+    version: 40,
+    sql: `CREATE TABLE review_description_snapshots (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL COLLATE NOCASE,
+  base_sha TEXT NOT NULL COLLATE NOCASE,
+  observed_description_digest TEXT NOT NULL CHECK (length(observed_description_digest) = 64 AND observed_description_digest NOT GLOB '*[^0-9A-Fa-f]*'),
+  projection_digest TEXT NOT NULL CHECK (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9A-Fa-f]*'),
+  projection_json TEXT NOT NULL CHECK (length(CAST(projection_json AS BLOB)) <= 65536),
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(repository_id, pull_request_number, head_sha, base_sha, observed_description_digest)
+);
+CREATE INDEX review_description_snapshots_current ON review_description_snapshots(repository_id, pull_request_number, head_sha, observed_at DESC);`,
   },
 ];

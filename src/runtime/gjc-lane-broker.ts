@@ -1,7 +1,8 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
 import type { GjcLaneAllocation } from "./gjc-lane-admission.js";
 
-export const GJC_REVIEW_FACT_OPERATIONS = ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata"] as const;
+export const GJC_REVIEW_FACT_OPERATIONS = ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata", "intent_projection"] as const;
 export type GjcReviewFactOperation = (typeof GJC_REVIEW_FACT_OPERATIONS)[number];
 
 export type ReviewFactSnapshotV1 = Readonly<{
@@ -17,7 +18,10 @@ export type ReviewFactSnapshotV1 = Readonly<{
   readonly diff: Uint8Array;
   readonly files: ReadonlyMap<string, Uint8Array>;
   readonly ciSummary: JsonValue;
+  /** Description-free shared PR protection metadata. */
   readonly prMetadata: JsonValue;
+  /** Bounded untrusted PR prose, exposed only to a bound A1 allocation. */
+  readonly intentProjection?: PullRequestIntentProjectionV1;
   readonly digest: string;
 }>;
 
@@ -32,7 +36,7 @@ export function createReviewFactSnapshotV1(input: Omit<ReviewFactSnapshotV1, "sc
     reviewConfigId: input.reviewConfigId ?? null, generation: input.generation, manifest: input.manifest,
     diff: Buffer.from(input.diff).toString("base64"),
     files: [...input.files].sort(([a], [b]) => a.localeCompare(b)).map(([path, bytes]) => [path, Buffer.from(bytes).toString("base64")]),
-    ciSummary: input.ciSummary, prMetadata: input.prMetadata,
+    ciSummary: input.ciSummary, prMetadata: input.prMetadata, intentProjection: input.intentProjection ?? null,
   } as unknown as JsonValue));
   return Object.freeze({ ...input, schemaVersion: 1, diff: new Uint8Array(input.diff), files: new Map([...input.files].map(([path, bytes]) => [path, new Uint8Array(bytes)])), digest });
 }
@@ -52,6 +56,7 @@ export interface GjcLaneReadRequest {
 export type GjcLaneCoverageProof = Readonly<{
   readonly manifestRead: boolean;
   readonly prMetadataRead: boolean;
+  readonly intentProjectionRead: boolean;
   readonly ciSummaryRead: boolean;
   /** Immutable response byte ranges, including overlapping reads. */
   readonly diffRanges: readonly Readonly<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }> [];
@@ -65,6 +70,7 @@ export class GjcLaneReadBroker {
   private responseBytes = 0;
   private manifestRead = false;
   private prMetadataRead = false;
+  private intentProjectionRead = false;
   private ciSummaryRead = false;
   private readonly diffRanges: Array<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }> = [];
   constructor(
@@ -97,6 +103,11 @@ export class GjcLaneReadBroker {
       case "read_diff": value = textChunk(this.snapshot.diff, request.offset!, request.length!); break;
       case "ci_summary": value = this.snapshot.ciSummary; break;
       case "pr_metadata": value = this.snapshot.prMetadata; break;
+      case "intent_projection":
+        if (this.allocation.lane !== "A1") throw new Error("broker intent projection is restricted to A1");
+        if (this.snapshot.intentProjection === undefined) throw new Error("broker intent projection is unavailable");
+        value = this.snapshot.intentProjection as unknown as JsonValue;
+        break;
       case "read_file":
         if (!request.path || !/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(request.path)) throw new Error("broker file path is invalid");
         {
@@ -112,6 +123,7 @@ export class GjcLaneReadBroker {
     this.responseBytes += bytes;
     if (request.operation === "manifest") this.manifestRead = true;
     if (request.operation === "pr_metadata") this.prMetadataRead = true;
+    if (request.operation === "intent_projection") this.intentProjectionRead = true;
     if (request.operation === "ci_summary") this.ciSummaryRead = true;
     if (request.operation === "read_diff") {
       const chunk = value as { readonly offset: number; readonly bytesRead: number; readonly eof: boolean };
@@ -126,10 +138,12 @@ export class GjcLaneReadBroker {
     return Object.freeze({
       manifestRead: this.manifestRead,
       prMetadataRead: this.prMetadataRead,
+      intentProjectionRead: this.intentProjectionRead,
       ciSummaryRead: this.ciSummaryRead,
       diffRanges,
       diffByteLength: this.snapshot.diff.byteLength,
-      complete: this.manifestRead && this.prMetadataRead && this.ciSummaryRead && diffComplete,
+      complete: this.manifestRead && this.prMetadataRead && this.ciSummaryRead &&
+        (this.allocation.lane !== "A1" || this.snapshot.intentProjection === undefined || this.intentProjectionRead) && diffComplete,
     });
   }
 }

@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
-import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewDescriptionProjection, ReviewDescriptionSnapshot, ReviewDescriptionSnapshotIdentity, ReviewDescriptionSnapshotInput, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
+import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = {
   id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string;
@@ -177,6 +177,9 @@ function boundedOutcomeDetail(detail: JsonValue): JsonValue {
 }
 
 const publicationMarkerPattern = /<!-- parang:[A-Za-z0-9._:-]+ -->/g;
+const reviewDescriptionCommitPattern = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+const reviewDescriptionDigestPattern = /^[0-9a-f]{64}$/i;
+const reviewDescriptionProjectionFieldKeys = ["text", "retainedUtf8Bytes", "totalUtf8Bytes", "omittedUtf8Bytes"] as const;
 
 function parsedDetail(value: string | null | undefined): JsonValue | undefined {
   if (value === null || value === undefined) return undefined;
@@ -224,6 +227,74 @@ function exactCommitFromDetail(value: JsonValue | undefined, headSha: string): b
   return typeof commit === "string" && commit.toLowerCase() === headSha.toLowerCase();
 }
 
+function reviewDescriptionIdentity(identity: ReviewDescriptionSnapshotIdentity): ReviewDescriptionSnapshotIdentity {
+  if (typeof identity.repositoryId !== "string" || identity.repositoryId.length === 0) throw new TypeError("review description snapshot requires a repository id");
+  if (!Number.isSafeInteger(identity.pullRequestNumber) || identity.pullRequestNumber < 1) throw new TypeError("review description snapshot pull request number must be a positive safe integer");
+  if (!reviewDescriptionCommitPattern.test(identity.headSha) || !reviewDescriptionCommitPattern.test(identity.baseSha)) throw new TypeError("review description snapshot requires valid head and base commit IDs");
+  if (!reviewDescriptionDigestPattern.test(identity.observedDescriptionDigest)) throw new TypeError("review description observed digest must be a SHA-256 digest");
+  return { ...identity, headSha: identity.headSha.toLowerCase(), baseSha: identity.baseSha.toLowerCase(), observedDescriptionDigest: identity.observedDescriptionDigest.toLowerCase() };
+}
+
+function boundedReviewDescriptionProjection(projection: ReviewDescriptionProjection, projectionDigest: string): string {
+  if (!reviewDescriptionDigestPattern.test(projectionDigest)) throw new TypeError("review description projection digest must be a SHA-256 digest");
+  if (projection === null || Array.isArray(projection) || typeof projection !== "object") throw new TypeError("review description projection must be an object");
+  const record = projection as unknown as Readonly<Record<string, JsonValue>>;
+  if (record.schemaVersion !== 1 || record.untrustedData !== true || typeof record.projectionDigest !== "string" || record.projectionDigest.toLowerCase() !== projectionDigest.toLowerCase()) throw new TypeError("review description projection has an invalid schema or digest");
+  for (const field of ["title", "body"] as const) {
+    const value = record[field];
+    if (value === null || Array.isArray(value) || typeof value !== "object") throw new TypeError(`review description ${field} projection is invalid`);
+    const fieldRecord = value as Readonly<Record<string, JsonValue>>;
+    if (Object.keys(fieldRecord).some((key) => !(reviewDescriptionProjectionFieldKeys as readonly string[]).includes(key))) throw new TypeError(`review description ${field} projection has unexpected fields`);
+    const text = fieldRecord.text;
+    const retainedUtf8Bytes = fieldRecord.retainedUtf8Bytes;
+    const totalUtf8Bytes = fieldRecord.totalUtf8Bytes;
+    const omittedUtf8Bytes = fieldRecord.omittedUtf8Bytes;
+    if (typeof text !== "string" || typeof retainedUtf8Bytes !== "number" || typeof totalUtf8Bytes !== "number" || typeof omittedUtf8Bytes !== "number" || !Number.isSafeInteger(retainedUtf8Bytes) || !Number.isSafeInteger(totalUtf8Bytes) || !Number.isSafeInteger(omittedUtf8Bytes) || retainedUtf8Bytes < 0 || totalUtf8Bytes < 0 || omittedUtf8Bytes < 0 || retainedUtf8Bytes > totalUtf8Bytes || omittedUtf8Bytes !== totalUtf8Bytes - retainedUtf8Bytes) throw new TypeError(`review description ${field} projection bounds are invalid`);
+    const retainedBytes = Buffer.byteLength(text, "utf8");
+    const maxRetainedBytes = field === "title" ? 1_024 : 16_384;
+    if (retainedBytes !== retainedUtf8Bytes || retainedBytes > maxRetainedBytes || totalUtf8Bytes > (field === "title" ? 4_096 : 1_048_576)) throw new TypeError(`review description ${field} projection exceeds its retention bound`);
+  }
+  if (Object.keys(record).some((key) => !["schemaVersion", "untrustedData", "title", "body", "projectionDigest"].includes(key))) throw new TypeError("review description projection has unexpected fields");
+  const title = record.title as Readonly<Record<string, JsonValue>>;
+  const body = record.body as Readonly<Record<string, JsonValue>>;
+  const expectedProjectionDigest = sha256Hex(canonicalizeJson({ schemaVersion: 1, untrustedData: true, title: title.text as string, body: body.text as string }));
+  if (projectionDigest.toLowerCase() !== expectedProjectionDigest) throw new TypeError("review description projection digest does not match its retained projection");
+  const encoded = canonicalizeJson(projection as unknown as JsonValue);
+  if (Buffer.byteLength(encoded, "utf8") > MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES) throw new TypeError("review description projection exceeds the storage bound");
+  return encoded;
+}
+
+type ReviewDescriptionSnapshotRow = {
+  repository_id: string;
+  pull_request_number: number;
+  head_sha: string;
+  base_sha: string;
+  observed_description_digest: string;
+  projection_digest: string;
+  projection_json: string;
+  observed_at: string;
+};
+
+function mapReviewDescriptionSnapshot(row: ReviewDescriptionSnapshotRow): ReviewDescriptionSnapshot {
+  let projection: ReviewDescriptionProjection;
+  try {
+    projection = JSON.parse(row.projection_json) as ReviewDescriptionProjection;
+  } catch {
+    throw new Error("stored review description projection is invalid JSON");
+  }
+  boundedReviewDescriptionProjection(projection, row.projection_digest);
+  return {
+    repositoryId: row.repository_id,
+    pullRequestNumber: row.pull_request_number,
+    headSha: row.head_sha.toLowerCase(),
+    baseSha: row.base_sha.toLowerCase(),
+    observedDescriptionDigest: row.observed_description_digest.toLowerCase(),
+    projectionDigest: row.projection_digest.toLowerCase(),
+    projection,
+    observedAt: row.observed_at,
+  };
+}
+
 export type ReviewHeartbeatOutcome = "renewed" | "revoked" | "expired";
 type DashboardCancellationOutcome = "cancelled" | "not_found" | "terminal";
 export interface DashboardCancellationResult {
@@ -233,6 +304,49 @@ export interface DashboardCancellationResult {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  /** Inserts one bounded exact-head description projection, or returns its existing row. */
+  insertOrGetReviewDescriptionSnapshot(input: ReviewDescriptionSnapshotInput): ReviewDescriptionSnapshot {
+    const identity = reviewDescriptionIdentity(input);
+    const observedDescriptionDigest = identity.observedDescriptionDigest;
+    const projectionDigest = input.projectionDigest.toLowerCase();
+    const projectionJson = boundedReviewDescriptionProjection(input.projection, projectionDigest);
+    const observedAt = input.observedAt ?? now();
+    if (typeof observedAt !== "string" || observedAt.length === 0) throw new TypeError("review description observation time must be a non-empty string");
+    return this.database.transaction(() => {
+      const select = (): ReviewDescriptionSnapshotRow | null => this.database.sqlite.query<ReviewDescriptionSnapshotRow, [string, number, string, string, string]>(
+        `SELECT repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at
+         FROM review_description_snapshots
+         WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND observed_description_digest = ?`,
+      ).get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, observedDescriptionDigest);
+      const assertCompatible = (row: ReviewDescriptionSnapshotRow): ReviewDescriptionSnapshot => {
+        if (row.observed_description_digest.toLowerCase() !== observedDescriptionDigest || row.projection_digest.toLowerCase() !== projectionDigest || row.projection_json !== projectionJson) throw new ReviewDescriptionSnapshotConflictError(identity);
+        return mapReviewDescriptionSnapshot(row);
+      };
+      const existing = select();
+      if (existing !== null && existing !== undefined) return assertCompatible(existing);
+      this.database.sqlite.query(`INSERT INTO review_description_snapshots (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repository_id, pull_request_number, head_sha, base_sha, observed_description_digest) DO NOTHING`)
+        .run(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, observedDescriptionDigest, projectionDigest, projectionJson, observedAt);
+      const inserted = select();
+      if (inserted === null || inserted === undefined) throw new Error("review description snapshot insert did not produce a row");
+      return assertCompatible(inserted);
+    });
+  }
+
+  /** Reads one bounded exact-head description projection without exposing raw prose. */
+  readReviewDescriptionSnapshot(identityInput: ReviewDescriptionSnapshotIdentity): ReviewDescriptionSnapshot | undefined {
+    const identity = reviewDescriptionIdentity(identityInput);
+    return this.database.transaction(() => {
+      const row = this.database.sqlite.query<ReviewDescriptionSnapshotRow, [string, number, string, string, string]>(
+        `SELECT repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at
+         FROM review_description_snapshots
+         WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND observed_description_digest = ?`,
+      ).get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.observedDescriptionDigest);
+      return row === null || row === undefined ? undefined : mapReviewDescriptionSnapshot(row);
+    });
+  }
+
   manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
     const job = this.database.sqlite.query<{ state: JobState; request_authority: "assignment" | "manual"; publication_committed_at: string | null; completion_code: string | null }, [string, number, string]>(
       "SELECT state, request_authority, publication_committed_at, completion_code FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC LIMIT 1",

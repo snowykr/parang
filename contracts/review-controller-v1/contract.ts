@@ -2,6 +2,14 @@ import { canonicalizeJson, sha256Hex, type JsonValue } from "../../src/contracts
 import { DEFAULT_GJC_PRESET } from "../../src/config/gjc-preset.js";
 import { CONTROLLER_PROMPT_BINDING_V1, CONTROLLER_PROMPT_DIGEST_V1 } from "./prompts.js";
 
+const LANE_TASK_POLICY_V1 = Object.freeze({
+  A1: "intent-policy-contract-with-optional-untrusted-pr-claim-consistency",
+  A2: "architecture-correctness-failure",
+  A3: "security-privacy-trust",
+  A4: "verification-tests-ci",
+  A5: "context-compatibility-platform",
+});
+
 export const REVIEW_CONTROLLER_PROTOCOL_V1 = "review-controller-v1" as const;
 export const REVIEW_LANES_V1 = ["A1", "A2", "A3", "A4", "A5"] as const;
 export type ReviewLaneV1 = (typeof REVIEW_LANES_V1)[number];
@@ -113,6 +121,7 @@ export function controllerPolicyBindingV1(preset: string) {
     synthesis: "controller" as const,
     broker: LANE_BROKER_CAPABILITIES_V1,
     renderer: REVIEW_RENDERER_CAPABILITIES_V1,
+    laneTasks: LANE_TASK_POLICY_V1,
     prompts: CONTROLLER_PROMPT_BINDING_V1,
     promptDigest: CONTROLLER_PROMPT_DIGEST_V1,
   });
