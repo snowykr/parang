@@ -1,4 +1,4 @@
-import { findPublishedVerdict, publishVerdict, PublicationFailure, type PublishedVerdict } from "../github-user/publisher.js";
+import { findPublishedVerdict, publishVerdict, PublicationFailure, type MutationTargetVerifier, type PublishedVerdict } from "../github-user/publisher.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
 import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
@@ -32,8 +32,8 @@ export interface PublicationDependencies {
   readonly commentOnSelfReview?: boolean;
   /** Allow explicit manual draft reviews to fall back to an issue comment. */
   readonly allowDraft?: boolean;
-  /** Verifies the coherent mutation target as the final pre-POST operation. */
-  readonly verifyMutationTarget?: () => Promise<boolean | undefined>;
+  /** Host-owned coherent verifier; its returned target is posted immediately. */
+  readonly verifyMutationTarget?: MutationTargetVerifier;
   /** Overrides verdict-scoped deduplication for a distinct publication generation. */
   actionKey?: string;
   /** Durable job which owns this publication reservation. */
@@ -79,7 +79,7 @@ function transientOutcome(error: unknown): Extract<PublicationOutcome, { readonl
 
 function preflightStale(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return error instanceof PublicationFailure && error.phase === "preflight" && /(?:pull request changed|changed before|mutation target|\bclosed\b|\bdraft\b|\bhead(?:\s|$)|\bbase(?:\s|$))/i.test(message);
+  return error instanceof PublicationFailure && error.phase === "preflight" && /(?:pull request changed|changed before|mutation target|no longer active|claim is no longer live|configuration changed|policy changed|CI authorization changed|description changed|\bclosed\b|\bdraft\b|\bhead(?:\s|$)|\bbase(?:\s|$))/i.test(message);
 }
 function selfReviewUnpublishable(error: unknown): boolean {
   return error instanceof PublicationFailure && error.phase === "preflight" && /self-review issue comments cannot be bound to an exact commit/i.test(error.message);
@@ -184,6 +184,11 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     return { kind: "ambiguous", error, code: "publication_ambiguous", detail };
   }
   try {
+    const verifyMutationTarget = dependencies.verifyMutationTarget;
+    if (verifyMutationTarget === undefined) {
+      repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
+      return { kind: "deferred", code: "publication_prepost_transient", detail: { phase: "publication", code: "publication_prepost_transient", error: "Mutation target verifier is required before publication" } };
+    }
     repositories.heartbeatActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     let current: boolean;
     try {
@@ -201,7 +206,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     }
     const publication = await withActionHeartbeat(
       () => repositories.heartbeatActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken),
-      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview, dependencies.allowDraft, dependencies.verifyMutationTarget),
+      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview, dependencies.allowDraft, verifyMutationTarget),
     );
     repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return { kind: "published", publication, code: "publication_confirmed", detail: { phase: "publication", code: "publication_confirmed" } };

@@ -3,11 +3,39 @@ import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { requiresPassedCi } from "../config/types.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import { CONTROLLER_LANES_RESTART_BUDGET, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, type ActionReservation, type AmbiguousActionReservation, type ControllerRestartRequest, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
+import { CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, makeDescriptionSnapshotKey, type ActionReservation, type AmbiguousActionReservation, type ControllerRestartRequest, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationDescriptionIdentity, type PublicationDescriptionIdentityInput, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 const LANE_DIAGNOSTIC_BYTES = 8_192;
+
+type PublicationDescriptionIdentityOptionalFields = {
+  readonly observedDescriptionDigest?: string | undefined;
+  readonly projectionDigest?: string | undefined;
+  readonly descriptionSnapshotKey?: string | undefined;
+  /** Short input alias; durable rows always expose descriptionSnapshotKey. */
+  readonly snapshotKey?: string | undefined;
+};
+
+function normalizedPublicationDescriptionIdentity(
+  input: PublicationDescriptionIdentityOptionalFields | undefined,
+  location: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string; readonly baseSha?: string },
+): PublicationDescriptionIdentity | undefined {
+  if (input === undefined) return undefined;
+  if (input.descriptionSnapshotKey !== undefined && input.snapshotKey !== undefined && input.descriptionSnapshotKey !== input.snapshotKey) throw new TypeError("publication description snapshot keys conflict");
+  const snapshotKey = input.descriptionSnapshotKey ?? input.snapshotKey;
+  const supplied = [input.observedDescriptionDigest, input.projectionDigest, snapshotKey].filter((value) => value !== undefined).length;
+  if (supplied === 0) return undefined;
+  if (supplied !== 3 || typeof input.observedDescriptionDigest !== "string" || typeof input.projectionDigest !== "string" || typeof snapshotKey !== "string") {
+    throw new TypeError("publication description identity requires both digests and a snapshot key");
+  }
+  const observedDescriptionDigest = input.observedDescriptionDigest.toLowerCase();
+  const projectionDigest = input.projectionDigest.toLowerCase();
+  if (!descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest })) throw new TypeError("publication description identity digests must be SHA-256 values");
+  if (snapshotKey.length === 0) throw new TypeError("publication description snapshot key is required");
+  if (location.baseSha !== undefined && snapshotKey !== makeDescriptionSnapshotKey({ ...location, baseSha: location.baseSha, observedDescriptionDigest })) throw new TypeError("publication description snapshot key does not match its exact-head identity");
+  return { observedDescriptionDigest, projectionDigest, descriptionSnapshotKey: snapshotKey };
+}
 
 function boundedLaneError(value: string): string {
   return value.length > 1_000 ? value.slice(0, 1_000) : value;
@@ -893,12 +921,27 @@ export class Repositories extends RepositoryWork {
       .run(randomUUID(), allocationId, eventType, canonicalizeJson(detail), now());
   }
 
-  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS, jobId?: string, evidenceEpoch?: string): ActionReservation | null {
+  reserveAction(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, detail?: JsonValue, leaseMs = DEFAULT_LEASE_MS, jobId?: string, evidenceEpoch?: string, descriptionIdentity?: PublicationDescriptionIdentityInput | PublicationDescriptionIdentityOptionalFields): ActionReservation | null {
+    if (!actionKey) throw new TypeError("action reservation requires a non-empty action key");
     return this.database.transaction(() => {
       const timestamp = now();
       const claimToken = randomUUID();
-      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json, job_id, evidence_epoch) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json, job_id = excluded.job_id, evidence_epoch = excluded.evidence_epoch WHERE action_reservations.state = 'RELEASED'")
-        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail), jobId ?? null, evidenceEpoch ?? null);
+      const normalizedIdentity = normalizedPublicationDescriptionIdentity(descriptionIdentity, { repositoryId, pullRequestNumber, headSha });
+      const existing = this.database.sqlite.query<{
+        state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED";
+        observed_description_digest: string | null;
+        projection_digest: string | null;
+        description_snapshot_key: string | null;
+      }, [string, number, string, string]>("SELECT state, observed_description_digest, projection_digest, description_snapshot_key FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?").get(repositoryId, pullRequestNumber, headSha, actionKey);
+      if (existing && normalizedIdentity !== undefined) {
+        const currentIdentity = existing.observed_description_digest === null && existing.projection_digest === null && existing.description_snapshot_key === null
+          ? undefined
+          : { observedDescriptionDigest: existing.observed_description_digest ?? "", projectionDigest: existing.projection_digest ?? "", descriptionSnapshotKey: existing.description_snapshot_key ?? "" };
+        if (currentIdentity === undefined) throw new TypeError("legacy action reservation cannot be backfilled with description identity");
+        if (currentIdentity.observedDescriptionDigest.toLowerCase() !== normalizedIdentity.observedDescriptionDigest || currentIdentity.projectionDigest.toLowerCase() !== normalizedIdentity.projectionDigest || currentIdentity.descriptionSnapshotKey !== normalizedIdentity.descriptionSnapshotKey) throw new TypeError("action reservation description identity conflicts with the durable row");
+      }
+      const result = this.database.sqlite.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, heartbeat_at, lease_expires_at, claim_token, detail_json, job_id, evidence_epoch, observed_description_digest, projection_digest, description_snapshot_key) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repository_id, pull_request_number, head_sha, action_key) DO UPDATE SET state = 'RESERVED', reserved_at = excluded.reserved_at, heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at, claim_token = excluded.claim_token, completed_at = NULL, detail_json = excluded.detail_json, job_id = excluded.job_id, evidence_epoch = excluded.evidence_epoch, observed_description_digest = action_reservations.observed_description_digest, projection_digest = action_reservations.projection_digest, description_snapshot_key = action_reservations.description_snapshot_key WHERE action_reservations.state = 'RELEASED'")
+        .run(randomUUID(), repositoryId, pullRequestNumber, headSha, actionKey, timestamp, timestamp, leaseExpiry(leaseMs), claimToken, detail === undefined ? null : canonicalizeJson(detail), jobId ?? null, evidenceEpoch ?? null, normalizedIdentity?.observedDescriptionDigest ?? null, normalizedIdentity?.projectionDigest ?? null, normalizedIdentity?.descriptionSnapshotKey ?? null);
       return result.changes === 1 ? { claimToken } : null;
     });
   }
@@ -986,12 +1029,18 @@ export class Repositories extends RepositoryWork {
       pull_request_number: number;
       head_sha: string;
       action_key: string;
-    }, []>("SELECT repository_id, pull_request_number, head_sha, action_key FROM action_reservations WHERE state = 'AMBIGUOUS' ORDER BY reserved_at, id").all();
+      observed_description_digest: string | null;
+      projection_digest: string | null;
+      description_snapshot_key: string | null;
+    }, []>("SELECT repository_id, pull_request_number, head_sha, action_key, observed_description_digest, projection_digest, description_snapshot_key FROM action_reservations WHERE state = 'AMBIGUOUS' ORDER BY reserved_at, id").all();
     return rows.map((row) => ({
       repositoryId: row.repository_id,
       pullRequestNumber: row.pull_request_number,
       headSha: row.head_sha,
       actionKey: row.action_key,
+      ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
+      ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
+      ...(row.description_snapshot_key === null ? {} : { descriptionSnapshotKey: row.description_snapshot_key }),
     }));
   }
 
@@ -1001,8 +1050,10 @@ export class Repositories extends RepositoryWork {
       repository_id: string; pull_request_number: number; head_sha: string; action_key: string;
       state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED"; intent_state: PublicationIntentState | null;
       job_id: string | null; evidence_epoch: string | null;
+      observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null;
     }, []>(`SELECT actions.repository_id, actions.pull_request_number, actions.head_sha, actions.action_key,
-      actions.state, intents.state AS intent_state, actions.job_id, actions.evidence_epoch
+      actions.state, intents.state AS intent_state, actions.job_id, actions.evidence_epoch,
+      actions.observed_description_digest, actions.projection_digest, actions.description_snapshot_key
       FROM action_reservations AS actions
       LEFT JOIN review_publication_intents AS intents
         ON intents.repository_id = actions.repository_id
@@ -1022,6 +1073,9 @@ export class Repositories extends RepositoryWork {
       ...(row.intent_state === null ? {} : { intentState: row.intent_state }),
       ...(row.job_id === null ? {} : { jobId: row.job_id }),
       ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
+      ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
+      ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
+      ...(row.description_snapshot_key === null ? {} : { descriptionSnapshotKey: row.description_snapshot_key }),
     }));
   }
 

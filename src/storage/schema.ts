@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 41;
+export const SCHEMA_VERSION = 42;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -862,6 +862,22 @@ ALTER TABLE review_jobs ADD COLUMN observed_description_digest TEXT
   CHECK (observed_description_digest IS NULL OR (length(observed_description_digest) = 64 AND observed_description_digest NOT GLOB '*[^0-9a-fA-F]*'));
 ALTER TABLE review_jobs ADD COLUMN projection_digest TEXT
   CHECK (projection_digest IS NULL OR (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9a-fA-F]*'));
+`,
+  },
+  {
+    version: 42,
+    sql: `
+ALTER TABLE action_reservations ADD COLUMN observed_description_digest TEXT
+  CHECK (observed_description_digest IS NULL OR (length(observed_description_digest) = 64 AND observed_description_digest NOT GLOB '*[^0-9a-fA-F]*'));
+ALTER TABLE action_reservations ADD COLUMN projection_digest TEXT
+  CHECK (projection_digest IS NULL OR (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9a-fA-F]*'));
+ALTER TABLE action_reservations ADD COLUMN description_snapshot_key TEXT;
+
+ALTER TABLE review_publication_intents ADD COLUMN observed_description_digest TEXT
+  CHECK (observed_description_digest IS NULL OR (length(observed_description_digest) = 64 AND observed_description_digest NOT GLOB '*[^0-9a-fA-F]*'));
+ALTER TABLE review_publication_intents ADD COLUMN projection_digest TEXT
+  CHECK (projection_digest IS NULL OR (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9a-fA-F]*'));
+ALTER TABLE review_publication_intents ADD COLUMN description_snapshot_key TEXT;
 `,
   },
 ];

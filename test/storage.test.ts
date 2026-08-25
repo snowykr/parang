@@ -7,7 +7,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import { migrations } from "../src/storage/schema.js";
-import { classifyLanesExhaustion, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+import { classifyLanesExhaustion, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent } from "../src/storage/repository-types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
@@ -430,7 +430,7 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 41 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 42 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -464,7 +464,7 @@ test("review description snapshots migrate, insert idempotently, and read only b
     const second = repositories.insertOrGetReviewDescriptionSnapshot({ ...input, observedAt: "2026-08-25T00:01:00.000Z" });
     expect(second).toEqual(first);
     expect(repositories.readReviewDescriptionSnapshot(input)).toEqual(first);
-    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 41 });
+    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 42 });
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get()).toEqual({ count: 1 });
     const stored = database.sqlite.query<{ projection_json: string }, [string]>("SELECT projection_json FROM review_description_snapshots WHERE repository_id = ?").get(repository.id);
     expect(stored?.projection_json.includes("suffix-not-retained")).toBeFalse();
@@ -571,6 +571,84 @@ test("legacy review jobs without description identity are readable but non-curre
   }
 });
 
+test("publication intents and action reservations retain description snapshot identity without retaining raw prose", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
+    const headSha = "1".repeat(40);
+    const baseSha = "2".repeat(40);
+    const observation = createDescriptionObservationV1({ title: "Identity", body: "bounded body" });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 83,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: observation.observedDescriptionDigest,
+      projectionDigest: observation.projection.projectionDigest,
+      projection: observation.projection,
+    });
+    const descriptionSnapshotKey = makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 83, headSha, baseSha, observedDescriptionDigest: observation.observedDescriptionDigest });
+    const actionKey = "publish:APPROVED:identity-83";
+    const intent = repositories.upsertReviewPublicationIntent({
+      repositoryId: repository.id,
+      pullRequestNumber: 83,
+      headSha,
+      baseSha,
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      evidenceEpoch: "3".repeat(64),
+      descriptionIdentity: { observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, snapshotKey: descriptionSnapshotKey },
+      actionKey,
+      verdict: "APPROVED",
+      body: "review body <!-- parang:identity-83 -->",
+    });
+    expect(intent).toMatchObject({ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey });
+    expect(publicationDescriptionIdentityIsCurrent(intent)).toBeTrue();
+    expect(database.sqlite.query<{ observed_description_digest: string; projection_digest: string; description_snapshot_key: string }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?").get(intent.id)).toEqual({ observed_description_digest: observation.observedDescriptionDigest, projection_digest: observation.projection.projectionDigest, description_snapshot_key: descriptionSnapshotKey });
+
+    const reservation = repositories.reserveAction(repository.id, 83, headSha, actionKey, { body: intent.body }, undefined, undefined, intent.evidenceEpoch, { observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, snapshotKey: descriptionSnapshotKey });
+    expect(reservation).not.toBeNull();
+    if (reservation === null) throw new Error("description-bound action reservation was not acquired");
+    repositories.markActionAmbiguous(repository.id, 83, headSha, actionKey, reservation.claimToken);
+    expect(repositories.listAmbiguousActionReservations()).toMatchObject([{ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey }]);
+    expect(repositories.listPublicationReconciliationActions()).toMatchObject([{ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy publication rows migrate with null description identity and remain non-current", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-publication-identity-migration-"));
+  const path = join(root, "parang.sqlite");
+  const timestamp = "2000-01-01T00:00:00.000Z";
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+    for (const migration of migrations.slice(0, -1)) {
+      legacy.exec(migration.sql);
+      legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
+      .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, timestamp, timestamp);
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, 'PENDING', ?, ?)")
+      .run("legacy-intent-identity", repository.id, 84, "3".repeat(40), "4".repeat(40), reviewIdentity.reviewConfigId, "5".repeat(64), "publish:APPROVED:legacy-identity", "legacy body <!-- parang:legacy-identity -->", timestamp, timestamp);
+    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at) VALUES (?, ?, ?, ?, ?, 'AMBIGUOUS', ?)")
+      .run("legacy-action-identity", repository.id, 84, "3".repeat(40), "publish:APPROVED:legacy-identity", timestamp);
+    legacy.close();
+
+    const migrated = new ParangDatabase(path);
+    const repositories = new Repositories(migrated);
+    const intent = repositories.getReviewPublicationIntent(repository.id, 84, "3".repeat(40), "publish:APPROVED:legacy-identity");
+    expect(intent).toBeDefined();
+    expect(publicationDescriptionIdentityIsCurrent(intent ?? {})).toBeFalse();
+    expect(repositories.listAmbiguousActionReservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 84, headSha: "3".repeat(40), actionKey: "publish:APPROVED:legacy-identity" }]);
+    expect(migrated.sqlite.query<{ observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?").get("legacy-intent-identity")).toEqual({ observed_description_digest: null, projection_digest: null, description_snapshot_key: null });
+    migrated.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test("legacy lane-context migration stamps only exact preexisting complete generations", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-lane-context-migration-"));
   const path = join(root, "parang.sqlite");
@@ -636,7 +714,7 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
 
     const reopened = new ParangDatabase(path);
     expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 5 });
-    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 41 });
+    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 42 });
     reopened.close();
   } finally {
     await rm(root, { recursive: true, force: true });

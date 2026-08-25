@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationIntentState, ReviewCompletion, ReviewDescriptionProjection, ReviewDescriptionSnapshot, ReviewDescriptionSnapshotIdentity, ReviewDescriptionSnapshotInput, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
-import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationDescriptionIdentity, PublicationDescriptionIdentityInput, PublicationIntentState, ReviewCompletion, ReviewDescriptionProjection, ReviewDescriptionSnapshot, ReviewDescriptionSnapshotIdentity, ReviewDescriptionSnapshotInput, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
+import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = {
   id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string;
@@ -204,6 +204,38 @@ function normalizedDescriptionIdentity(identity: ReviewIdentity): Pick<ReviewIde
   const normalized = { observedDescriptionDigest: observedDescriptionDigest.toLowerCase(), projectionDigest: projectionDigest.toLowerCase() };
   if (!descriptionIdentityIsCurrent(normalized)) throw new TypeError("review identity description digests must be SHA-256 values");
   return normalized;
+}
+
+type PublicationDescriptionIdentityFields = {
+  readonly observedDescriptionDigest?: string | undefined;
+  readonly projectionDigest?: string | undefined;
+  readonly descriptionSnapshotKey?: string | undefined;
+  /** Short input alias; durable rows always expose descriptionSnapshotKey. */
+  readonly snapshotKey?: string | undefined;
+};
+
+/**
+ * Validates a description-bound publication write without deriving an
+ * identity for historical rows.  Callers may omit all fields for the legacy
+ * storage shape, but a partially supplied identity is always rejected.
+ */
+function normalizedPublicationDescriptionIdentity(
+  input: PublicationDescriptionIdentityFields,
+  location: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string; readonly baseSha: string },
+): PublicationDescriptionIdentity | undefined {
+  if (input.descriptionSnapshotKey !== undefined && input.snapshotKey !== undefined && input.descriptionSnapshotKey !== input.snapshotKey) throw new TypeError("publication description snapshot keys conflict");
+  const snapshotKey = input.descriptionSnapshotKey ?? input.snapshotKey;
+  const supplied = [input.observedDescriptionDigest, input.projectionDigest, snapshotKey].filter((value) => value !== undefined).length;
+  if (supplied === 0) return undefined;
+  if (supplied !== 3 || typeof input.observedDescriptionDigest !== "string" || typeof input.projectionDigest !== "string" || typeof snapshotKey !== "string") {
+    throw new TypeError("publication description identity requires both digests and a snapshot key");
+  }
+  const observedDescriptionDigest = input.observedDescriptionDigest.toLowerCase();
+  const projectionDigest = input.projectionDigest.toLowerCase();
+  if (!descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest })) throw new TypeError("publication description identity digests must be SHA-256 values");
+  const descriptionSnapshotKey = snapshotKey;
+  if (descriptionSnapshotKey !== makeDescriptionSnapshotKey({ ...location, observedDescriptionDigest })) throw new TypeError("publication description snapshot key does not match its exact-head identity");
+  return { observedDescriptionDigest, projectionDigest, descriptionSnapshotKey };
 }
 
 function ciFingerprint(headSha: string, status: CiStatus, running: boolean, supplied?: string): string {
@@ -724,13 +756,17 @@ export class RepositoryWork extends RepositoryLifecycle {
     return rows.map((row) => {
       const actions = this.database.sqlite.query<{
         action_key: string; state: LegacyPublicationStaleAction["state"]; job_id: string | null; evidence_epoch: string | null; detail_json: string | null;
-      }, [string, string, number, string]>("SELECT action_key, state, job_id, evidence_epoch, detail_json FROM action_reservations WHERE job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?) ORDER BY reserved_at, id").all(row.id, row.repository_id, row.pull_request_number, row.head_sha).map((action) => {
+        observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null;
+      }, [string, string, number, string]>("SELECT action_key, state, job_id, evidence_epoch, detail_json, observed_description_digest, projection_digest, description_snapshot_key FROM action_reservations WHERE job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?) ORDER BY reserved_at, id").all(row.id, row.repository_id, row.pull_request_number, row.head_sha).map((action) => {
         const detail = parsedDetail(action.detail_json);
         return {
           actionKey: action.action_key,
           state: action.state,
           ...(action.job_id === null ? {} : { jobId: action.job_id }),
           ...(action.evidence_epoch === null ? {} : { evidenceEpoch: action.evidence_epoch }),
+          ...(action.observed_description_digest === null ? {} : { observedDescriptionDigest: action.observed_description_digest.toLowerCase() }),
+          ...(action.projection_digest === null ? {} : { projectionDigest: action.projection_digest.toLowerCase() }),
+          ...(action.description_snapshot_key === null ? {} : { descriptionSnapshotKey: action.description_snapshot_key }),
           ...(detail === undefined ? {} : { detail }),
         };
       });
@@ -738,14 +774,18 @@ export class RepositoryWork extends RepositoryLifecycle {
         id: string; action_key: string; state: LegacyPublicationStaleIntent["state"]; evidence_epoch: string; base_sha: string; review_config_id: string;
         policy_digest: string | null; request_epoch: string | null; ci_fingerprint: string | null; verdict: LegacyPublicationStaleIntent["verdict"];
         body: string; job_id: string | null; retry_not_before: string | null; detail_json: string | null;
+        observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null;
       }, [string, string, number, string]>(`SELECT id, action_key, state, evidence_epoch, base_sha, review_config_id, policy_digest, request_epoch,
-        ci_fingerprint, verdict, body, job_id, retry_not_before, detail_json
+        ci_fingerprint, verdict, body, job_id, retry_not_before, detail_json, observed_description_digest, projection_digest, description_snapshot_key
         FROM review_publication_intents WHERE job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?) ORDER BY updated_at, id`).all(row.id, row.repository_id, row.pull_request_number, row.head_sha).map((intent) => {
         const detail = parsedDetail(intent.detail_json);
         return {
           id: intent.id, actionKey: intent.action_key, state: intent.state, evidenceEpoch: intent.evidence_epoch, baseSha: intent.base_sha,
           reviewConfigId: intent.review_config_id, ...(intent.policy_digest === null ? {} : { policyDigest: intent.policy_digest }),
           ...(intent.request_epoch === null ? {} : { requestEpoch: intent.request_epoch }), ...(intent.ci_fingerprint === null ? {} : { ciFingerprint: intent.ci_fingerprint }),
+          ...(intent.observed_description_digest === null ? {} : { observedDescriptionDigest: intent.observed_description_digest.toLowerCase() }),
+          ...(intent.projection_digest === null ? {} : { projectionDigest: intent.projection_digest.toLowerCase() }),
+          ...(intent.description_snapshot_key === null ? {} : { descriptionSnapshotKey: intent.description_snapshot_key }),
           verdict: intent.verdict, body: intent.body, ...(intent.job_id === null ? {} : { jobId: intent.job_id }), ...(intent.retry_not_before === null ? {} : { retryNotBefore: intent.retry_not_before }),
           ...(detail === undefined ? {} : { detail }),
         };
@@ -2180,13 +2220,16 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   getReviewPublicationIntent(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string, epoch?: string): ReviewPublicationIntent | undefined {
     const row = this.database.sqlite.query<{
-      id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; policy_digest: string | null; evidence_epoch: string; request_epoch: string | null; ci_fingerprint: string | null; action_key: string; verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">; body: string; job_id: string | null; state: ReviewPublicationIntent["state"]; detail_json: string | null; last_error: string | null; retry_not_before: string | null; retry_count: number; retry_limit: number;
-    }, [string, number, string, string, string | null, string | null]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, request_epoch, ci_fingerprint, action_key, verdict, body, job_id, state, detail_json, last_error, retry_not_before, retry_count, retry_limit FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND (? IS NULL OR evidence_epoch = ?) ORDER BY updated_at DESC LIMIT 1").get(repositoryId, pullRequestNumber, headSha, actionKey, epoch ?? null, epoch ?? null);
+      id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; policy_digest: string | null; evidence_epoch: string; request_epoch: string | null; ci_fingerprint: string | null; observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null; action_key: string; verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">; body: string; job_id: string | null; state: ReviewPublicationIntent["state"]; detail_json: string | null; last_error: string | null; retry_not_before: string | null; retry_count: number; retry_limit: number;
+    }, [string, number, string, string, string | null, string | null]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, request_epoch, ci_fingerprint, observed_description_digest, projection_digest, description_snapshot_key, action_key, verdict, body, job_id, state, detail_json, last_error, retry_not_before, retry_count, retry_limit FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND (? IS NULL OR evidence_epoch = ?) ORDER BY updated_at DESC LIMIT 1").get(repositoryId, pullRequestNumber, headSha, actionKey, epoch ?? null, epoch ?? null);
     if (!row) return undefined;
     return {
       id: row.id, repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha, baseSha: row.base_sha,
       reviewConfigId: row.review_config_id, ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }), evidenceEpoch: row.evidence_epoch,
       ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }), ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
+      ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
+      ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
+      ...(row.description_snapshot_key === null ? {} : { descriptionSnapshotKey: row.description_snapshot_key }),
       actionKey: row.action_key, verdict: row.verdict, body: row.body, ...(row.job_id === null ? {} : { jobId: row.job_id }), state: row.state,
       ...(row.detail_json === null ? {} : { detail: JSON.parse(row.detail_json) as JsonValue }), ...(row.last_error === null ? {} : { lastError: row.last_error }), ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }), retryCount: row.retry_count, retryLimit: row.retry_limit,
     };
@@ -2217,20 +2260,39 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Persists the controller's final body before any external publication call. */
-  upsertReviewPublicationIntent(input: Omit<ReviewPublicationIntent, "id" | "state"> & { readonly state?: ReviewPublicationIntent["state"] }): ReviewPublicationIntent {
+  upsertReviewPublicationIntent(input: Omit<ReviewPublicationIntent, "id" | "state"> & { readonly state?: ReviewPublicationIntent["state"]; readonly descriptionIdentity?: PublicationDescriptionIdentityInput }): ReviewPublicationIntent {
     if (!input.body) throw new TypeError("publication intent requires a publishable verdict and body");
+    const suppliedIdentity = input.descriptionIdentity === undefined ? input : {
+      observedDescriptionDigest: input.observedDescriptionDigest ?? input.descriptionIdentity.observedDescriptionDigest,
+      projectionDigest: input.projectionDigest ?? input.descriptionIdentity.projectionDigest,
+      descriptionSnapshotKey: input.descriptionSnapshotKey,
+      snapshotKey: input.descriptionIdentity.snapshotKey,
+    };
+    const descriptionIdentity = normalizedPublicationDescriptionIdentity(suppliedIdentity, input);
     return this.database.transaction(() => {
       const timestamp = now();
       const id = randomUUID();
-      this.database.sqlite.query(`INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, request_epoch, ci_fingerprint, action_key, verdict, body, job_id, state, detail_json, last_error, retry_not_before, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      const existing = this.database.sqlite.query<{
+        observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null;
+      }, [string, number, string, string, string, string | null, string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND evidence_epoch = ? AND (job_id IS ? OR job_id = ?)").get(input.repositoryId, input.pullRequestNumber, input.headSha, input.actionKey, input.evidenceEpoch, input.jobId ?? null, input.jobId ?? "__no_job__");
+      if (existing && descriptionIdentity !== undefined) {
+        if (existing.observed_description_digest === null && existing.projection_digest === null && existing.description_snapshot_key === null) throw new TypeError("legacy publication intent cannot be backfilled with description identity");
+        if (existing.observed_description_digest?.toLowerCase() !== descriptionIdentity.observedDescriptionDigest || existing.projection_digest?.toLowerCase() !== descriptionIdentity.projectionDigest || existing.description_snapshot_key !== descriptionIdentity.descriptionSnapshotKey) {
+          throw new TypeError("publication intent description identity conflicts with the durable row");
+        }
+      }
+      this.database.sqlite.query(`INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, request_epoch, ci_fingerprint, observed_description_digest, projection_digest, description_snapshot_key, action_key, verdict, body, job_id, state, detail_json, last_error, retry_not_before, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(repository_id, pull_request_number, head_sha, action_key, evidence_epoch, job_id) DO UPDATE SET
           base_sha = excluded.base_sha, review_config_id = excluded.review_config_id, policy_digest = excluded.policy_digest,
           request_epoch = excluded.request_epoch, ci_fingerprint = excluded.ci_fingerprint, verdict = excluded.verdict, body = excluded.body,
+          observed_description_digest = review_publication_intents.observed_description_digest,
+          projection_digest = review_publication_intents.projection_digest,
+          description_snapshot_key = review_publication_intents.description_snapshot_key,
           job_id = COALESCE(excluded.job_id, review_publication_intents.job_id), state = CASE WHEN review_publication_intents.state IN ('COMPLETED', 'AMBIGUOUS', 'RECONCILING') THEN review_publication_intents.state ELSE excluded.state END,
           detail_json = COALESCE(excluded.detail_json, review_publication_intents.detail_json), last_error = excluded.last_error,
           retry_not_before = excluded.retry_not_before, updated_at = excluded.updated_at`)
-        .run(id, input.repositoryId, input.pullRequestNumber, input.headSha, input.baseSha, input.reviewConfigId, input.policyDigest ?? null, input.evidenceEpoch, input.requestEpoch ?? null, input.ciFingerprint ?? null, input.actionKey, input.verdict, input.body, input.jobId ?? null, input.state ?? "PENDING", input.detail === undefined ? null : canonicalizeJson(boundedOutcomeDetail(input.detail)), input.lastError === undefined ? null : terminalError(input.lastError), input.retryNotBefore ?? null, timestamp, timestamp);
+        .run(id, input.repositoryId, input.pullRequestNumber, input.headSha, input.baseSha, input.reviewConfigId, input.policyDigest ?? null, input.evidenceEpoch, input.requestEpoch ?? null, input.ciFingerprint ?? null, descriptionIdentity?.observedDescriptionDigest ?? null, descriptionIdentity?.projectionDigest ?? null, descriptionIdentity?.descriptionSnapshotKey ?? null, input.actionKey, input.verdict, input.body, input.jobId ?? null, input.state ?? "PENDING", input.detail === undefined ? null : canonicalizeJson(boundedOutcomeDetail(input.detail)), input.lastError === undefined ? null : terminalError(input.lastError), input.retryNotBefore ?? null, timestamp, timestamp);
       const row = this.getReviewPublicationIntent(input.repositoryId, input.pullRequestNumber, input.headSha, input.actionKey, input.evidenceEpoch);
       if (!row) throw new Error("publication intent was not persisted");
       return row;

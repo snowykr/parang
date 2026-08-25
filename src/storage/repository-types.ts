@@ -78,6 +78,22 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
 
 export type PublicationIntentState = "PENDING" | "DEFERRED" | "AMBIGUOUS" | "RECONCILING" | "COMPLETED" | "RELEASED";
 
+/** Description evidence carried by publication boundaries created after the
+ * description snapshot store was introduced.  Legacy publication rows omit
+ * all three fields and therefore cannot be treated as current evidence. */
+export interface PublicationDescriptionIdentity {
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+  readonly descriptionSnapshotKey: string;
+}
+
+/** Typed input required for a new description-bound publication boundary. */
+export interface PublicationDescriptionIdentityInput {
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+  readonly snapshotKey: string;
+}
+
 export interface ReviewPublicationIntent {
   readonly id: string;
   readonly repositoryId: string;
@@ -89,6 +105,12 @@ export interface ReviewPublicationIntent {
   readonly evidenceEpoch: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
+  /** Full observed PR-description identity, absent on legacy rows. */
+  readonly observedDescriptionDigest?: string;
+  /** Retained bounded projection identity, absent on legacy rows. */
+  readonly projectionDigest?: string;
+  /** Stable key for the bounded description snapshot, absent on legacy rows. */
+  readonly descriptionSnapshotKey?: string;
   readonly actionKey: string;
   readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
   readonly body: string;
@@ -124,6 +146,9 @@ export interface LegacyPublicationStaleIntent {
   readonly policyDigest?: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
+  readonly observedDescriptionDigest?: string;
+  readonly projectionDigest?: string;
+  readonly descriptionSnapshotKey?: string;
   readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
   readonly body: string;
   readonly jobId?: string;
@@ -708,6 +733,9 @@ export interface AmbiguousActionReservation {
   readonly pullRequestNumber: number;
   readonly headSha: string;
   readonly actionKey: string;
+  readonly observedDescriptionDigest?: string;
+  readonly projectionDigest?: string;
+  readonly descriptionSnapshotKey?: string;
 }
 export interface PublicationReconciliationAction extends AmbiguousActionReservation {
   readonly state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED";
@@ -751,6 +779,36 @@ export function descriptionIdentityIsCurrent(identity: {
     && typeof identity.projectionDigest === "string"
     && /^[0-9a-f]{64}$/.test(identity.observedDescriptionDigest)
     && /^[0-9a-f]{64}$/.test(identity.projectionDigest);
+}
+
+/**
+ * Publication/reconciliation identity is current only when the two digests
+ * and the stable snapshot key are all present.  This deliberately rejects
+ * legacy rows without manufacturing an identity from mutable or historical
+ * data.
+ */
+export function publicationDescriptionIdentityIsCurrent(identity: {
+  readonly observedDescriptionDigest?: string | null;
+  readonly projectionDigest?: string | null;
+  readonly descriptionSnapshotKey?: string | null;
+}): identity is PublicationDescriptionIdentity {
+  const observedDescriptionDigest = identity.observedDescriptionDigest;
+  const projectionDigest = identity.projectionDigest;
+  const descriptionSnapshotKey = identity.descriptionSnapshotKey;
+  if (typeof observedDescriptionDigest !== "string" || typeof projectionDigest !== "string" || !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest }) || typeof descriptionSnapshotKey !== "string") return false;
+  const key = /^.+:[1-9]\d*:(?:[0-9a-f]{40}|[0-9a-f]{64}):(?:[0-9a-f]{40}|[0-9a-f]{64}):([0-9a-f]{64})$/.exec(descriptionSnapshotKey);
+  return key?.[1] === observedDescriptionDigest;
+}
+
+/** Canonical opaque identity for one durable bounded PR-description snapshot. */
+export function makeDescriptionSnapshotKey(identity: {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly observedDescriptionDigest: string;
+}): string {
+  return `${identity.repositoryId}:${identity.pullRequestNumber}:${identity.headSha.toLowerCase()}:${identity.baseSha.toLowerCase()}:${identity.observedDescriptionDigest.toLowerCase()}`;
 }
 
 /** Maximum UTF-8 size of one canonical bounded PR-description projection. */
