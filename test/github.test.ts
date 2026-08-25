@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRequest } from "../src/github-user/types.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 
 const HEAD_SHA = "a".repeat(40);
@@ -29,6 +30,22 @@ function rollupResponse(contexts: readonly Record<string, unknown>[] | null, com
   });
 }
 
+function pullRequestResponse(overrides: Readonly<Record<string, unknown>> = {}): string {
+  return JSON.stringify({
+    number: 42,
+    author: { login: "author" },
+    headRefOid: HEAD_SHA,
+    baseRefOid: "b".repeat(40),
+    baseRefName: "main",
+    title: "PR",
+    body: "body",
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    ...overrides,
+  });
+}
+
 test("routine pull request checks use bounded REST check-runs pagination", async () => {
   const calls: string[][] = [];
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
@@ -51,6 +68,77 @@ test("routine pull request checks use bounded REST check-runs pagination", async
     { name: "lint", state: "IN_PROGRESS", bucket: "pending", link: "https://ci/lint", workflow: null, running: true },
   ]);
   expect(calls.some((args) => args.includes("graphql"))).toBeFalse();
+});
+
+test("coherent PR/CI observation returns canonical description evidence on stable reads", async () => {
+  let pullReads = 0;
+  let observerArgs: { readonly number: number; readonly expectedHeadSha: string } | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view") {
+      pullReads += 1;
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
+    }
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
+  });
+  const observation = await gateway.getCoherentPullRequestObservation!(
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async (pr, expectedHeadSha) => {
+      observerArgs = { number: pr.number, expectedHeadSha };
+      return [{ name: "unit", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false }];
+    },
+  );
+  expect(pullReads).toBe(2);
+  expect(observerArgs).toEqual({ number: 42, expectedHeadSha: HEAD_SHA });
+  expect(observation.pullRequest.headRefOid).toBe(HEAD_SHA);
+  expect(observation.checks).toEqual([{ name: "unit", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false }]);
+  expect(observation.description).toEqual(createDescriptionObservationV1({ title: "PR", body: "body" }));
+});
+
+test("coherent PR/CI observation rejects expected-head mismatch before CI", async () => {
+  let checkObserverCalled = false;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    if (input.args[0] === "pr" && input.args[1] === "view") {
+      return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
+    }
+    throw new Error(`unexpected command: ${input.args.join(" ")}`);
+  });
+  await expect(gateway.getCoherentPullRequestObservation!(
+    { owner: "acme", repo: "widget", number: 42 },
+    "c".repeat(40),
+    async () => {
+      checkObserverCalled = true;
+      return [];
+    },
+  )).rejects.toMatchObject({ name: "CoherentPullRequestObservationError", kind: "expected_head_mismatch" });
+  expect(checkObserverCalled).toBeFalse();
+});
+
+test("coherent PR/CI observation rejects head, base, state, draft, and description drift", async () => {
+  const driftCases = [
+    ["head_drift", { headRefOid: "c".repeat(40) }],
+    ["base_drift", { baseRefOid: "d".repeat(40) }],
+    ["state_drift", { state: "CLOSED" }],
+    ["draft_drift", { isDraft: true }],
+    ["description_drift", { title: "Edited PR" }],
+    ["description_drift", { body: "edited body" }],
+  ] as const;
+
+  for (const [kind, overrides] of driftCases) {
+    let pullReads = 0;
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+      if (input.args[0] === "pr" && input.args[1] === "view") {
+        pullReads += 1;
+        return { exitCode: 0, stdout: pullRequestResponse(pullReads === 1 ? {} : overrides), stderr: "" };
+      }
+      throw new Error(`unexpected command: ${input.args.join(" ")}`);
+    });
+    await expect(gateway.getCoherentPullRequestObservation!(
+      { owner: "acme", repo: "widget", number: 42 },
+      HEAD_SHA,
+      async () => [],
+    )).rejects.toMatchObject({ name: "CoherentPullRequestObservationError", kind });
+  }
 });
 
 test("webhooks require a valid raw-body HMAC before parsing", () => {

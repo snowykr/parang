@@ -1,9 +1,17 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type { OpenPullRequest, PullRequestCheck, PullRequestData, PullRequestReview, PullRequestReviewRequest } from "./gh-gateway.js";
+import { CoherentPullRequestObservationError, createDescriptionObservationV1, type DescriptionObservationV1 } from "./pr-intent.js";
 import { classifyGhError } from "./rate-limit.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
+export type ObservePullRequestChecks = (pr: PullRequestRef, expectedHeadSha: string) => Promise<readonly PullRequestCheck[]>;
+
+export type CoherentPullRequestObservation = Readonly<{
+  readonly pullRequest: PullRequestData;
+  readonly checks: readonly PullRequestCheck[];
+  readonly description: DescriptionObservationV1;
+}>;
 
 const ROLLUP_PAGE_SIZE = 100;
 const ROLLUP_PAGE_LIMIT = 10;
@@ -282,6 +290,67 @@ export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<Pull
   const result = await run(["pr", "view", String(pr.number), "--repo", repositorySlug(pr), "--json", "number,author,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable"]);
   const value = object(parseJson(result.stdout));
   return { number: number(value.number, "number"), authorLogin: string(object(value.author).login, "author.login"), headRefOid: string(value.headRefOid, "headRefOid"), baseRefOid: string(value.baseRefOid, "baseRefOid"), baseRefName: string(value.baseRefName, "baseRefName"), title: string(value.title, "title"), body: string(value.body, "body"), state: string(value.state, "state"), isDraft: boolean(value.isDraft, "isDraft"), mergeable: string(value.mergeable, "mergeable") };
+}
+
+function descriptionObservation(pullRequest: PullRequestData): DescriptionObservationV1 {
+  if (typeof pullRequest.title !== "string" || typeof pullRequest.body !== "string") {
+    throw new Error("Pull request title and body are required for coherent observation");
+  }
+  return createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+}
+
+/**
+ * Reads one PR before CI, pins CI to the expected head, then re-reads the PR
+ * and accepts the checks only when every host-owned freshness field remains
+ * unchanged.  The check observer is injected so callers retain their
+ * configured REST or explicit GraphQL source.
+ */
+export async function getCoherentPullRequestObservation(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha: string,
+  observeChecks: ObservePullRequestChecks,
+): Promise<CoherentPullRequestObservation> {
+  assertPullRequestRef(pr);
+  assertHeadSha(expectedHeadSha);
+  if (typeof observeChecks !== "function") throw new TypeError("A pull request check observer is required");
+
+  const before = await getPullRequest(run, pr);
+  const expectedHead = expectedHeadSha.toLowerCase();
+  if (before.headRefOid.toLowerCase() !== expectedHead) {
+    throw new CoherentPullRequestObservationError("expected_head_mismatch");
+  }
+  const description = descriptionObservation(before);
+  const checks = await observeChecks(pr, expectedHeadSha);
+  const after = await getPullRequest(run, pr);
+
+  if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {
+    throw new CoherentPullRequestObservationError("head_drift");
+  }
+  if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase()) {
+    throw new CoherentPullRequestObservationError("base_drift");
+  }
+  if (after.state !== before.state) {
+    throw new CoherentPullRequestObservationError("state_drift");
+  }
+  if (after.isDraft !== before.isDraft) {
+    throw new CoherentPullRequestObservationError("draft_drift");
+  }
+  let afterDescription: DescriptionObservationV1;
+  try {
+    afterDescription = descriptionObservation(after);
+  } catch {
+    throw new CoherentPullRequestObservationError("description_drift");
+  }
+  if (afterDescription.observedDescriptionDigest !== description.observedDescriptionDigest) {
+    throw new CoherentPullRequestObservationError("description_drift");
+  }
+
+  return Object.freeze({
+    pullRequest: after,
+    checks: Object.freeze([...checks]),
+    description,
+  });
 }
 
 export async function getPullRequestCommitMessages(run: Run, pr: PullRequestRef): Promise<readonly string[]> {

@@ -352,16 +352,19 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (pr.state === "CLOSED" || pr.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
-      const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
-      const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      const coherent = gateway.getCoherentPullRequestObservation === undefined
+        ? undefined
+        : await gateway.getCoherentPullRequestObservation({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha, async (target, expectedHeadSha) => observeChecks(repository, target, expectedHeadSha));
+      const checks = coherent?.checks ?? await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
+      const observed = coherent?.pullRequest ?? await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
-      const description = typeof observed.title === "string" && typeof observed.body === "string"
+      const description = coherent?.description ?? (typeof observed.title === "string" && typeof observed.body === "string"
         ? createDescriptionObservationV1({ title: observed.title, body: observed.body })
-        : undefined;
+        : undefined);
       return {
         repositoryId: repository.id,
         pullRequestNumber,

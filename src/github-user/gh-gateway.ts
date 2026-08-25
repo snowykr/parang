@@ -1,6 +1,6 @@
 import { assertHeadSha, assertPullRequestRef, repositorySlug, type CommandResult, type CommandRunner, type GitHubUserCredential, type PullRequestRef, type RepositoryRef } from "./types.js";
 import { object, parseJson, string } from "./gh-gateway-json.js";
-import { getPullRequest, getPullRequestRestChecks, getPullRequestGraphQlChecks, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestHeads, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests } from "./gh-gateway-pr.js";
+import { getCoherentPullRequestObservation, getPullRequest, getPullRequestRestChecks, getPullRequestGraphQlChecks, getPullRequestCommitMessages, getPullRequestCommitShas, getPullRequestHeads, getPullRequestReviewRequests, getPullRequestReviews, listReviewedByMePullRequests, listReviewRequestedPullRequests, type CoherentPullRequestObservation, type ObservePullRequestChecks } from "./gh-gateway-pr.js";
 import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
 import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
@@ -35,6 +35,7 @@ export interface GhGateway {
   listReviewedByMePullRequests?(repository: RepositoryRef): Promise<readonly OpenPullRequest[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
   getPullRequestChecks(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
+  getCoherentPullRequestObservation?(pr: PullRequestRef, expectedHeadSha: string, observeChecks: ObservePullRequestChecks): Promise<CoherentPullRequestObservation>;
   getPullRequestRestChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
   /** Explicit exception path; never used by routine polling. */
   getPullRequestGraphQlChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<readonly PullRequestCheck[]>;
@@ -124,6 +125,15 @@ export function createGhGateway(credential: GitHubUserCredential, runner: Comman
       return { login };
     },
     getPullRequest: (pr) => getPullRequest(run, pr),
+    async getCoherentPullRequestObservation(pr, expectedHeadSha, observeChecks): Promise<CoherentPullRequestObservation> {
+      try {
+        return await getCoherentPullRequestObservation(run, pr, expectedHeadSha, observeChecks);
+      } catch (error) {
+        const blocked = await tripGate(error);
+        if (blocked) throw blocked;
+        throw error;
+      }
+    },
     async getPullRequestChecks(pr): Promise<readonly PullRequestCheck[]> {
       try { return await getPullRequestRestChecks(run, pr); } catch (error) { const blocked = await tripGate(error); if (blocked) throw blocked; throw error; }
     },

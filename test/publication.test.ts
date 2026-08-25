@@ -158,6 +158,60 @@ test("non-self and disabled self-review fallback retain formal review publicatio
   }
 });
 
+test("mutation target verification is the final awaited step before either publication POST", async () => {
+  for (const [isDraft, allowDraft] of [[false, false], [true, true]] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      const events: string[] = [];
+      const api = gateway(async (args) => {
+        events.push(args.includes("POST") ? "post" : "read");
+        return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" };
+      }, "another-user", isDraft);
+
+      await expect(publishReview("APPROVED", {
+        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
+        body: `Review body\n<!-- parang:boundary:${isDraft ? "comment" : "formal"} -->`, allowDraft,
+        verifyMutationTarget: async () => { events.push("verify"); return true; },
+      })).resolves.toMatchObject({ kind: "published" });
+
+      const post = events.indexOf("post");
+      expect(post).toBeGreaterThan(0);
+      expect(events[post - 1]).toBe("verify");
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("stale mutation target verification releases its reservation without posting", async () => {
+  for (const verifyMutationTarget of [
+    async () => false,
+    async () => { throw new Error("mutation target is stale"); },
+  ]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      let posts = 0;
+      const api = gateway(async (args) => {
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" };
+      });
+
+      await expect(publishReview("APPROVED", {
+        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
+        body: "Review body\n<!-- parang:stale-boundary -->", verifyMutationTarget,
+      })).resolves.toMatchObject({ kind: "stale", code: "head_changed" });
+      expect(posts).toBe(0);
+      expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY reserved_at DESC LIMIT 1").get()).toEqual({ state: "RELEASED" });
+    } finally {
+      database.close();
+    }
+  }
+});
+
 test("ambiguous publication remains reserved for marker reconciliation and is not republished", async () => {
   const database = new ParangDatabase(":memory:");
   try {

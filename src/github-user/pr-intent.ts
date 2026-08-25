@@ -35,6 +35,45 @@ export type DescriptionObservationV1 = Readonly<{
   readonly projection: PullRequestIntentProjectionV1;
 }>;
 
+/**
+ * Closed failure vocabulary for the host-owned PR/CI observation boundary.
+ * These values are deliberately independent of remote PR prose or API error
+ * text so callers can safely classify a rejected observation.
+ */
+export const COHERENT_PULL_REQUEST_OBSERVATION_FAILURES = [
+  "expected_head_mismatch",
+  "head_drift",
+  "base_drift",
+  "state_drift",
+  "draft_drift",
+  "description_drift",
+] as const;
+
+export type CoherentPullRequestObservationFailure = (typeof COHERENT_PULL_REQUEST_OBSERVATION_FAILURES)[number];
+
+const coherentPullRequestObservationMessages: Readonly<Record<CoherentPullRequestObservationFailure, string>> = {
+  expected_head_mismatch: "Pull request head does not match the expected exact SHA",
+  head_drift: "Pull request head changed while observing CI",
+  base_drift: "Pull request base changed while observing CI",
+  state_drift: "Pull request state changed while observing CI",
+  draft_drift: "Pull request draft state changed while observing CI",
+  description_drift: "Pull request description changed while observing CI",
+};
+
+/** Typed, bounded failure for a rejected coherent PR/CI observation. */
+export class CoherentPullRequestObservationError extends Error {
+  readonly kind: CoherentPullRequestObservationFailure;
+  readonly diagnosticCode: CoherentPullRequestObservationFailure;
+
+  constructor(kind: CoherentPullRequestObservationFailure) {
+    super(coherentPullRequestObservationMessages[kind]);
+    this.name = "CoherentPullRequestObservationError";
+    this.kind = kind;
+    this.diagnosticCode = kind;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 export class PullRequestIntentError extends Error {
   constructor(message: string) {
     super(message);

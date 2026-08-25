@@ -156,13 +156,33 @@ export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict,
   return null;
 }
 /** Posts one exact-head formal review using the controller credential. */
-export async function publishVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true, allowDraft = false): Promise<PublishedVerdict> {
+export async function publishVerdict(
+  gateway: GhGateway,
+  verdict: Verdict,
+  pr: HeadPullRequestRef,
+  body: string,
+  commentOnSelfReview = true,
+  allowDraft = false,
+  verifyMutationTarget?: () => Promise<boolean | void>,
+): Promise<PublishedVerdict> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   publicationMarker(body);
   const target = await publicationTarget(gateway, pr, commentOnSelfReview, allowDraft);
+  const verifyTarget = async (): Promise<void> => {
+    if (verifyMutationTarget === undefined) return;
+    let current: boolean | void;
+    try {
+      current = await verifyMutationTarget();
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+      throw new PublicationFailure("preflight", "Mutation target changed before publication", { cause: error });
+    }
+    if (current === false) throw new PublicationFailure("preflight", "Mutation target changed before publication");
+  };
   if (target.publication === "pr_comment") {
     if (!allowDraft) throw new PublicationFailure("preflight", "Self-review issue comments cannot be bound to an exact commit");
+    await verifyTarget();
     try {
       await gateway.run([
         "api", `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`, "--method", "POST",
@@ -180,6 +200,7 @@ export async function publishVerdict(gateway: GhGateway, verdict: Verdict, pr: H
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
   }
+  await verifyTarget();
   try {
     await gateway.run([
       "api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`, "--method", "POST",
