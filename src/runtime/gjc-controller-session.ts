@@ -22,6 +22,9 @@ export interface GjcControllerSession {
 
 export type GjcControllerSessionFactory = (options: Parameters<typeof createAgentSession>[0]) => Promise<CreateAgentSessionResult>;
 
+/** The controller requires exact named custom-tool forcing; the configured default model does not provide it. */
+const CONTROLLER_MODEL_PATTERN = "cliproxy/gpt-5.6-luna";
+
 /**
  * Creates the sole SDK controller in the verified worktree. The caller provides
  * a service-owned agent directory; this wrapper does not inherit a lane home or
@@ -40,6 +43,7 @@ export async function createGjcControllerSession(
     agentDir: options.agentDir,
     sessionManager: SessionManager.inMemory(options.cwd),
     activeModelProfile: options.preset,
+    modelPattern: CONTROLLER_MODEL_PATTERN,
     systemPrompt: [...options.systemPrompt],
     toolNames: [...options.toolNames],
     customTools: [...options.customTools],
