@@ -282,7 +282,8 @@ export class Repositories extends RepositoryWork {
         error: string | null;
         completion_code: string | null;
         publication_committed_at: string | null;
-      }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, state, error, completion_code, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
+        observed_description_digest: string | null; projection_digest: string | null;
+      }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, state, error, completion_code, publication_committed_at, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?").get(jobId);
       if (!current) return "not_found";
       if (current.publication_committed_at !== null) return "blocked_publication_committed";
       if (current.state !== "FAILED") return "terminal";
@@ -316,6 +317,8 @@ export class Repositories extends RepositoryWork {
         ...(current.policy_digest === null ? {} : { policyDigest: current.policy_digest }),
         ...(requestEpoch === undefined || requestEpoch === null ? {} : { requestEpoch }),
         ...(fingerprint === null ? {} : { ciFingerprint: fingerprint }),
+        ...(current.observed_description_digest === null ? {} : { observedDescriptionDigest: current.observed_description_digest }),
+        ...(current.projection_digest === null ? {} : { projectionDigest: current.projection_digest }),
       }, snapshotId).digest;
       if (epoch !== expectedEpoch) return "blocked_stale";
       const publicationBoundary = this.database.sqlite.query<{ id: string }, [string, number, string]>(

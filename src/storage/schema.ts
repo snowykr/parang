@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 40;
+export const SCHEMA_VERSION = 41;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -854,5 +854,14 @@ CREATE UNIQUE INDEX review_jobs_one_live_per_pull_request
   PRIMARY KEY(repository_id, pull_request_number, head_sha, base_sha, observed_description_digest)
 );
 CREATE INDEX review_description_snapshots_current ON review_description_snapshots(repository_id, pull_request_number, head_sha, observed_at DESC);`,
+  },
+  {
+    version: 41,
+    sql: `
+ALTER TABLE review_jobs ADD COLUMN observed_description_digest TEXT
+  CHECK (observed_description_digest IS NULL OR (length(observed_description_digest) = 64 AND observed_description_digest NOT GLOB '*[^0-9a-fA-F]*'));
+ALTER TABLE review_jobs ADD COLUMN projection_digest TEXT
+  CHECK (projection_digest IS NULL OR (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9a-fA-F]*'));
+`,
   },
 ];

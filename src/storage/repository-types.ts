@@ -21,6 +21,10 @@ export interface ReviewEvidenceEpoch {
   readonly policyDigest?: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
+  /** Full observed PR-description identity, when description evidence is wired. */
+  readonly observedDescriptionDigest?: string;
+  /** Retained bounded projection identity, when description evidence is wired. */
+  readonly projectionDigest?: string;
   /** SHA-256 digest of the canonical fields above. */
   readonly digest: string;
 }
@@ -216,6 +220,10 @@ export interface ReviewJob {
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
   readonly policyDigest?: string;
+  /** Full observed PR-description identity, absent on legacy rows. */
+  readonly observedDescriptionDigest?: string;
+  /** Retained bounded projection identity, absent on legacy rows. */
+  readonly projectionDigest?: string;
   readonly completionCode?: string;
   readonly retryNotBefore?: string;
 }
@@ -605,6 +613,8 @@ export interface RetryableFailedJob {
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
   readonly policyDigest?: string;
+  readonly observedDescriptionDigest?: string;
+  readonly projectionDigest?: string;
   readonly publicationCommittedAt: boolean;
 }
 export interface RestartableControllerJob extends RetryableFailedJob {
@@ -721,6 +731,26 @@ export interface ReviewIdentity {
   readonly policyDigest?: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
+  readonly observedDescriptionDigest?: string;
+  readonly projectionDigest?: string;
+}
+
+/**
+ * Description-bound identity is current only when both digests are present
+ * and already normalized to lowercase SHA-256 values. Legacy rows may omit
+ * either field and must fail closed without inventing evidence.
+ */
+export function descriptionIdentityIsCurrent(identity: {
+  readonly observedDescriptionDigest?: string | null;
+  readonly projectionDigest?: string | null;
+}): identity is {
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+} {
+  return typeof identity.observedDescriptionDigest === "string"
+    && typeof identity.projectionDigest === "string"
+    && /^[0-9a-f]{64}$/.test(identity.observedDescriptionDigest)
+    && /^[0-9a-f]{64}$/.test(identity.projectionDigest);
 }
 
 /** Maximum UTF-8 size of one canonical bounded PR-description projection. */
