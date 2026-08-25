@@ -147,8 +147,9 @@ export interface AutomaticDescriptionEditAdmission {
   readonly baseSha: string;
   readonly reviewConfigId: string;
   readonly requestAuthority: "assignment";
+  /** Fresh authenticated assignment epoch observed after the PR refresh. */
+  readonly requestEpoch: string;
   readonly policyDigest?: string;
-  readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
   readonly status: CiStatus;
   readonly running?: boolean;
@@ -2012,11 +2013,12 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * Atomically admits an authenticated PR-description edit for automatic work.
    * Webhook prose is intentionally absent: only the refreshed two-digest
-   * identity and durable request/CI evidence participate in this transition.
+   * identity, fresh assignment epoch, and durable request/CI evidence
+   * participate in this transition.
    */
   reconcileAutomaticDescriptionEdit(input: AutomaticDescriptionEditAdmission): AutomaticDescriptionEditAdmissionOutcome {
     if (input.requestAuthority !== "assignment") return { outcome: "not_admitted" };
-    if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1 || !/^[0-9a-f]{40}$/i.test(input.headSha) || !/^[0-9a-f]{40}$/i.test(input.baseSha) || !/^[0-9a-f]{64}$/i.test(input.reviewConfigId) || !descriptionIdentityIsCurrent({ observedDescriptionDigest: input.observedDescriptionDigest, projectionDigest: input.projectionDigest })) return { outcome: "stale" };
+    if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1 || !/^[0-9a-f]{40}$/i.test(input.headSha) || !/^[0-9a-f]{40}$/i.test(input.baseSha) || !/^[0-9a-f]{64}$/i.test(input.reviewConfigId) || typeof input.requestEpoch !== "string" || input.requestEpoch.length === 0 || !descriptionIdentityIsCurrent({ observedDescriptionDigest: input.observedDescriptionDigest, projectionDigest: input.projectionDigest })) return { outcome: "stale" };
     if (input.projection !== undefined) {
       // Validate the bounded projection against the supplied digest before the
       // transaction can mutate lifecycle state.
@@ -2025,10 +2027,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
       const repository = this.getEnabledRepository(input.repositoryId);
       if (!repository || (repository.reviewConfigId !== undefined && repository.reviewConfigId !== input.reviewConfigId)) return { outcome: "stale" };
-      const request = this.database.sqlite.query<{ request_epoch: string | null }, [string, number, string]>(
-        "SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND cleared_at IS NULL",
+      const request = this.database.sqlite.query<{ request_epoch: string | null; requested_at: string | null; observed_at: string }, [string, number, string]>(
+        "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND cleared_at IS NULL",
       ).get(input.repositoryId, input.pullRequestNumber, input.headSha);
       if (!request) return { outcome: "not_admitted" };
+      const durableRequestEpoch = request.request_epoch ?? request.requested_at ?? request.observed_at;
+      if (durableRequestEpoch !== input.requestEpoch) return { outcome: "not_admitted" };
 
       const snapshotId = this.recordCiSnapshot(input.repositoryId, input.pullRequestNumber, input.headSha, input.status, input.sourceUrl, input.running === true, input.ciFingerprint);
       if (input.projection !== undefined) this.insertOrGetReviewDescriptionSnapshot({
@@ -2062,7 +2066,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ).get(input.repositoryId, input.pullRequestNumber);
       if (manualLive || (input.running === true) || (requiresPassedCi(repository) && input.status !== "PASSED")) return { outcome: "not_admitted" };
 
-      const requestEpoch = input.requestEpoch ?? request.request_epoch ?? undefined;
+      const requestEpoch = input.requestEpoch;
       const policyDigest = input.policyDigest ?? input.reviewConfigId;
       const identity: ReviewIdentity = {
         baseSha: input.baseSha,

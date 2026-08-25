@@ -453,7 +453,7 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
     expect(githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories))).toBeUndefined();
     let refreshes = 0;
     await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, {
-      isReviewRequested: async () => true,
+      isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
       refreshCi: async () => { refreshes += 1; return { repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, intentProjection: observation.projection }; },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     }, webhook);
@@ -476,7 +476,7 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
     if (!initial) throw new Error("expected initial automatic job");
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" }, sender: { login: "owner" } } });
     const runtime = {
-      isReviewRequested: async () => true,
+      isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
       refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: secondObservation.observedDescriptionDigest, projectionDigest: secondObservation.projection.projectionDigest, intentProjection: secondObservation.projection }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
@@ -486,6 +486,34 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
     expect(database.sqlite.query<{ state: string; request_authority: string; observed_description_digest: string | null }, [string]>("SELECT state, request_authority, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ state: "QUEUED", request_authority: "assignment", observed_description_digest: secondObservation.observedDescriptionDigest });
     expect(database.sqlite.query<{ state: string; request_authority: string; observed_description_digest: string | null }, []>("SELECT state, request_authority, observed_description_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED", request_authority: "assignment", observed_description_digest: secondObservation.observedDescriptionDigest });
+  } finally { database.close(); }
+});
+
+test("edited lifecycle rejects assignment removal observed after the initial check", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
+    const secondObservation = createDescriptionObservationV1({ title: "Title", body: "Second" });
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch });
+    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId!, observedDescriptionDigest: firstObservation.observedDescriptionDigest, projectionDigest: firstObservation.projection.projectionDigest });
+    if (!initial) throw new Error("expected initial automatic job");
+    let assignmentChecks = 0;
+    const webhook = { deliveryId: "edited-assignment-removed", event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" }, sender: { login: "owner" } } };
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, {
+      isReviewRequested: async () => {
+        assignmentChecks += 1;
+        return assignmentChecks === 1 ? { requested: true, requestEpoch } : { requested: false, requestEpoch };
+      },
+      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: secondObservation.observedDescriptionDigest, projectionDigest: secondObservation.projection.projectionDigest, intentProjection: secondObservation.projection }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    }, webhook);
+    expect(assignmentChecks).toBe(2);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ state: string; observed_description_digest: string | null }, [string]>("SELECT state, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ state: "QUEUED", observed_description_digest: firstObservation.observedDescriptionDigest });
   } finally { database.close(); }
 });
 
