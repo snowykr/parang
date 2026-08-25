@@ -423,6 +423,23 @@ test("manual summary rejection remains an inactive retryable card", () => {
   }
 });
 
+test("manual publication completion remains visible without a formal-review snapshot", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("d");
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 39, sha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(repository.id, 39, sha, identity, snapshotId, true, 0, "manual");
+    if (!queued) throw new Error("expected queued manual review");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected claimed manual review");
+    repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", { publicationBody: "<!-- parang:manual-comment -->" });
+    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", claimed.id);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 39)).toMatchObject([{ kind: "COMPLETED", tag: "APPROVED", headSha: sha }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("not_resolved polling cannot downgrade an exact-head resolved card", () => {
   const { database, repositories } = fixture(false);
   try {

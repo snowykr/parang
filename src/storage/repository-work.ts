@@ -1073,7 +1073,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const publication of publicationByKey.values()) {
       const key = keyOf(publication.repository_id, publication.pull_request_number);
       if (cards.has(key)) continue;
-      if (!remoteCompletedKeys.has(key) && Date.parse(publication.completed_at ?? publication.updated_at) < localCompletionCutoff) continue;
+      const publicationJob = publication.job_id === null ? undefined : jobs.find((job) => job.id === publication.job_id);
+      if (!remoteCompletedKeys.has(key) && publicationJob?.request_authority !== "manual" && Date.parse(publication.completed_at ?? publication.updated_at) < localCompletionCutoff) continue;
       if (publication.state === "COMPLETED") cards.set(key, completedCard({
         repositoryId: publication.repository_id, pullRequestNumber: publication.pull_request_number,
         pullRequestUrl: urlOf(publication.repository_id, publication.pull_request_number, publication.owner, publication.name, publication.github_host),
@@ -1089,7 +1090,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         cards.set(key, inactiveCard(job));
         continue;
       }
-      if (!remoteCompletedKeys.has(key) && Date.parse(job.completed_submitted_at ?? job.publication_committed_at ?? job.finished_at ?? job.requested_at) < localCompletionCutoff) continue;
+      if (!remoteCompletedKeys.has(key) && job.request_authority !== "manual" && Date.parse(job.completed_submitted_at ?? job.publication_committed_at ?? job.finished_at ?? job.requested_at) < localCompletionCutoff) continue;
       const ci = ciByKey.get(key);
       if (job.request_authority === "manual" && (job.state === "RUNNING" || job.state === "QUEUED")) {
         if (job.state === "RUNNING" && liveClaim(job) && currentCiAuthorized(job, ci)) {
