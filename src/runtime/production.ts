@@ -7,7 +7,7 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import type { CompletedReviewObservation, CompletedReviewState, Repositories, RetryableFailedJob } from "../storage/repositories.js";
-import type { LegacyPublicationStaleCandidate, LegacyPublicationStaleRemoteDecision, ReviewCompletion, ReviewEvidenceEpoch } from "../storage/repository-types.js";
+import { descriptionIdentityIsCurrent, type LegacyPublicationStaleCandidate, type LegacyPublicationStaleRemoteDecision, type ReviewCompletion, type ReviewEvidenceEpoch } from "../storage/repository-types.js";
 import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
@@ -352,13 +352,16 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (pr.state === "CLOSED" || pr.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
-      const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
       const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
+      const description = typeof observed.title === "string" && typeof observed.body === "string"
+        ? createDescriptionObservationV1({ title: observed.title, body: observed.body })
+        : undefined;
       return {
         repositoryId: repository.id,
         pullRequestNumber,
@@ -368,6 +371,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
+        ...(description === undefined ? {} : { observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection }),
         failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
       };
     } catch (error) {
@@ -510,7 +514,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
       if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
       const pullRequests = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
-      const requested: { readonly pr: typeof pullRequests[number]; readonly requestedAt: string | undefined }[] = [];
+      const requested: { readonly pr: typeof pullRequests[number]; readonly requestedAt: string | undefined; readonly description?: ReturnType<typeof createDescriptionObservationV1> }[] = [];
       let next = 0;
       const worker = async (): Promise<void> => {
         while (true) {
@@ -520,11 +524,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           const current = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pr.number });
           options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
           const exactOpen = current.state.toUpperCase() === "OPEN" && !current.isDraft && current.headRefOid.toLowerCase() === pr.headSha.toLowerCase() && current.baseRefOid.toLowerCase() === pr.baseSha.toLowerCase();
-          requested.push({ pr, requestedAt: exactOpen ? await newReviewRequestAt(repository, pr.number, pullRequests, pr.headSha) : undefined });
+          const description = typeof current.title === "string" && typeof current.body === "string"
+            ? createDescriptionObservationV1({ title: current.title, body: current.body })
+            : undefined;
+          requested.push({ pr, requestedAt: exactOpen ? await newReviewRequestAt(repository, pr.number, pullRequests, pr.headSha) : undefined, ...(description === undefined ? {} : { description }) });
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, pullRequests.length) }, () => worker()));
-      return requested.filter(({ requestedAt }) => requestedAt !== undefined).map(({ pr, requestedAt }) => ({
+      return requested.filter(({ requestedAt }) => requestedAt !== undefined).map(({ pr, requestedAt, description }) => ({
         repositoryId: repository.id,
         pullRequestNumber: pr.number,
         headSha: pr.headSha,
@@ -532,6 +539,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ...(requestedAt === undefined ? {} : { reviewRequestAt: requestedAt }),
         baseSha: pr.baseSha,
         reviewConfigId: storedReviewConfigId(repository),
+        ...(description === undefined ? {} : { observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection }),
       }));
     },
     async reconcileAmbiguousPublication(repository, pullRequestNumber, headSha, verdict, actionKey): Promise<void> {
@@ -741,6 +749,16 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         pr = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: job.pullRequestNumber });
       }
       options.repositories.recordPullRequestAuthor(repository.id, job.pullRequestNumber, pr.authorLogin);
+      const currentDescription = typeof pr.title === "string" && typeof pr.body === "string"
+        ? createDescriptionObservationV1({ title: pr.title, body: pr.body })
+        : undefined;
+      if (descriptionIdentityIsCurrent(job) && (currentDescription === undefined ||
+        job.observedDescriptionDigest !== currentDescription.observedDescriptionDigest ||
+        job.projectionDigest !== currentDescription.projection.projectionDigest)) {
+        const detail = { phase: "admission", code: "description_changed", reason: "PR description changed before controller execution." } as const;
+        activeJobAborters.delete(job.id);
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "stale_request", "description_changed", detail, "none", "admission") };
+      }
       if (checks.some((check) => check.running === true)) {
         options.repositories.recordCiSnapshot(job.repositoryId, job.pullRequestNumber, job.headSha, ciStatus(repository, checks), undefined, true, normalizedCiFingerprint(repository, job.headSha, job.baseSha, checks));
         activeJobAborters.delete(job.id);
