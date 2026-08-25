@@ -68,7 +68,13 @@ interface PublicationTarget {
   readonly login: string;
 }
 
-async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, commentOnSelfReview: boolean, allowStaleHead = false, allowDraft = false): Promise<PublicationTarget> {
+interface PublicationLookup {
+  readonly login: string;
+  readonly pullRequestAuthorLogin: string | undefined;
+  readonly isDraft: boolean;
+}
+
+async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, commentOnSelfReview: boolean, allowDraft = false): Promise<PublicationTarget> {
   let identity: Awaited<ReturnType<GhGateway["verifyUser"]>>;
   let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
   try {
@@ -78,7 +84,7 @@ async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, com
     if (error instanceof PublicationFailure) throw error;
     throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
   }
-  if (!allowStaleHead && (current.state !== "OPEN" || (current.isDraft && !allowDraft) || current.headRefOid.toLowerCase() !== pr.headSha.toLowerCase())) {
+  if (current.state !== "OPEN" || (current.isDraft && !allowDraft) || current.headRefOid.toLowerCase() !== pr.headSha.toLowerCase()) {
     throw new PublicationFailure("preflight", "Pull request changed before formal review publication");
   }
   return {
@@ -89,15 +95,20 @@ async function publicationTarget(gateway: GhGateway, pr: HeadPullRequestRef, com
   };
 }
 
-/** Checks GitHub for a prior mutation bearing this review's deterministic marker. */
-export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true, allowStaleHead = false, allowDraft = false): Promise<PublishedVerdict | null> {
-  assertPullRequestRef(pr);
-  assertHeadSha(pr.headSha);
-  const marker = publicationMarker(body);
-  const target = await publicationTarget(gateway, pr, commentOnSelfReview, allowStaleHead, allowDraft);
-  const endpoint = target.publication === "pr_comment"
-    ? `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`
-    : `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
+async function publicationLookup(gateway: GhGateway, pr: HeadPullRequestRef): Promise<PublicationLookup> {
+  let identity: Awaited<ReturnType<GhGateway["verifyUser"]>>;
+  let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+  try {
+    [identity, current] = await Promise.all([gateway.verifyUser(), gateway.getPullRequest(pr)]);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof PublicationFailure) throw error;
+    throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
+  }
+  return { login: identity.login, pullRequestAuthorLogin: typeof current.authorLogin === "string" ? current.authorLogin : undefined, isDraft: current.isDraft };
+}
+
+async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<unknown> {
   let result: Awaited<ReturnType<GhGateway["run"]>>;
   try {
     result = await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"]);
@@ -106,38 +117,50 @@ export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict,
     if (error instanceof PublicationFailure) throw error;
     throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
   }
-  let records: unknown;
   try {
-    records = JSON.parse(result.stdout) as unknown;
+    return JSON.parse(result.stdout) as unknown;
   } catch {
     throw new PublicationFailure("preflight", "GitHub publication reconciliation returned invalid JSON");
   }
-  const matches = target.publication === "pr_comment"
-    ? matchingPullRequestComment(records, marker, target.login)
-    : matchingFormalReview(records, marker, target.login, verdict, pr.headSha);
-  if (!matches && allowDraft && target.publication === "formal_review") {
-    let comments: Awaited<ReturnType<GhGateway["run"]>>;
-    try {
-      comments = await gateway.run(["api", `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`, "--method", "GET", "--paginate", "--slurp"]);
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") throw error;
-      throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
-    }
-    try {
-      const commentRecords = JSON.parse(comments.stdout) as unknown;
-      return matchingPullRequestComment(commentRecords, marker, target.login) ? { verdict, body, publication: "pr_comment" } : null;
-    } catch {
-      throw new PublicationFailure("preflight", "GitHub publication reconciliation returned invalid JSON");
-    }
+}
+
+/** Checks GitHub for a prior mutation bearing this review's deterministic marker. */
+export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true, allowStaleHead = false, allowDraft = false): Promise<PublishedVerdict | null> {
+  assertPullRequestRef(pr);
+  assertHeadSha(pr.headSha);
+  const marker = publicationMarker(body);
+  // The stale-head argument is retained for callers compiled against the
+  // original API. Read-only reconciliation deliberately never applies that
+  // mutation preflight gate.
+  void allowStaleHead;
+  const lookup = await publicationLookup(gateway, pr);
+  const selfAuthored = typeof lookup.pullRequestAuthorLogin === "string" && lookup.pullRequestAuthorLogin.toLowerCase() === lookup.login.toLowerCase();
+  const commentsEndpoint = `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`;
+  const reviewsEndpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
+
+  // Self-authored reviews are issue comments. Their historical marker must
+  // remain discoverable after the PR changes state, head, or draft status.
+  if ((commentOnSelfReview && selfAuthored) || (allowDraft && lookup.isDraft)) {
+    const records = await publicationRecords(gateway, commentsEndpoint);
+    return matchingPullRequestComment(records, marker, lookup.login) ? { verdict, body, publication: "pr_comment" } : null;
   }
-  return matches ? { verdict, body, publication: target.publication } : null;
+
+  const reviews = await publicationRecords(gateway, reviewsEndpoint);
+  if (matchingFormalReview(reviews, marker, lookup.login, verdict, pr.headSha)) {
+    return { verdict, body, publication: "formal_review" };
+  }
+  if (allowDraft) {
+    const comments = await publicationRecords(gateway, commentsEndpoint);
+    if (matchingPullRequestComment(comments, marker, lookup.login)) return { verdict, body, publication: "pr_comment" };
+  }
+  return null;
 }
 /** Posts one exact-head formal review using the controller credential. */
 export async function publishVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true, allowDraft = false): Promise<PublishedVerdict> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   publicationMarker(body);
-  const target = await publicationTarget(gateway, pr, commentOnSelfReview, false, allowDraft);
+  const target = await publicationTarget(gateway, pr, commentOnSelfReview, allowDraft);
   if (target.publication === "pr_comment") {
     if (!allowDraft) throw new PublicationFailure("preflight", "Self-review issue comments cannot be bound to an exact commit");
     try {

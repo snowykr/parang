@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { publishReview } from "../src/workers/publication.js";
-import { findPublishedVerdict } from "../src/github-user/publisher.js";
+import { findPublishedVerdict, publishVerdict } from "../src/github-user/publisher.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 
 const headSha = "a".repeat(40);
@@ -102,13 +102,13 @@ test("self-authored review comments reconcile by their deterministic marker", as
   }
 });
 
-test("old-head ambiguous publication marker reconciles after the PR advances", async () => {
+test("old-head ambiguous publication marker reconciles after the PR advances and closes", async () => {
   const newHead = "c".repeat(40);
   const body = "Review body\n<!-- parang:old-head-marker -->";
   let posts = 0;
   const api: GhGateway = {
     verifyUser: async () => ({ login: "owner" }),
-    getPullRequest: async () => ({ number: pr.number, authorLogin: "another-user", headRefOid: newHead, baseRefOid: "b".repeat(40), state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+    getPullRequest: async () => ({ number: pr.number, authorLogin: "another-user", headRefOid: newHead, baseRefOid: "b".repeat(40), state: "CLOSED", isDraft: true, mergeable: "MERGEABLE" }),
     getPullRequestChecks: async () => [],
     run: async (args) => {
       if (args.includes("POST")) posts += 1;
@@ -117,6 +117,21 @@ test("old-head ambiguous publication marker reconciles after the PR advances", a
   };
   const found = await findPublishedVerdict(api, "APPROVED", pr, body, false, true);
   expect(found).toMatchObject({ publication: "formal_review", body });
+  expect(posts).toBe(0);
+});
+
+test("mutation preflight rejects a closed stale pull request before posting", async () => {
+  let posts = 0;
+  const api: GhGateway = {
+    verifyUser: async () => ({ login: "owner" }),
+    getPullRequest: async () => ({ number: pr.number, authorLogin: "another-user", headRefOid: "c".repeat(40), baseRefOid: "b".repeat(40), state: "CLOSED", isDraft: false, mergeable: "MERGEABLE" }),
+    getPullRequestChecks: async () => [],
+    run: async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  await expect(publishVerdict(api, "APPROVED", pr, "Review body\n<!-- parang:closed-stale -->", false)).rejects.toMatchObject({ phase: "preflight" });
   expect(posts).toBe(0);
 });
 
