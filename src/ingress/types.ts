@@ -1,3 +1,5 @@
+import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
+
 export type ReviewRequestSource = "github_webhook" | "github_poll" | "manual" | "discord" | "slack";
 
 /** Closed, normalized ingress contract. It deliberately contains no controller prompt. */
@@ -22,6 +24,10 @@ export interface ExactHeadReviewRequest {
   readonly baseSha: string;
   readonly presetId: string;
   readonly pullRequestUrl: string;
+  /** Authenticated, bounded PR-description identity captured with this exact head. */
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+  readonly intentProjection: PullRequestIntentProjectionV1;
   /** Explicit manual/chat requests remain authorized without a GitHub reviewer assignment. */
   readonly requestAuthority?: "assignment" | "manual";
 }

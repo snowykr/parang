@@ -4,6 +4,7 @@ import type { ReviewIntentQueue, ReviewIntentResolver, ReviewRequestIntent } fro
 import { manualGitHubReviewIntent, type GitHubRepositoryTarget, type GitHubRepositoryTargets } from "./github.js";
 import type { VerifiedChatEvent } from "./types.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
+import { descriptionIdentityIsCurrent } from "../storage/repository-types.js";
 
 export interface ReviewIngressDispatcherOptions {
   readonly repositories: Repositories;
@@ -22,6 +23,10 @@ export class ReviewIngressDispatcher {
     if (resolved.repositoryId !== intent.repositoryId || resolved.pullRequestNumber !== intent.pullRequestNumber || resolved.presetId !== intent.presetId) {
       throw new Error("Ingress resolver returned a different review identity");
     }
+    // Every admitted exact head must carry authenticated description identity;
+    // in particular, manual/draft requests may not fall back to head/base-only
+    // admission. The resolver owns persistence of the bounded projection.
+    if (!descriptionIdentityIsCurrent(resolved) || resolved.intentProjection === undefined || resolved.intentProjection.projectionDigest.toLowerCase() !== resolved.projectionDigest.toLowerCase()) return this.measured("stale");
     // Chat/manual requests deliberately resolve the current authoritative head
     // rather than trusting a client-supplied revision.
     if (intent.headSha !== undefined && (resolved.headSha.toLowerCase() !== intent.headSha.toLowerCase() || resolved.baseSha.toLowerCase() !== intent.baseSha?.toLowerCase())) {
@@ -32,6 +37,8 @@ export class ReviewIngressDispatcher {
       source: intent.source, dedupeKey: intent.dedupeKey, repositoryId: intent.repositoryId,
       pullRequestNumber: intent.pullRequestNumber, actor: intent.actor, headSha: resolved.headSha,
       baseSha: resolved.baseSha, presetId: intent.presetId, pullRequestUrl: intent.pullRequestUrl,
+      observedDescriptionDigest: resolved.observedDescriptionDigest,
+      projectionDigest: resolved.projectionDigest,
     });
     const admitted = this.options.repositories.admitReviewIngress(intent.source, exactDedupeKey, payloadHash, () => {
       this.options.queue(resolved);

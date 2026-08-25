@@ -1,6 +1,7 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
 import { createGhGateway, type GhGateway, type PullRequestCheck } from "../github-user/gh-gateway.js";
+import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { dirname, resolve } from "node:path";
@@ -104,6 +105,31 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       options.metrics?.api(explicitGraphQl ? "graphql_check_rollup" : "rest_check_runs", classifyGhError(error) ? "rate_limited" : "failure");
       throw error;
     }
+  };
+  const observeCoherentPullRequest = async (
+    repository: Pick<RepositoryConfig, "owner" | "name" | "ciSource">,
+    pullRequestNumber: number,
+    expectedHeadSha: string,
+  ): Promise<CoherentPullRequestObservation> => {
+    const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+    if (gateway.getCoherentPullRequestObservation !== undefined) {
+      return gateway.getCoherentPullRequestObservation(pr, expectedHeadSha, async (target, expected) => observeChecks(repository, target, expected));
+    }
+    // Hermetic gateway seams may not expose the concrete helper. Preserve its
+    // authenticated read contract locally rather than falling back to a
+    // head/base-only observation.
+    const before = await gateway.getPullRequest(pr);
+    if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase()) throw new Error("Pull request head does not match the expected exact SHA");
+    if (typeof before.title !== "string" || typeof before.body !== "string") throw new Error("Pull request title and body are required for coherent observation");
+    const description = createDescriptionObservationV1({ title: before.title, body: before.body });
+    const checks = await observeChecks(repository, pr, expectedHeadSha);
+    const after = await gateway.getPullRequest(pr);
+    if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() || after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() || after.state !== before.state || after.isDraft !== before.isDraft || typeof after.title !== "string" || typeof after.body !== "string") {
+      throw new Error("Pull request changed while observing CI");
+    }
+    const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
+    if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest) throw new Error("Pull request description changed while observing CI");
+    return { pullRequest: after, checks, description };
   };
   const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
   const identityHost = host ?? "github.com";
@@ -403,15 +429,24 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       for (const entry of pending) {
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
         const before = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
-          if (before.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
-          if (before.state === "CLOSED" || before.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
-          if (before.state !== "OPEN" || before.isDraft) { output.set(key, undefined); continue; }
-          const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
-          const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: entry.pullRequestNumber });
-          if (confirmed.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
-          if (confirmed.state === "CLOSED" || confirmed.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
-          if (confirmed.state !== "OPEN" || confirmed.isDraft) { output.set(key, undefined); continue; }
-          output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), ciFingerprint: normalizedCiFingerprint(repository, entry.headSha, confirmed.baseRefOid, checks), baseSha: confirmed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
+        if (before.headRefOid.toLowerCase() !== entry.headSha.toLowerCase()) { output.set(key, undefined); continue; }
+        if (before.state === "CLOSED" || before.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
+        if (before.state !== "OPEN" || before.isDraft) { output.set(key, undefined); continue; }
+        const coherent = await observeCoherentPullRequest(repository, entry.pullRequestNumber, entry.headSha);
+        const observed = coherent.pullRequest;
+        if (observed.state === "CLOSED" || observed.state === "MERGED") { output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: "CANCELLED" }); continue; }
+        if (observed.state !== "OPEN" || observed.isDraft) { output.set(key, undefined); continue; }
+        const checks = coherent.checks;
+        options.repositories.insertOrGetReviewDescriptionSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: entry.pullRequestNumber,
+          headSha: entry.headSha,
+          baseSha: observed.baseRefOid,
+          observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+          projectionDigest: coherent.description.projection.projectionDigest,
+          projection: coherent.description.projection,
+        });
+        output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), ciFingerprint: normalizedCiFingerprint(repository, entry.headSha, observed.baseRefOid, checks), baseSha: observed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), observedDescriptionDigest: coherent.description.observedDescriptionDigest, projectionDigest: coherent.description.projection.projectionDigest, intentProjection: coherent.description.projection, failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
       }
       options.metrics?.api("rest_check_runs", "success");
       return output;
@@ -428,19 +463,24 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (pr.state === "CLOSED" || pr.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) return undefined;
-      const coherent = gateway.getCoherentPullRequestObservation === undefined
-        ? undefined
-        : await gateway.getCoherentPullRequestObservation({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha, async (target, expectedHeadSha) => observeChecks(repository, target, expectedHeadSha));
-      const checks = coherent?.checks ?? await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
-      const observed = coherent?.pullRequest ?? await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      const coherent = await observeCoherentPullRequest(repository, pullRequestNumber, headSha);
+      const checks = coherent.checks;
+      const observed = coherent.pullRequest;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED") return { repositoryId: repository.id, pullRequestNumber, headSha, status: "CANCELLED" };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
       options.metrics?.api("refresh_ci", "success");
-      const description = coherent?.description ?? (typeof observed.title === "string" && typeof observed.body === "string"
-        ? createDescriptionObservationV1({ title: observed.title, body: observed.body })
-        : undefined);
+      const description = coherent.description;
+      options.repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha,
+        baseSha: observed.baseRefOid,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
       return {
         repositoryId: repository.id,
         pullRequestNumber,
@@ -450,7 +490,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
-        ...(description === undefined ? {} : { observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection }),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        intentProjection: description.projection,
         failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })),
       };
     } catch (error) {
@@ -592,10 +634,28 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     discoverCompletedReviews,
     async resolvePullRequest(repository, pullRequestNumber) {
       if (repository.provider !== "github") throw new TypeError(`Unsupported production provider ${repository.provider}`);
-      const pullRequest = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      const initial = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+      if (initial.state !== "OPEN") return undefined;
+      const coherent = await observeCoherentPullRequest(repository, pullRequestNumber, initial.headRefOid);
+      const pullRequest = coherent.pullRequest;
       if (pullRequest.state !== "OPEN") return undefined;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
-      return { headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid };
+      options.repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: pullRequest.headRefOid,
+        baseSha: pullRequest.baseRefOid,
+        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+        projectionDigest: coherent.description.projection.projectionDigest,
+        projection: coherent.description.projection,
+      });
+      return {
+        headSha: pullRequest.headRefOid,
+        baseSha: pullRequest.baseRefOid,
+        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+        projectionDigest: coherent.description.projection.projectionDigest,
+        intentProjection: coherent.description.projection,
+      };
     },
     async discoverOpenPullRequests(repository): Promise<readonly CiObservation[]> {
       if (repository.provider !== "github" || !gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
@@ -1395,25 +1455,44 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
     const before = await gateway.getPullRequest(pr);
     if (before.state !== "OPEN" || before.isDraft) return;
-    const checks = await observeChecks(repository, pr);
-    const confirmed = await gateway.getPullRequest(pr);
-    if (confirmed.state !== "OPEN" || confirmed.isDraft ||
-      confirmed.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
-      confirmed.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-      confirmed.headRefOid.toLowerCase() === staleHeadSha.toLowerCase()) return;
+    let coherent: CoherentPullRequestObservation;
+    try {
+      coherent = await observeCoherentPullRequest(repository, pullRequestNumber, before.headRefOid);
+    } catch {
+      // A superseding head/description that cannot be observed coherently is
+      // not admissible; leave the stale predecessor terminal and retry from
+      // the next authenticated lifecycle turn.
+      return;
+    }
+    const confirmed = coherent.pullRequest;
+    if (confirmed.state !== "OPEN" || confirmed.isDraft || confirmed.headRefOid.toLowerCase() === staleHeadSha.toLowerCase()) return;
     if (!await hasNewReviewRequestFresh(repository, pullRequestNumber, confirmed.headRefOid)) return;
+    options.repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId,
+      pullRequestNumber,
+      headSha: confirmed.headRefOid,
+      baseSha: confirmed.baseRefOid,
+      observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+      projectionDigest: coherent.description.projection.projectionDigest,
+      projection: coherent.description.projection,
+    });
     options.repositories.upsertReviewRequest({ repositoryId, pullRequestNumber, headSha: confirmed.headRefOid, source: "poll" });
     const currentRepository = options.repositories.getEnabledRepository(repositoryId);
     if (!currentRepository || currentRepository.provider !== "github" || !currentRepository.reviewConfigId) return;
-    const status = ciStatus(currentRepository, checks);
+    const status = ciStatus(currentRepository, coherent.checks);
     options.repositories.recordCiAndEnqueue(
       repositoryId,
       pullRequestNumber,
       confirmed.headRefOid,
       status,
       undefined,
-      { baseSha: confirmed.baseRefOid, reviewConfigId: currentRepository.reviewConfigId },
-      checks.some((check) => check.running === true),
+      {
+        baseSha: confirmed.baseRefOid,
+        reviewConfigId: currentRepository.reviewConfigId,
+        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+        projectionDigest: coherent.description.projection.projectionDigest,
+      },
+      coherent.checks.some((check) => check.running === true),
     );
   }
 }

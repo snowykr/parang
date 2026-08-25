@@ -8,6 +8,7 @@ import { policyReviewConfigId } from "./policy-identity.js";
 import { manualGitHubReviewIntent } from "../ingress/github.js";
 import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
 import { ciProofPassed, ciStatus } from "../runtime/production-command.js";
+import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -82,23 +83,50 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         async resolve(request) {
           const repository = options.repositories.getEnabledRepository(request.repositoryId);
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
-          const pullRequest = await options.gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber });
-          if (pullRequest.state !== "OPEN" || pullRequest.isDraft) return undefined;
+          const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
+          const initial = await options.gateway.getPullRequest(pr);
+          if (initial.state !== "OPEN") return undefined;
           if (repository.ciSource === "graphql_status_check_rollup" && options.gateway.getPullRequestGraphQlChecks === undefined) throw new Error("Explicit GraphQL CI source is unavailable");
-          const checks = repository.ciSource === "graphql_status_check_rollup"
-            ? await options.gateway.getPullRequestGraphQlChecks!({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber })
-            : await (options.gateway.getPullRequestRestChecks?.({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber }) ?? options.gateway.getPullRequestChecks({ owner: repository.owner, repo: repository.name, number: request.pullRequestNumber }));
+          const observeChecks = async (target: typeof pr, expectedHeadSha: string) => repository.ciSource === "graphql_status_check_rollup"
+            ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
+            : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ?? options.gateway.getPullRequestChecks(target, expectedHeadSha));
+          const coherent = options.gateway.getCoherentPullRequestObservation === undefined
+            ? await (async () => {
+              if (typeof initial.title !== "string" || typeof initial.body !== "string") throw new Error("Pull request title and body are required for coherent observation");
+              const description = createDescriptionObservationV1({ title: initial.title, body: initial.body });
+              const checks = await observeChecks(pr, initial.headRefOid);
+              const confirmed = await options.gateway.getPullRequest(pr);
+              if (confirmed.headRefOid.toLowerCase() !== initial.headRefOid.toLowerCase() || confirmed.baseRefOid.toLowerCase() !== initial.baseRefOid.toLowerCase() || confirmed.state !== initial.state || confirmed.isDraft !== initial.isDraft || typeof confirmed.title !== "string" || typeof confirmed.body !== "string") throw new Error("Pull request changed while observing CI");
+              const confirmedDescription = createDescriptionObservationV1({ title: confirmed.title, body: confirmed.body });
+              if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest) throw new Error("Pull request description changed while observing CI");
+              return { pullRequest: confirmed, checks, description };
+            })()
+            : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
+          const pullRequest = coherent.pullRequest;
+          const checks = coherent.checks;
           if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
           const status = ciStatus(repository, checks);
           const observation = {
             repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, headSha: pullRequest.headRefOid,
             baseSha: pullRequest.baseRefOid, reviewConfigId: repository.reviewConfigId, status,
+            observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+            projectionDigest: coherent.description.projection.projectionDigest,
+            intentProjection: coherent.description.projection,
           };
+          options.repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: observation.repositoryId,
+            pullRequestNumber: observation.pullRequestNumber,
+            headSha: observation.headSha,
+            baseSha: observation.baseSha,
+            observedDescriptionDigest: observation.observedDescriptionDigest,
+            projectionDigest: observation.projectionDigest,
+            projection: observation.intentProjection,
+          });
           options.repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status);
-          return { repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, actor: request.actor, headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid, presetId: repository.reviewConfigId, pullRequestUrl: request.pullRequestUrl, requestAuthority: "manual" as const };
+          return { repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, actor: request.actor, headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid, presetId: repository.reviewConfigId, pullRequestUrl: request.pullRequestUrl, requestAuthority: "manual" as const, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projectionDigest, intentProjection: observation.intentProjection };
         },
       },
-      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }, undefined, true, 0, "manual"); },
+      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId, observedDescriptionDigest: request.observedDescriptionDigest, projectionDigest: request.projectionDigest }, undefined, true, 0, "manual"); },
     });
     return { review: await dispatcher.dispatch(intent) };
   };

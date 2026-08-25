@@ -9,6 +9,7 @@ import { runGjcReviewController, type GjcLaneLauncher } from "../src/runtime/gjc
 import { sha256Hex } from "../src/contracts/canonical.js";
 
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { reconcileStartup } from "../src/workers/reconciler.js";
 import { cancelControllerReview } from "../src/cli/daemon/run.js";
 import { runOneReview } from "../src/workers/scheduler.js";
@@ -85,7 +86,7 @@ function gateway(
   priorReviews: readonly { readonly state: string; readonly commitId: string; readonly login: string; readonly submittedAt: string }[] = [],
   reviewRequests: readonly { readonly login: string; readonly requestedAt: string }[] = [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
 ): GhGateway {
-  const pr = { number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
+  const pr = { number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, title: "Initial review", body: "Review body", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
   return {
     verifyUser: async () => ({ login: "parang-bot" }), getPullRequest: async () => pr,
     listReviewRequestedPullRequests: async () => [{ number: 7, headSha: pr.headRefOid, baseSha: pr.baseRefOid }],
@@ -114,7 +115,8 @@ test("production ingress queues an exact head and ships one formal controller re
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const ingress = new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, actor: "owner", headSha: head, baseSha: base, presetId: "lunamaxxing", pullRequestUrl: "https://github.com/acme/widget/pull/7" }) }, queue: (intent) => { repositories.recordCiAndEnqueue(intent.repositoryId, intent.pullRequestNumber, intent.headSha, "PASSED", undefined, { baseSha: intent.baseSha, reviewConfigId: configId }); } });
+    const description = createDescriptionObservationV1({ title: "Initial review", body: "Review body" });
+    const ingress = new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, actor: "owner", headSha: head, baseSha: base, presetId: "lunamaxxing", pullRequestUrl: "https://github.com/acme/widget/pull/7", observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection }) }, queue: (intent) => { repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: intent.repositoryId, pullRequestNumber: intent.pullRequestNumber, headSha: intent.headSha, baseSha: intent.baseSha, observedDescriptionDigest: intent.observedDescriptionDigest!, projectionDigest: intent.projectionDigest!, projection: intent.intentProjection! }); repositories.recordCiAndEnqueue(intent.repositoryId, intent.pullRequestNumber, intent.headSha, "PASSED", undefined, { baseSha: intent.baseSha, reviewConfigId: configId, observedDescriptionDigest: intent.observedDescriptionDigest!, projectionDigest: intent.projectionDigest! }); } });
     expect(await ingress.dispatch({ source: "manual", dedupeKey: "request-1", repositoryId: repository.id, pullRequestNumber: 7, actor: "owner", presetId: "lunamaxxing", pullRequestUrl: "https://github.com/acme/widget/pull/7" })).toBe("accepted");
     const abandoned = repositories.claimNextReviewJob();
     expect(abandoned).not.toBeNull();
@@ -151,14 +153,44 @@ test("explicit manual authority reviews an open PR without a bot reviewer assign
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
     expect(await runtime.discoverOpenPullRequests?.(repository)).toEqual([]);
+    const description = createDescriptionObservationV1({ title: "Initial review", body: "Review body" });
+    repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: base, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, projection: description.projection });
     const snapshotId = repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
-    const queued = repositories.enqueueReviewForPassedHead(repository.id, 7, head, { baseSha: base, reviewConfigId: configId }, snapshotId, true, 0, "manual");
+    const queued = repositories.enqueueReviewForPassedHead(repository.id, 7, head, { baseSha: base, reviewConfigId: configId, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest }, snapshotId, true, 0, "manual");
     expect(queued?.requestAuthority).toBe("manual");
     const claimed = repositories.claimNextReviewJob();
     expect(claimed?.requestAuthority).toBe("manual");
     await runtime.executeReview(claimed!);
     expect(reviews).toHaveLength(1);
     expect(reviews[0]).toMatchObject({ commit_id: head });
+  } finally { database.close(); }
+});
+
+test("manual admission identity blocks publication after title or body drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const reviews: Array<Record<string, unknown>> = [];
+    const api = gateway(reviews);
+    let title = "Initial review";
+    let body = "Review body";
+    api.getPullRequest = async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, title, body, state: "OPEN", isDraft: true, mergeable: "MERGEABLE" });
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const description = createDescriptionObservationV1({ title, body });
+    repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: base, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, projection: description.projection });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest });
+    if (!queued) throw new Error("expected manual review job");
+    expect(queued).toMatchObject({ observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest });
+    expect(database.sqlite.query<{ count: number }, [string, number, string, string]>("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?").get(repository.id, 7, head, base)).toEqual({ count: 1 });
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'manual' WHERE id = ?").run(queued.id);
+    title = "Edited review";
+    const claimed = repositories.claimNextReviewJob();
+    await expect(runtime.executeReview(claimed!)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "description_changed" } });
+    expect(reviews).toHaveLength(0);
   } finally { database.close(); }
 });
 
@@ -542,7 +574,7 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
         verifyUser: async () => ({ login: "parang-bot" }),
         listReviewRequestedPullRequests: async () => [{ number: 7, headSha: nextHead, baseSha: base }],
         getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
-        getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: nextHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+        getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: nextHead, baseRefOid: base, title: "Rollover", body: "Stable description", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
         getPullRequestChecks: async () => [check],
         run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
       };
@@ -556,7 +588,11 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
       expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
       expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(old.id)?.state).toBe("CANCELLED");
       if (expectedJobs === 2) {
-        expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
+        const fresh = repositories.claimNextReviewJob();
+        expect(fresh).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
+        const description = createDescriptionObservationV1({ title: "Rollover", body: "Stable description" });
+        expect(fresh).toMatchObject({ observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest });
+        expect(database.sqlite.query<{ count: number }, [string, number, string, string]>("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?").get(repository.id, 7, nextHead, base)).toEqual({ count: 1 });
       }
       await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
       expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(expectedJobs);
@@ -576,7 +612,10 @@ test("a head that changes while rollover checks are observed is not queued", asy
       verifyUser: async () => ({ login: "parang-bot" }),
       listReviewRequestedPullRequests: async () => [{ number: 7, headSha: finalHead, baseSha: base }],
       getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
-      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads < 3 ? intermediateHead : finalHead, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequest: async () => {
+        const read = ++pullReads;
+        return { number: 7, authorLogin: "another-user", headRefOid: read < 3 ? intermediateHead : finalHead, baseRefOid: base, title: read === 3 ? "First rollover description" : "Second rollover description", body: "Stable description", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };
+      },
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
       run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
     };
@@ -603,7 +642,7 @@ test("a head change immediately before formal POST publishes nothing stale and q
       verifyUser: async () => ({ login: "parang-bot" }),
       listReviewRequestedPullRequests: async () => [{ number: 7, headSha: pullReads >= 5 ? nextHead : head, baseSha: base }],
       getPullRequestReviews: async () => [], getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-20T00:00:00Z" }],
-      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads >= 5 ? nextHead : head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: ++pullReads >= 5 ? nextHead : head, baseRefOid: base, title: "Rollover", body: "Stable description", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
       preflightFormalReview: async () => undefined,
       run: async (args) => {
@@ -637,7 +676,7 @@ test("production legacy migration queues failed CI exactly once when passed-CI g
     database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
-      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, title: "Retry failed CI review", body: "Reconcile this legacy review state.", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
       listReviewRequestedPullRequests: async () => [{ number: 7, headSha: head, baseSha: base }],
       getPullRequestReviewRequests: async () => [{ login: "parang-bot", requestedAt: "2026-08-22T00:00:00.000Z" }],
       getPullRequestReviews: async () => [],

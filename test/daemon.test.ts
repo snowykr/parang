@@ -151,10 +151,11 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
     repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
     let resolved = 0;
     let discovered = 0;
+    const manualDescription = createDescriptionObservationV1({ title: "Draft review", body: "Manual review body" });
     const ingress = createReviewIngress(repositories, {
-      resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => { resolved += 1; return pullRequestNumber === 4669 ? { headSha, baseSha: "b".repeat(40) } : undefined; },
+      resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => { resolved += 1; return pullRequestNumber === 4669 ? { headSha, baseSha: "b".repeat(40), observedDescriptionDigest: manualDescription.observedDescriptionDigest, projectionDigest: manualDescription.projection.projectionDigest, intentProjection: manualDescription.projection } : undefined; },
       discoverOpenPullRequests: async () => { discovered += 1; return []; },
-      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, baseSha: "b".repeat(40), reviewConfigId: configured.reviewConfigId, status: "FAILED", running: true, ciFingerprint: "f".repeat(64) }),
+      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, baseSha: "b".repeat(40), reviewConfigId: configured.reviewConfigId, status: "FAILED", running: true, ciFingerprint: "f".repeat(64), observedDescriptionDigest: manualDescription.observedDescriptionDigest, projectionDigest: manualDescription.projection.projectionDigest, intentProjection: manualDescription.projection }),
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
     } as never);
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/4669", "dashboard", ingress.targets);
@@ -162,11 +163,32 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
     expect(resolved).toBe(1);
     expect(discovered).toBe(0);
     expect(database.sqlite.query<{ state: string; head_sha: string; request_authority: string }, []>("SELECT state, head_sha, request_authority FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED", head_sha: headSha, request_authority: "manual" });
+    expect(database.sqlite.query<{ observed_description_digest: string; projection_digest: string }, []>("SELECT observed_description_digest, projection_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ observed_description_digest: manualDescription.observedDescriptionDigest, projection_digest: manualDescription.projection.projectionDigest });
+    expect(database.sqlite.query<{ count: number }, [string, number, string, string]>("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?").get(configured.id, 4669, headSha, "b".repeat(40))).toEqual({ count: 1 });
     expect(database.sqlite.query<{ status: string; running: number }, []>("SELECT status, running FROM ci_snapshots ORDER BY observed_at DESC LIMIT 1").get()).toEqual({ status: "FAILED", running: 1 });
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "CI_RUNNING" } }]);
     repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, requestedAt: "2026-08-24T00:00:00Z", requestEpoch: "2026-08-24T00:00:00Z", source: "poll" });
     repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED" });
+  } finally {
+    database.close();
+  }
+});
+
+test("manual admission rejects a head/base-only resolution", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64), requirePassedCi: false };
+    repositories.upsertRepository(configured);
+    const ingress = createReviewIngress(repositories, {
+      resolvePullRequest: async () => ({ headSha, baseSha: "b".repeat(40) }),
+      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, baseSha: "b".repeat(40), reviewConfigId: configured.reviewConfigId, status: "PASSED" }),
+      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
+    } as never);
+    const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/4669", "dashboard", ingress.targets);
+    expect(await ingress.reviews.dispatch(intent)).toBe("stale");
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
   } finally {
     database.close();
   }

@@ -6,6 +6,7 @@ import { durableGitHubTargets } from "../src/ingress/github.js";
 import { verifySlackEvent } from "../src/ingress/slack.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 
 const now = 1_700_000_000_000;
 const slackConfig = { signingSecret: "secret", workspaceId: "T1", channelId: "C1", actorIds: ["U1"] };
@@ -48,6 +49,7 @@ test("chat review targets follow durable repository add, removal, and disabled s
   try {
     const repositories = new Repositories(database);
     const target = { id: "chat-repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const description = createDescriptionObservationV1({ title: "Chat review", body: "Chat review body" });
     const queued: string[] = [];
     const reviews = new ReviewIngressDispatcher({
       repositories,
@@ -58,6 +60,9 @@ test("chat review targets follow durable repository add, removal, and disabled s
           actor: intent.actor,
           headSha: "a".repeat(40),
           baseSha: "b".repeat(40),
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          intentProjection: description.projection,
           presetId: intent.presetId,
           pullRequestUrl: intent.pullRequestUrl,
         }),

@@ -7,6 +7,7 @@ import type { Repositories, ReviewJob, Verdict } from "../../storage/repositorie
 import type { CompletedReviewObservation, LegacyPublicationStaleCandidate, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleRemoteDecision, PendingCiObservation, RetryableFailedJob, RetryReviewOutcome } from "../../storage/repository-types.js";
 import type { ReviewExecution } from "../../workers/scheduler.js";
 import { processCiObservation, type CiObservation } from "../../workers/ci-gate.js";
+import type { PullRequestIntentProjectionV1 } from "../../github-user/pr-intent.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
 import { runOneReview } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
@@ -37,8 +38,14 @@ export interface DaemonRuntime {
   readonly webhookHeartbeatIntervalMs?: number;
   /** Authenticated startup and periodic discovery of currently open GitHub pull requests. */
   readonly discoverOpenPullRequests?: (repository: RepositoryConfig) => Promise<readonly CiObservation[]>;
-  /** Resolves any explicitly requested open, non-draft PR without requiring a GitHub reviewer assignment. */
-  readonly resolvePullRequest?: (repository: RepositoryConfig, pullRequestNumber: number) => Promise<Readonly<{ headSha: string; baseSha: string }> | undefined>;
+  /** Resolves an explicitly requested PR from one authenticated coherent PR/CI/description observation. */
+  readonly resolvePullRequest?: (repository: RepositoryConfig, pullRequestNumber: number) => Promise<Readonly<{
+    readonly headSha: string;
+    readonly baseSha: string;
+    readonly observedDescriptionDigest: string;
+    readonly projectionDigest: string;
+    readonly intentProjection: PullRequestIntentProjectionV1;
+  }> | undefined>;
   /** Authenticated startup and periodic projection of currently resolved reviews. */
   readonly discoverCompletedReviews?: (repository: RepositoryConfig) => Promise<readonly CompletedReviewObservation[]>;
   /** Whether the authenticated reviewer is currently requested on this exact head, with a fresh request epoch when observed. */

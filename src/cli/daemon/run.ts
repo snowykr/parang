@@ -352,19 +352,33 @@ export function createReviewIngress(
       const headSha = explicit?.headSha ?? discovered?.headSha;
       if (headSha === undefined) return undefined;
       const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha, intent.headSha === undefined);
-      if (!observation || (requiresPassedCi(repository) && !observation.running && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId || (explicit !== undefined && observation.baseSha.toLowerCase() !== explicit.baseSha.toLowerCase())) return undefined;
+      const observedDescriptionDigest = observation?.observedDescriptionDigest ?? explicit?.observedDescriptionDigest ?? discovered?.observedDescriptionDigest;
+      const projectionDigest = observation?.projectionDigest ?? explicit?.projectionDigest ?? discovered?.projectionDigest;
+      const intentProjection = observation?.intentProjection ?? explicit?.intentProjection ?? discovered?.intentProjection;
+      if (!observation || (requiresPassedCi(repository) && !observation.running && observation.status !== "PASSED") || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId || (explicit !== undefined && observation.baseSha.toLowerCase() !== explicit.baseSha.toLowerCase()) || typeof observedDescriptionDigest !== "string" || typeof projectionDigest !== "string" || intentProjection === undefined) return undefined;
+      if (explicit !== undefined && (explicit.observedDescriptionDigest !== observedDescriptionDigest || explicit.projectionDigest !== projectionDigest)) return undefined;
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: observation.repositoryId,
+        pullRequestNumber: observation.pullRequestNumber,
+        headSha: observation.headSha,
+        baseSha: observation.baseSha,
+        observedDescriptionDigest,
+        projectionDigest,
+        projection: intentProjection,
+      });
       repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status, observation.sourceUrl, observation.running, observation.ciFingerprint);
       return {
         repositoryId: repository.id, pullRequestNumber: observation.pullRequestNumber, actor: intent.actor,
         headSha: observation.headSha, baseSha: observation.baseSha, presetId: repository.reviewConfigId,
         pullRequestUrl: intent.pullRequestUrl, requestAuthority: intent.headSha === undefined ? "manual" : "assignment",
+        observedDescriptionDigest, projectionDigest, intentProjection,
       };
     },
   };
   return { targets, reviews: new ReviewIngressDispatcher({
     repositories,
     resolver,
-    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId }, undefined, true, 0, request.requestAuthority ?? "assignment"); },
+    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId, observedDescriptionDigest: request.observedDescriptionDigest!, projectionDigest: request.projectionDigest! }, undefined, true, 0, request.requestAuthority ?? "assignment"); },
     ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
   }) };
 }
