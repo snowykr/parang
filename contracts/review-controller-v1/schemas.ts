@@ -1,4 +1,4 @@
-import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerChangeSummarySubmissionV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisDecisionV2, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
+import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerChangeSummarySubmissionV1, type ControllerFindingProvenanceV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisDecisionV2, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
 import { sha256Hex } from "../../src/contracts/canonical.js";
 
 const lanes = new Set<string>(REVIEW_LANES_V1);
@@ -37,6 +37,58 @@ function boundedSummary(value: unknown, path: string): string {
   return result;
 }
 
+function byteCoordinate(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 8_388_608) {
+    throw new TypeError(`${path} must be a bounded non-negative byte coordinate`);
+  }
+  return value;
+}
+
+function receiptSequence(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new TypeError(`${path} must be an unsigned receipt sequence`);
+  }
+  return value;
+}
+
+function filePath(value: unknown, path: string): string {
+  const result = text(value, path);
+  if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(result)) throw new TypeError(`${path} must be a safe relative file path`);
+  return result;
+}
+
+function parseFindingProvenance(value: unknown, path: string): ControllerFindingProvenanceV1 {
+  const source = object(value, path, ["kind", "lane", "intent", "implementation"]);
+  if (source.kind !== "claim_implementation_mismatch") throw new TypeError(`${path}.kind is invalid`);
+  if (source.lane !== "A1") throw new TypeError(`${path}.lane must be A1`);
+  const intentSource = object(source.intent, `${path}.intent`, ["field", "projectionDigest", "startByte", "endByte", "receiptSequence"]);
+  if (intentSource.field !== "title" && intentSource.field !== "body") throw new TypeError(`${path}.intent.field is invalid`);
+  const intentStartByte = byteCoordinate(intentSource.startByte, `${path}.intent.startByte`);
+  const intentEndByte = byteCoordinate(intentSource.endByte, `${path}.intent.endByte`);
+  if (intentEndByte < intentStartByte) throw new TypeError(`${path}.intent byte range is reversed`);
+  const implementationSource = object(source.implementation, `${path}.implementation`, ["path", "startByte", "endByte", "receiptSequence"]);
+  const implementationStartByte = byteCoordinate(implementationSource.startByte, `${path}.implementation.startByte`);
+  const implementationEndByte = byteCoordinate(implementationSource.endByte, `${path}.implementation.endByte`);
+  if (implementationEndByte < implementationStartByte) throw new TypeError(`${path}.implementation byte range is reversed`);
+  return Object.freeze({
+    kind: "claim_implementation_mismatch",
+    lane: "A1",
+    intent: Object.freeze({
+      field: intentSource.field,
+      projectionDigest: digest(intentSource.projectionDigest, `${path}.intent.projectionDigest`),
+      startByte: intentStartByte,
+      endByte: intentEndByte,
+      receiptSequence: receiptSequence(intentSource.receiptSequence, `${path}.intent.receiptSequence`),
+    }),
+    implementation: Object.freeze({
+      path: filePath(implementationSource.path, `${path}.implementation.path`),
+      startByte: implementationStartByte,
+      endByte: implementationEndByte,
+      receiptSequence: receiptSequence(implementationSource.receiptSequence, `${path}.implementation.receiptSequence`),
+    }),
+  });
+}
+
 export function parseControllerAllocationV1(value: unknown): ControllerAllocationV1 {
   const source = object(value, "allocation", ["schemaVersion", "allocationId", "controllerSessionId", "generation", "lane", "attempt", "retryPermitted"]);
   const attempt = source.attempt;
@@ -50,9 +102,14 @@ export function parseControllerLaneResultV1(value: unknown): ControllerLaneResul
   if (typeof source.status !== "string" || !statuses.has(source.status)) throw new TypeError("result.status is invalid");
   if (!Array.isArray(source.findings) || !Array.isArray(source.limitations)) throw new TypeError("result findings and limitations must be arrays");
   const findings = source.findings.map((value, index) => {
-    const finding = object(value, `result.findings[${index}]`, ["priority", "text"]);
+    const finding = object(value, `result.findings[${index}]`, lane(source.lane, "result.lane") === "A1" ? ["priority", "text", "provenance"] : ["priority", "text"]);
     if (typeof finding.priority !== "string" || !priorities.has(finding.priority)) throw new TypeError(`result.findings[${index}].priority is invalid`);
-    return Object.freeze({ priority: finding.priority as "P0" | "P1" | "P2" | "P3", text: text(finding.text, `result.findings[${index}].text`) });
+    const provenance = !Object.hasOwn(finding, "provenance") ? undefined : parseFindingProvenance(finding.provenance, `result.findings[${index}].provenance`);
+    return Object.freeze({
+      priority: finding.priority as "P0" | "P1" | "P2" | "P3",
+      text: text(finding.text, `result.findings[${index}].text`),
+      ...(provenance === undefined ? {} : { provenance }),
+    });
   });
   const limitations = source.limitations.map((entry, index) => text(entry, `result.limitations[${index}]`));
   const output = text(source.output, "result.output");

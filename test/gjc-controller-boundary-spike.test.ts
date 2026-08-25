@@ -13,6 +13,8 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { createGjcControllerSession } from "../src/runtime/gjc-controller-session.js";
 import { GjcLaneAdmissionError, GjcLaneAdmissionRegistry, type GjcControllerSessionId, type GjcLaneAllocationId } from "../src/runtime/gjc-lane-admission.js";
 import { createReviewFactSnapshotV1, GjcLaneReadBroker } from "../src/runtime/gjc-lane-broker.js";
+import { sha256Hex } from "../src/contracts/canonical.js";
+import { parseControllerLaneResultV1 } from "../contracts/review-controller-v1/schemas.js";
 
 const controllerId = "controller-1" as GjcControllerSessionId;
 const allocationId = "allocation-1" as GjcLaneAllocationId;
@@ -149,6 +151,67 @@ describe("GJC controller/lane blocking boundary spike", () => {
     const a2Broker = new GjcLaneReadBroker(a2, snapshot);
     expect(() => a2Broker.read({ allocationId: a2Id, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "intent_projection" })).toThrow("restricted to A1");
     expect(a2Broker.read({ allocationId: a2Id, generation: "g1", snapshotDigest: snapshot.digest, sequence: 1, operation: "pr_metadata" })).toEqual({ state: "OPEN" });
+  });
+
+  test("lane broker emits immutable content-free receipts for A1 intent and implementation reads", () => {
+    const intentProjection = createDescriptionObservationV1({ title: "Add cache", body: "Adds cache invalidation after writes." }).projection;
+    const { registry } = admitted();
+    const allocation = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+    const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new Uint8Array(), files: new Map([["src/cache.ts", new TextEncoder().encode("const cache = true;")]]), ciSummary: {}, prMetadata: {}, intentProjection });
+    const broker = new GjcLaneReadBroker(allocation, snapshot);
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "intent_projection" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 1, operation: "read_file", path: "src/cache.ts", offset: 0, length: 64 });
+    const proof = broker.coverageProof();
+    expect(proof.receipts).toMatchObject([
+      { sequence: 0, operation: "intent_projection", offset: 0, bytesRead: expect.any(Number), eof: true, snapshotDigest: snapshot.digest },
+      { sequence: 1, operation: "read_file", path: "src/cache.ts", offset: 0, bytesRead: 19, eof: true, snapshotDigest: snapshot.digest },
+    ]);
+    expect(JSON.stringify(proof.receipts)).not.toContain("Add cache");
+    expect(JSON.stringify(proof.receipts)).not.toContain("cache = true");
+    expect(Object.isFrozen(proof.receipts)).toBeTrue();
+  });
+
+  test("lane broker bounds receipt count without retaining response content", () => {
+    const { registry } = admitted();
+    const allocation = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+    const snapshot = createReviewFactSnapshotV1({ repository: { owner: "o", name: "r" }, pullRequestNumber: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "g1", manifest: [], diff: new Uint8Array(), files: new Map(), ciSummary: {}, prMetadata: {} });
+    const broker = new GjcLaneReadBroker(allocation, snapshot, 300);
+    for (let sequence = 0; sequence < 256; sequence += 1) {
+      broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence, operation: "read_file", path: "not-present", offset: 0, length: 1 });
+    }
+    expect(broker.coverageProof().receipts).toHaveLength(256);
+    expect(() => broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 256, operation: "read_file", path: "not-present", offset: 0, length: 1 })).toThrow("receipt budget");
+  });
+
+  test("A1 claim provenance is closed and receipt-shaped while generic findings remain compatible", () => {
+    const output = "A1 review";
+    const valid = {
+      schemaVersion: 1,
+      allocationId,
+      generation: "g1",
+      lane: "A1",
+      status: "COMPLETE",
+      snapshotDigest: "a".repeat(64),
+      output,
+      outputDigest: sha256Hex(output),
+      findings: [{
+        priority: "P1",
+        text: "Claim mismatch || src/cache.ts:1 || Align implementation with the stated intent.",
+        provenance: {
+          kind: "claim_implementation_mismatch",
+          lane: "A1",
+          intent: { field: "title", projectionDigest: "b".repeat(64), startByte: 0, endByte: 9, receiptSequence: 0 },
+          implementation: { path: "src/cache.ts", startByte: 0, endByte: 19, receiptSequence: 1 },
+        },
+      }],
+      limitations: [],
+      coverage: "bounded",
+    };
+    expect(parseControllerLaneResultV1(valid).findings[0]?.provenance).toMatchObject({ lane: "A1", intent: { receiptSequence: 0 }, implementation: { receiptSequence: 1 } });
+    expect(parseControllerLaneResultV1({ ...valid, findings: [{ priority: "P3", text: "Legacy finding" }] }).findings[0]).toEqual({ priority: "P3", text: "Legacy finding" });
+    expect(() => parseControllerLaneResultV1({ ...valid, findings: [{ ...valid.findings[0], provenance: { ...valid.findings[0]!.provenance, lane: "A2" } }] })).toThrow();
+    expect(() => parseControllerLaneResultV1({ ...valid, lane: "A2", findings: [{ priority: "P1", text: "foreign", provenance: valid.findings[0]!.provenance }] })).toThrow();
+    expect(() => parseControllerLaneResultV1({ ...valid, findings: [{ ...valid.findings[0], provenance: { ...valid.findings[0]!.provenance, implementation: { ...valid.findings[0]!.provenance.implementation, snippet: "raw" } } }] })).toThrow();
   });
 
   test("host coverage proof rejects no core reads and diff gaps", () => {

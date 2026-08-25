@@ -42,6 +42,26 @@ export type ControllerLaneResultV1 = Readonly<{
 export type ControllerFindingV1 = Readonly<{
   priority: "P0" | "P1" | "P2" | "P3";
   text: string;
+  /** Optional A1-only claim-to-evidence coordinates; never model authority. */
+  provenance?: ControllerFindingProvenanceV1;
+}>;
+
+export type ControllerFindingProvenanceV1 = Readonly<{
+  kind: "claim_implementation_mismatch";
+  lane: "A1";
+  intent: Readonly<{
+    field: "title" | "body";
+    projectionDigest: string;
+    startByte: number;
+    endByte: number;
+    receiptSequence: number;
+  }>;
+  implementation: Readonly<{
+    path: string;
+    startByte: number;
+    endByte: number;
+    receiptSequence: number;
+  }>;
 }>;
 
 export type ControllerSynthesisInputV1 = Readonly<{

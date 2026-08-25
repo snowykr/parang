@@ -77,6 +77,16 @@ let factReadSequence = 0;
 let modelRequestSequence = 0;
 let outboundFrameSequence = 4;
 let inboundFrameSequence = 4;
+const factReceiptReferences = new Map<number, {
+  readonly operation: string;
+  readonly path?: string;
+  readonly available?: boolean;
+  readonly offset?: number;
+  readonly bytesRead?: number;
+  readonly eof?: boolean;
+  readonly snapshotDigest: string;
+}>();
+let intentProjectionDigest: string | undefined;
 const laneFactTool: AgentTool = {
   name: "parang_lane_fact_read",
   label: "Lane fact read",
@@ -92,13 +102,51 @@ const laneFactTool: AgentTool = {
   async execute(_id, params) {
     const request = params as { operation: string; path?: string; offset?: number; length?: number };
     const ranged = request.operation === "read_diff" || request.operation === "read_file";
+    const sequence = factReadSequence++;
     writeFrame(encodeGjcReviewBrokerFrame({ type: "broker_data", seq: outboundFrameSequence++, role: lane as "A1" | "A2" | "A3" | "A4" | "A5", promptDigest: init.promptDigest, payload: {
-      type: "fact_read", allocationId, generation, snapshotDigest, protocolSessionId, protocolTaskId, sequence: factReadSequence++, operation: request.operation,
+      type: "fact_read", allocationId, generation, snapshotDigest, protocolSessionId, protocolTaskId, sequence, operation: request.operation,
       ...(request.operation !== "read_file" || request.path === undefined ? {} : { path: request.path }),
       ...(ranged ? { offset: request.offset ?? 0, length: request.length ?? 200_000 } : {}),
     } }));
     const response = decodeGjcReviewBrokerFrame(readFrame()) as GjcReviewBrokerData;
     if (response.type !== "broker_data" || response.seq !== inboundFrameSequence++ || response.role !== lane || response.promptDigest !== init.promptDigest) throw new Error("broker response binding mismatch");
+    if (response.payload === null || typeof response.payload !== "object" || Array.isArray(response.payload)) throw new Error("broker fact response is malformed");
+    const payload = response.payload as Record<string, unknown>;
+    if (payload.allocationId !== allocationId || payload.generation !== generation || payload.snapshotDigest !== snapshotDigest || payload.sequence !== sequence || !Object.hasOwn(payload, "value")) {
+      throw new Error("broker fact response authority mismatch");
+    }
+    const value = payload.value;
+    const receiptReference: {
+      readonly operation: string;
+      readonly path?: string;
+      readonly available?: boolean;
+      readonly offset?: number;
+      readonly bytesRead?: number;
+      readonly eof?: boolean;
+      readonly snapshotDigest: string;
+    } = {
+      operation: request.operation,
+      ...(request.path === undefined ? {} : { path: request.path }),
+      snapshotDigest: payload.snapshotDigest as string,
+      ...(request.operation === "read_file" && value !== null && typeof value === "object" && !Array.isArray(value) && typeof (value as Record<string, unknown>).available === "boolean"
+        ? { available: (value as Record<string, unknown>).available as boolean }
+        : {}),
+      ...(request.operation === "read_file" && value !== null && typeof value === "object" && !Array.isArray(value) &&
+        Number.isSafeInteger((value as Record<string, unknown>).offset) && Number.isSafeInteger((value as Record<string, unknown>).bytesRead) && typeof (value as Record<string, unknown>).eof === "boolean"
+        ? {
+          offset: (value as Record<string, unknown>).offset as number,
+          bytesRead: (value as Record<string, unknown>).bytesRead as number,
+          eof: (value as Record<string, unknown>).eof as boolean,
+        }
+        : {}),
+    };
+    if (request.operation === "read_file" && (receiptReference.available === undefined || receiptReference.offset === undefined || receiptReference.bytesRead === undefined || receiptReference.eof === undefined)) {
+      throw new Error("broker file response omitted host receipt coordinates");
+    }
+    factReceiptReferences.set(sequence, receiptReference);
+    if (request.operation === "intent_projection" && value !== null && typeof value === "object" && !Array.isArray(value) && typeof (value as Record<string, unknown>).projectionDigest === "string") {
+      intentProjectionDigest = (value as Record<string, unknown>).projectionDigest as string;
+    }
     return { content: [{ type: "text" as const, text: JSON.stringify(response.payload) }] };
   },
 };
@@ -324,8 +372,63 @@ try {
   const findings = completion.findings.map((finding) => {
     if (finding === null || typeof finding !== "object" || Array.isArray(finding)) throw new Error("lane SDK completion contains a malformed finding");
     const record = finding as Record<string, unknown>;
-    if (Object.keys(record).length !== 2 || !["P0", "P1", "P2", "P3"].includes(record.priority as string)) throw new Error("lane SDK completion contains a malformed finding");
-    return { priority: record.priority as "P0" | "P1" | "P2" | "P3", text: closedText(record.text, 2_000) };
+    const keys = Object.keys(record);
+    if (keys.some((key) => !["priority", "text", "provenance"].includes(key)) || !Object.hasOwn(record, "priority") || !Object.hasOwn(record, "text") ||
+      (lane !== "A1" && Object.hasOwn(record, "provenance")) || !["P0", "P1", "P2", "P3"].includes(record.priority as string)) {
+      throw new Error("lane SDK completion contains a malformed finding");
+    }
+    const provenance = !Object.hasOwn(record, "provenance") ? undefined : (() => {
+      if (lane !== "A1" || record.provenance === null || typeof record.provenance !== "object" || Array.isArray(record.provenance)) throw new Error("lane SDK completion contains non-A1 finding provenance");
+      const source = record.provenance as Record<string, unknown>;
+      if (Object.keys(source).length !== 4 || !["kind", "lane", "intent", "implementation"].every((key) => Object.hasOwn(source, key)) ||
+        source.kind !== "claim_implementation_mismatch" || source.lane !== "A1") throw new Error("lane SDK completion contains malformed finding provenance");
+      const intent = source.intent;
+      const implementation = source.implementation;
+      if (intent === null || typeof intent !== "object" || Array.isArray(intent) || implementation === null || typeof implementation !== "object" || Array.isArray(implementation)) {
+        throw new Error("lane SDK completion contains malformed finding provenance");
+      }
+      const intentSource = intent as Record<string, unknown>;
+      const implementationSource = implementation as Record<string, unknown>;
+      if (Object.keys(intentSource).length !== 5 || !["field", "projectionDigest", "startByte", "endByte", "receiptSequence"].every((key) => Object.hasOwn(intentSource, key)) ||
+        (intentSource.field !== "title" && intentSource.field !== "body") || typeof intentSource.projectionDigest !== "string" || !/^[0-9a-f]{64}$/i.test(intentSource.projectionDigest) ||
+        !Number.isSafeInteger(intentSource.startByte) || (intentSource.startByte as number) < 0 || (intentSource.startByte as number) > 8_388_608 ||
+        !Number.isSafeInteger(intentSource.endByte) || (intentSource.endByte as number) < 0 || (intentSource.endByte as number) > 8_388_608 ||
+        (intentSource.endByte as number) < (intentSource.startByte as number) || !Number.isSafeInteger(intentSource.receiptSequence) || (intentSource.receiptSequence as number) < 0) {
+        throw new Error("lane SDK completion contains malformed intent provenance");
+      }
+      if (Object.keys(implementationSource).length !== 4 || !["path", "startByte", "endByte", "receiptSequence"].every((key) => Object.hasOwn(implementationSource, key)) ||
+        typeof implementationSource.path !== "string" || !/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(implementationSource.path) ||
+        !Number.isSafeInteger(implementationSource.startByte) || (implementationSource.startByte as number) < 0 || (implementationSource.startByte as number) > 8_388_608 ||
+        !Number.isSafeInteger(implementationSource.endByte) || (implementationSource.endByte as number) < 0 || (implementationSource.endByte as number) > 8_388_608 ||
+        (implementationSource.endByte as number) < (implementationSource.startByte as number) || !Number.isSafeInteger(implementationSource.receiptSequence) || (implementationSource.receiptSequence as number) < 0) {
+        throw new Error("lane SDK completion contains malformed implementation provenance");
+      }
+      const intentReceipt = factReceiptReferences.get(intentSource.receiptSequence as number);
+      const implementationReceipt = factReceiptReferences.get(implementationSource.receiptSequence as number);
+      if (intentReceipt?.operation !== "intent_projection" || intentReceipt.snapshotDigest !== snapshotDigest || implementationReceipt?.operation !== "read_file" || implementationReceipt.snapshotDigest !== snapshotDigest || implementationReceipt.available !== true || implementationReceipt.path !== implementationSource.path ||
+        implementationReceipt.offset === undefined || implementationReceipt.bytesRead === undefined || (implementationSource.startByte as number) < implementationReceipt.offset || (implementationSource.endByte as number) > implementationReceipt.offset + implementationReceipt.bytesRead ||
+        (intentProjectionDigest !== undefined && intentSource.projectionDigest !== intentProjectionDigest)) {
+        throw new Error("lane SDK completion finding provenance does not reference host receipts");
+      }
+      return {
+        kind: "claim_implementation_mismatch" as const,
+        lane: "A1" as const,
+        intent: {
+          field: intentSource.field as "title" | "body",
+          projectionDigest: intentSource.projectionDigest.toLowerCase(),
+          startByte: intentSource.startByte as number,
+          endByte: intentSource.endByte as number,
+          receiptSequence: intentSource.receiptSequence as number,
+        },
+        implementation: {
+          path: implementationSource.path,
+          startByte: implementationSource.startByte as number,
+          endByte: implementationSource.endByte as number,
+          receiptSequence: implementationSource.receiptSequence as number,
+        },
+      };
+    })();
+    return { priority: record.priority as "P0" | "P1" | "P2" | "P3", text: closedText(record.text, 2_000), ...(provenance === undefined ? {} : { provenance }) };
   });
   const limitations = completion.limitations.map((limitation) => closedText(limitation, 1_000));
   const result = { schemaVersion: 1 as const, allocationId, generation, lane, snapshotDigest, status: completion.status as "COMPLETE" | "INCONCLUSIVE" | "FAILED" | "CANCELLED", output, outputDigest: sha256Hex(output), findings, limitations, coverage };

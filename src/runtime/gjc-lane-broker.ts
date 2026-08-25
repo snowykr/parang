@@ -4,6 +4,7 @@ import type { GjcLaneAllocation } from "./gjc-lane-admission.js";
 
 export const GJC_REVIEW_FACT_OPERATIONS = ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata", "intent_projection"] as const;
 export type GjcReviewFactOperation = (typeof GJC_REVIEW_FACT_OPERATIONS)[number];
+export const GJC_LANE_MAX_COVERAGE_RECEIPTS_V1 = 256 as const;
 
 export type ReviewFactSnapshotV1 = Readonly<{
   readonly schemaVersion: 1;
@@ -53,6 +54,17 @@ export interface GjcLaneReadRequest {
   readonly length?: number;
 }
 
+export type GjcLaneReadReceiptV1 = Readonly<{
+  /** Host-validated fact request sequence; no model-generated coordinate. */
+  readonly sequence: number;
+  readonly operation: "read_diff" | "read_file" | "intent_projection";
+  readonly path?: string;
+  readonly offset: number;
+  readonly bytesRead: number;
+  readonly eof: boolean;
+  readonly snapshotDigest: string;
+}>;
+
 export type GjcLaneCoverageProof = Readonly<{
   readonly manifestRead: boolean;
   readonly prMetadataRead: boolean;
@@ -60,6 +72,8 @@ export type GjcLaneCoverageProof = Readonly<{
   readonly ciSummaryRead: boolean;
   /** Immutable response byte ranges, including overlapping reads. */
   readonly diffRanges: readonly Readonly<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }> [];
+  /** Immutable, content-free host receipts for bounded evidence reads. */
+  readonly receipts: readonly GjcLaneReadReceiptV1[];
   readonly diffByteLength: number;
   readonly complete: boolean;
 }>;
@@ -73,6 +87,7 @@ export class GjcLaneReadBroker {
   private intentProjectionRead = false;
   private ciSummaryRead = false;
   private readonly diffRanges: Array<{ readonly offset: number; readonly bytesRead: number; readonly eof: boolean }> = [];
+  private readonly receipts: Array<GjcLaneReadReceiptV1> = [];
   constructor(
     private readonly allocation: GjcLaneAllocation,
     readonly snapshot: ReviewFactSnapshotV1,
@@ -98,6 +113,8 @@ export class GjcLaneReadBroker {
     } else if (request.offset !== undefined || request.length !== undefined) {
       throw new Error("broker range is only valid for diff and file reads");
     }
+    const receiptOperation = request.operation === "read_diff" || request.operation === "read_file" || request.operation === "intent_projection";
+    if (receiptOperation && this.receipts.length >= GJC_LANE_MAX_COVERAGE_RECEIPTS_V1) throw new Error("broker coverage receipt budget exceeded");
     switch (request.operation) {
       case "manifest": value = this.snapshot.manifest; break;
       case "read_diff": value = textChunk(this.snapshot.diff, request.offset!, request.length!); break;
@@ -129,11 +146,26 @@ export class GjcLaneReadBroker {
       const chunk = value as { readonly offset: number; readonly bytesRead: number; readonly eof: boolean };
       this.diffRanges.push(Object.freeze({ offset: chunk.offset, bytesRead: chunk.bytesRead, eof: chunk.eof }));
     }
+    if (request.operation === "read_diff" || request.operation === "read_file" || request.operation === "intent_projection") {
+      const chunk = request.operation === "intent_projection"
+        ? { offset: 0, bytesRead: Buffer.byteLength(canonicalizeJson(value)), eof: true }
+        : value as { readonly offset: number; readonly bytesRead: number; readonly eof: boolean };
+      this.receipts.push(Object.freeze({
+        sequence: request.sequence,
+        operation: request.operation,
+        ...(request.operation === "read_file" ? { path: request.path! } : {}),
+        offset: chunk.offset,
+        bytesRead: chunk.bytesRead,
+        eof: chunk.eof,
+        snapshotDigest: this.snapshot.digest,
+      }));
+    }
     return value;
   }
 
   coverageProof(): GjcLaneCoverageProof {
     const diffRanges = Object.freeze(this.diffRanges.map((range) => Object.freeze({ ...range })));
+    const receipts = Object.freeze(this.receipts.map((receipt) => Object.freeze(receipt)));
     const diffComplete = hasCompleteDiffCoverage(diffRanges, this.snapshot.diff.byteLength);
     return Object.freeze({
       manifestRead: this.manifestRead,
@@ -141,6 +173,7 @@ export class GjcLaneReadBroker {
       intentProjectionRead: this.intentProjectionRead,
       ciSummaryRead: this.ciSummaryRead,
       diffRanges,
+      receipts,
       diffByteLength: this.snapshot.diff.byteLength,
       complete: this.manifestRead && this.prMetadataRead && this.ciSummaryRead &&
         (this.allocation.lane !== "A1" || this.snapshot.intentProjection === undefined || this.intentProjectionRead) && diffComplete,
