@@ -702,7 +702,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           repositories: options.repositories,
           repositoryId: repository.id,
           gateway: publicationGateway,
-          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, { jobId: job.id, claimToken: job.claimToken! }),
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, { jobId: job.id, claimToken: job.claimToken! }, undefined, descriptionIdentityIsCurrent(job) ? job : undefined),
           currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, job.id),
           pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
           body: resumableIntent.body,
@@ -1091,9 +1091,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         repositoryId: repository.id,
         gateway: publicationGateway,
         ...(publicationLiveClaim === undefined ? {
-          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId),
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, undefined, undefined, descriptionIdentityIsCurrent(job) ? job : undefined),
         } : {
-          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim),
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim, undefined, descriptionIdentityIsCurrent(job) ? job : undefined),
         }),
         currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, job.id),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
@@ -1212,21 +1212,30 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     reviewPolicyId: string,
     liveClaim?: Readonly<{ jobId: string; claimToken: string }>,
     ownerJobId?: string,
+    expectedDescription?: Readonly<{ observedDescriptionDigest: string; projectionDigest: string }>,
   ): Promise<boolean> {
     if (liveClaim !== undefined && (liveClaim.claimToken === undefined || !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) return false;
     const authorityJobId = liveClaim?.jobId ?? ownerJobId;
     const manualAuthority = authorityJobId !== undefined && options.repositories.reviewJobRequestAuthority(authorityJobId) === "manual";
     const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    const observedDescription = expectedDescription !== undefined && typeof observed.title === "string" && typeof observed.body === "string"
+      ? createDescriptionObservationV1({ title: observed.title, body: observed.body })
+      : undefined;
     if (observed.state !== "OPEN" || (observed.isDraft && !manualAuthority) || observed.headRefOid.toLowerCase() !== headSha.toLowerCase() ||
       (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) ||
+      (expectedDescription !== undefined && (observedDescription === undefined || observedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest || observedDescription.projection.projectionDigest !== expectedDescription.projectionDigest)) ||
       (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) ||
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return false;
     if (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return false;
-    const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
+    const confirmedDescription = expectedDescription !== undefined && typeof confirmed.title === "string" && typeof confirmed.body === "string"
+      ? createDescriptionObservationV1({ title: confirmed.title, body: confirmed.body })
+      : undefined;
     return (liveClaim === undefined || (liveClaim.claimToken !== undefined && options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) &&
       confirmed.state === "OPEN" && (!confirmed.isDraft || manualAuthority) && confirmed.headRefOid.toLowerCase() === headSha.toLowerCase() &&
       (baseSha === undefined || confirmed.baseRefOid.toLowerCase() === baseSha.toLowerCase()) &&
+      (expectedDescription === undefined || (confirmedDescription !== undefined && confirmedDescription.observedDescriptionDigest === expectedDescription.observedDescriptionDigest && confirmedDescription.projection.projectionDigest === expectedDescription.projectionDigest)) &&
       (reviewConfigId === undefined || options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId) &&
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId &&
       !checks.some((check) => check.running === true) &&
