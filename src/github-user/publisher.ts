@@ -163,7 +163,7 @@ export async function publishVerdict(
   body: string,
   commentOnSelfReview = true,
   allowDraft = false,
-  verifyMutationTarget?: () => Promise<boolean | void>,
+  verifyMutationTarget?: () => Promise<boolean | undefined>,
 ): Promise<PublishedVerdict> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
@@ -171,7 +171,7 @@ export async function publishVerdict(
   const target = await publicationTarget(gateway, pr, commentOnSelfReview, allowDraft);
   const verifyTarget = async (): Promise<void> => {
     if (verifyMutationTarget === undefined) return;
-    let current: boolean | void;
+    let current: boolean | undefined;
     try {
       current = await verifyMutationTarget();
     } catch (error) {

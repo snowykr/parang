@@ -33,7 +33,7 @@ export interface PublicationDependencies {
   /** Allow explicit manual draft reviews to fall back to an issue comment. */
   readonly allowDraft?: boolean;
   /** Verifies the coherent mutation target as the final pre-POST operation. */
-  readonly verifyMutationTarget?: () => Promise<boolean | void>;
+  readonly verifyMutationTarget?: () => Promise<boolean | undefined>;
   /** Overrides verdict-scoped deduplication for a distinct publication generation. */
   actionKey?: string;
   /** Durable job which owns this publication reservation. */
