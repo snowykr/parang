@@ -420,6 +420,63 @@ test("a head change before the final formal-review preflight prevents the formal
     database.close();
   }
 });
+test("base and description drift during pre-final marker work prevents publication", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const expectedBase = "b".repeat(40);
+    const expectedBody = "Review body\n<!-- parang:base-description-race -->";
+    let currentBase = expectedBase;
+    let currentBody = expectedBody;
+    let posts = 0;
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "owner" }),
+      getPullRequest: async () => ({
+        number: pr.number,
+        authorLogin: "another-user",
+        headRefOid: headSha,
+        baseRefOid: currentBase,
+        title: "Review title",
+        body: currentBody,
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+      }),
+      getPullRequestChecks: async () => [],
+      run: async (args) => {
+        if (args.includes("POST")) posts += 1;
+        if (args.includes("GET")) {
+          // Marker reconciliation is read-only, but it is still pre-final
+          // work.  Drift here must be rejected by the final tuple verifier.
+          currentBase = "c".repeat(40);
+          currentBody = "Drifted body\n<!-- parang:base-description-race -->";
+          return { exitCode: 0, stdout: "[]", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+    const outcome = await publishReview("APPROVED", {
+      repositories,
+      repositoryId: repository.id,
+      gateway: api,
+      isCurrent: async () => true,
+      pr,
+      body: expectedBody,
+      verifyMutationTarget: async () => {
+        const before = await api.getPullRequest(pr);
+        await api.getPullRequestChecks(pr, headSha);
+        const after = await api.getPullRequest(pr);
+        if (before.baseRefOid !== expectedBase || before.body !== expectedBody || after.baseRefOid !== expectedBase || after.body !== expectedBody) throw new Error("mutation target changed: base/description drift");
+        return "formal_review";
+      },
+    });
+    expect(outcome).toMatchObject({ kind: "stale", code: "head_changed" });
+    expect(posts).toBe(0);
+  } finally {
+    database.close();
+  }
+});
 test("self-review issue comments never cross the exact-head publication boundary", async () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -49,7 +49,20 @@ export type ControllerHostProvenanceContextV1 = Readonly<{
 }>;
 
 const A1_PROVENANCE_LIMITATION = "A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.";
+const A1_CLAIM_MARKER_RE = /^\s*(?:a1\s+)?(?:pr\s+)?claim(?:[ _-]+implementation)?[ _-]+mismatch(?:\s*\|\||\s*[:\u2014-]\s*|\s*$)/i;
 const provenanceEncoder = new TextEncoder();
+
+type ControllerFindingCategoryV1 = "policy" | "claim_implementation_mismatch";
+
+/**
+ * The host, not the lane, assigns the A1 finding category. Provenance is the
+ * typed claim marker; the narrow heading grammar closes the free-text form.
+ */
+function controllerFindingCategory(result: ControllerLaneResultV1, finding: ControllerLaneResultV1["findings"][number]): ControllerFindingCategoryV1 {
+  if (result.lane !== "A1") return "policy";
+  if (finding.provenance !== undefined) return "claim_implementation_mismatch";
+  return A1_CLAIM_MARKER_RE.test(finding.text) ? "claim_implementation_mismatch" : "policy";
+}
 
 function a1Coverage(context: ControllerHostProvenanceContextV1): GjcLaneCoverageProof | undefined {
   const coverage = context.coverageProofs;
@@ -120,7 +133,7 @@ function validA1Provenance(
   context: ControllerHostProvenanceContextV1 | undefined,
 ): boolean {
   const provenance = finding.provenance;
-  if (provenance === undefined) return true;
+  if (provenance === undefined) return false;
   if (provenance === null || typeof provenance !== "object" || provenance.intent === null || typeof provenance.intent !== "object" || provenance.implementation === null || typeof provenance.implementation !== "object") return false;
   if (context === undefined || result.lane !== "A1" || result.snapshotDigest !== context.snapshot.digest || provenance.lane !== "A1" || provenance.kind !== "claim_implementation_mismatch") return false;
   const snapshot = context.snapshot;
@@ -158,9 +171,10 @@ function validA1Provenance(
 }
 
 /**
- * Revalidates model-supplied A1 provenance against host-owned snapshot bytes
- * and broker receipts. Invalid claim findings are removed rather than allowed
- * to influence deterministic synthesis; generic findings are untouched.
+ * Classifies A1 findings in the host, then revalidates claim provenance against
+ * host-owned snapshot bytes and broker receipts. Invalid or unprovenanced claim
+ * findings are removed rather than allowed to influence deterministic synthesis;
+ * generic findings are untouched.
  */
 export function validateControllerA1Provenance(
   results: readonly ControllerLaneResultV1[],
@@ -175,12 +189,12 @@ export function validateControllerA1Provenance(
   return results.map((result) => {
     let rejected = false;
     const findings = result.findings.filter((finding) => {
-      if (finding.provenance === undefined) return true;
+      if (controllerFindingCategory(result, finding) !== "claim_implementation_mismatch") return true;
       const valid = validA1Provenance(finding, result, context);
       if (!valid) rejected = true;
       return valid;
     }).map((finding) => {
-      if (finding.provenance === undefined || context === undefined) return finding;
+      if (controllerFindingCategory(result, finding) !== "claim_implementation_mismatch" || finding.provenance === undefined || context === undefined) return finding;
       const fileBytes = context.snapshot.files.get(finding.provenance.implementation.path);
       const fileText = fileBytes instanceof Uint8Array ? validTextBytes(fileBytes) : undefined;
       if (fileText === undefined) return finding;

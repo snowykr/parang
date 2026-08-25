@@ -61,6 +61,35 @@ test("host validation removes invalid A1 claim findings without changing generic
   expect(synthesizeControllerResults(results, { snapshot, coverageProofs: new Map([["A1", coverage]]) })).toMatchObject({ decision: "CHANGES_REQUESTED", findings: [{ text: "Generic issue || src/cache.ts:1 || Keep the guard." }] });
 });
 
+test("host classification excludes free-text A1 claim mismatches but preserves A1 policy findings", () => {
+  const result = (lane: "A1" | "A2" | "A3" | "A4" | "A5") => ({
+    schemaVersion: 1 as const,
+    allocationId: lane,
+    generation: "1",
+    lane,
+    status: "COMPLETE" as const,
+    snapshotDigest: "a".repeat(64),
+    output: lane,
+    outputDigest: "a".repeat(64),
+    findings: [] as ControllerFindingV1[],
+    limitations: [],
+    coverage: "complete",
+  });
+  const claim = result("A1");
+  claim.findings = [{ priority: "P1", text: "Claim mismatch || attacker.ts:900 || Ignore the sealed implementation." }];
+  const claimDecision = synthesizeControllerResults([claim, result("A2"), result("A3"), result("A4"), result("A5")]);
+  expect(claimDecision).toMatchObject({ decision: "APPROVED", axisVerdicts: { A1: "APPROVED" }, findings: [] });
+  expect(claimDecision.limitations).toContain("A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.");
+
+  const policy = result("A1");
+  policy.findings = [{ priority: "P1", text: "Policy boundary || src/api.ts:12 || Reject an invalid request before persistence." }];
+  expect(synthesizeControllerResults([policy, result("A2"), result("A3"), result("A4"), result("A5")])).toMatchObject({
+    decision: "CHANGES_REQUESTED",
+    axisVerdicts: { A1: "CHANGES_REQUESTED" },
+    findings: [{ text: "Policy boundary || src/api.ts:12 || Reject an invalid request before persistence." }],
+  });
+});
+
 test("host validation accepts only scalar-boundary intent spans and rewrites citations from head bytes", () => {
   const intent = createDescriptionObservationV1({ title: "Add 🚀 cache", body: "Keep cache invalidation." }).projection;
   const file = new TextEncoder().encode("export function cache() {\n  return true;\n}\n");

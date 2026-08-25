@@ -1,4 +1,4 @@
-import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerChangeSummarySubmissionV1, type ControllerFindingProvenanceV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisDecisionV2, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
+import { REVIEW_LANES_V1, type ControllerAllocationV1, type ControllerChangeSummarySubmissionV1, type ControllerClaimImplementationMismatchFindingV1, type ControllerFindingProvenanceV1, type ControllerLaneResultV1, type ControllerPolicyFindingV1, type ControllerSynthesisDecisionV1, type ControllerSynthesisDecisionV2, type ControllerSynthesisInputV1, type ReviewLaneV1 } from "./contract.js";
 import { sha256Hex } from "../../src/contracts/canonical.js";
 
 const lanes = new Set<string>(REVIEW_LANES_V1);
@@ -101,15 +101,15 @@ export function parseControllerLaneResultV1(value: unknown): ControllerLaneResul
   const source = object(value, "result", ["schemaVersion", "allocationId", "generation", "lane", "status", "snapshotDigest", "output", "outputDigest", "findings", "limitations", "coverage"]);
   if (typeof source.status !== "string" || !statuses.has(source.status)) throw new TypeError("result.status is invalid");
   if (!Array.isArray(source.findings) || !Array.isArray(source.limitations)) throw new TypeError("result findings and limitations must be arrays");
-  const findings = source.findings.map((value, index) => {
+  const findings = source.findings.map((value, index): ControllerPolicyFindingV1 | ControllerClaimImplementationMismatchFindingV1 => {
     const finding = object(value, `result.findings[${index}]`, lane(source.lane, "result.lane") === "A1" ? ["priority", "text", "provenance"] : ["priority", "text"]);
     if (typeof finding.priority !== "string" || !priorities.has(finding.priority)) throw new TypeError(`result.findings[${index}].priority is invalid`);
     const provenance = !Object.hasOwn(finding, "provenance") ? undefined : parseFindingProvenance(finding.provenance, `result.findings[${index}].provenance`);
-    return Object.freeze({
-      priority: finding.priority as "P0" | "P1" | "P2" | "P3",
-      text: text(finding.text, `result.findings[${index}].text`),
-      ...(provenance === undefined ? {} : { provenance }),
-    });
+    const priority = finding.priority as "P0" | "P1" | "P2" | "P3";
+    const findingText = text(finding.text, `result.findings[${index}].text`);
+    return provenance === undefined
+      ? Object.freeze({ priority, text: findingText })
+      : Object.freeze({ priority, text: findingText, provenance });
   });
   const limitations = source.limitations.map((entry, index) => text(entry, `result.limitations[${index}]`));
   const output = text(source.output, "result.output");

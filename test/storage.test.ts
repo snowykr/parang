@@ -430,7 +430,7 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 42 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 43 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -464,7 +464,7 @@ test("review description snapshots migrate, insert idempotently, and read only b
     const second = repositories.insertOrGetReviewDescriptionSnapshot({ ...input, observedAt: "2026-08-25T00:01:00.000Z" });
     expect(second).toEqual(first);
     expect(repositories.readReviewDescriptionSnapshot(input)).toEqual(first);
-    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 42 });
+    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 43 });
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get()).toEqual({ count: 1 });
     const stored = database.sqlite.query<{ projection_json: string }, [string]>("SELECT projection_json FROM review_description_snapshots WHERE repository_id = ?").get(repository.id);
     expect(stored?.projection_json.includes("suffix-not-retained")).toBeFalse();
@@ -649,6 +649,129 @@ test("legacy publication rows migrate with null description identity and remain 
   }
 }, 15_000);
 
+test("legacy unsealed live, retry, and pre-publication state is quarantined during startup recovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-unsealed-state-migration-"));
+  const path = join(root, "parang.sqlite");
+  const timestamp = "2000-01-01T00:00:00.000Z";
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+    for (const migration of migrations.slice(0, -1)) {
+      legacy.exec(migration.sql);
+      legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
+    }
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, 'acme', 'unsealed', 'main', 1, 1, ?, ?)")
+      .run("unsealed-repo", "acme/unsealed", timestamp, timestamp);
+    const insertJob = (id: string, pullRequestNumber: number, state: "QUEUED" | "FAILED", error: string | null): void => {
+      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "b".repeat(40), "c".repeat(64), state, timestamp, state === "FAILED" ? timestamp : null, error, error);
+    };
+    insertJob("legacy-live-unsealed", 201, "QUEUED", null);
+    insertJob("legacy-retry-unsealed", 202, "FAILED", "transient failure");
+    insertJob("legacy-boundary-unsealed", 203, "FAILED", "publication_ambiguous");
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)")
+      .run("legacy-pending-unsealed", 202, "202".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:pending", "pending <!-- parang:pending-unsealed -->", "legacy-retry-unsealed", "PENDING", timestamp, timestamp);
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)")
+      .run("legacy-deferred-unsealed", 202, "202".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:deferred", "deferred <!-- parang:deferred-unsealed -->", "legacy-retry-unsealed", "DEFERRED", timestamp, timestamp);
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)")
+      .run("legacy-ambiguous-unsealed", 203, "203".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:ambiguous", "ambiguous <!-- parang:ambiguous-unsealed -->", "legacy-boundary-unsealed", "AMBIGUOUS", timestamp, timestamp);
+    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id) VALUES (?, 'unsealed-repo', ?, ?, ?, 'RESERVED', ?, ?)")
+      .run("legacy-reserved-unsealed", 202, "202".repeat(20), "publish:APPROVED:pending", timestamp, "legacy-retry-unsealed");
+    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id) VALUES (?, 'unsealed-repo', ?, ?, ?, 'AMBIGUOUS', ?, ?)")
+      .run("legacy-ambiguous-action", 203, "203".repeat(20), "publish:APPROVED:ambiguous", timestamp, "legacy-boundary-unsealed");
+    legacy.close();
+
+    const migrated = new ParangDatabase(path);
+    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-live-unsealed")).toEqual({ state: "CANCELLED", completion_code: "description_changed" });
+    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-retry-unsealed")).toEqual({ state: "FAILED", completion_code: "description_changed" });
+    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-pending-unsealed")).toEqual({ state: "RELEASED", last_error: "description_changed" });
+    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-deferred-unsealed")).toEqual({ state: "RELEASED", last_error: "description_changed" });
+    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get("legacy-reserved-unsealed")).toEqual({ state: "RELEASED" });
+    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_publication_intents WHERE id = ?").get("legacy-ambiguous-unsealed")).toEqual({ state: "AMBIGUOUS" });
+    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get("legacy-ambiguous-action")).toEqual({ state: "AMBIGUOUS" });
+    const repositories = new Repositories(migrated);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.retryFailedReviewJob("legacy-retry-unsealed", "missing-ci", 0)).toBe("blocked_stale");
+    migrated.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("description edits release pre-POST publication state atomically while preserving ambiguous boundaries", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "edit-cleanup-repo", reviewConfigId: reviewIdentity.reviewConfigId };
+    repositories.upsertRepository(configured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 301, headSha, source: "poll", requestedAt: requestEpoch });
+    const firstObservation = createDescriptionObservationV1({ title: "First", body: "before edit" });
+    const secondObservation = createDescriptionObservationV1({ title: "Second", body: "after edit" });
+    const initial = repositories.recordCiAndEnqueue(configured.id, 301, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
+      observedDescriptionDigest: firstObservation.observedDescriptionDigest,
+      projectionDigest: firstObservation.projection.projectionDigest,
+    });
+    if (!initial) throw new Error("expected initial automatic job");
+    const identity = (observation: typeof firstObservation, actionKey: string) => ({
+      observedDescriptionDigest: observation.observedDescriptionDigest,
+      projectionDigest: observation.projection.projectionDigest,
+      snapshotKey: makeDescriptionSnapshotKey({ repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, observedDescriptionDigest: observation.observedDescriptionDigest }),
+      actionKey,
+    });
+    const pendingKey = "publish:APPROVED:edit-pending";
+    const deferredKey = "publish:APPROVED:edit-deferred";
+    const ambiguousKey = "publish:APPROVED:edit-ambiguous";
+    const pendingIntent = repositories.upsertReviewPublicationIntent({
+      repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, reviewConfigId: configured.reviewConfigId!, evidenceEpoch: "1".repeat(64),
+      ...identity(firstObservation, pendingKey), verdict: "APPROVED", body: "pending <!-- parang:edit-pending -->", jobId: initial.id, state: "PENDING",
+    });
+    const deferredIntent = repositories.upsertReviewPublicationIntent({
+      repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, reviewConfigId: configured.reviewConfigId!, evidenceEpoch: "2".repeat(64),
+      ...identity(firstObservation, deferredKey), verdict: "APPROVED", body: "deferred <!-- parang:edit-deferred -->", jobId: initial.id, state: "DEFERRED",
+    });
+    const pendingReservation = repositories.reserveAction(configured.id, 301, headSha, pendingKey, { body: pendingIntent.body }, undefined, initial.id, pendingIntent.evidenceEpoch, identity(firstObservation, pendingKey));
+    const deferredReservation = repositories.reserveAction(configured.id, 301, headSha, deferredKey, { body: deferredIntent.body }, undefined, initial.id, deferredIntent.evidenceEpoch, identity(firstObservation, deferredKey));
+    expect(pendingReservation).not.toBeNull();
+    expect(deferredReservation).not.toBeNull();
+    const ambiguousReservation = repositories.reserveAction(configured.id, 301, headSha, ambiguousKey, { body: "ambiguous <!-- parang:edit-ambiguous -->" }, undefined, initial.id, "3".repeat(64), identity(firstObservation, ambiguousKey));
+    if (!ambiguousReservation) throw new Error("expected ambiguous reservation");
+    repositories.markActionAmbiguous(configured.id, 301, headSha, ambiguousKey, ambiguousReservation.claimToken);
+    repositories.upsertReviewPublicationIntent({
+      repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, reviewConfigId: configured.reviewConfigId!, evidenceEpoch: "3".repeat(64),
+      ...identity(firstObservation, ambiguousKey), verdict: "APPROVED", body: "ambiguous <!-- parang:edit-ambiguous -->", jobId: initial.id, state: "AMBIGUOUS",
+    });
+
+    const outcome = repositories.reconcileAutomaticDescriptionEdit({
+      repositoryId: configured.id,
+      pullRequestNumber: 301,
+      headSha,
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
+      requestAuthority: "assignment",
+      requestEpoch,
+      status: "PASSED",
+      observedDescriptionDigest: secondObservation.observedDescriptionDigest,
+      projectionDigest: secondObservation.projection.projectionDigest,
+      projection: secondObservation.projection,
+    });
+    expect(outcome).toMatchObject({ outcome: "requeued", job: { id: initial.id, observedDescriptionDigest: secondObservation.observedDescriptionDigest } });
+    expect(database.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get(pendingIntent.id)).toEqual({ state: "RELEASED", last_error: "description_changed" });
+    expect(database.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get(deferredIntent.id)).toEqual({ state: "RELEASED", last_error: "description_changed" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE action_key = ?").get(pendingKey)).toEqual({ state: "RELEASED" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE action_key = ?").get(deferredKey)).toEqual({ state: "RELEASED" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE action_key = ?").get(ambiguousKey)).toEqual({ state: "AMBIGUOUS" });
+    const ambiguousIntent = repositories.getReviewPublicationIntent(configured.id, 301, headSha, ambiguousKey, "3".repeat(64));
+    expect(ambiguousIntent?.state).toBe("AMBIGUOUS");
+  } finally {
+    database.close();
+  }
+});
+
 test("legacy lane-context migration stamps only exact preexisting complete generations", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-lane-context-migration-"));
   const path = join(root, "parang.sqlite");
@@ -714,7 +837,7 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
 
     const reopened = new ParangDatabase(path);
     expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 5 });
-    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 42 });
+    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 43 });
     reopened.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -1136,9 +1259,9 @@ test("legacy publication-stale migration resumes a durable intent without resett
     const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
     if (!candidate) throw new Error("expected candidate");
     const classification = repositories.classifyLegacyPublicationStaleCandidate(candidate);
-    expect(classification).toMatchObject({ kind: "publication_resume", intentId: intent.id });
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, classification)).toBe("publication_resume");
-    expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
+    expect(classification).toMatchObject({ kind: "unprovable", code: "legacy_publication_unprovable" });
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, classification)).toBe("terminal");
+    expect(repositories.claimNextReviewJob()).toBeNull();
     expect(repositories.getReviewPublicationIntent(configured.id, 7, head, intent.actionKey, intent.evidenceEpoch)?.state).toBe("DEFERRED");
   } finally { database.close(); }
 });
@@ -1160,10 +1283,10 @@ test("legacy publication terminal-to-live decisions return a typed live conflict
       const decision = kind === "publication_resume"
         ? { kind, intentId: "intent", detail: { code: kind } }
         : { kind, snapshotId: repositories.recordCiSnapshot(configured.id, 71, legacyHead, "FAILED"), baseSha: reviewIdentity.baseSha, evidenceEpoch: "f".repeat(64), detail: { code: kind } };
-      expect(repositories.applyLegacyPublicationStaleDecision(legacy.id, decision)).toBe("live_conflict");
-      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({ state: "CANCELLED" });
+      expect(repositories.applyLegacyPublicationStaleDecision(legacy.id, decision)).toBe("terminal");
+      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({ state: "FAILED" });
       expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(live.id)).toEqual({ state: "QUEUED" });
-      expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? AND detail_json LIKE '%' || ? || '%'").get(`${configured.id}:71`, kind)).toEqual({ count: 1 });
+      expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? AND detail_json LIKE '%' || ? || '%' ").get(`${configured.id}:71`, kind)).toEqual({ count: 0 });
     } finally { database.close(); }
   }
 });

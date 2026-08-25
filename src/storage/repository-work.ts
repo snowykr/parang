@@ -3,7 +3,7 @@ import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canoni
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationDescriptionIdentity, PublicationDescriptionIdentityInput, PublicationIntentState, ReviewCompletion, ReviewDescriptionProjection, ReviewDescriptionSnapshot, ReviewDescriptionSnapshotIdentity, ReviewDescriptionSnapshotInput, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
-import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
+import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, publicationDescriptionIdentityIsCurrent, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
 type JobRow = {
   id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string;
@@ -743,9 +743,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string;
       priority: number; requested_at: string; error: string; completion_code: string | null; publication_committed_at: string | null;
       evidence_epoch: string | null; request_epoch: string | null; ci_fingerprint: string | null; policy_digest: string | null; historical_detail: string | null;
+      observed_description_digest: string | null; projection_digest: string | null;
     }, [string, number]>(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id,
         jobs.priority, jobs.requested_at, jobs.error, jobs.completion_code, jobs.publication_committed_at,
         jobs.evidence_epoch, jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest,
+        jobs.observed_description_digest, jobs.projection_digest,
         (SELECT runs.detail_json FROM review_runs AS runs WHERE runs.job_id = jobs.id ORDER BY runs.attempt DESC LIMIT 1) AS historical_detail
       FROM review_jobs AS jobs
       WHERE jobs.state = 'CANCELLED'
@@ -799,6 +801,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(row.publication_committed_at === null ? {} : { publicationCommittedAt: row.publication_committed_at }),
         ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }), ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
         ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }), ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }),
+        ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
+        ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
         ...(historicalDetail === undefined ? {} : { historicalDetail }), actions, intents,
       } satisfies LegacyPublicationStaleCandidate;
     });
@@ -842,9 +846,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       return { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "publication boundary has no valid deterministic marker" }) };
     }
 
-    const invalidResumableEvidence = candidate.intents.some((intent) => (intent.state === "PENDING" || intent.state === "DEFERRED") && publicationBodyFromDetail({ body: intent.body }) === undefined);
-    if (invalidResumableEvidence) return { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "publication intent has no valid deterministic marker" }) };
-    const resumable = candidate.intents.find((intent) => (intent.state === "PENDING" || intent.state === "DEFERRED") && publicationBodyFromDetail({ body: intent.body }) !== undefined);
+    if (!descriptionIdentityIsCurrent(candidate)) return { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "review job is not sealed to complete description identity" }) };
+    const invalidResumableEvidence = candidate.intents.some((intent) => (intent.state === "PENDING" || intent.state === "DEFERRED") && (
+      publicationBodyFromDetail({ body: intent.body }) === undefined
+      || !publicationDescriptionIdentityIsCurrent(intent)
+    ));
+    if (invalidResumableEvidence) return { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "publication intent is not sealed to complete description identity" }) };
+    const resumable = candidate.intents.find((intent) => (intent.state === "PENDING" || intent.state === "DEFERRED") && publicationBodyFromDetail({ body: intent.body }) !== undefined && publicationDescriptionIdentityIsCurrent(intent));
     if (resumable !== undefined) {
       const resumeDetail: Record<string, JsonValue> = { phase: "reconciliation", code: "publication_resume", intentId: resumable.id };
       const markerDigest = publicationMarkerDigest(resumable.body);
@@ -862,7 +870,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       const current = this.database.sqlite.query<{
         repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; priority: number;
         requested_at: string; state: JobState; error: string | null; completion_code: string | null; publication_committed_at: string | null;
-      }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, requested_at, state, error, completion_code, publication_committed_at FROM review_jobs WHERE id = ?").get(jobId);
+        observed_description_digest: string | null; projection_digest: string | null;
+      }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, requested_at, state, error, completion_code, publication_committed_at, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?").get(jobId);
       if (!current) return "not_found";
       if (current.state !== "CANCELLED" || current.error !== LEGACY_PUBLICATION_STALE_ERROR || current.completion_code !== null) return "already_applied";
       if (decision.kind === "defer") return "deferred";
@@ -871,6 +880,23 @@ export class RepositoryWork extends RepositoryLifecycle {
       let migrationIntentId: string | undefined;
       const suppliedDetail = "detail" in decision ? decision.detail : undefined;
       let detail: JsonValue = suppliedDetail ?? { phase: "reconciliation", code: decision.kind };
+      if (decision.kind === "publication_resume" || decision.kind === "controller_requeued") {
+        if (!descriptionIdentityIsCurrent({ observedDescriptionDigest: current.observed_description_digest, projectionDigest: current.projection_digest })) {
+          decision = { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "review job is not sealed to complete description identity" }) };
+          detail = decision.detail;
+        }
+      }
+      if (decision.kind === "publication_resume") {
+        const publicationIdentity = this.database.sqlite.query<{ observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?").get(decision.intentId);
+        if (!publicationDescriptionIdentityIsCurrent(publicationIdentity === undefined || publicationIdentity === null ? {} : {
+          observedDescriptionDigest: publicationIdentity.observed_description_digest,
+          projectionDigest: publicationIdentity.projection_digest,
+          descriptionSnapshotKey: publicationIdentity.description_snapshot_key,
+        })) {
+          decision = { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "publication intent is not sealed to complete description identity" }) };
+          detail = decision.detail;
+        }
+      }
       if (decision.kind === "publication_resume" || decision.kind === "controller_requeued") {
         const conflicting = this.database.sqlite.query<{ id: string }, [string, number, string]>(
           "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
@@ -1354,7 +1380,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const inactive = this.database.sqlite.query<DashboardJobRow, [string]>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before, (SELECT intents.state FROM review_publication_intents AS intents WHERE intents.job_id = review_jobs.id ORDER BY intents.updated_at DESC LIMIT 1) AS publication_state, review_jobs.publication_committed_at
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       WHERE review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       AND (review_jobs.completion_code IS NULL OR review_jobs.completion_code <> 'request_not_active' OR EXISTS (
         SELECT 1 FROM review_requests AS active_request
         WHERE active_request.repository_id = review_jobs.repository_id
@@ -1415,7 +1441,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
       JOIN review_requests ON review_requests.repository_id = review_jobs.repository_id AND review_requests.pull_request_number = review_jobs.pull_request_number AND review_requests.head_sha = review_jobs.head_sha
       WHERE review_requests.cleared_at IS NULL AND review_jobs.state IN ('FAILED', 'CANCELLED')
-      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
+      AND (review_jobs.state = 'FAILED' OR review_jobs.completion_code IN ('request_not_active', 'review_request_removed', 'publication_prepost_transient', 'publication_ambiguous', 'publication_duplicate_active', 'publication_reconciliation', 'publication_retry_exhausted', 'self_review_unpublishable', 'publication_reconciled', 'legacy_publication_unprovable', 'head_changed', 'base_changed', 'description_changed', 'review_config_changed', 'controller_policy_changed', 'ci_running', 'ci_not_authorized') OR (review_jobs.state = 'CANCELLED' AND (review_jobs.error IN ('cancelled_by_dashboard', 'cancelled_by_chat') OR (review_jobs.error = ? AND review_jobs.completion_code IS NULL))))
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`).all(LEGACY_PUBLICATION_STALE_ERROR);
     const rawInactive = inactive.map((row) => mapDashboardJob(row, false)).concat(exactRequestedInactive.map((row) => mapDashboardJob(row, false)))
@@ -1804,11 +1830,12 @@ export class RepositoryWork extends RepositoryLifecycle {
   retryFailedReviewJob(jobId: string, ciSnapshotId: string, priority: number, baseSha?: string): RetryReviewOutcome {
     if (!Number.isSafeInteger(priority) || priority < -100 || priority > 100) throw new TypeError("review priority must be an integer between -100 and 100");
     return this.database.transaction(() => {
-      const current = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; state: JobState; publication_committed_at: string | null; completion_code: string | null }, [string]>("SELECT repository_id, pull_request_number, state, publication_committed_at, completion_code FROM review_jobs WHERE id = ?").get(jobId);
+      const current = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; state: JobState; publication_committed_at: string | null; completion_code: string | null; observed_description_digest: string | null; projection_digest: string | null }, [string]>("SELECT repository_id, pull_request_number, state, publication_committed_at, completion_code, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?").get(jobId);
       if (current === null || current === undefined) return "not_found";
       if (current.state !== "FAILED") return "terminal";
       if (current.publication_committed_at !== null) return "blocked_publication_committed";
-      if (["request_not_active", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(current.completion_code ?? "")) return "blocked_stale";
+      if (!descriptionIdentityIsCurrent({ observedDescriptionDigest: current.observed_description_digest, projectionDigest: current.projection_digest })) return "blocked_stale";
+      if (["request_not_active", "head_changed", "base_changed", "description_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(current.completion_code ?? "")) return "blocked_stale";
       const conflicting = this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1").get(current.repository_id, current.pull_request_number, jobId);
       if (conflicting !== null && conflicting !== undefined) {
         this.auditLiveConstraintOutcome(current.repository_id, current.pull_request_number, "retry_blocked_live_job", jobId, conflicting.id);
@@ -2061,6 +2088,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND (request_authority IS NULL OR request_authority = 'assignment') AND state IN ('QUEUED', 'RUNNING')",
       ).all(input.repositoryId, input.pullRequestNumber);
       for (const row of liveAutomatic) this.cancelLiveReviewJob(row.id, "description_changed");
+      this.releaseDescriptionChangedPublicationState(input.repositoryId, input.pullRequestNumber, input.headSha);
       const manualLive = this.database.sqlite.query<{ id: string }, [string, number]>(
         "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
       ).get(input.repositoryId, input.pullRequestNumber);
@@ -2259,7 +2287,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     const rows = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; action_key: string; evidence_epoch: string }, [string, number]>("SELECT repository_id, pull_request_number, head_sha, action_key, evidence_epoch FROM review_publication_intents WHERE state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING') AND (retry_not_before IS NULL OR retry_not_before <= ?) ORDER BY updated_at, id LIMIT ?").all(now(), Math.min(limit, 500));
     return rows.flatMap((row) => {
       const intent = this.getReviewPublicationIntent(row.repository_id, row.pull_request_number, row.head_sha, row.action_key, row.evidence_epoch);
-      return intent === undefined ? [] : [intent];
+      if (intent === undefined) return [];
+      if ((intent.state === "PENDING" || intent.state === "DEFERRED") && !publicationDescriptionIdentityIsCurrent(intent)) return [];
+      return [intent];
     });
   }
 
@@ -2323,8 +2353,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       const intent = this.database.sqlite.query<{ state: ReviewPublicationIntent["state"]; job_id: string | null }, [string]>("SELECT state, job_id FROM review_publication_intents WHERE id = ?").get(intentId);
       if (!intent || (intent.job_id !== null && intent.job_id !== jobId)) return "not_found";
       if (intent.state === "COMPLETED" || intent.state === "RELEASED") return "terminal";
-      const job = this.database.sqlite.query<{ repository_id: string; pull_request_number: number }, [string]>("SELECT repository_id, pull_request_number FROM review_jobs WHERE id = ?").get(jobId);
+      const job = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; observed_description_digest: string | null; projection_digest: string | null }, [string]>("SELECT repository_id, pull_request_number, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?").get(jobId);
       if (!job) return "not_found";
+      const publicationIdentity = this.database.sqlite.query<{ observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?").get(intentId);
+      if (!descriptionIdentityIsCurrent({ observedDescriptionDigest: job.observed_description_digest, projectionDigest: job.projection_digest }) || !publicationDescriptionIdentityIsCurrent(publicationIdentity === undefined || publicationIdentity === null ? {} : {
+        observedDescriptionDigest: publicationIdentity.observed_description_digest,
+        projectionDigest: publicationIdentity.projection_digest,
+        descriptionSnapshotKey: publicationIdentity.description_snapshot_key,
+      })) return "terminal";
       const conflicting = this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1").get(job.repository_id, job.pull_request_number, jobId);
       if (conflicting !== null && conflicting !== undefined) {
         this.auditLiveConstraintOutcome(job.repository_id, job.pull_request_number, "requeue_blocked_live_job", jobId, conflicting.id);
@@ -2353,6 +2389,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND state = 'COMPLETED' ORDER BY finished_at DESC LIMIT 1",
       ).get(repositoryId, pullRequestNumber, headSha);
       if (!completed) return null;
+      if (!descriptionIdentityIsCurrent({ observedDescriptionDigest: completed.observed_description_digest ?? null, projectionDigest: completed.projection_digest ?? null })) return null;
       const conflicting = this.database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND id != ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1").get(repositoryId, pullRequestNumber, completed.id);
       if (conflicting !== null && conflicting !== undefined) {
         this.auditLiveConstraintOutcome(repositoryId, pullRequestNumber, "requeue_completed_blocked_live_job", completed.id, conflicting.id);

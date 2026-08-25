@@ -39,12 +39,22 @@ export type ControllerLaneResultV1 = Readonly<{
   coverage: string;
 }>;
 
-export type ControllerFindingV1 = Readonly<{
+/** A regular policy finding carries no claim-to-implementation authority. */
+export type ControllerPolicyFindingV1 = Readonly<{
   priority: "P0" | "P1" | "P2" | "P3";
   text: string;
-  /** Optional A1-only claim-to-evidence coordinates; never model authority. */
-  provenance?: ControllerFindingProvenanceV1;
+  provenance?: never;
 }>;
+
+/** A claim mismatch is a separate finding shape and must carry typed provenance. */
+export type ControllerClaimImplementationMismatchFindingV1 = Readonly<{
+  priority: "P0" | "P1" | "P2" | "P3";
+  text: string;
+  /** Host-validated A1-only claim-to-evidence coordinates; never model authority. */
+  provenance: ControllerFindingProvenanceV1;
+}>;
+
+export type ControllerFindingV1 = ControllerPolicyFindingV1 | ControllerClaimImplementationMismatchFindingV1;
 
 export type ControllerFindingProvenanceV1 = Readonly<{
   kind: "claim_implementation_mismatch";

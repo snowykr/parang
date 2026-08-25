@@ -172,6 +172,10 @@ export interface LegacyPublicationStaleCandidate {
   readonly evidenceEpoch?: string;
   readonly ciFingerprint?: string;
   readonly policyDigest?: string;
+  /** Full observed PR-description identity, absent on legacy rows. */
+  readonly observedDescriptionDigest?: string;
+  /** Retained bounded projection identity, absent on legacy rows. */
+  readonly projectionDigest?: string;
   readonly historicalDetail?: JsonValue;
   readonly actions: readonly LegacyPublicationStaleAction[];
   readonly intents: readonly LegacyPublicationStaleIntent[];
@@ -658,7 +662,7 @@ export function isLegacyControllerGenerationBudgetError(error: string | undefine
 }
 
 const NON_RETRYABLE_COMPLETION_CODES = new Set([
-  "request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed",
+  "request_not_active", "review_request_removed", "head_changed", "base_changed", "description_changed", "review_config_changed",
   "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded",
   "publication_ambiguous", "publication_duplicate_active", "publication_reconciliation", "publication_retry_exhausted", "legacy_publication_unprovable",
   "self_review_unpublishable", "claim_cancelled", "operator_stopped", "cancelled_by_dashboard", "cancelled_by_chat",

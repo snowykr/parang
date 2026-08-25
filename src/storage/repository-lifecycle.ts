@@ -73,6 +73,43 @@ export class RepositoryLifecycle {
     return cancelled;
   }
 
+  /**
+   * Releases only pre-publication state superseded by an authenticated
+   * description edit.  AMBIGUOUS/RECONCILING rows that may already have
+   * crossed the POST boundary remain available for read-only reconciliation.
+   * Callers invoke this inside their surrounding transaction.
+   */
+  protected releaseDescriptionChangedPublicationState(repositoryId: string, pullRequestNumber: number, headSha: string): void {
+    const timestamp = now();
+    const detail = canonicalizeJson({ phase: "admission", code: "description_changed" });
+    this.database.sqlite.query(
+      `UPDATE action_reservations
+       SET state = 'RELEASED', heartbeat_at = NULL, lease_expires_at = NULL,
+           claim_token = NULL, detail_json = ?
+       WHERE repository_id = ? AND pull_request_number = ?
+         AND lower(head_sha) = lower(?) AND state = 'RESERVED'
+         AND (job_id IS NULL OR job_id IN (
+           SELECT jobs.id FROM review_jobs AS jobs
+           WHERE jobs.repository_id = ? AND jobs.pull_request_number = ?
+             AND lower(jobs.head_sha) = lower(?)
+             AND (jobs.request_authority IS NULL OR jobs.request_authority = 'assignment')
+         ))`,
+    ).run(detail, repositoryId, pullRequestNumber, headSha, repositoryId, pullRequestNumber, headSha);
+    this.database.sqlite.query(
+      `UPDATE review_publication_intents
+       SET state = 'RELEASED', detail_json = ?, last_error = 'description_changed',
+           retry_not_before = NULL, updated_at = ?
+       WHERE repository_id = ? AND pull_request_number = ?
+         AND lower(head_sha) = lower(?) AND state IN ('PENDING', 'DEFERRED')
+         AND (job_id IS NULL OR job_id IN (
+           SELECT jobs.id FROM review_jobs AS jobs
+           WHERE jobs.repository_id = ? AND jobs.pull_request_number = ?
+             AND lower(jobs.head_sha) = lower(?)
+             AND (jobs.request_authority IS NULL OR jobs.request_authority = 'assignment')
+         ))`,
+    ).run(detail, timestamp, repositoryId, pullRequestNumber, headSha, repositoryId, pullRequestNumber, headSha);
+  }
+
 
   protected auditLiveConstraintOutcome(repositoryId: string, pullRequestNumber: number, outcome: string, jobId?: string, conflictingJobId?: string): void {
     const timestamp = now();

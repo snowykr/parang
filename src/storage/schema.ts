@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 42;
+export const SCHEMA_VERSION = 43;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -878,6 +878,116 @@ ALTER TABLE review_publication_intents ADD COLUMN observed_description_digest TE
 ALTER TABLE review_publication_intents ADD COLUMN projection_digest TEXT
   CHECK (projection_digest IS NULL OR (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9a-fA-F]*'));
 ALTER TABLE review_publication_intents ADD COLUMN description_snapshot_key TEXT;
+`,
+  },
+  {
+    version: 43,
+    sql: `
+-- Legacy rows written before description identity was sealed must never be
+-- claimed or retried as current work.  Keep publication-boundary evidence
+-- intact so marker reconciliation remains read-only and conservative.
+CREATE TEMP TABLE legacy_unsealed_jobs AS
+SELECT jobs.id
+FROM review_jobs AS jobs
+WHERE jobs.state IN ('QUEUED', 'RUNNING', 'FAILED')
+  AND jobs.publication_committed_at IS NULL
+  AND (
+    jobs.observed_description_digest IS NULL
+    OR length(jobs.observed_description_digest) <> 64
+    OR jobs.observed_description_digest GLOB '*[^0-9a-fA-F]*'
+    OR jobs.observed_description_digest <> lower(jobs.observed_description_digest)
+    OR jobs.projection_digest IS NULL
+    OR length(jobs.projection_digest) <> 64
+    OR jobs.projection_digest GLOB '*[^0-9a-fA-F]*'
+    OR jobs.projection_digest <> lower(jobs.projection_digest)
+  );
+
+UPDATE review_lane_allocations
+SET state = 'CANCELLED', error = 'description_changed',
+    lease_token = NULL, lease_expires_at = NULL,
+    updated_at = CURRENT_TIMESTAMP,
+    finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+WHERE session_id IN (
+  SELECT sessions.id FROM review_sessions AS sessions
+  WHERE sessions.job_id IN (SELECT id FROM legacy_unsealed_jobs)
+)
+AND state IN ('ALLOCATED', 'RUNNING');
+
+UPDATE review_sessions
+SET state = 'CANCELLED', cancellation_reason = 'description_changed',
+    updated_at = CURRENT_TIMESTAMP,
+    finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+WHERE job_id IN (SELECT id FROM legacy_unsealed_jobs)
+  AND state IN ('ADMITTED', 'SYNTHESIZING');
+
+UPDATE review_runs
+SET state = 'CANCELLED', finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+    error = 'description_changed', outcome_kind = 'claim_cancelled',
+    outcome_code = 'description_changed', phase = 'admission'
+WHERE state = 'RUNNING'
+  AND job_id IN (SELECT id FROM legacy_unsealed_jobs);
+
+UPDATE review_jobs
+SET state = CASE WHEN state IN ('QUEUED', 'RUNNING') THEN 'CANCELLED' ELSE state END,
+    finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+    error = 'description_changed', completion_code = 'description_changed',
+    heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+WHERE id IN (SELECT id FROM legacy_unsealed_jobs);
+
+DROP TABLE legacy_unsealed_jobs;
+
+UPDATE action_reservations
+SET state = 'RELEASED', heartbeat_at = NULL, lease_expires_at = NULL,
+    claim_token = NULL,
+    detail_json = json_object('phase', 'recovery', 'code', 'description_changed')
+WHERE state = 'RESERVED'
+  AND (
+    observed_description_digest IS NULL
+    OR length(observed_description_digest) <> 64
+    OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
+    OR observed_description_digest <> lower(observed_description_digest)
+    OR projection_digest IS NULL
+    OR length(projection_digest) <> 64
+    OR projection_digest GLOB '*[^0-9a-fA-F]*'
+    OR projection_digest <> lower(projection_digest)
+    OR description_snapshot_key IS NULL
+    OR length(description_snapshot_key) = 0
+    OR description_snapshot_key NOT LIKE '%' || observed_description_digest
+  );
+
+UPDATE review_publication_intents
+SET state = 'RELEASED',
+    detail_json = json_object('phase', 'recovery', 'code', 'description_changed'),
+    last_error = 'description_changed', retry_not_before = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE state IN ('PENDING', 'DEFERRED')
+  AND (
+    observed_description_digest IS NULL
+    OR length(observed_description_digest) <> 64
+    OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
+    OR observed_description_digest <> lower(observed_description_digest)
+    OR projection_digest IS NULL
+    OR length(projection_digest) <> 64
+    OR projection_digest GLOB '*[^0-9a-fA-F]*'
+    OR projection_digest <> lower(projection_digest)
+    OR description_snapshot_key IS NULL
+    OR length(description_snapshot_key) = 0
+    OR description_snapshot_key NOT LIKE '%' || observed_description_digest
+    OR EXISTS (
+      SELECT 1 FROM review_jobs AS jobs
+      WHERE jobs.id = review_publication_intents.job_id
+        AND (
+          jobs.observed_description_digest IS NULL
+          OR length(jobs.observed_description_digest) <> 64
+          OR jobs.observed_description_digest GLOB '*[^0-9a-fA-F]*'
+          OR jobs.observed_description_digest <> lower(jobs.observed_description_digest)
+          OR jobs.projection_digest IS NULL
+          OR length(jobs.projection_digest) <> 64
+          OR jobs.projection_digest GLOB '*[^0-9a-fA-F]*'
+          OR jobs.projection_digest <> lower(jobs.projection_digest)
+        )
+    )
+  );
 `,
   },
 ];
