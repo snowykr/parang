@@ -286,6 +286,7 @@ test("summary submission before the active attempt reads evidence fails closed",
   } finally { database.close(); }
 });
 
+
 test("#4720 retries failed synthesis when the current review request is newer than the latest review", async () => {
   const database = new ParangDatabase(":memory:");
   try {

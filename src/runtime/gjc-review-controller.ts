@@ -511,17 +511,18 @@ export async function runGjcReviewController(input: {
           throw error;
         }
       } catch (error) {
-        if (!(error instanceof ControllerChangeSummaryValidationError)) throw error;
-        const rejection = error.message === "no_evidence_tool_call" || error.message === "no_summary_tool_call" || error.message === "evidence_tool_rejected" || error.message === "summary_tool_rejected"
-          ? error.message
-          : error.message.includes("does not bind") ? "evidence_binding"
-            : error.message.includes("change summary submission") ? "submission_protocol"
-              : error.message.includes("prohibited") || error.message.includes("file-list") || error.message.includes("one bounded paragraph") ? "semantic_validator"
+        if (!(error instanceof ControllerChangeSummaryValidationError) && !(error instanceof ZodError)) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        const rejection = message === "no_evidence_tool_call" || message === "no_summary_tool_call" || message === "evidence_tool_rejected" || message === "summary_tool_rejected"
+          ? message
+          : message.includes("does not bind") ? "evidence_binding"
+            : message.includes("change summary submission") ? "submission_protocol"
+              : message.includes("prohibited") || message.includes("file-list") || message.includes("one bounded paragraph") ? "semantic_validator"
                 : "summary_validation";
         const diagnostic: ControllerSummaryAttemptDiagnostic = { ...summaryAttemptDiagnostic, rejection };
         summaryAttemptDiagnostics.push(diagnostic);
         if (controllerSessionId) input.stores.appendAudit(input.generation.repositoryId, "controller.summary.rejected", controllerSessionId, diagnostic);
-        if (attempt === 2) throw new GjcControllerSummaryRejectedError(error.message, summaryAttemptDiagnostics);
+        if (attempt === 2) throw new GjcControllerSummaryRejectedError(message, summaryAttemptDiagnostics);
       } finally {
         summaryAttemptDiagnostic = undefined;
       }
