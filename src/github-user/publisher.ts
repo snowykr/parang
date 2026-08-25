@@ -140,7 +140,7 @@ export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict,
 
   // Self-authored reviews are issue comments. Their historical marker must
   // remain discoverable after the PR changes state, head, or draft status.
-  if ((commentOnSelfReview && selfAuthored) || (allowDraft && lookup.isDraft)) {
+  if (commentOnSelfReview && selfAuthored) {
     const records = await publicationRecords(gateway, commentsEndpoint);
     return matchingPullRequestComment(records, marker, lookup.login) ? { verdict, body, publication: "pr_comment" } : null;
   }

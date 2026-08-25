@@ -54,7 +54,7 @@ test("manual draft publication falls back to an issue comment", async () => {
       repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, allowDraft: true,
     })).resolves.toMatchObject({ kind: "published", publication: { publication: "pr_comment" } });
     expect(requests.some((args) => args.includes("repos/acme/widget/issues/7/comments") && args.includes("POST"))).toBeTrue();
-    expect(requests.some((args) => args.includes("repos/acme/widget/pulls/7/reviews"))).toBeFalse();
+    expect(requests.some((args) => args.includes("repos/acme/widget/pulls/7/reviews") && args.includes("GET"))).toBeTrue();
   } finally {
     database.close();
   }
