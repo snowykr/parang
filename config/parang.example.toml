@@ -5,7 +5,7 @@
 # wins after seeding.
 # The runtime processes queued pull requests automatically after exact-head CI passes.
 # Formal reviews are published only after exact-head CI passes.
-# Omit [gjc] to use the service default preset ("lunamaxxing"). Set gjc.preset
+# Omit [gjc] to use the service default preset ("review-luna"). Set gjc.preset
 # only to an exact profile name already present in the service-owned GJC agent
 # directory. A blank or unknown name fails daemon startup before the database,
 # webhook provisioning, or claim processing begins.

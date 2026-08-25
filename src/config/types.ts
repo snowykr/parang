@@ -45,7 +45,7 @@ export interface NotificationConfig {
 }
 
 export interface GjcConfig {
-  /** Resolved global SDK model profile; omission resolves to lunamaxxing. */
+  /** Resolved global SDK model profile; omission resolves to review-luna. */
   readonly preset: string;
 }
 

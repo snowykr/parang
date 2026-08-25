@@ -42,7 +42,7 @@ describe("GJC controller/lane blocking boundary spike", () => {
         return { session: { sessionId: "controller-1", dispose: async () => undefined } } as never;
       },
     );
-    expect(received).toMatchObject({ cwd: "/worktree", agentDir: "/service/gjc", activeModelProfile: "alternate", modelPattern: "cliproxy/gpt-5.6-luna", enableMcpAutoload: false, taskDepth: 0, toolNames: ["host_git"] });
+    expect(received).toMatchObject({ cwd: "/worktree", agentDir: "/service/gjc", activeModelProfile: "alternate", modelPattern: "cliproxy/gpt-5.6-terra", enableMcpAutoload: false, taskDepth: 0, toolNames: ["host_git"] });
     expect(result.id).toBe(controllerId);
     await result.dispose();
   });

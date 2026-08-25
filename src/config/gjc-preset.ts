@@ -1,4 +1,4 @@
-export const DEFAULT_GJC_PRESET = "lunamaxxing" as const;
+export const DEFAULT_GJC_PRESET = "review-luna" as const;
 export type GjcProfileRegistry = Readonly<{ has(name: string): boolean }>;
 
 export class GjcPresetError extends Error {

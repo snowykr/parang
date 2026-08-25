@@ -22,8 +22,8 @@ export interface GjcControllerSession {
 
 export type GjcControllerSessionFactory = (options: Parameters<typeof createAgentSession>[0]) => Promise<CreateAgentSessionResult>;
 
-/** The controller requires exact named custom-tool forcing; the configured default model does not provide it. */
-const CONTROLLER_MODEL_PATTERN = "cliproxy/gpt-5.6-luna";
+/** review-luna's default role is tool-capable and supports exact named custom-tool forcing. */
+const CONTROLLER_MODEL_PATTERN = "cliproxy/gpt-5.6-terra";
 
 /**
  * Creates the sole SDK controller in the verified worktree. The caller provides
