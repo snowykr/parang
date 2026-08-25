@@ -571,6 +571,36 @@ test("legacy review jobs without description identity are readable but non-curre
   }
 });
 
+test("publication description identity rejects malformed keys and binds available exact-head context", () => {
+  const observedDescriptionDigest = "a".repeat(64);
+  const projectionDigest = "b".repeat(64);
+  expect(publicationDescriptionIdentityIsCurrent({
+    observedDescriptionDigest,
+    projectionDigest,
+    descriptionSnapshotKey: "not-a-snapshot-key",
+  })).toBeFalse();
+  const exact = {
+    repositoryId: repository.id,
+    pullRequestNumber: 83,
+    headSha: "1".repeat(40),
+    baseSha: "2".repeat(40),
+    observedDescriptionDigest,
+    projectionDigest,
+    descriptionSnapshotKey: makeDescriptionSnapshotKey({
+      repositoryId: repository.id,
+      pullRequestNumber: 83,
+      headSha: "1".repeat(40),
+      baseSha: "2".repeat(40),
+      observedDescriptionDigest,
+    }),
+  };
+  expect(publicationDescriptionIdentityIsCurrent(exact)).toBeTrue();
+  expect(publicationDescriptionIdentityIsCurrent({ ...exact, repositoryId: "other-repository" })).toBeFalse();
+  expect(publicationDescriptionIdentityIsCurrent({ ...exact, pullRequestNumber: 84 })).toBeFalse();
+  expect(publicationDescriptionIdentityIsCurrent({ ...exact, headSha: "3".repeat(40) })).toBeFalse();
+  expect(publicationDescriptionIdentityIsCurrent({ ...exact, baseSha: "4".repeat(40) })).toBeFalse();
+});
+
 test("publication intents and action reservations retain description snapshot identity without retaining raw prose", () => {
   const database = new ParangDatabase(":memory:");
   try {

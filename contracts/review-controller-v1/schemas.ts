@@ -66,10 +66,12 @@ function parseFindingProvenance(value: unknown, path: string): ControllerFinding
   const intentStartByte = byteCoordinate(intentSource.startByte, `${path}.intent.startByte`);
   const intentEndByte = byteCoordinate(intentSource.endByte, `${path}.intent.endByte`);
   if (intentEndByte < intentStartByte) throw new TypeError(`${path}.intent byte range is reversed`);
+  if (intentEndByte === intentStartByte) throw new TypeError(`${path}.intent byte range must be non-empty`);
   const implementationSource = object(source.implementation, `${path}.implementation`, ["path", "startByte", "endByte", "receiptSequence"]);
   const implementationStartByte = byteCoordinate(implementationSource.startByte, `${path}.implementation.startByte`);
   const implementationEndByte = byteCoordinate(implementationSource.endByte, `${path}.implementation.endByte`);
   if (implementationEndByte < implementationStartByte) throw new TypeError(`${path}.implementation byte range is reversed`);
+  if (implementationEndByte === implementationStartByte) throw new TypeError(`${path}.implementation byte range must be non-empty`);
   return Object.freeze({
     kind: "claim_implementation_mismatch",
     lane: "A1",

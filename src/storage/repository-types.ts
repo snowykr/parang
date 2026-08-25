@@ -785,6 +785,54 @@ export function descriptionIdentityIsCurrent(identity: {
     && /^[0-9a-f]{64}$/.test(identity.projectionDigest);
 }
 
+function snapshotSha(value: string): boolean {
+  if (value.length !== 40 && value.length !== 64) return false;
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    const hexadecimal = (code >= 48 && code <= 57) || (code >= 97 && code <= 102);
+    if (!hexadecimal) return false;
+  }
+  return true;
+}
+
+function snapshotDecimal(value: string): boolean {
+  if (value.length === 0) return false;
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    if (code < 48 || code > 57) return false;
+  }
+  return value[0] !== "0";
+}
+
+function snapshotKeyParts(value: string): {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly observedDescriptionDigest: string;
+} | undefined {
+  const digestSeparator = value.lastIndexOf(":");
+  if (digestSeparator <= 0) return undefined;
+  const observedDescriptionDigest = value.slice(digestSeparator + 1);
+  const beforeDigest = value.slice(0, digestSeparator);
+  const baseSeparator = beforeDigest.lastIndexOf(":");
+  if (baseSeparator <= 0) return undefined;
+  const baseSha = beforeDigest.slice(baseSeparator + 1);
+  const beforeBase = beforeDigest.slice(0, baseSeparator);
+  const headSeparator = beforeBase.lastIndexOf(":");
+  if (headSeparator <= 0) return undefined;
+  const headSha = beforeBase.slice(headSeparator + 1);
+  const beforeHead = beforeBase.slice(0, headSeparator);
+  const pullRequestSeparator = beforeHead.lastIndexOf(":");
+  if (pullRequestSeparator <= 0) return undefined;
+  const repositoryId = beforeHead.slice(0, pullRequestSeparator);
+  const pullRequestText = beforeHead.slice(pullRequestSeparator + 1);
+  if (repositoryId.length === 0 || !snapshotDecimal(pullRequestText)) return undefined;
+  const pullRequestNumber = Number(pullRequestText);
+  if (!Number.isSafeInteger(pullRequestNumber) || !snapshotSha(headSha) || !snapshotSha(baseSha) || observedDescriptionDigest.length !== 64 || !snapshotSha(observedDescriptionDigest)) return undefined;
+  return { repositoryId, pullRequestNumber, headSha, baseSha, observedDescriptionDigest };
+}
+
 /**
  * Publication/reconciliation identity is current only when the two digests
  * and the stable snapshot key are all present.  This deliberately rejects
@@ -795,13 +843,28 @@ export function publicationDescriptionIdentityIsCurrent(identity: {
   readonly observedDescriptionDigest?: string | null;
   readonly projectionDigest?: string | null;
   readonly descriptionSnapshotKey?: string | null;
+  readonly repositoryId?: string | null;
+  readonly pullRequestNumber?: number | null;
+  readonly headSha?: string | null;
+  readonly baseSha?: string | null;
 }): identity is PublicationDescriptionIdentity {
   const observedDescriptionDigest = identity.observedDescriptionDigest;
   const projectionDigest = identity.projectionDigest;
   const descriptionSnapshotKey = identity.descriptionSnapshotKey;
   if (typeof observedDescriptionDigest !== "string" || typeof projectionDigest !== "string" || !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest }) || typeof descriptionSnapshotKey !== "string") return false;
-  const key = /^.+:[1-9]\d*:(?:[0-9a-f]{40}|[0-9a-f]{64}):(?:[0-9a-f]{40}|[0-9a-f]{64}):([0-9a-f]{64})$/.exec(descriptionSnapshotKey);
-  return key?.[1] === observedDescriptionDigest;
+  const context = [identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha];
+  if (context.some((component) => component !== undefined)) {
+    if (typeof identity.repositoryId !== "string" || identity.repositoryId.length === 0 || typeof identity.pullRequestNumber !== "number" || !Number.isSafeInteger(identity.pullRequestNumber) || identity.pullRequestNumber < 1 || typeof identity.headSha !== "string" || typeof identity.baseSha !== "string" || !snapshotSha(identity.headSha.toLowerCase()) || !snapshotSha(identity.baseSha.toLowerCase())) return false;
+    return descriptionSnapshotKey === makeDescriptionSnapshotKey({
+      repositoryId: identity.repositoryId,
+      pullRequestNumber: identity.pullRequestNumber,
+      headSha: identity.headSha,
+      baseSha: identity.baseSha,
+      observedDescriptionDigest,
+    });
+  }
+  const parts = snapshotKeyParts(descriptionSnapshotKey);
+  return parts !== undefined && parts.observedDescriptionDigest === observedDescriptionDigest;
 }
 
 /** Canonical opaque identity for one durable bounded PR-description snapshot. */

@@ -106,6 +106,37 @@ test("host validation accepts only scalar-boundary intent spans and rewrites cit
   expect(invalid[0]!.findings).toEqual([]);
 });
 
+test("host A1 provenance rejects valid UTF-8 files marked binary by snapshot evidence", () => {
+  const intent = createDescriptionObservationV1({ title: "Add cache", body: "Keep cache invalidation." }).projection;
+  const path = "assets/cache.bin";
+  const file = new TextEncoder().encode("valid UTF-8 content\n");
+  const createSnapshot = (manifest: import("../src/contracts/canonical.js").JsonValue, diff = new Uint8Array()) => createReviewFactSnapshotV1({
+    repository: { owner: "acme", name: "widget" }, pullRequestNumber: 1,
+    headSha: "e".repeat(40), baseSha: "f".repeat(40), generation: "1", manifest, diff,
+    files: new Map([[path, file]]), ciSummary: {}, prMetadata: {}, intentProjection: intent,
+  });
+  const snapshot = createSnapshot([{ status: "M", oldPath: path, newPath: path, binary: true }]);
+  const result = {
+    schemaVersion: 1 as const, allocationId: "a1", generation: "1", lane: "A1" as const, status: "COMPLETE" as const,
+    snapshotDigest: snapshot.digest, output: "A1", outputDigest: "a".repeat(64), limitations: [], coverage: "complete",
+    findings: [{ priority: "P1" as const, text: "Claim || model.ts:1 || Align behavior.", provenance: {
+      kind: "claim_implementation_mismatch" as const, lane: "A1" as const,
+      intent: { field: "title" as const, projectionDigest: intent.projectionDigest, startByte: 0, endByte: 3, receiptSequence: 0 },
+      implementation: { path, startByte: 0, endByte: 5, receiptSequence: 1 },
+    } }],
+  };
+  const coverage = { manifestRead: true, prMetadataRead: true, intentProjectionRead: true, ciSummaryRead: true, diffRanges: [], diffByteLength: 0, complete: true, receipts: [
+    { sequence: 0, operation: "intent_projection" as const, offset: 0, bytesRead: 1, eof: true, snapshotDigest: snapshot.digest },
+    { sequence: 1, operation: "read_file" as const, path, offset: 0, bytesRead: file.byteLength, eof: true, snapshotDigest: snapshot.digest },
+  ] };
+  expect(validateControllerA1Provenance([result], { snapshot, coverage })).toMatchObject([{ findings: [], limitations: ["A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis."] }]);
+
+  const diffSnapshot = createSnapshot([{ status: "M", oldPath: path, newPath: path }], new TextEncoder().encode(`diff --git a/${path} b/${path}\nBinary files a/${path} and b/${path} differ\n`));
+  const diffResult = { ...result, snapshotDigest: diffSnapshot.digest };
+  const diffCoverage = { ...coverage, receipts: coverage.receipts.map((receipt) => ({ ...receipt, snapshotDigest: diffSnapshot.digest })) };
+  expect(validateControllerA1Provenance([diffResult], { snapshot: diffSnapshot, coverage: diffCoverage })).toMatchObject([{ findings: [] }]);
+});
+
 test("change evidence projection is canonical, bounded, and excludes CI metadata", () => {
   const diff = new TextEncoder().encode("diff --git a/src/api.ts b/src/api.ts\n--- a/src/api.ts\n+++ b/src/api.ts\n@@ -1 +1 @@\n-old\n+new\n");
   const snapshot = createReviewFactSnapshotV1({

@@ -8,7 +8,7 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import type { CompletedReviewObservation, CompletedReviewState, Repositories, RetryableFailedJob } from "../storage/repositories.js";
-import { descriptionIdentityIsCurrent, type LegacyPublicationStaleCandidate, type LegacyPublicationStaleRemoteDecision, type ReviewCompletion, type ReviewEvidenceEpoch } from "../storage/repository-types.js";
+import { descriptionIdentityIsCurrent, makeDescriptionSnapshotKey, type LegacyPublicationStaleCandidate, type LegacyPublicationStaleRemoteDecision, type PublicationDescriptionIdentityInput, type ReviewCompletion, type ReviewEvidenceEpoch } from "../storage/repository-types.js";
 import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
@@ -230,6 +230,18 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     const requestedList = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
     return await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha) !== undefined;
   };
+  const sealedDescriptionIdentity = (repositoryId: string, pullRequestNumber: number, headSha: string, baseSha: string | undefined, observedDescriptionDigest: string | undefined, projectionDigest: string | undefined): PublicationDescriptionIdentityInput | undefined => {
+    if (baseSha === undefined || observedDescriptionDigest === undefined || projectionDigest === undefined || !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest })) return undefined;
+    return {
+      snapshotKey: makeDescriptionSnapshotKey({ repositoryId, pullRequestNumber, headSha, baseSha, observedDescriptionDigest }),
+      observedDescriptionDigest,
+      projectionDigest,
+    };
+  };
+  const durableRequestEpoch = (repositoryId: string, pullRequestNumber: number, headSha: string): string | undefined => {
+    const request = options.repositories.listOpenReviewRequests(repositoryId).find((candidate) => candidate.pullRequestNumber === pullRequestNumber && candidate.headSha.toLowerCase() === headSha.toLowerCase());
+    return request?.requestEpoch ?? request?.requestedAt;
+  };
   /**
    * Establishes the complete host-owned publication tuple and returns the
    * target selected from that same observation. The publisher posts this
@@ -245,6 +257,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     liveClaim: Readonly<{ readonly jobId: string; readonly claimToken: string }> | undefined,
     ownerJobId: string | undefined,
     expectedDescription: Readonly<{ readonly observedDescriptionDigest: string; readonly projectionDigest: string }> | undefined,
+    expectedRequestEpoch: string | undefined,
+    expectedCiFingerprint: string | undefined,
     commentOnSelfReview: boolean,
     allowDraft: boolean,
   ): Promise<MutationTarget> => {
@@ -261,6 +275,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     const identity = await gateway.verifyUser();
     if (identity.login.length === 0) throw new Error("GitHub USER identity is empty");
     if (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) throw new Error("Review request is no longer active");
+    if (expectedRequestEpoch !== undefined && durableRequestEpoch(repository.id, pullRequestNumber, headSha) !== expectedRequestEpoch) throw new Error("Review request epoch changed before publication");
     await gateway.preflightFormalReview?.(pr);
     if (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) throw new Error("Review configuration changed before publication");
     if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) throw new Error("Controller policy changed before publication");
@@ -273,11 +288,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       current = coherent.pullRequest;
       checks = coherent.checks;
       observedDescription = coherent.description;
-      if (current.state !== "OPEN" || (current.isDraft && !manualAuthority) || current.headRefOid.toLowerCase() !== headSha.toLowerCase() || (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase())) {
-        throw new Error("Pull request changed before publication");
-      }
+      if (current.state !== "OPEN" || (current.isDraft && !manualAuthority) || current.headRefOid.toLowerCase() !== headSha.toLowerCase()) throw new Error("Pull request changed before publication");
+      if (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) throw new Error("Pull request base changed before publication");
       if (expectedDescription !== undefined && (observedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest || observedDescription.projection.projectionDigest !== expectedDescription.projectionDigest)) throw new Error("Pull request description changed before publication");
       if (checks.some((check) => check.running === true) || (requiresPassedCi(repository) && !ciProofPassed(repository, checks))) throw new Error("CI authorization changed before publication");
+      if (expectedCiFingerprint !== undefined && normalizedCiFingerprint(repository, headSha, current.baseRefOid, checks) !== expectedCiFingerprint) throw new Error("CI authorization changed before publication");
       const selfAuthored = current.authorLogin.toLowerCase() === identity.login.toLowerCase();
       if (manualAuthority && allowDraft && current.isDraft) return "pr_comment";
       if (selfAuthored && commentOnSelfReview) throw new Error("Self-review issue comments cannot be bound to an exact commit");
@@ -296,9 +311,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     current = after;
     const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
     if (observedDescription.observedDescriptionDigest !== confirmedDescription.observedDescriptionDigest) throw new Error("Pull request description changed before publication");
-    if (current.state !== "OPEN" || (current.isDraft && !manualAuthority) || current.headRefOid.toLowerCase() !== headSha.toLowerCase() || (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase())) throw new Error("Pull request changed before publication");
+    if (current.state !== "OPEN" || (current.isDraft && !manualAuthority) || current.headRefOid.toLowerCase() !== headSha.toLowerCase()) throw new Error("Pull request changed before publication");
+    if (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) throw new Error("Pull request base changed before publication");
     if (expectedDescription !== undefined && (confirmedDescription === undefined || confirmedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest || confirmedDescription.projection.projectionDigest !== expectedDescription.projectionDigest)) throw new Error("Pull request description changed before publication");
     if (checks.some((check) => check.running === true) || (requiresPassedCi(repository) && !ciProofPassed(repository, checks))) throw new Error("CI authorization changed before publication");
+    if (expectedCiFingerprint !== undefined && normalizedCiFingerprint(repository, headSha, current.baseRefOid, checks) !== expectedCiFingerprint) throw new Error("CI authorization changed before publication");
     const selfAuthored = current.authorLogin.toLowerCase() === identity.login.toLowerCase();
     if (manualAuthority && allowDraft && current.isDraft) return "pr_comment";
     if (selfAuthored && commentOnSelfReview) throw new Error("Self-review issue comments cannot be bound to an exact commit");
@@ -444,7 +461,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           projectionDigest: coherent.description.projection.projectionDigest,
           projection: coherent.description.projection,
         });
-        output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), ciFingerprint: normalizedCiFingerprint(repository, entry.headSha, observed.baseRefOid, checks), baseSha: observed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), observedDescriptionDigest: coherent.description.observedDescriptionDigest, projectionDigest: coherent.description.projection.projectionDigest, intentProjection: coherent.description.projection, failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
+        output.set(key, { repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, status: ciStatus(repository, checks), running: checks.some((check) => check.running === true), ciFingerprint: normalizedCiFingerprint(repository, entry.headSha, observed.baseRefOid, checks), baseSha: observed.baseRefOid, reviewConfigId: storedReviewConfigId(repository), snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: entry.pullRequestNumber, headSha: entry.headSha, baseSha: observed.baseRefOid, observedDescriptionDigest: coherent.description.observedDescriptionDigest }), observedDescriptionDigest: coherent.description.observedDescriptionDigest, projectionDigest: coherent.description.projection.projectionDigest, intentProjection: coherent.description.projection, failedChecks: checks.filter((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")).map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, ...(check.link === null ? {} : { link: check.link }) })) });
       }
       options.metrics?.api("rest_check_runs", "success");
       return output;
@@ -488,6 +505,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
+        snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber, headSha, baseSha: observed.baseRefOid, observedDescriptionDigest: description.observedDescriptionDigest }),
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
         intentProjection: description.projection,
@@ -541,41 +559,100 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   };
   const publishCiFailure = async (observation: CiObservation): Promise<void> => {
     const repository = options.repositories.getEnabledRepository(observation.repositoryId);
-    if (!repository || !requiresPassedCi(repository) || observation.baseSha === undefined) return;
+    const descriptionIdentity = repository === undefined ? undefined : sealedDescriptionIdentity(repository.id, observation.pullRequestNumber, observation.headSha, observation.baseSha, observation.observedDescriptionDigest, observation.projectionDigest);
+    const requestEpoch = repository === undefined ? undefined : observation.reviewRequestAt ?? durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha);
+    if (!repository || !requiresPassedCi(repository) || observation.baseSha === undefined || observation.reviewConfigId === undefined || observation.ciFingerprint === undefined || !/^[0-9a-f]{64}$/i.test(observation.ciFingerprint) || observation.snapshotKey === undefined || descriptionIdentity === undefined || descriptionIdentity.snapshotKey !== observation.snapshotKey || typeof requestEpoch !== "string" || requestEpoch.length === 0 || observation.intentProjection === undefined) return;
+    const baseSha = observation.baseSha;
+    const observedDescriptionDigest = descriptionIdentity.observedDescriptionDigest;
+    const projectionDigest = descriptionIdentity.projectionDigest;
     const failedChecks = observation.failedChecks ?? [];
     const body = renderCiFailureReview({
       reviewedHeadSha: observation.headSha,
-      baseSha: observation.baseSha,
+      baseSha,
       failedChecks,
       evidenceDigest: sha256Hex(canonicalizeJson(failedChecks as unknown as JsonValue)),
       marker: `ci-failure:${observation.headSha}`,
     });
+    const epoch = options.repositories.getReviewEvidenceEpoch(repository.id, observation.pullRequestNumber, observation.headSha, {
+      baseSha,
+      reviewConfigId: observation.reviewConfigId,
+      requestEpoch,
+      ciFingerprint: observation.ciFingerprint,
+      observedDescriptionDigest,
+      projectionDigest,
+    });
+    const actionKey = "publish-ci:CHANGES_REQUESTED";
+    const publicationIntent = options.repositories.upsertReviewPublicationIntent({
+      repositoryId: repository.id,
+      pullRequestNumber: observation.pullRequestNumber,
+      headSha: observation.headSha,
+      baseSha,
+      reviewConfigId: observation.reviewConfigId,
+      evidenceEpoch: epoch.digest,
+      requestEpoch,
+      ciFingerprint: observation.ciFingerprint,
+      observedDescriptionDigest,
+      projectionDigest,
+      descriptionSnapshotKey: descriptionIdentity.snapshotKey,
+      actionKey,
+      verdict: "CHANGES_REQUESTED",
+      body,
+      state: "PENDING",
+      detail: { phase: "publication", code: "publication_intent_pending", evidenceEpoch: epoch.digest },
+    });
     try {
-    await publishReview("CHANGES_REQUESTED", {
+    const outcome = await publishReview("CHANGES_REQUESTED", {
       repositories: options.repositories,
       repositoryId: repository.id,
       gateway,
       isCurrent: async () => {
         const before = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
-        if (before.state !== "OPEN" || before.isDraft || before.headRefOid.toLowerCase() !== observation.headSha.toLowerCase()) return false;
+        if (before.state !== "OPEN" || before.isDraft || before.headRefOid.toLowerCase() !== observation.headSha.toLowerCase() || before.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) return false;
+        if (typeof before.title !== "string" || typeof before.body !== "string") return false;
+        const beforeDescription = createDescriptionObservationV1({ title: before.title, body: before.body });
+        if (beforeDescription.observedDescriptionDigest !== observedDescriptionDigest || beforeDescription.projection.projectionDigest !== projectionDigest) return false;
+        if (!await hasNewReviewRequestFresh(repository, observation.pullRequestNumber, observation.headSha) || durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha) !== requestEpoch) return false;
         const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         const after = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         return after.state === "OPEN" && !after.isDraft && after.headRefOid.toLowerCase() === observation.headSha.toLowerCase()
+          && after.baseRefOid.toLowerCase() === baseSha.toLowerCase()
+          && typeof after.title === "string" && typeof after.body === "string"
+          && createDescriptionObservationV1({ title: after.title, body: after.body }).observedDescriptionDigest === observedDescriptionDigest
+          && createDescriptionObservationV1({ title: after.title, body: after.body }).projection.projectionDigest === projectionDigest
+          && normalizedCiFingerprint(repository, observation.headSha, after.baseRefOid, checks) === observation.ciFingerprint
           && !checks.some((check) => check.running === true)
           && checks.some((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL"));
       },
+      currentDisposition: () => publicationDisposition(repository, observation.pullRequestNumber, observation.headSha, baseSha, observation.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, descriptionIdentity, requestEpoch, observation.ciFingerprint),
       verifyMutationTarget: async () => {
         const current = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         if (current.state !== "OPEN" || current.isDraft || current.headRefOid.toLowerCase() !== observation.headSha.toLowerCase()) throw new Error("Pull request changed before publication");
+        if (current.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) throw new Error("Pull request base changed before publication");
+        if (typeof current.title !== "string" || typeof current.body !== "string") throw new Error("Pull request description changed before publication");
+        const currentDescription = createDescriptionObservationV1({ title: current.title, body: current.body });
+        if (currentDescription.observedDescriptionDigest !== observedDescriptionDigest || currentDescription.projection.projectionDigest !== projectionDigest) throw new Error("Pull request description changed before publication");
+        if (!await hasNewReviewRequestFresh(repository, observation.pullRequestNumber, observation.headSha) || durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha) !== requestEpoch) throw new Error("Review request epoch changed before publication");
         const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber }, observation.headSha);
+        if (normalizedCiFingerprint(repository, observation.headSha, current.baseRefOid, checks) !== observation.ciFingerprint) throw new Error("CI authorization changed before publication");
         if (!checks.some((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL"))) throw new Error("CI failure is no longer current");
         return "formal_review";
       },
       pr: { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber, headSha: observation.headSha },
       body,
       commentOnSelfReview: repository.commentOnSelfReview ?? true,
-      actionKey: "publish-ci:CHANGES_REQUESTED",
+      actionKey,
+      evidenceEpoch: epoch.digest,
+      requestEpoch,
+      ciFingerprint: observation.ciFingerprint,
+      baseSha,
+      reviewConfigId: observation.reviewConfigId,
+      publicationIntentId: publicationIntent.id,
+      descriptionIdentity,
     });
+      if (outcome.kind === "published" || outcome.kind === "reconciled") options.repositories.updateReviewPublicationIntent(publicationIntent.id, "COMPLETED", outcome.detail);
+      else if (outcome.kind === "deferred") options.repositories.updateReviewPublicationIntent(publicationIntent.id, "DEFERRED", outcome.detail, outcome.error instanceof Error ? outcome.error.message : undefined, outcome.retryNotBefore);
+      else if (outcome.kind === "stale") options.repositories.updateReviewPublicationIntent(publicationIntent.id, "RELEASED", outcome.detail, outcome.code);
+      else options.repositories.updateReviewPublicationIntent(publicationIntent.id, "AMBIGUOUS", outcome.detail, outcome.kind === "ambiguous" ? boundedRuntimeError(outcome.error) : outcome.code);
       options.metrics?.api("publish", "success");
     } catch (error) {
       options.metrics?.api("publish", "failure");
@@ -650,6 +727,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       return {
         headSha: pullRequest.headRefOid,
         baseSha: pullRequest.baseRefOid,
+        snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber, headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid, observedDescriptionDigest: coherent.description.observedDescriptionDigest }),
         observedDescriptionDigest: coherent.description.observedDescriptionDigest,
         projectionDigest: coherent.description.projection.projectionDigest,
         intentProjection: coherent.description.projection,
@@ -683,7 +761,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ...(requestedAt === undefined ? {} : { reviewRequestAt: requestedAt }),
         baseSha: pr.baseSha,
         reviewConfigId: storedReviewConfigId(repository),
-        ...(description === undefined ? {} : { observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection }),
+        ...(description === undefined ? {} : { snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: pr.number, headSha: pr.headSha, baseSha: pr.baseSha, observedDescriptionDigest: description.observedDescriptionDigest }), observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection }),
       }));
     },
     async reconcileAmbiguousPublication(repository, pullRequestNumber, headSha, verdict, actionKey): Promise<void> {
@@ -702,8 +780,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha };
         const existing = await findPublishedVerdict(gateway, "CHANGES_REQUESTED", pr, body, repository.commentOnSelfReview ?? true, true);
         if (existing) {
+          const recoveredDescription = intent === undefined ? undefined : sealedDescriptionIdentity(repository.id, pullRequestNumber, headSha, intent.baseSha, intent.observedDescriptionDigest, intent.projectionDigest);
+          if (recoveredDescription === undefined || intent === undefined) throw new Error("CI publication reconciliation has no complete description identity");
           options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey);
-          const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body }, undefined, undefined, intent?.evidenceEpoch);
+          const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body, snapshotKey: recoveredDescription.snapshotKey, observedDescriptionDigest: recoveredDescription.observedDescriptionDigest, projectionDigest: recoveredDescription.projectionDigest, ...(intent.requestEpoch === undefined ? {} : { requestEpoch: intent.requestEpoch }), ...(intent.ciFingerprint === undefined ? {} : { ciFingerprint: intent.ciFingerprint }) }, undefined, undefined, intent.evidenceEpoch, recoveredDescription);
           if (!recovered) throw new Error("CI publication reservation cannot be recovered");
           options.repositories.completeActionReservation(repository.id, pullRequestNumber, headSha, actionKey, recovered.claimToken);
           return;
@@ -717,12 +797,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const completedDetail = options.repositories.getCompletedReviewDetail(repository.id, pullRequestNumber, headSha);
       const identity = options.repositories.getReviewIdentity(repository.id, pullRequestNumber, headSha);
       if (!identity) throw new Error("Ambiguous publication has no durable review identity");
+      const recoveredDescription = sealedDescriptionIdentity(repository.id, pullRequestNumber, headSha, identity.baseSha, identity.observedDescriptionDigest, identity.projectionDigest);
+      if (recoveredDescription === undefined) throw new Error("Ambiguous publication has no complete description identity");
       const body = intent?.body ?? (actionDetail === undefined ? publicationBody(completedDetail) : actionBody(actionDetail));
       if (ownerJobId !== undefined) {
         const existing = await findPublishedVerdict(gateway, verdict, { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha }, body, repository.commentOnSelfReview ?? true, true, ownerJobId !== undefined && options.repositories.reviewJobRequestAuthority(ownerJobId) === "manual");
         if (existing) {
           if (options.repositories.releaseAmbiguousActionReservation(repository.id, pullRequestNumber, headSha, actionKey)) {
-            const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body }, undefined, ownerJobId, intent?.evidenceEpoch);
+            const recovered = options.repositories.reserveAction(repository.id, pullRequestNumber, headSha, actionKey, { body, snapshotKey: recoveredDescription.snapshotKey, observedDescriptionDigest: recoveredDescription.observedDescriptionDigest, projectionDigest: recoveredDescription.projectionDigest, ...(intent?.requestEpoch === undefined ? {} : { requestEpoch: intent.requestEpoch }), ...(intent?.ciFingerprint === undefined ? {} : { ciFingerprint: intent.ciFingerprint }) }, undefined, ownerJobId, intent?.evidenceEpoch, recoveredDescription);
             if (!recovered) throw new Error("Publication reservation cannot be recovered after confirmation");
             options.repositories.completeActionReservation(repository.id, pullRequestNumber, headSha, actionKey, recovered.claimToken);
           }
@@ -736,7 +818,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         } else if (reservationState === "COMPLETED") {
           return;
         } else {
-          const current = await isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId);
+          const current = await isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId, recoveredDescription, intent?.requestEpoch, intent?.ciFingerprint);
           const releasedAfterConfirmedAbsence = reservationState === "RELEASED" && actionDetail !== null && typeof actionDetail === "object" && !Array.isArray(actionDetail) && (actionDetail as Record<string, unknown>).outcome === "CONFIRMED_ABSENT";
           const absent = releasedAfterConfirmedAbsence || options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
           if (absent && current) {
@@ -758,10 +840,15 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         repositories: options.repositories,
         repositoryId: repository.id,
         gateway,
-        isCurrent: () => isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId),
+        isCurrent: () => isCurrentPublication(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, ownerJobId, recoveredDescription, intent?.requestEpoch, intent?.ciFingerprint),
+        currentDisposition: () => publicationDisposition(repository, pullRequestNumber, headSha, identity.baseSha, identity.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), ownerJobId, recoveredDescription, intent?.requestEpoch, intent?.ciFingerprint),
         pr: { owner: repository.owner, repo: repository.name, number: pullRequestNumber, headSha },
         body,
         ...(ownerJobId === undefined ? {} : { jobId: ownerJobId }),
+        baseSha: identity.baseSha,
+        reviewConfigId: identity.reviewConfigId,
+        ...(intent?.requestEpoch === undefined ? {} : { requestEpoch: intent.requestEpoch }),
+        ...(intent?.ciFingerprint === undefined ? {} : { ciFingerprint: intent.ciFingerprint }),
         commentOnSelfReview: repository.commentOnSelfReview ?? true,
         allowDraft: ownerJobId !== undefined && options.repositories.reviewJobRequestAuthority(ownerJobId) === "manual",
         verifyMutationTarget: () => verifyMutationTarget(
@@ -773,11 +860,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET),
           undefined,
           ownerJobId,
-          descriptionIdentityIsCurrent(identity) ? identity : undefined,
+          recoveredDescription,
+          intent?.requestEpoch,
+          intent?.ciFingerprint,
           repository.commentOnSelfReview ?? true,
           ownerJobId !== undefined && options.repositories.reviewJobRequestAuthority(ownerJobId) === "manual",
         ),
         actionKey,
+        descriptionIdentity: recoveredDescription,
       });
       if (outcome.kind === "stale") {
         options.repositories.confirmAmbiguousActionAbsent(repository.id, pullRequestNumber, headSha, actionKey);
@@ -801,6 +891,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const repository = options.repositories.getEnabledRepository(job.repositoryId);
       if (!repository || repository.provider !== "github") throw new Error("production review requires an enabled GitHub repository");
       if (!job.reviewConfigId) throw new Error("production review requires an effective review configuration");
+      const publicationDescription = sealedDescriptionIdentity(repository.id, job.pullRequestNumber, job.headSha, job.baseSha, job.observedDescriptionDigest, job.projectionDigest);
+      if (publicationDescription === undefined) {
+        const detail = { phase: "admission", code: "description_changed", reason: "Review job is missing a complete sealed description identity." } as const;
+        activeJobAborters.delete(job.id);
+        return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "stale_request", "description_changed", detail, "none", "admission") };
+      }
       const manualAuthority = job.requestAuthority === "manual";
       // A newer requested head is still an active request. Validate request
       // presence first, then compare the exact PR head so rollover can create
@@ -841,6 +937,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         return { verdict: blockedPublicationIntent.verdict, detail, completion: executionCompletion(job, "publication_reconciliation", "publication_ambiguous", detail, "publication", "reconciliation") };
       }
       if (resumableIntent !== undefined) {
+        if (resumableIntent.descriptionSnapshotKey !== publicationDescription.snapshotKey || resumableIntent.observedDescriptionDigest !== publicationDescription.observedDescriptionDigest || resumableIntent.projectionDigest !== publicationDescription.projectionDigest) {
+          const detail = { phase: "publication", code: "description_changed", reason: "Durable publication intent identity no longer matches its sealed review job." } as const;
+          activeJobAborters.delete(job.id);
+          return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "stale_request", "description_changed", detail, "none", "publication") };
+        }
         const publicationGateway: GhGateway = {
           ...gateway,
           run: async (args) => {
@@ -859,15 +960,18 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           repositories: options.repositories,
           repositoryId: repository.id,
           gateway: publicationGateway,
-          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, { jobId: job.id, claimToken: job.claimToken! }, undefined, descriptionIdentityIsCurrent(job) ? job : undefined),
-          currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, job.id),
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, { jobId: job.id, claimToken: job.claimToken! }, undefined, publicationDescription, resumableIntent.requestEpoch, resumableIntent.ciFingerprint),
+          currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, resumableIntent.baseSha, resumableIntent.reviewConfigId, resumableIntent.policyDigest ?? reviewPolicyId, job.id, publicationDescription, resumableIntent.requestEpoch, resumableIntent.ciFingerprint),
           pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
           body: resumableIntent.body,
           jobId: job.id,
           evidenceEpoch: resumableIntent.evidenceEpoch,
           ...(resumableIntent.requestEpoch === undefined ? {} : { requestEpoch: resumableIntent.requestEpoch }),
           ...(resumableIntent.ciFingerprint === undefined ? {} : { ciFingerprint: resumableIntent.ciFingerprint }),
+          baseSha: resumableIntent.baseSha,
+          reviewConfigId: resumableIntent.reviewConfigId,
           actionKey: resumableIntent.actionKey,
+          descriptionIdentity: publicationDescription,
           commentOnSelfReview: repository.commentOnSelfReview ?? true,
           allowDraft: job.requestAuthority === "manual",
           verifyMutationTarget: () => verifyMutationTarget(
@@ -879,7 +983,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
             resumableIntent.policyDigest ?? reviewPolicyId,
             { jobId: job.id, claimToken: job.claimToken! },
             undefined,
-            descriptionIdentityIsCurrent(job) ? job : undefined,
+            publicationDescription,
+            resumableIntent.requestEpoch,
+            resumableIntent.ciFingerprint,
             repository.commentOnSelfReview ?? true,
             job.requestAuthority === "manual",
           ),
@@ -1215,6 +1321,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         policyDigest: job.policyDigest ?? reviewPolicyId,
         ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
         ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        observedDescriptionDigest: publicationDescription.observedDescriptionDigest,
+        projectionDigest: publicationDescription.projectionDigest,
       });
       const evidenceEpoch = job.evidenceEpoch ?? durableEpoch.digest;
       const publicationIntent = body === undefined ? undefined : options.repositories.upsertReviewPublicationIntent({
@@ -1227,6 +1335,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         evidenceEpoch,
         ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
         ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        observedDescriptionDigest: publicationDescription.observedDescriptionDigest,
+        projectionDigest: publicationDescription.projectionDigest,
+        descriptionSnapshotKey: publicationDescription.snapshotKey,
         actionKey: `publish:${publicationVerdict}:${evidenceEpoch}`,
         verdict: publicationVerdict,
         body,
@@ -1261,11 +1372,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         repositoryId: repository.id,
         gateway: publicationGateway,
         ...(publicationLiveClaim === undefined ? {
-          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, undefined, undefined, descriptionIdentityIsCurrent(job) ? job : undefined),
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, undefined, undefined, publicationDescription, job.requestEpoch, job.ciFingerprint),
         } : {
-          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim, undefined, descriptionIdentityIsCurrent(job) ? job : undefined),
+          isCurrent: () => isCurrentPublication(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, publicationLiveClaim, undefined, publicationDescription, job.requestEpoch, job.ciFingerprint),
         }),
-        currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, job.id),
+        currentDisposition: () => publicationDisposition(repository, job.pullRequestNumber, job.headSha, job.baseSha, reviewConfigId, reviewPolicyId, job.id, publicationDescription, job.requestEpoch, job.ciFingerprint),
         pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
         body,
         jobId: job.id,
@@ -1276,6 +1387,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         reviewConfigId,
         policyDigest: reviewPolicyId,
         ...(publicationIntent === undefined ? {} : { publicationIntentId: publicationIntent.id }),
+        descriptionIdentity: publicationDescription,
         commentOnSelfReview: repository.commentOnSelfReview ?? true,
         allowDraft: job.requestAuthority === "manual",
         verifyMutationTarget: () => verifyMutationTarget(
@@ -1287,7 +1399,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           reviewPolicyId,
           publicationLiveClaim,
           undefined,
-          descriptionIdentityIsCurrent(job) ? job : undefined,
+          publicationDescription,
+          job.requestEpoch,
+          job.ciFingerprint,
           repository.commentOnSelfReview ?? true,
           job.requestAuthority === "manual",
         ),
@@ -1396,6 +1510,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     liveClaim?: Readonly<{ jobId: string; claimToken: string }>,
     ownerJobId?: string,
     expectedDescription?: Readonly<{ observedDescriptionDigest: string; projectionDigest: string }>,
+    expectedRequestEpoch?: string,
+    expectedCiFingerprint?: string,
   ): Promise<boolean> {
     if (liveClaim !== undefined && (liveClaim.claimToken === undefined || !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))) return false;
     const authorityJobId = liveClaim?.jobId ?? ownerJobId;
@@ -1410,6 +1526,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) ||
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return false;
     if (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return false;
+    if (expectedRequestEpoch !== undefined && durableRequestEpoch(repository.id, pullRequestNumber, headSha) !== expectedRequestEpoch) return false;
     const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const confirmedDescription = expectedDescription !== undefined && typeof confirmed.title === "string" && typeof confirmed.body === "string"
@@ -1421,6 +1538,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (expectedDescription === undefined || (confirmedDescription !== undefined && confirmedDescription.observedDescriptionDigest === expectedDescription.observedDescriptionDigest && confirmedDescription.projection.projectionDigest === expectedDescription.projectionDigest)) &&
       (reviewConfigId === undefined || options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId) &&
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId &&
+      (expectedCiFingerprint === undefined || normalizedCiFingerprint(repository, headSha, confirmed.baseRefOid, checks) === expectedCiFingerprint) &&
       !checks.some((check) => check.running === true) &&
       (!requiresPassedCi(repository) || ciProofPassed(repository, checks));
   }
@@ -1433,16 +1551,26 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     reviewConfigId: string | undefined,
     reviewPolicyId: string,
     ownerJobId?: string,
-  ): Promise<"head_changed" | "base_changed" | "request_not_active" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "publication_marker_absent"> {
+    expectedDescription?: Readonly<{ observedDescriptionDigest: string; projectionDigest: string }>,
+    expectedRequestEpoch?: string,
+    expectedCiFingerprint?: string,
+  ): Promise<"head_changed" | "base_changed" | "description_changed" | "request_not_active" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "ci_not_authorized" | "publication_marker_absent"> {
     const observed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return "head_changed";
     if (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) return "base_changed";
+    if (expectedDescription !== undefined) {
+      if (typeof observed.title !== "string" || typeof observed.body !== "string") return "description_changed";
+      const observedDescription = createDescriptionObservationV1({ title: observed.title, body: observed.body });
+      if (observedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest || observedDescription.projection.projectionDigest !== expectedDescription.projectionDigest) return "description_changed";
+    }
     if (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) return "review_config_changed";
     if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return "controller_policy_changed";
     const manualAuthority = ownerJobId !== undefined && options.repositories.reviewJobRequestAuthority(ownerJobId) === "manual";
     if (observed.state !== "OPEN" || (observed.isDraft && !manualAuthority) || (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha))) return "request_not_active";
+    if (expectedRequestEpoch !== undefined && durableRequestEpoch(repository.id, pullRequestNumber, headSha) !== expectedRequestEpoch) return "request_not_active";
     const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (checks.some((check) => check.running === true)) return "ci_running";
+    if (expectedCiFingerprint !== undefined && normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks) !== expectedCiFingerprint) return "ci_not_authorized";
     return "publication_marker_absent";
   }
 

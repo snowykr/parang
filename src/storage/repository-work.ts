@@ -2133,6 +2133,13 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false, force = false, priority = 0, authorizationFingerprint?: string): ReviewJob | null {
+    // A supplied identity must be complete. Legacy fixture/recovery callers
+    // may still create readable unsealed rows; production ingress rejects
+    // those before this store boundary and execution fails them closed.
+    const carriesDescriptionIdentity = identity?.observedDescriptionDigest !== undefined || identity?.projectionDigest !== undefined;
+    if (status !== "CANCELLED" && carriesDescriptionIdentity && !descriptionIdentityIsCurrent(identity!)) {
+      throw new TypeError("CI admission requires both description digests");
+    }
     return this.database.transaction(() => {
       const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl, running, authorizationFingerprint ?? identity?.ciFingerprint);
       const repository = this.getEnabledRepository(repositoryId);
@@ -2413,6 +2420,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!identity?.baseSha || !identity.reviewConfigId) throw new TypeError("current base SHA and review policy identity are required");
     if (!Number.isSafeInteger(priority) || priority < -100 || priority > 100) throw new TypeError("review priority must be an integer between -100 and 100");
     const requestedDescriptionIdentity = normalizedDescriptionIdentity(identity);
+    const carriesDescriptionIdentity = requestedDescriptionIdentity.observedDescriptionDigest !== undefined || requestedDescriptionIdentity.projectionDigest !== undefined;
+    if (carriesDescriptionIdentity && !descriptionIdentityIsCurrent(requestedDescriptionIdentity)) throw new TypeError("review admission requires both description digests");
     return this.database.transaction(() => {
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
@@ -2431,6 +2440,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       const request = this.database.sqlite.query<{ request_epoch: string | null; requested_at: string | null; observed_at: string }, [string, number, string]>(
         "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
       ).get(repositoryId, pullRequestNumber, headSha);
+      const durableRequestEpoch = request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
+      if (effectiveAuthority !== "manual" && identity.requestEpoch !== undefined && durableRequestEpoch !== identity.requestEpoch) return null;
       const requestEpoch = identity.requestEpoch ?? request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
       const baseFingerprint = identity.ciFingerprint ?? current.authorization_fingerprint ?? ciFingerprint(headSha, current.status, current.running === 1);
       const lastRevocation = this.database.sqlite.query<{ authorization_fingerprint: string | null; status: CiStatus; rowid: number }, [string, number, string]>(

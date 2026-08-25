@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { controllerPolicyBindingV1, controllerPolicyDigestV1, REVIEW_LANES_V1 } from "../contracts/review-controller-v1/contract.js";
-import { parseControllerAllocationV1, parseControllerChangeSummarySubmissionV1, parseControllerSynthesisDecisionV1, parseControllerSynthesisDecisionV2, parseControllerSynthesisInputV1 } from "../contracts/review-controller-v1/schemas.js";
+import { parseControllerAllocationV1, parseControllerChangeSummarySubmissionV1, parseControllerLaneResultV1, parseControllerSynthesisDecisionV1, parseControllerSynthesisDecisionV2, parseControllerSynthesisInputV1 } from "../contracts/review-controller-v1/schemas.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 
 const allocation = { schemaVersion: 1, allocationId: "a", controllerSessionId: "c", generation: "g", lane: "A1", attempt: 1, retryPermitted: false } as const;
@@ -77,4 +77,30 @@ test("change summary submissions bind both sealed snapshot and projection digest
   const submission = { schemaVersion: 1, receiptId: "attempt-1", snapshotDigest: "A".repeat(64), projectionDigest: "b".repeat(64), changeSummary: "Adds bounded exact-head summaries." } as const;
   expect(parseControllerChangeSummarySubmissionV1(submission)).toMatchObject({ snapshotDigest: "a".repeat(64), projectionDigest: "b".repeat(64) });
   expect(() => parseControllerChangeSummarySubmissionV1({ ...submission, projectionDigest: "bad" })).toThrow("SHA-256");
+});
+
+test("claim provenance requires non-empty intent and implementation byte intervals", () => {
+  const output = "A1 output";
+  const provenance = {
+    kind: "claim_implementation_mismatch",
+    lane: "A1",
+    intent: { field: "title", projectionDigest: "a".repeat(64), startByte: 0, endByte: 1, receiptSequence: 0 },
+    implementation: { path: "src/cache.ts", startByte: 0, endByte: 1, receiptSequence: 1 },
+  } as const;
+  const result = {
+    schemaVersion: 1,
+    allocationId: "a1",
+    generation: "g1",
+    lane: "A1",
+    status: "COMPLETE",
+    snapshotDigest: "b".repeat(64),
+    output,
+    outputDigest: sha256Hex(output),
+    findings: [{ priority: "P1", text: "Claim mismatch || src/cache.ts:1 || Keep behavior aligned.", provenance }],
+    limitations: [],
+    coverage: "complete",
+  } as const;
+  expect(parseControllerLaneResultV1(result).findings).toHaveLength(1);
+  expect(() => parseControllerLaneResultV1({ ...result, findings: [{ ...result.findings[0], provenance: { ...provenance, intent: { ...provenance.intent, endByte: 0 } } }] })).toThrow("intent byte range must be non-empty");
+  expect(() => parseControllerLaneResultV1({ ...result, findings: [{ ...result.findings[0], provenance: { ...provenance, implementation: { ...provenance.implementation, endByte: 0 } } }] })).toThrow("implementation byte range must be non-empty");
 });

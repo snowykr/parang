@@ -5,6 +5,7 @@ import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.j
 import { withActionHeartbeat } from "./action-heartbeat.js";
 import type { Repositories } from "../storage/repositories.js";
 import type { JsonValue } from "../contracts/canonical.js";
+import { makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent, type PublicationDescriptionIdentityInput } from "../storage/repository-types.js";
 
 export type PublicationOutcome =
   | { readonly kind: "published"; readonly publication: PublishedVerdict; readonly code: "publication_confirmed"; readonly detail?: JsonValue }
@@ -12,7 +13,7 @@ export type PublicationOutcome =
   | { readonly kind: "ambiguous"; readonly error: unknown; readonly code: "publication_ambiguous"; readonly detail?: JsonValue }
   | { readonly kind: "duplicate"; readonly code: "publication_duplicate_active"; readonly detail?: JsonValue }
   | { readonly kind: "deferred"; readonly error?: unknown; readonly code: "github_rate_limited" | "publication_prepost_transient"; readonly retryNotBefore?: string; readonly detail?: JsonValue }
-  | { readonly kind: "stale"; readonly code: "head_changed" | "base_changed" | "request_not_active" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "publication_marker_absent" | "self_review_unpublishable"; readonly detail?: JsonValue };
+  | { readonly kind: "stale"; readonly code: "head_changed" | "base_changed" | "description_changed" | "request_not_active" | "review_config_changed" | "controller_policy_changed" | "ci_running" | "ci_not_authorized" | "publication_marker_absent" | "self_review_unpublishable"; readonly detail?: JsonValue };
 export type ConfirmedPublicationOutcome = Extract<PublicationOutcome, { readonly kind: "published" | "reconciled" }>;
 
 export function publicationConfirmsVerdict(outcome: PublicationOutcome): outcome is ConfirmedPublicationOutcome {
@@ -46,6 +47,12 @@ export interface PublicationDependencies {
   readonly reviewConfigId?: string;
   readonly policyDigest?: string;
   readonly publicationIntentId?: string;
+  /** Complete sealed description identity for a fresh publication boundary. */
+  readonly descriptionIdentity?: PublicationDescriptionIdentityInput;
+  /** Flat aliases accepted at the publication boundary for the same tuple. */
+  readonly snapshotKey?: string;
+  readonly observedDescriptionDigest?: string;
+  readonly projectionDigest?: string;
 }
 
 async function staleCode(dependencies: PublicationDependencies, fallback: Extract<PublicationOutcome, { readonly kind: "stale" }>["code"]): Promise<Extract<PublicationOutcome, { readonly kind: "stale" }>["code"]> {
@@ -81,6 +88,17 @@ function preflightStale(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return error instanceof PublicationFailure && error.phase === "preflight" && /(?:pull request changed|changed before|mutation target|no longer active|claim is no longer live|configuration changed|policy changed|CI authorization changed|description changed|\bclosed\b|\bdraft\b|\bhead(?:\s|$)|\bbase(?:\s|$))/i.test(message);
 }
+function preflightStaleCode(error: unknown): Extract<PublicationOutcome, { readonly kind: "stale" }>['code'] | undefined {
+  if (!preflightStale(error)) return undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/description changed/i.test(message)) return "description_changed";
+  if (/base(?:\s|$)/i.test(message)) return "base_changed";
+  if (/request|no longer active|claim is no longer live/i.test(message)) return "request_not_active";
+  if (/CI authorization|CI .*current|ci .*changed|not authorized/i.test(message)) return "ci_not_authorized";
+  if (/configuration changed/i.test(message)) return "review_config_changed";
+  if (/policy changed/i.test(message)) return "controller_policy_changed";
+  return "head_changed";
+}
 function selfReviewUnpublishable(error: unknown): boolean {
   return error instanceof PublicationFailure && error.phase === "preflight" && /self-review issue comments cannot be bound to an exact commit/i.test(error.message);
 }
@@ -93,6 +111,16 @@ function transientFailure(error: unknown): boolean {
 
 /** Reserves one durable action; uncertain mutations are retained for marker reconciliation. */
 export async function publishReview(verdict: Verdict, dependencies: PublicationDependencies): Promise<PublicationOutcome> {
+  const identity = dependencies.descriptionIdentity ?? (dependencies.snapshotKey !== undefined && dependencies.observedDescriptionDigest !== undefined && dependencies.projectionDigest !== undefined
+    ? { snapshotKey: dependencies.snapshotKey, observedDescriptionDigest: dependencies.observedDescriptionDigest, projectionDigest: dependencies.projectionDigest }
+    : undefined);
+  if (identity !== undefined && (dependencies.baseSha === undefined || !publicationDescriptionIdentityIsCurrent({
+    observedDescriptionDigest: identity.observedDescriptionDigest,
+    projectionDigest: identity.projectionDigest,
+    descriptionSnapshotKey: identity.snapshotKey,
+  }) || identity.snapshotKey !== makeDescriptionSnapshotKey({ repositoryId: dependencies.repositoryId, pullRequestNumber: dependencies.pr.number, headSha: dependencies.pr.headSha, baseSha: dependencies.baseSha, observedDescriptionDigest: identity.observedDescriptionDigest }))) {
+    return { kind: "stale", code: "description_changed", detail: { phase: "publication", code: "description_changed", reason: "Publication identity is incomplete or not sealed to this exact head." } };
+  }
   try {
     if (!await dependencies.isCurrent()) {
       const code = await staleCode(dependencies, "request_not_active");
@@ -104,7 +132,8 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
   }
   const { repositories, repositoryId, pr } = dependencies;
   const actionKey = dependencies.actionKey ?? (dependencies.evidenceEpoch === undefined ? `publish:${verdict}` : `publish:${verdict}:${dependencies.evidenceEpoch}`);
-  let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body, ...(dependencies.evidenceEpoch === undefined ? {} : { evidenceEpoch: dependencies.evidenceEpoch }) }, undefined, dependencies.jobId, dependencies.evidenceEpoch);
+  const reservationDetail = { body: dependencies.body, ...(identity === undefined ? {} : { snapshotKey: identity.snapshotKey, observedDescriptionDigest: identity.observedDescriptionDigest, projectionDigest: identity.projectionDigest }), ...(dependencies.evidenceEpoch === undefined ? {} : { evidenceEpoch: dependencies.evidenceEpoch }), ...(dependencies.requestEpoch === undefined ? {} : { requestEpoch: dependencies.requestEpoch }), ...(dependencies.ciFingerprint === undefined ? {} : { ciFingerprint: dependencies.ciFingerprint }) } as const;
+  let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, reservationDetail, undefined, dependencies.jobId, dependencies.evidenceEpoch, identity);
   if (reservation === null) {
     // A lease may have expired after the external POST but before the durable
     // AMBIGUOUS transition. Demote only lease-expired reservations before
@@ -114,7 +143,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
       const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview, false, dependencies.allowDraft);
       if (existing) {
         if (repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) {
-          const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId, dependencies.evidenceEpoch);
+          const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, reservationDetail, undefined, dependencies.jobId, dependencies.evidenceEpoch, identity);
           if (recovered === null) return { kind: "duplicate", code: "publication_duplicate_active", detail: { phase: "reconciliation", code: "publication_duplicate_active" } };
           repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, recovered.claimToken);
         }
@@ -123,7 +152,8 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return { kind: "stale", code: "request_not_active", detail: { phase: "reconciliation", code: "request_not_active" } };
       if (transientFailure(error)) return transientOutcome(error instanceof PublicationFailure ? error.cause ?? error : error);
-      if (preflightStale(error)) return { kind: "stale", code: "head_changed", detail: { phase: "reconciliation", code: "head_changed", error: boundedError(error) } };
+      const stale = preflightStaleCode(error);
+      if (stale !== undefined) return { kind: "stale", code: stale, detail: { phase: "reconciliation", code: stale, error: boundedError(error) } };
       // An unclassified transport/read failure leaves the mutation boundary
       // unknowable. Preserve the reservation as AMBIGUOUS; the lifecycle
       // reconciler, not a controller retry, must establish marker evidence.
@@ -131,7 +161,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
       return { kind: "ambiguous", error, code: "publication_ambiguous", detail };
     }
     if (!repositories.confirmAmbiguousActionAbsent(repositoryId, pr.number, pr.headSha, actionKey)) return { kind: "duplicate", code: "publication_duplicate_active", detail: { phase: "reconciliation", code: "publication_duplicate_active" } };
-    reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId, dependencies.evidenceEpoch);
+    reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, reservationDetail, undefined, dependencies.jobId, dependencies.evidenceEpoch, identity);
     if (reservation === null) return { kind: "duplicate", code: "publication_duplicate_active", detail: { phase: "reconciliation", code: "publication_duplicate_active" } };
   }
   const claimToken = reservation.claimToken;
@@ -162,9 +192,10 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
         repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
         return transientOutcome(error instanceof PublicationFailure ? error.cause ?? error : error);
       }
-      if (preflightStale(error)) {
+      const stale = preflightStaleCode(error);
+      if (stale !== undefined) {
         repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
-        return { kind: "stale", code: "head_changed", detail: { phase: "publication", code: "head_changed", error: boundedError(error) } };
+        return { kind: "stale", code: stale, detail: { phase: "publication", code: stale, error: boundedError(error) } };
       }
       const detail = { phase: "publication", code: "publication_ambiguous", error: boundedError(error) } as const;
       repositories.markActionAmbiguous(repositoryId, pr.number, pr.headSha, actionKey, claimToken, detail);
@@ -219,9 +250,10 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
       repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
       return transientOutcome(error.cause ?? error);
     }
-    if (preflightStale(error)) {
+    const stale = preflightStaleCode(error);
+    if (stale !== undefined) {
       repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
-      return { kind: "stale", code: "head_changed", detail: { phase: "publication", code: "head_changed", error: boundedError(error) } };
+      return { kind: "stale", code: stale, detail: { phase: "publication", code: stale, error: boundedError(error) } };
     }
     if (selfReviewUnpublishable(error)) {
       repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);

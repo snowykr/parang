@@ -127,6 +127,26 @@ function hostFindingText(text: string, path: string, fileText: string, startByte
   return `${title} || ${reference} || ${detail}${excerpt ? ` Host excerpt: ${excerpt}` : ""}`.slice(0, 2_000);
 }
 
+function manifestMarksBinary(manifest: ReviewFactSnapshotV1["manifest"], path: string): boolean {
+  if (!Array.isArray(manifest)) return false;
+  for (const entry of manifest) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const source = entry as Record<string, unknown>;
+    const paths = [source.oldPath, source.newPath].filter((value): value is string => typeof value === "string");
+    if (!paths.includes(path)) continue;
+    if (source.binary === true || source.isBinary === true || source.binaryFile === true) return true;
+    if ([source.kind, source.type, source.encoding, source.fileType].some((value) => typeof value === "string" && value.toLowerCase() === "binary")) return true;
+  }
+  return false;
+}
+
+function pathMarkedBinary(snapshot: ReviewFactSnapshotV1, path: string): boolean {
+  if (manifestMarksBinary(snapshot.manifest, path)) return true;
+  const diff = new TextDecoder("utf-8", { fatal: false }).decode(snapshot.diff);
+  const section = diffSections(diff).get(path);
+  return /^(?:GIT binary patch|Binary files )/m.test(section ?? "");
+}
+
 function validA1Provenance(
   finding: ControllerLaneResultV1["findings"][number],
   result: ControllerLaneResultV1,
@@ -156,6 +176,7 @@ function validA1Provenance(
   const intentReceipt = receiptFor(proof, provenance.intent.receiptSequence);
   if (intentReceipt === undefined || intentReceipt.operation !== "intent_projection" || intentReceipt.snapshotDigest !== snapshot.digest || !Number.isSafeInteger(intentReceipt.offset) || !Number.isSafeInteger(intentReceipt.bytesRead) || intentReceipt.offset !== 0 || intentReceipt.eof !== true || intentReceipt.bytesRead < 1) return false;
   const implementation = provenance.implementation;
+  if (pathMarkedBinary(snapshot, implementation.path)) return false;
   const fileBytes = snapshot.files.get(implementation.path);
   if (!(fileBytes instanceof Uint8Array)) return false;
   const fileText = validTextBytes(fileBytes);
