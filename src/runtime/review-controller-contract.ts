@@ -49,19 +49,34 @@ export type ControllerHostProvenanceContextV1 = Readonly<{
 }>;
 
 const A1_PROVENANCE_LIMITATION = "A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.";
-const A1_CLAIM_MARKER_RE = /^\s*(?:a1\s+)?(?:pr\s+)?claim(?:[ _-]+implementation)?[ _-]+mismatch(?:\s*\|\||\s*[:\u2014-]\s*|\s*$)/i;
 const provenanceEncoder = new TextEncoder();
+
+/*
+ * A1 findings without provenance remain ordinary policy findings unless their
+ * text itself asserts a relationship between a PR claim and implementation
+ * behavior. This is only a conservative rejection boundary: it never upgrades
+ * free text into claim authority. A claim finding must still carry provenance
+ * that validA1Provenance can validate against host evidence.
+ */
+const A1_CLAIM_LANGUAGE_RE = /\b(?:pr|pull\s+request|description|title|body|intent|claim|claims|claimed|promise|promised|advertis(?:e|ed)|stated|specified|expected|requested|specification|requirement)\b/i;
+const A1_IMPLEMENTATION_LANGUAGE_RE = /\b(?:implementation|implemented|code|source|behavior|behaviour|runtime|function|file|actual)\b|(?:^|[\s|])(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z]{1,10}(?::\d+(?:-\d+)?)?(?=$|[\s|,.;])/i;
+const A1_MISMATCH_LANGUAGE_RE = /\b(?:mismatch|contradict(?:s|ed|ing)?|inconsistent|diverg(?:e|es|ed|ent)|discrepanc(?:y|ies)|differ(?:s|ed|ent)?|does\s+not|doesn[’']t|is\s+not|isn[’']t|has\s+no|fails?\s+(?:to|at)|not\s+(?:implement(?:ed|s)?|met|reflect(?:ed)?|present|match)|missing|omits?|absent|lacks?|without|never|instead|but|while|however|contrary|out\s+of\s+sync)\b/i;
 
 type ControllerFindingCategoryV1 = "policy" | "claim_implementation_mismatch";
 
+function isClaimLikeA1Finding(text: string): boolean {
+  return A1_CLAIM_LANGUAGE_RE.test(text) && A1_IMPLEMENTATION_LANGUAGE_RE.test(text) && A1_MISMATCH_LANGUAGE_RE.test(text);
+}
+
 /**
- * The host, not the lane, assigns the A1 finding category. Provenance is the
- * typed claim marker; the narrow heading grammar closes the free-text form.
+ * The host, not the lane, assigns the A1 finding category. Typed provenance is
+ * the only path to claim authority; claim-like free text is rejected when it
+ * lacks that provenance instead of being promoted by a textual marker.
  */
 function controllerFindingCategory(result: ControllerLaneResultV1, finding: ControllerLaneResultV1["findings"][number]): ControllerFindingCategoryV1 {
   if (result.lane !== "A1") return "policy";
   if (finding.provenance !== undefined) return "claim_implementation_mismatch";
-  return A1_CLAIM_MARKER_RE.test(finding.text) ? "claim_implementation_mismatch" : "policy";
+  return isClaimLikeA1Finding(finding.text) ? "claim_implementation_mismatch" : "policy";
 }
 
 function a1Coverage(context: ControllerHostProvenanceContextV1): GjcLaneCoverageProof | undefined {

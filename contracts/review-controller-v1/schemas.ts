@@ -103,10 +103,13 @@ export function parseControllerLaneResultV1(value: unknown): ControllerLaneResul
   const source = object(value, "result", ["schemaVersion", "allocationId", "generation", "lane", "status", "snapshotDigest", "output", "outputDigest", "findings", "limitations", "coverage"]);
   if (typeof source.status !== "string" || !statuses.has(source.status)) throw new TypeError("result.status is invalid");
   if (!Array.isArray(source.findings) || !Array.isArray(source.limitations)) throw new TypeError("result findings and limitations must be arrays");
+  const resultLane = lane(source.lane, "result.lane");
   const findings = source.findings.map((value, index): ControllerPolicyFindingV1 | ControllerClaimImplementationMismatchFindingV1 => {
-    const finding = object(value, `result.findings[${index}]`, lane(source.lane, "result.lane") === "A1" ? ["priority", "text", "provenance"] : ["priority", "text"]);
+    const finding = object(value, `result.findings[${index}]`, resultLane === "A1" ? ["priority", "text", "provenance"] : ["priority", "text"]);
     if (typeof finding.priority !== "string" || !priorities.has(finding.priority)) throw new TypeError(`result.findings[${index}].priority is invalid`);
-    const provenance = !Object.hasOwn(finding, "provenance") ? undefined : parseFindingProvenance(finding.provenance, `result.findings[${index}].provenance`);
+    // The presence of this closed object is the only schema-level claim
+    // discriminator. Free text never upgrades a policy finding into a claim.
+    const provenance = Object.hasOwn(finding, "provenance") ? parseFindingProvenance(finding.provenance, `result.findings[${index}].provenance`) : undefined;
     const priority = finding.priority as "P0" | "P1" | "P2" | "P3";
     const findingText = text(finding.text, `result.findings[${index}].text`);
     return provenance === undefined

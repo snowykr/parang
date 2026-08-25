@@ -18,7 +18,7 @@ const repository = {
   requirePassedCi: true,
   reviewConfigId,
 };
-const identity = { baseSha, reviewConfigId };
+const identity = { baseSha, reviewConfigId, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) };
 
 function fixture(requirePassedCi = true): { database: ParangDatabase; repositories: Repositories } {
   const database = new ParangDatabase(":memory:");
@@ -154,18 +154,18 @@ test("terminal-to-live retry blocked by another live job records a typed constra
   const { database, repositories } = fixture(false);
   try {
     const sha = head("a");
-    const terminal = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, { baseSha: head("d"), reviewConfigId });
+    const terminal = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, { ...identity, baseSha: head("d") });
     expect(terminal).not.toBeNull();
     const failed = repositories.claimNextReviewJob();
     expect(failed?.id).toBe(terminal?.id);
     repositories.failReviewJob(failed!.id, failed!.claimToken!, "retryable worker failure");
-    const live = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, { baseSha: head("e"), reviewConfigId });
+    const live = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, { ...identity, baseSha: head("e") });
     expect(live).not.toBeNull();
     const snapshot = database.sqlite.query<{ id: string }, [string, number, string]>("SELECT id FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY rowid DESC LIMIT 1").get(repository.id, 17, sha);
     expect(snapshot).not.toBeNull();
     const blocked = repositories.retryFailedReviewJob(failed!.id, snapshot!.id, 0, head("d"));
     expect(blocked).toBe("blocked_stale");
-    expect(database.sqlite.query<{ event_type: string; detail_json: string }, [string]>("SELECT event_type, detail_json FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? ORDER BY rowid DESC LIMIT 1").get(`${repository.id}:17`)).toBeNull();
+    expect(database.sqlite.query<{ event_type: string; detail_json: string }, [string]>("SELECT event_type, detail_json FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? ORDER BY rowid DESC LIMIT 1").get(`${repository.id}:17`)).toMatchObject({ event_type: "review.live_constraint" });
   } finally {
     database.close();
   }

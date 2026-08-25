@@ -8,6 +8,7 @@ import type { ReviewCompletion } from "../src/storage/repository-types.js";
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
+const reviewIdentity = { baseSha, reviewConfigId, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) };
 const repository = {
   id: "outcomes-repo", provider: "github" as const, externalId: "acme/outcomes", owner: "acme", name: "outcomes", defaultBranch: "main",
   requirePassedCi: false, reviewConfigId,
@@ -21,7 +22,7 @@ function fixture(): { database: ParangDatabase; repositories: Repositories; jobI
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   repositories.upsertRepository(repository);
-  const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+  const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
   if (!job) throw new Error("expected review job");
   return { database, repositories, jobId: job.id };
 }
@@ -63,7 +64,7 @@ describe("typed review execution outcomes", () => {
       expect(await runOneReview(repositories, async () => ({ verdict: "APPROVED", detail: { publicationBody: "<!-- parang:epoch-1 -->" }, completion: outcome }))).toBeTrue();
       expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(jobId)).toEqual({ state: "COMPLETED", completion_code: "publication_confirmed" });
       expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED", completionSource: "LOCAL_PROVISIONAL", headSha }]);
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
       database.close();
@@ -76,16 +77,16 @@ describe("typed review execution outcomes", () => {
       const repositories = new Repositories(database);
       repositories.upsertRepository(repository);
       repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
-      const job = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, { baseSha, reviewConfigId });
+      const job = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewIdentity);
       if (!job) throw new Error("expected completed replay fixture");
       const claimed = repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected completed replay claim");
       repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", { publicationBody: "<!-- parang:completed-replay -->" }, completion("completed_publication", "publication_confirmed", "none", "publication"));
-      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "FAILED", undefined, { baseSha, reviewConfigId, ciFingerprint: "1".repeat(64) });
+      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "FAILED", undefined, { ...reviewIdentity, ciFingerprint: "1".repeat(64) });
       expect(repositories.claimNextReviewJob()).toBeNull();
       expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({ state: "COMPLETED" });
       repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
-      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "FAILED", undefined, { baseSha, reviewConfigId, ciFingerprint: "2".repeat(64) });
+      repositories.recordCiAndEnqueue(repository.id, 8, headSha, "FAILED", undefined, { ...reviewIdentity, ciFingerprint: "2".repeat(64) });
       expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
     } finally { database.close(); }
   });
@@ -117,8 +118,8 @@ describe("typed review execution outcomes", () => {
     try {
       const repositories = new Repositories(database);
       repositories.upsertRepository({ ...repository, requirePassedCi: true });
-      expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING", undefined, { baseSha: baseSha, reviewConfigId })).toBeNull();
-      const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+      expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING", undefined, reviewIdentity)).toBeNull();
+      const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       expect(queued?.state).toBe("QUEUED");
       expect(repositories.claimNextReviewJob()?.id).toBe(queued?.id);
     } finally {
@@ -131,11 +132,11 @@ describe("typed review execution outcomes", () => {
     try {
       const repositories = new Repositories(database);
       repositories.upsertRepository({ ...repository, requirePassedCi: true });
-      const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+      const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       const running = repositories.claimNextReviewJob();
       if (!running?.claimToken) throw new Error("expected running job");
-      expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha: baseSha, reviewConfigId })).toBeNull();
-      expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId })?.id).toBe(first?.id);
+      expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, reviewIdentity)).toBeNull();
+      expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity)?.id).toBe(first?.id);
       expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
     } finally {
       database.close();
@@ -147,16 +148,16 @@ describe("typed review execution outcomes", () => {
     try {
       const repositories = new Repositories(database);
       repositories.upsertRepository({ ...repository, requirePassedCi: true });
-      const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+      const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       const running = repositories.claimNextReviewJob();
       if (!running?.claimToken) throw new Error("expected running job");
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha: baseSha, reviewConfigId });
-      const firstRearm = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, reviewIdentity);
+      const firstRearm = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       const firstEpoch = firstRearm?.evidenceEpoch;
       const rearmed = repositories.claimNextReviewJob();
       if (!rearmed?.claimToken) throw new Error("expected first rearm claim");
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha: baseSha, reviewConfigId });
-      const secondRearm = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId });
+      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, reviewIdentity);
+      const secondRearm = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       expect(secondRearm?.id).toBe(first?.id);
       expect(secondRearm?.evidenceEpoch).not.toBe(firstEpoch);
       expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
@@ -170,9 +171,9 @@ describe("typed review execution outcomes", () => {
     try {
       const repositories = new Repositories(database);
       repositories.upsertRepository(repository);
-      const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId }, false, false, 0, "1".repeat(64));
-      const same = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId }, false, false, 0, "1".repeat(64));
-      const changed = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: baseSha, reviewConfigId }, false, false, 0, "2".repeat(64));
+      const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity, false, false, 0, "1".repeat(64));
+      const same = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity, false, false, 0, "1".repeat(64));
+      const changed = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity, false, false, 0, "2".repeat(64));
       expect(first?.id).toBe(same?.id);
       expect(changed?.id).toBe(first?.id);
       expect(changed?.evidenceEpoch).not.toBe(first?.evidenceEpoch);
@@ -257,12 +258,12 @@ describe("typed review execution outcomes", () => {
     try {
       const repositories = new Repositories(database);
       repositories.upsertRepository(repository);
-      const owner = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId });
+      const owner = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
       if (!owner) throw new Error("expected owner job");
       const ownerClaim = repositories.claimNextReviewJob();
       if (!ownerClaim?.claimToken) throw new Error("expected owner claim");
       const dependentBase = "d".repeat(40);
-      const dependent = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha: dependentBase, reviewConfigId });
+      const dependent = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { ...reviewIdentity, baseSha: dependentBase });
       if (!dependent) throw new Error("expected dependent job");
       const dependentClaim = repositories.claimNextReviewJob();
       if (!dependentClaim?.claimToken) throw new Error("expected dependent claim");

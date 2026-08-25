@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { controllerPolicyBindingV1, controllerPolicyDigestV1, REVIEW_LANES_V1 } from "../contracts/review-controller-v1/contract.js";
+import { controllerPolicyBindingV1, controllerPolicyDigestV1, REVIEW_LANES_V1, type ControllerLaneResultV1, type ReviewLaneV1 } from "../contracts/review-controller-v1/contract.js";
 import { parseControllerAllocationV1, parseControllerChangeSummarySubmissionV1, parseControllerLaneResultV1, parseControllerSynthesisDecisionV1, parseControllerSynthesisDecisionV2, parseControllerSynthesisInputV1 } from "../contracts/review-controller-v1/schemas.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
+import { synthesizeControllerResults } from "../src/runtime/review-controller-contract.js";
 
 const allocation = { schemaVersion: 1, allocationId: "a", controllerSessionId: "c", generation: "g", lane: "A1", attempt: 1, retryPermitted: false } as const;
 
@@ -103,4 +104,27 @@ test("claim provenance requires non-empty intent and implementation byte interva
   expect(parseControllerLaneResultV1(result).findings).toHaveLength(1);
   expect(() => parseControllerLaneResultV1({ ...result, findings: [{ ...result.findings[0], provenance: { ...provenance, intent: { ...provenance.intent, endByte: 0 } } }] })).toThrow("intent byte range must be non-empty");
   expect(() => parseControllerLaneResultV1({ ...result, findings: [{ ...result.findings[0], provenance: { ...provenance, implementation: { ...provenance.implementation, endByte: 0 } } }] })).toThrow("implementation byte range must be non-empty");
+});
+
+test("markerless A1 claim mismatches cannot influence synthesis without provenance", () => {
+  const result = (lane: ReviewLaneV1): ControllerLaneResultV1 => ({
+    schemaVersion: 1,
+    allocationId: lane,
+    generation: "g1",
+    lane,
+    status: "COMPLETE",
+    snapshotDigest: "b".repeat(64),
+    output: `${lane} output`,
+    outputDigest: "a".repeat(64),
+    findings: [],
+    limitations: [],
+    coverage: "complete",
+  });
+  const a1: ControllerLaneResultV1 = {
+    ...result("A1"),
+    findings: [{ priority: "P1", text: "The pull request description promises cache invalidation, but the implementation omits it." }],
+  };
+  const decision = synthesizeControllerResults([a1, result("A2"), result("A3"), result("A4"), result("A5")]);
+  expect(decision).toMatchObject({ decision: "APPROVED", axisVerdicts: { A1: "APPROVED" }, findings: [] });
+  expect(decision.limitations).toContain("A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.");
 });

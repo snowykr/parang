@@ -625,15 +625,43 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       },
       currentDisposition: () => publicationDisposition(repository, observation.pullRequestNumber, observation.headSha, baseSha, observation.reviewConfigId, controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET), undefined, descriptionIdentity, requestEpoch, observation.ciFingerprint),
       verifyMutationTarget: async () => {
-        const current = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
+        const pr = { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber };
+        // Complete every remote authorization read before taking the final
+        // coherent PR/CI/description observation. The returned target is
+        // consumed directly by the publisher; no remote await may occur
+        // after the tuple is complete and before the POST.
+        const identity = await gateway.verifyUser();
+        if (identity.login.length === 0) throw new Error("GitHub USER identity is empty");
+        if (!await hasNewReviewRequestFresh(repository, observation.pullRequestNumber, observation.headSha)) throw new Error("Review request is no longer active");
+        if (durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha) !== requestEpoch) throw new Error("Review request epoch changed before publication");
+        await gateway.preflightFormalReview?.(pr);
+        if (options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== observation.reviewConfigId) throw new Error("Review configuration changed before publication");
+
+        let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
+        let checks: readonly PullRequestCheck[];
+        let currentDescription: ReturnType<typeof createDescriptionObservationV1>;
+        if (gateway.getCoherentPullRequestObservation !== undefined) {
+          const coherent = await gateway.getCoherentPullRequestObservation(pr, observation.headSha, async (target, expectedHeadSha) => observeChecks(repository, target, expectedHeadSha));
+          current = coherent.pullRequest;
+          checks = coherent.checks;
+          currentDescription = coherent.description;
+        } else {
+          const before = await gateway.getPullRequest(pr);
+          if (typeof before.title !== "string" || typeof before.body !== "string") throw new Error("Pull request description changed before publication");
+          if (before.headRefOid.toLowerCase() !== observation.headSha.toLowerCase()) throw new Error("Pull request changed before publication");
+          const beforeDescription = createDescriptionObservationV1({ title: before.title, body: before.body });
+          checks = await observeChecks(repository, pr, observation.headSha);
+          const after = await gateway.getPullRequest(pr);
+          if (typeof after.title !== "string" || typeof after.body !== "string") throw new Error("Pull request description changed before publication");
+          if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() || after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() || after.state !== before.state || after.isDraft !== before.isDraft) throw new Error("Pull request changed before publication");
+          current = after;
+          currentDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
+          if (currentDescription.observedDescriptionDigest !== beforeDescription.observedDescriptionDigest || currentDescription.projection.projectionDigest !== beforeDescription.projection.projectionDigest) throw new Error("Pull request description changed before publication");
+        }
         if (current.state !== "OPEN" || current.isDraft || current.headRefOid.toLowerCase() !== observation.headSha.toLowerCase()) throw new Error("Pull request changed before publication");
         if (current.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) throw new Error("Pull request base changed before publication");
-        if (typeof current.title !== "string" || typeof current.body !== "string") throw new Error("Pull request description changed before publication");
-        const currentDescription = createDescriptionObservationV1({ title: current.title, body: current.body });
         if (currentDescription.observedDescriptionDigest !== observedDescriptionDigest || currentDescription.projection.projectionDigest !== projectionDigest) throw new Error("Pull request description changed before publication");
-        if (!await hasNewReviewRequestFresh(repository, observation.pullRequestNumber, observation.headSha) || durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha) !== requestEpoch) throw new Error("Review request epoch changed before publication");
-        const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber }, observation.headSha);
-        if (normalizedCiFingerprint(repository, observation.headSha, current.baseRefOid, checks) !== observation.ciFingerprint) throw new Error("CI authorization changed before publication");
+        if (checks.some((check) => check.running === true) || normalizedCiFingerprint(repository, observation.headSha, current.baseRefOid, checks) !== observation.ciFingerprint) throw new Error("CI authorization changed before publication");
         if (!checks.some((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL"))) throw new Error("CI failure is no longer current");
         return "formal_review";
       },

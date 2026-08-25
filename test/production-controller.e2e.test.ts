@@ -14,7 +14,7 @@ import { reconcileStartup } from "../src/workers/reconciler.js";
 import { cancelControllerReview } from "../src/cli/daemon/run.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
-import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+import { LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -686,6 +686,41 @@ test("a head change immediately before formal POST publishes nothing stale and q
     await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
     expect(posts).toBe(0);
     expect(repositories.claimNextReviewJob()).toMatchObject({ headSha: nextHead, baseSha: base, reviewConfigId: configId });
+  } finally { database.close(); }
+});
+
+test("CI failure publication rejects description drift during final tuple observation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: "Initial review", body: "Stable description" });
+    const requestEpoch = "2026-08-20T00:00:00Z";
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, source: "webhook", requestedAt: requestEpoch });
+    repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: base, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, projection: description.projection });
+    const failedChecks = [{ name: "required", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false }];
+    const ciFingerprint = sha256Hex(canonicalizeJson({ headSha: head, baseSha: base, requiredChecks: [], evidence: [{ name: "required", state: "FAILURE", bucket: "fail", running: false }] }));
+    let currentBody = "Stable description";
+    let checksCalls = 0;
+    let posts = 0;
+    const api = gateway([]);
+    api.getPullRequest = async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, title: "Initial review", body: currentBody, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" });
+    api.getPullRequestChecks = async () => {
+      checksCalls += 1;
+      if (checksCalls === 4) currentBody = "Changed during final CI observation";
+      return failedChecks;
+    };
+    api.run = async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" };
+    };
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    await runtime.publishCiFailure?.({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "FAILED", running: false, reviewRequestAt: requestEpoch, ciFingerprint, baseSha: base, reviewConfigId: configId, snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: base, observedDescriptionDigest: description.observedDescriptionDigest }), observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, intentProjection: description.projection, failedChecks: [{ name: "required", state: "FAILURE", bucket: "fail" }] });
+    expect(checksCalls).toBe(4);
+    expect(posts).toBe(0);
   } finally { database.close(); }
 });
 

@@ -5,7 +5,7 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories } from "../src/storage/repositories.js";
+import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import type { ParangConfig } from "../src/config/types.js";
@@ -15,10 +15,21 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
+const reviewDescription = createDescriptionObservationV1({ title: "Fixture review", body: "Fixture review body" });
+const reviewDescriptionIdentity = { observedDescriptionDigest: reviewDescription.observedDescriptionDigest, projectionDigest: reviewDescription.projection.projectionDigest } as const;
+const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({ baseSha, reviewConfigId, ...reviewDescriptionIdentity });
+const reviewObservationIdentity = (repositoryId: string, pullRequestNumber: number, headSha: string, baseSha: string, reviewConfigId: string) => ({
+  baseSha,
+  reviewConfigId,
+  snapshotKey: makeDescriptionSnapshotKey({ repositoryId, pullRequestNumber, headSha, baseSha, observedDescriptionDigest: reviewDescriptionIdentity.observedDescriptionDigest }),
+  ...reviewDescriptionIdentity,
+  intentProjection: reviewDescription.projection,
+  ciFingerprint: "f".repeat(64),
+});
 
 function seedControllerLanesExhausted(database: ParangDatabase, repositories: Repositories, configured: typeof repository, pullRequestNumber: number, diagnostics: { readonly category: string; readonly rootError?: string; readonly retryable?: boolean }, generation = 1): { readonly jobId: string; readonly snapshotId: string } {
   const baseSha = "b".repeat(40);
-  const queued = repositories.recordCiAndEnqueue(configured.id, pullRequestNumber, headSha, "PASSED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId! });
+  const queued = repositories.recordCiAndEnqueue(configured.id, pullRequestNumber, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, configured.reviewConfigId!));
   if (!queued) throw new Error("exhausted controller fixture was not queued");
   const claimed = repositories.claimNextReviewJob();
   if (!claimed?.claimToken) throw new Error("exhausted controller fixture was not claimed");
@@ -235,7 +246,7 @@ test("dashboard retry maps runtime validation errors to a precise blocked outcom
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 4720, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId! });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 4720, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId!));
     if (!queued) throw new Error("expected retry fixture job");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected retry fixture claim");
@@ -258,7 +269,7 @@ test("dashboard retry migrates a legacy exhausted-budget job exactly once", asyn
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 4602, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId! });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 4602, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId!));
     if (!queued) throw new Error("expected legacy retry fixture job");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected legacy retry fixture claim");
@@ -330,7 +341,7 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     for (const pullRequestNumber of [7, 8, 9, 10]) {
-      repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+      repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     }
     const started: number[] = [];
     const releases = new Map<number, () => void>();
@@ -389,16 +400,16 @@ test("lifecycle auto-recovers admissible exhaustion once and skips rejects, back
     await stop();
   } finally { database.close(); }
 });
-const reviewIdentity = { baseSha, reviewConfigId: repository.reviewConfigId };
+const reviewIdentity = reviewJobIdentity(baseSha, repository.reviewConfigId);
 const dispatchPassedReview = (repositories: Repositories) => async (observation: CiObservation): Promise<void> => {
-  if (observation.baseSha === undefined || observation.reviewConfigId === undefined) return;
+  if (observation.baseSha === undefined || observation.reviewConfigId === undefined || observation.observedDescriptionDigest === undefined || observation.projectionDigest === undefined) return;
   repositories.recordCiAndEnqueue(
     observation.repositoryId,
     observation.pullRequestNumber,
     observation.headSha,
     "PASSED",
     undefined,
-    { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId },
+    { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projectionDigest },
   );
 };
 test("webhook events are ignored for the default polling-only repository", async () => {
@@ -701,7 +712,7 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
     const started = new Promise<void>((resolve) => { executionStarted = resolve; });
     const runtime = {
       discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2026-08-21T00:00:00.000Z", baseSha, reviewConfigId: repository.reviewConfigId }],
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId }),
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId, ...reviewDescriptionIdentity }),
       executeReview: async () => {
         executionStarted();
         await new Promise<void>((resolve) => { releaseExecution = resolve; });
@@ -736,7 +747,7 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
       discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2999-01-01T00:00:00.000Z", baseSha, reviewConfigId: repository.reviewConfigId }],
       refreshCi: async () => {
         refreshes += 1;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId };
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId, ...reviewDescriptionIdentity };
       },
       executeReview: async () => {
         executionStarted();
@@ -778,7 +789,7 @@ test("current review request admits a failed CI observation when passed CI is di
       discoverOpenPullRequests: async () => [{ repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2999-01-01T00:00:00.000Z", baseSha, reviewConfigId: configured.reviewConfigId }],
       refreshCi: async () => {
         refreshes += 1;
-        return { repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "FAILED" as const, baseSha, reviewConfigId: configured.reviewConfigId };
+        return { repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "FAILED" as const, ...reviewObservationIdentity(configured.id, 7, headSha, baseSha, configured.reviewConfigId!) };
       },
       executeReview: async () => {
         executionStarted();
@@ -899,10 +910,11 @@ test("PENDING webhook observation schedules no review until a PASSED observation
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-25T00:00:00.000Z", requestEpoch: "2026-08-25T00:00:00.000Z" });
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
     const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED", ...reviewIdentity }),
+      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED", ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!) }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } });
@@ -1672,8 +1684,7 @@ test("legacy migration admits failed CI only when passed-CI gating is disabled",
     await stop.startupReady;
     const migrated = database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id);
     if (!migrated) throw new Error("expected migrated legacy job");
-    expect(migrated.completion_code).toBeNull();
-    expect(["QUEUED", "RUNNING"]).toContain(migrated.state);
+    expect(migrated).toEqual({ state: "CANCELLED", completion_code: "description_changed" });
     await stop();
   } finally { database.close(); }
 });

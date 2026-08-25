@@ -11,7 +11,13 @@ import { classifyLanesExhaustion, descriptionIdentityIsCurrent, isControllerLane
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
-const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
+const reviewIdentity = {
+  baseSha: "b".repeat(40),
+  reviewConfigId: "c".repeat(64),
+  observedDescriptionDigest: "d".repeat(64),
+  projectionDigest: "e".repeat(64),
+};
+const legacyReviewIdentity = { baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId };
 
 test("controller lane exhaustion classifier is closed and precedence ordered", () => {
   expect(isControllerLanesExhaustedFailure("controller_lanes_exhausted")).toBeTrue();
@@ -561,11 +567,34 @@ test("legacy review jobs without description identity are readable but non-curre
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "f".repeat(40);
-    const legacy = repositories.recordCiAndEnqueue(repository.id, 82, headSha, "PASSED", undefined, reviewIdentity);
+    const legacy = repositories.recordCiAndEnqueue(repository.id, 82, headSha, "PASSED", undefined, legacyReviewIdentity);
     expect(legacy).toBeDefined();
     expect(descriptionIdentityIsCurrent(legacy ?? {})).toBeFalse();
     expect(descriptionIdentityIsCurrent({ observedDescriptionDigest: "a".repeat(64), projectionDigest: "b".repeat(64) })).toBeTrue();
     expect(descriptionIdentityIsCurrent({ observedDescriptionDigest: "A".repeat(64), projectionDigest: "b".repeat(64) })).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("claiming terminalizes queued jobs without a complete description identity", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "legacy-claim-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 83, "f".repeat(40), "PASSED", undefined, legacyReviewIdentity);
+    if (!queued) throw new Error("expected an unsealed queued review job");
+
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query<{ state: string; error: string | null; completion_code: string | null; claim_token: string | null; lease_expires_at: string | null }, [string]>("SELECT state, error, completion_code, claim_token, lease_expires_at FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "CANCELLED",
+      error: "description_changed",
+      completion_code: "description_changed",
+      claim_token: null,
+      lease_expires_at: null,
+    });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ? AND state = 'RUNNING'").get(queued.id)).toEqual({ count: 0 });
   } finally {
     database.close();
   }
@@ -960,7 +989,7 @@ test("claiming never executes queued work whose policy no longer matches the rep
     const oldPolicy = "a".repeat(64);
     const currentPolicy = "b".repeat(64);
     repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
-    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "e".repeat(40), reviewConfigId: oldPolicy });
+    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "e".repeat(40), reviewConfigId: oldPolicy, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) });
     database.sqlite.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run(currentPolicy, repository.id);
 
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -1255,7 +1284,7 @@ test("legacy publication-stale classifications never queue a controller for publ
     const configured = { ...repository, id: "legacy-stale-evidence", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
     repositories.upsertRepository(configured);
     const head = "c".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, legacyReviewIdentity);
     if (!queued) throw new Error("expected legacy fixture job");
     database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
     const body = "review body <!-- parang:legacy-marker -->";
@@ -1305,7 +1334,7 @@ test("legacy publication terminal-to-live decisions return a typed live conflict
       repositories.upsertRepository(configured);
       const legacyHead = kind === "publication_resume" ? "7".repeat(40) : "8".repeat(40);
       const currentHead = kind === "publication_resume" ? "9".repeat(40) : "a".repeat(40);
-      const legacy = repositories.recordCiAndEnqueue(configured.id, 71, legacyHead, "FAILED", undefined, reviewIdentity);
+      const legacy = repositories.recordCiAndEnqueue(configured.id, 71, legacyHead, "FAILED", undefined, legacyReviewIdentity);
       if (!legacy) throw new Error("expected legacy conflict fixture");
       database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, legacy.id);
       const live = repositories.recordCiAndEnqueue(configured.id, 71, currentHead, "PASSED", undefined, reviewIdentity);

@@ -1,15 +1,49 @@
 import { expect, test } from "bun:test";
 
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { publishReview } from "../src/workers/publication.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 
 const headSha = "a".repeat(40);
-const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
+const baseSha = "b".repeat(40);
+const reviewConfigId = "c".repeat(64);
+const requestEpoch = "2026-08-25T00:00:00.000Z";
+const description = createDescriptionObservationV1({ title: "Review", body: "Review body" });
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
+
+function sealedObservation(repositories: Repositories, status: "PENDING" | "PASSED", sourceUrl?: string) {
+  repositories.upsertReviewRequest({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch, requestEpoch });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: "repo-1",
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  return {
+    repositoryId: "repo-1",
+    pullRequestNumber: 7,
+    headSha,
+    status,
+    reviewRequestAt: requestEpoch,
+    ciFingerprint: sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status, running: false })),
+    baseSha,
+    reviewConfigId,
+    snapshotKey: makeDescriptionSnapshotKey({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, baseSha, observedDescriptionDigest: description.observedDescriptionDigest }),
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    intentProjection: description.projection,
+    ...(sourceUrl === undefined ? {} : { sourceUrl }),
+  };
+}
 test("a stale head prevents formal-review publication before GitHub mutation", async () => {
   const repositoryCalls: string[] = [];
   const repositories = {
@@ -54,11 +88,11 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
 
-    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PENDING" })).toBeNull();
+    expect(processCiObservation(repositories, sealedObservation(repositories, "PENDING"))).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
-    const scheduled = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity });
+    const scheduled = processCiObservation(repositories, sealedObservation(repositories, "PASSED"));
     expect(scheduled).toMatchObject({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, state: "QUEUED" });
-    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })?.id).toBe(scheduled?.id);
+    expect(processCiObservation(repositories, sealedObservation(repositories, "PASSED"))?.id).toBe(scheduled?.id);
   } finally {
     database.close();
   }
@@ -68,7 +102,7 @@ test("a stale-head terminal verdict completes its durable job without a retry", 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
-    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
 
     expect(await runOneReview(repositories, async () => ({
       verdict: "OWNER_CONFIRMATION_REQUIRED",
@@ -85,7 +119,7 @@ test("transient review failures retry twice before becoming terminal", async () 
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
-    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
     const failureMessage = `transient review failure\n${"x".repeat(2_000)}`;
     const fail = async () => { throw new Error(failureMessage); };
 
@@ -110,7 +144,7 @@ test("transient review failures retry twice before becoming terminal", async () 
     expect(auditPayload?.error).not.toMatch(/[\u0000-\u001F\u007F]/);
     expect({ topic: outbox?.topic, payload: outboxPayload }).toEqual({ topic: "review.failed", payload: auditPayload });
     expect(await runOneReview(repositories, fail)).toBeFalse();
-    expect(processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })?.state).toBe("FAILED");
+    expect(processCiObservation(repositories, sealedObservation(repositories, "PASSED"))?.state).toBe("FAILED");
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.failed'").get()?.count).toBe(1);
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'").get()?.count).toBe(1);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -123,7 +157,7 @@ test("aborted review generation becomes terminally cancelled without retry", asy
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
-    const job = processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity })!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
     await expect(runOneReview(repositories, async () => { throw new DOMException("cancelled", "AbortError"); })).resolves.toBeTrue();
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("CANCELLED");
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -137,7 +171,7 @@ test("CI observations retain the exact-head source artifact before scheduling", 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
     const sourceUrl = "https://ci.example.test/runs/42";
-    processCiObservation(repositories, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", sourceUrl, ...reviewIdentity });
+    processCiObservation(repositories, sealedObservation(repositories, "PASSED", sourceUrl));
 
     expect(database.sqlite.query<{ head_sha: string; source_url: string | null }, [string, number]>(
       "SELECT head_sha, source_url FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?",

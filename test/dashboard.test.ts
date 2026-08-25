@@ -4,6 +4,8 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
+const reviewDescriptionIdentity = { observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) } as const;
+const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({ baseSha, reviewConfigId, ...reviewDescriptionIdentity });
 function handler(overrides: Partial<DashboardControl> = {}) {
   const controls: DashboardControl = {
     status: () => ({ cards: [{ kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." }, tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false }], jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING" }], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }),
@@ -178,7 +180,7 @@ test("dashboard cancellation only terminates the controller session linked to it
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     const running = repositories.claimNextReviewJob();
     if (!queued || !running) throw new Error("expected a running review job");
     repositories.admitControllerSession({ jobId: running.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1 }, "linked", "linked-task");
@@ -198,7 +200,7 @@ test("a cancelled job cannot admit a controller session after dashboard cancella
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected a claimed review job");
     expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard")).toEqual({ outcome: "cancelled", jobId: job.id });
@@ -216,7 +218,7 @@ test("a recovered terminal controller session releases its job for the next gene
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected a claimed review job");
     repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1 }, "old", "old-task");
@@ -235,13 +237,13 @@ test("dashboard cancellation and publication commit have one durable winner", ()
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     const committed = repositories.claimNextReviewJob();
     if (!committed?.claimToken) throw new Error("expected a claimed review job");
     expect(repositories.commitDashboardPublication(committed.id, committed.claimToken)).toBeTrue();
     expect(repositories.cancelDashboardJob(committed.id, "cancelled_by_dashboard")).toEqual({ outcome: "terminal" });
 
-    repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     const cancelled = repositories.claimNextReviewJob();
     if (!cancelled?.claimToken) throw new Error("expected a second claimed review job");
     expect(repositories.cancelDashboardJob(cancelled.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled", jobId: cancelled.id });
@@ -257,10 +259,10 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId));
     if (!first) throw new Error("expected a queued review job");
     expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled", jobId: first.id });
-    expect(repositories.enqueueReviewForPassedHead(repository.id, 7, headSha, { baseSha, reviewConfigId: repository.reviewConfigId }, undefined, true)).toMatchObject({ id: first.id, state: "CANCELLED" });
+    expect(repositories.enqueueReviewForPassedHead(repository.id, 7, headSha, reviewJobIdentity(baseSha, repository.reviewConfigId), undefined, true)).toMatchObject({ id: first.id, state: "CANCELLED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally { database.close(); }
 });
@@ -275,7 +277,7 @@ test("dashboard status derives exact PR URLs from configured repository identity
     };
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING", undefined, true);
-    repositories.recordCiAndEnqueue(repository.id, 8, "b".repeat(40), "PASSED", undefined, { baseSha: "d".repeat(40), reviewConfigId: repository.reviewConfigId });
+    repositories.recordCiAndEnqueue(repository.id, 8, "b".repeat(40), "PASSED", undefined, reviewJobIdentity("d".repeat(40), repository.reviewConfigId));
 
     const status = repositories.dashboardStatus();
     expect(status.jobs[0]?.pullRequestUrl).toBe("https://ghe.example.test/acme/widget/pull/8");

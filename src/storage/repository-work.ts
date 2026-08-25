@@ -2536,6 +2536,25 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   claimNextReviewJob(leaseMs = DEFAULT_LEASE_MS): ReviewJob | null {
     return this.database.transaction(() => {
+      // Legacy rows may still be readable after migration, but they must not
+      // reach a controller. Terminalize them in this transaction before any
+      // claim, lease allocation, or RUNNING transition can occur.
+      const timestamp = now();
+      this.database.sqlite.query(`UPDATE review_jobs
+        SET state = 'CANCELLED', finished_at = COALESCE(finished_at, ?),
+          error = 'description_changed', completion_code = 'description_changed',
+          heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+        WHERE state = 'QUEUED'
+          AND (
+            observed_description_digest IS NULL
+            OR length(observed_description_digest) <> 64
+            OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
+            OR observed_description_digest <> lower(observed_description_digest)
+            OR projection_digest IS NULL
+            OR length(projection_digest) <> 64
+            OR projection_digest GLOB '*[^0-9a-fA-F]*'
+            OR projection_digest <> lower(projection_digest)
+          )`).run(timestamp);
       const durableTarget = this.getDashboardConcurrencyTarget();
       if (durableTarget !== undefined) {
         const active = this.database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'").get()?.count ?? 0;

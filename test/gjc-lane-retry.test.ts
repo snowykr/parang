@@ -1,19 +1,47 @@
 import { expect, test } from "bun:test";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 import type { LaneResumeRequest, LaneRetryPermit, ReviewGeneration } from "../src/storage/repository-types.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const snapshotDigest = "d".repeat(64);
+const requestEpoch = "2026-08-25T00:00:00.000Z";
 
 function setup() {
   const database = new ParangDatabase(":memory:");
   const stores = new Repositories(database);
   stores.upsertRepository({ id: "repo-1", provider: "github", externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" });
-  processCiObservation(stores, { repositoryId: "repo-1", pullRequestNumber: 7, headSha, status: "PASSED", baseSha, reviewConfigId });
+  stores.upsertReviewRequest({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch, requestEpoch });
+  const description = createDescriptionObservationV1({ title: "Review", body: "Review body" });
+  stores.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: "repo-1",
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  processCiObservation(stores, {
+    repositoryId: "repo-1",
+    pullRequestNumber: 7,
+    headSha,
+    status: "PASSED",
+    reviewRequestAt: requestEpoch,
+    ciFingerprint: sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PASSED", running: false })),
+    baseSha,
+    reviewConfigId,
+    snapshotKey: makeDescriptionSnapshotKey({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, baseSha, observedDescriptionDigest: description.observedDescriptionDigest }),
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    intentProjection: description.projection,
+  });
   const job = stores.claimNextReviewJob();
   if (!job?.claimToken) throw new Error("test job was not claimed");
   const reserved = stores.reserveControllerGeneration({ jobId: job.id, repositoryId: "repo-1", pullRequestNumber: 7, headSha, baseSha, presetId: "preset", sessionId: "controller-session" });

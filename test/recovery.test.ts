@@ -8,7 +8,7 @@ import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const head = "a".repeat(40);
-const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64) };
+const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64), observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) };
 const at = "2026-01-01T00:00:00.000Z";
 
 test("startup recovers active leases while periodic recovery only reclaims expired and NULL legacy rows", () => {
