@@ -234,10 +234,10 @@ export interface DashboardCancellationResult {
 
 export class RepositoryWork extends RepositoryLifecycle {
   manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
-    const job = this.database.sqlite.query<{ state: JobState; request_authority: "assignment" | "manual"; publication_committed_at: string | null }, [string, number, string]>(
-      "SELECT state, request_authority, publication_committed_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC LIMIT 1",
+    const job = this.database.sqlite.query<{ state: JobState; request_authority: "assignment" | "manual"; publication_committed_at: string | null; completion_code: string | null }, [string, number, string]>(
+      "SELECT state, request_authority, publication_committed_at, completion_code FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC LIMIT 1",
     ).get(repositoryId, pullRequestNumber, headSha);
-    return job === null || job === undefined || (job.request_authority === "manual" && (job.state === "FAILED" || job.state === "CANCELLED") && job.publication_committed_at === null);
+    return job === null || job === undefined || (job.request_authority === "manual" && (job.state === "FAILED" || job.state === "CANCELLED") && job.publication_committed_at === null && job.completion_code !== "controller_summary_rejected");
   }
   recordPullRequestAuthor(repositoryId: string, pullRequestNumber: number, authorLogin: string): void {
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1 || !validGitHubLogin(authorLogin)) throw new TypeError("pull request author metadata requires a valid PR number and GitHub login");
@@ -1085,6 +1085,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     for (const job of jobs) {
       const key = keyOf(job.repository_id, job.pull_request_number);
       if (cards.has(key)) continue;
+      if (job.state === "FAILED" && job.request_authority === "manual" && job.completion_code === "controller_summary_rejected") {
+        cards.set(key, inactiveCard(job));
+        continue;
+      }
       if (!remoteCompletedKeys.has(key) && Date.parse(job.completed_submitted_at ?? job.publication_committed_at ?? job.finished_at ?? job.requested_at) < localCompletionCutoff) continue;
       const ci = ciByKey.get(key);
       if (job.request_authority === "manual" && (job.state === "RUNNING" || job.state === "QUEUED")) {

@@ -942,8 +942,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       });
       } catch (error) {
         if (error instanceof GjcControllerSummaryRejectedError) {
-          options.repositories.failReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message, { code: "controller_summary_rejected" });
-          const detail = { phase: "controller", code: "controller_summary_rejected", reason: boundedRuntimeError(error) } as const;
+          const summaryAttempts = error.attempts.map((attempt) => ({ attempt: attempt.attempt, evidenceToolInvoked: attempt.evidenceToolInvoked, summaryToolInvoked: attempt.summaryToolInvoked, rejection: attempt.rejection }));
+          options.repositories.failReviewGeneration({ jobId: job.id, repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, presetId: preset, generation }, error.message, { code: "controller_summary_rejected", summaryAttempts });
+          const detail = { phase: "controller", code: "controller_summary_rejected", reason: boundedRuntimeError(error), summaryAttempts } as const;
           return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "retryable_lane_runtime_failure", "controller_summary_rejected", detail, "none", "controller") };
         }
         if (error instanceof GjcLaneGenerationExhaustedError) {

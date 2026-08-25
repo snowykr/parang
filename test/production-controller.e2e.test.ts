@@ -47,8 +47,9 @@ function fakeSessionFactory(invoked: { value: number }, malformed = false, misma
   let firstEvidence: typeof evidence;
   let summaryCalls = 0;
   let forcedToolName: string | undefined;
+  let subscriber: ((event: unknown) => void) | undefined;
   return async (options: any) => ({ session: {
-    sessionId: "sdk-controller", subscribe: () => () => undefined, dispose: async () => undefined,
+    sessionId: "sdk-controller", subscribe: (listener: (event: unknown) => void) => { subscriber = listener; return () => { subscriber = undefined; }; }, dispose: async () => undefined,
     setForcedToolChoice: (name: string) => { forcedToolName = name; },
     prompt: async (_text: string, promptOptions?: { toolChoice?: { name?: string } }) => {
       const name = forcedToolName ?? promptOptions?.toolChoice?.name;
@@ -56,6 +57,7 @@ function fakeSessionFactory(invoked: { value: number }, malformed = false, misma
       const tool = options.customTools.find((candidate: any) => candidate.name === name);
       if (!tool || !name) throw new Error(`missing controller tool ${name ?? "unknown"}`);
       invoked.value += 1;
+      subscriber?.({ type: "tool_execution_start", toolName: name });
       if (name === "parang_change_evidence") {
         if (skipEvidenceRead) return;
         const response = await tool.execute("fake", {});
@@ -73,6 +75,7 @@ function fakeSessionFactory(invoked: { value: number }, malformed = false, misma
           changeSummary: rejectFirst && summaryCalls === 1 ? "APPROVED after review." : "This pull request adds bounded semantic change summaries backed by sealed exact-head evidence.",
         });
       } else await tool.execute("fake", {});
+      subscriber?.({ type: "tool_execution_end", toolName: name });
     },
   } });
 }
@@ -195,13 +198,13 @@ test("a malformed summary submission consumes the bounded validation retry then 
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected claimed review");
-    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected", summaryAttempts: [{ attempt: 1, evidenceToolInvoked: true, summaryToolInvoked: true, rejection: "summary_validation" }, { attempt: 2, evidenceToolInvoked: true, summaryToolInvoked: true, rejection: "summary_validation" }] } });
     expect(invoked.value).toBe(4);
     expect(reviews).toEqual([]);
   } finally { database.close(); }
 });
 
-test("scheduler terminalizes the controller generation after summary rejection", async () => {
+test("scheduler terminalizes summary rejection as a retryable failed job", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database); repositories.upsertRepository(repository);
@@ -213,7 +216,7 @@ test("scheduler terminalizes the controller generation after summary rejection",
     const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
     if (!queued) throw new Error("expected queued review");
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state).toBe("CANCELLED");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state).toBe("FAILED");
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_sessions ORDER BY generation DESC LIMIT 1").get()?.state).toBe("FAILED");
     expect(reviews).toEqual([]);
   } finally { database.close(); }
@@ -278,8 +281,8 @@ test("summary submission before the active attempt reads evidence fails closed",
     } });
     repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
     const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
-    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
-    expect(invoked.value).toBe(4); expect(reviews).toEqual([]);
+    await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected", summaryAttempts: [{ attempt: 1, evidenceToolInvoked: true, summaryToolInvoked: false, rejection: "evidence_tool_rejected" }, { attempt: 2, evidenceToolInvoked: true, summaryToolInvoked: false, rejection: "evidence_tool_rejected" }] } });
+    expect(invoked.value).toBe(2); expect(reviews).toEqual([]);
   } finally { database.close(); }
 });
 

@@ -13,7 +13,7 @@ test("controller allocation is a closed A1 through A5 artifact", () => {
   expect(controllerPolicyBindingV1("lunamaxxing").prompts.synthesis).toContain("No review lane is a synthesis lane");
   expect(controllerPolicyBindingV1("lunamaxxing").prompts.changeSummary).toContain("receiptId");
   expect(controllerPolicyBindingV1("lunamaxxing").prompts.schemaVersion).toBe(2);
-  expect(controllerPolicyDigestV1("lunamaxxing")).toBe("05e9f7ffb2b457d655ace86c62fa3e8a17ef657154d87795021c62ad3a470850");
+  expect(controllerPolicyDigestV1("lunamaxxing")).toBe("e7fc45cece17ad4926322878d41304cbc3a50b6823ac358d02a197a97ea9a6eb");
   expect(parseControllerAllocationV1(allocation)).toEqual(allocation);
   expect(() => parseControllerAllocationV1({ ...allocation, route: "Challenger1" })).toThrow("not supported");
   expect(() => parseControllerAllocationV1({ ...allocation, lane: "A6" })).toThrow("A1, A2, A3, A4, A5");

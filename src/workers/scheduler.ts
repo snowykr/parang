@@ -51,6 +51,8 @@ export async function runOneReview(
         repositories.retryReviewJob(job.id, job.claimToken, result.completion.code, 3, durableDetail, result.completion);
       } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.retry === "publication") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
+      } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.code === "controller_summary_rejected") {
+        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
       } else if (result.completion.kind === "publication_reconciliation" || result.completion.kind === "publication_duplicate") {
         // A possibly-mutating publication is terminal for controller
         // execution. Reconciliation owns the durable intent and must not

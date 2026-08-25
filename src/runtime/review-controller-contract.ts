@@ -26,8 +26,15 @@ export class ControllerChangeSummaryValidationError extends Error {
   }
 }
 
+export type ControllerSummaryAttemptDiagnostic = Readonly<{
+  readonly attempt: number;
+  readonly evidenceToolInvoked: boolean;
+  readonly summaryToolInvoked: boolean;
+  readonly rejection: string;
+}>;
+
 export class GjcControllerSummaryRejectedError extends Error {
-  constructor(message = "Controller change summary was rejected after the bounded retry budget") {
+  constructor(message = "Controller change summary was rejected after the bounded retry budget", readonly attempts: readonly ControllerSummaryAttemptDiagnostic[] = []) {
     super(message);
     this.name = "GjcControllerSummaryRejectedError";
   }

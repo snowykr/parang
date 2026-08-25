@@ -406,6 +406,23 @@ test("cards include the observed pull request author handle", () => {
   }
 });
 
+test("manual summary rejection remains an inactive retryable card", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 38, sha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(repository.id, 38, sha, identity, snapshotId, true, 0, "manual");
+    if (!queued) throw new Error("expected queued manual review");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected claimed manual review");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "controller_summary_rejected", { phase: "controller", code: "controller_summary_rejected" }, { kind: "retryable_lane_runtime_failure", code: "controller_summary_rejected", detail: { phase: "controller", code: "controller_summary_rejected" }, retry: "none", phase: "controller" });
+    expect(repositories.manualReviewCanRetry(repository.id, 38, sha)).toBeFalse();
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 38)).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected", retryable: true }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("not_resolved polling cannot downgrade an exact-head resolved card", () => {
   const { database, repositories } = fixture(false);
   try {
