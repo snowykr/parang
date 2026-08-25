@@ -7,20 +7,77 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
-import { sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
+
+function sealedDescriptionIdentity(
+  repositories: Repositories,
+  input: { readonly repositoryId?: string; readonly pullRequestNumber?: number; readonly headSha?: string; readonly baseSha?: string; readonly title?: string; readonly body?: string } = {},
+) {
+  const repositoryId = input.repositoryId ?? repository.id;
+  const pullRequestNumber = input.pullRequestNumber ?? 7;
+  const exactHeadSha = input.headSha ?? headSha;
+  const exactBaseSha = input.baseSha ?? baseSha;
+  const description = createDescriptionObservationV1({ title: input.title ?? "CI review", body: input.body ?? "CI review body" });
+  repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId, pullRequestNumber, headSha: exactHeadSha, baseSha: exactBaseSha, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, projection: description.projection });
+  return {
+    baseSha: exactBaseSha,
+    reviewConfigId: repository.reviewConfigId,
+    snapshotKey: makeDescriptionSnapshotKey({ repositoryId, pullRequestNumber, headSha: exactHeadSha, baseSha: exactBaseSha, observedDescriptionDigest: description.observedDescriptionDigest }),
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    intentProjection: description.projection,
+  };
+}
+
+function sealedCiObservation(
+  repositories: Repositories,
+  status: CiObservation["status"],
+  input: { readonly running?: boolean; readonly reviewRequestAt?: string; readonly repositoryId?: string; readonly pullRequestNumber?: number; readonly headSha?: string; readonly baseSha?: string } = {},
+): CiObservation {
+  const repositoryId = input.repositoryId ?? repository.id;
+  const pullRequestNumber = input.pullRequestNumber ?? 7;
+  const exactHeadSha = input.headSha ?? headSha;
+  const running = input.running === true;
+  const identity = sealedDescriptionIdentity(repositories, { repositoryId, pullRequestNumber, headSha: exactHeadSha, ...(input.baseSha === undefined ? {} : { baseSha: input.baseSha }) });
+  return {
+    repositoryId,
+    pullRequestNumber,
+    headSha: exactHeadSha,
+    status,
+    running,
+    ...identity,
+    ciFingerprint: sha256Hex(canonicalizeJson({ headSha: exactHeadSha.toLowerCase(), status, running })),
+    ...(input.reviewRequestAt === undefined ? {} : { reviewRequestAt: input.reviewRequestAt }),
+  };
+}
+
+function recordSealedCi(repositories: Repositories, status: CiObservation["status"], input: { readonly running?: boolean } = {}) {
+  const observation = sealedCiObservation(repositories, status, input);
+  return repositories.recordCiAndEnqueue(observation.repositoryId, observation.pullRequestNumber, observation.headSha, status, undefined, {
+    baseSha: observation.baseSha!,
+    reviewConfigId: observation.reviewConfigId!,
+    ciFingerprint: observation.ciFingerprint!,
+    observedDescriptionDigest: observation.observedDescriptionDigest!,
+    projectionDigest: observation.projectionDigest!,
+  }, observation.running === true);
+}
+
 const dispatchPassedReview = (repositories: Repositories) => async (observation: CiObservation): Promise<void> => {
-  if (observation.baseSha === undefined || observation.reviewConfigId === undefined) return;
+  if (observation.baseSha === undefined || observation.reviewConfigId === undefined || observation.observedDescriptionDigest === undefined || observation.projectionDigest === undefined || observation.intentProjection === undefined) return;
+  repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: observation.repositoryId, pullRequestNumber: observation.pullRequestNumber, headSha: observation.headSha, baseSha: observation.baseSha, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projectionDigest, projection: observation.intentProjection });
   repositories.recordCiAndEnqueue(
     observation.repositoryId,
     observation.pullRequestNumber,
     observation.headSha,
     "PASSED",
     undefined,
-    { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId },
+    { baseSha: observation.baseSha, reviewConfigId: observation.reviewConfigId, ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }), ciFingerprint: observation.ciFingerprint!, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projectionDigest },
   );
 };
 
@@ -29,19 +86,25 @@ test("a repeated same-head CI failure republishes only after PASSED re-arm", asy
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-20T00:00:00Z" });
     const published: unknown[] = [];
     let cleared = 0;
     const statuses: Array<"FAILED" | "PASSED"> = ["FAILED", "FAILED", "PASSED", "FAILED"];
+    const identity = sealedDescriptionIdentity(repositories);
     const runtime = {
-      refreshCi: async () => ({
+      refreshCi: async () => {
+        const status = statuses.shift() ?? "PASSED";
+        return {
         repositoryId: repository.id,
         pullRequestNumber: 7,
         headSha,
-        status: statuses.shift() ?? "PASSED",
-        baseSha,
-        reviewConfigId: repository.reviewConfigId,
+        status,
+        ...identity,
+        reviewRequestAt: "2026-08-20T00:00:00Z",
+        ciFingerprint: sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status, running: false })),
         failedChecks: [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
-      }),
+        };
+      },
       executeReview: async () => { throw new Error("code review must not run for failed CI"); },
       publishCiFailure: async (observation: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string; readonly failedChecks?: readonly unknown[] }) => {
         const actionKey = "publish-ci:CHANGES_REQUESTED";
@@ -83,10 +146,10 @@ test("FAILED revokes queued and running same-head work, and a later PASSED gener
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    recordSealedCi(repositories, "PASSED");
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("review job was not claimed");
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    recordSealedCi(repositories, "FAILED");
 
     let executions = 0;
     expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeFalse();
@@ -96,7 +159,7 @@ test("FAILED revokes queued and running same-head work, and a later PASSED gener
     })).toBeFalse();
     expect(executions).toBe(0);
 
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    recordSealedCi(repositories, "PASSED");
     expect(await runOneReview(repositories, async () => {
       executions += 1;
       return { verdict: "APPROVED", detail: {} };
@@ -113,10 +176,7 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
     repositories.upsertRepository({ ...repository, useWebhook: true });
     let publications = 0;
     const config = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
-    const observations = [
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const },
-      undefined,
-    ];
+    const observations: Array<CiObservation | undefined> = [sealedCiObservation(repositories, "PENDING", { reviewRequestAt: "2026-08-20T00:00:00Z" }), undefined];
     const runtime = {
       refreshCi: async () => observations.shift(),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -139,7 +199,7 @@ test("cancelled CI observations are recorded without attempting to queue a revie
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const runtime = {
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED" as const }),
+      refreshCi: async () => sealedCiObservation(repositories, "CANCELLED"),
       executeReview: async () => { throw new Error("cancelled CI must not start a review"); },
     };
     const webhook = { deliveryId: "cancelled-ci", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } } } };
@@ -155,15 +215,12 @@ test("an in-progress check defers review until the exact head has no running che
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-20T00:00:00Z" });
 
-    expect(processCiObservation(repositories, {
-      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "FAILED", running: true, baseSha, reviewConfigId: repository.reviewConfigId,
-    })).toBeNull();
+    expect(processCiObservation(repositories, sealedCiObservation(repositories, "FAILED", { running: true, reviewRequestAt: "2026-08-20T00:00:00Z" }))).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    expect(processCiObservation(repositories, {
-      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "FAILED", baseSha, reviewConfigId: repository.reviewConfigId,
-    })).toMatchObject({ repositoryId: repository.id, headSha });
+    expect(processCiObservation(repositories, sealedCiObservation(repositories, "FAILED", { reviewRequestAt: "2026-08-20T00:00:00Z" }))).toMatchObject({ repositoryId: repository.id, headSha });
   } finally { database.close(); }
 });
 
@@ -172,14 +229,13 @@ test("a fresh review request requeues a failed review even when CI failed", () =
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: repository.reviewConfigId });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-20T00:00:00Z" });
+    recordSealedCi(repositories, "FAILED");
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("expected a claimed review");
     repositories.failReviewJob(running.id, running.claimToken, "prior publication failed");
 
-    expect(processCiObservation(repositories, {
-      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "FAILED", reviewRequestAt: "2026-08-20T00:00:00Z", baseSha, reviewConfigId: repository.reviewConfigId,
-    })).toMatchObject({ state: "QUEUED", headSha });
+    expect(processCiObservation(repositories, sealedCiObservation(repositories, "FAILED", { reviewRequestAt: "2026-08-20T00:00:00Z" }))).toMatchObject({ state: "QUEUED", headSha });
   } finally { database.close(); }
 });
 
@@ -189,14 +245,7 @@ test("current request evidence is carried into pending FAILED CI admission", () 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
-    expect(processCiObservation(repositories, {
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha,
-      status: "FAILED",
-      baseSha,
-      reviewConfigId: repository.reviewConfigId,
-    })).toMatchObject({ state: "QUEUED", headSha });
+    expect(processCiObservation(repositories, sealedCiObservation(repositories, "FAILED"))).toMatchObject({ state: "QUEUED", headSha });
     expect(repositories.listPendingCiObservations()).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, reviewRequestAt: "2999-01-01T00:00:00.000Z" }]);
   } finally {
     database.close();

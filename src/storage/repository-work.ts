@@ -880,7 +880,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       let migrationIntentId: string | undefined;
       const suppliedDetail = "detail" in decision ? decision.detail : undefined;
       let detail: JsonValue = suppliedDetail ?? { phase: "reconciliation", code: decision.kind };
-      if (decision.kind === "publication_resume" || decision.kind === "controller_requeued") {
+      if (decision.kind === "publication_resume" || decision.kind === "controller_requeued" || decision.kind === "reconciling") {
         if (!descriptionIdentityIsCurrent({ observedDescriptionDigest: current.observed_description_digest, projectionDigest: current.projection_digest })) {
           decision = { kind: "unprovable", code: "legacy_publication_unprovable", detail: boundedOutcomeDetail({ phase: "reconciliation", code: "legacy_publication_unprovable", reason: "review job is not sealed to complete description identity" }) };
           detail = decision.detail;

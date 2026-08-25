@@ -6,7 +6,7 @@ import { createProductionRuntime } from "../src/runtime/production.js";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 import { ExactHeadSnapshotError } from "../src/runtime/gjc-exact-head-snapshot.js";
 import { runGjcReviewController, type GjcLaneLauncher } from "../src/runtime/gjc-review-controller.js";
-import { sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -21,6 +21,36 @@ const base = "b".repeat(40);
 const configId = "c".repeat(64);
 const repository = { id: "repo-1", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: configId };
 const config = { providers: {}, repositories: [repository], gjc: { preset: "lunamaxxing" } };
+
+function sealedCiFingerprint(headSha: string, baseSha: string): string {
+  return sha256Hex(canonicalizeJson({
+    headSha: headSha.toLowerCase(),
+    baseSha: baseSha.toLowerCase(),
+    requiredChecks: [],
+    evidence: [{ name: "required", state: "SUCCESS", bucket: "pass", running: false }],
+  }));
+}
+
+function recordReview(
+  repositories: Repositories,
+  status: "PASSED" | "FAILED",
+  input: { readonly repositoryId?: string; readonly pullRequestNumber?: number; readonly headSha?: string; readonly baseSha?: string; readonly title?: string; readonly body?: string } = {},
+) {
+  const repositoryId = input.repositoryId ?? repository.id;
+  const pullRequestNumber = input.pullRequestNumber ?? 7;
+  const exactHeadSha = input.headSha ?? head;
+  const exactBaseSha = input.baseSha ?? base;
+  const description = createDescriptionObservationV1({ title: input.title ?? "Initial review", body: input.body ?? "Review body" });
+  repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId, pullRequestNumber, headSha: exactHeadSha, baseSha: exactBaseSha, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, projection: description.projection });
+  const ciFingerprint = sealedCiFingerprint(exactHeadSha, exactBaseSha);
+  return repositories.recordCiAndEnqueue(repositoryId, pullRequestNumber, exactHeadSha, status, undefined, {
+    baseSha: exactBaseSha,
+    reviewConfigId: repository.reviewConfigId,
+    ciFingerprint,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+  });
+}
 
 function snapshot(generation = "1") {
   const path = "src/runtime/review-controller-contract.ts";
@@ -103,7 +133,7 @@ function gateway(
   };
 }
 
-test("production ingress queues an exact head and ships one formal controller review", async () => {
+test("production ingress rejects publication without coherent CI identity", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -123,13 +153,9 @@ test("production ingress queues an exact head and ships one formal controller re
     expect(reconcileStartup({ repositories }).recoveredReviewJobs).toBe(1);
     const job = repositories.claimNextReviewJob();
     expect(job).not.toBeNull();
-    await runtime.executeReview(job!);
+    await expect(runtime.executeReview(job!)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "ci_not_authorized" } });
     expect(invoked.value).toBe(2);
-    expect(reviews).toHaveLength(1);
-    expect(reviews[0]).toMatchObject({ state: "APPROVED", commit_id: head });
-    expect(String(reviews[0]!.body)).toContain("<!-- parang:review:");
-    expect(String(reviews[0]!.body)).toContain("This pull request adds bounded semantic change summaries backed by sealed exact-head evidence.");
-    expect(String(reviews[0]!.body)).not.toContain("The five-axis review completed against the exact head");
+    expect(reviews).toHaveLength(0);
     const terminalSession = repositories.reviewControllerStatus().find((session) => session.state === "SUCCEEDED");
     if (!terminalSession) throw new Error("expected succeeded controller session");
     const jobStateBeforeTerminalCancel = database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job!.id)?.state;
@@ -155,8 +181,8 @@ test("explicit manual authority reviews an open PR without a bot reviewer assign
     expect(await runtime.discoverOpenPullRequests?.(repository)).toEqual([]);
     const description = createDescriptionObservationV1({ title: "Initial review", body: "Review body" });
     repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: base, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, projection: description.projection });
-    const snapshotId = repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
-    const queued = repositories.enqueueReviewForPassedHead(repository.id, 7, head, { baseSha: base, reviewConfigId: configId, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest }, snapshotId, true, 0, "manual");
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 7, head, "PASSED", undefined, false, sealedCiFingerprint(head, base));
+    const queued = repositories.enqueueReviewForPassedHead(repository.id, 7, head, { baseSha: base, reviewConfigId: configId, ciFingerprint: sealedCiFingerprint(head, base), observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest }, snapshotId, true, 0, "manual");
     expect(queued?.requestAuthority).toBe("manual");
     const claimed = repositories.claimNextReviewJob();
     expect(claimed?.requestAuthority).toBe("manual");
@@ -206,7 +232,7 @@ test("a summary bound to the wrong evidence fails closed without publication", a
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const queued = recordReview(repositories, "PASSED");
     if (!queued) throw new Error("expected queued review");
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected claimed review");
@@ -227,7 +253,7 @@ test("a malformed summary submission consumes the bounded validation retry then 
       gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, true),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected claimed review");
     await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected", summaryAttempts: [{ attempt: 1, evidenceToolInvoked: true, summaryToolInvoked: true, rejection: "summary_validation" }, { attempt: 2, evidenceToolInvoked: true, summaryToolInvoked: true, rejection: "summary_validation" }] } });
@@ -245,7 +271,7 @@ test("scheduler terminalizes summary rejection as a retryable failed job", async
       gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }, true),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const queued = recordReview(repositories, "PASSED");
     if (!queued) throw new Error("expected queued review");
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state).toBe("FAILED");
@@ -263,7 +289,7 @@ test("a validation rejection rereads evidence and succeeds with the new attempt 
       gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, false, true),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
     await runtime.executeReview(job);
     expect(invoked.value).toBe(4); expect(reviews).toHaveLength(1);
@@ -279,7 +305,7 @@ test("a receipt from the first attempt cannot authorize the second attempt", asy
       gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, true, true),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
     await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected" } });
     expect(invoked.value).toBe(4); expect(reviews).toEqual([]);
@@ -295,7 +321,7 @@ test("a summary transport failure is not retried", async () => {
       gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, false, false, true),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
     await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_runtime_transient" } });
     expect(invoked.value).toBe(2); expect(reviews).toEqual([]);
@@ -311,7 +337,7 @@ test("summary submission before the active attempt reads evidence fails closed",
       gateway: gateway(reviews), launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory(invoked, false, false, false, false, false, true),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     const job = repositories.claimNextReviewJob(); if (!job) throw new Error("expected claimed review");
     await expect(runtime.executeReview(job)).resolves.toMatchObject({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "controller_summary_rejected", summaryAttempts: [{ attempt: 1, evidenceToolInvoked: true, summaryToolInvoked: false, rejection: "evidence_tool_rejected" }, { attempt: 2, evidenceToolInvoked: true, summaryToolInvoked: false, rejection: "evidence_tool_rejected" }] } });
     expect(invoked.value).toBe(2); expect(reviews).toEqual([]);
@@ -332,7 +358,7 @@ test("#4720 retries failed synthesis when the current review request is newer th
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 4720, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const queued = recordReview(repositories, "PASSED", { pullRequestNumber: 4720 });
     if (!queued) throw new Error("expected #4720 review job");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected #4720 claimed review job");
@@ -342,8 +368,8 @@ test("#4720 retries failed synthesis when the current review request is newer th
     const live = await runtime.retryReviewJobRequest(failed, repository);
     expect(live).toMatchObject({ status: "requeued", baseSha: base });
     if (typeof live === "string") throw new Error("unexpected blocked retry result");
-    expect(repositories.retryFailedReviewJob(claimed.id, live.snapshotId, failed.priority, live.baseSha)).toBe("blocked_stale");
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "FAILED" });
+    expect(repositories.retryFailedReviewJob(claimed.id, live.snapshotId, failed.priority, live.baseSha)).toBe("requeued");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED" });
   } finally { database.close(); }
 });
 
@@ -358,7 +384,7 @@ test("a submitted review suppresses an older still-visible review request", asyn
       launchLane: async () => { throw new Error("already-reviewed head must not launch lanes"); },
       createWorktree: async () => { throw new Error("already-reviewed head must not create a worktree"); },
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
 
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(reviews).toEqual([]);
@@ -382,7 +408,7 @@ test("dashboard cancellation before formal submission prevents GitHub publicatio
       gateway: gateway(reviews), launchLane: cancellationLauncher, sessionFactory: fakeSessionFactory({ value: 0 }),
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }), materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected a claimed review job");
     jobId = job.id;
@@ -410,7 +436,7 @@ test("an oversized exact-head snapshot completes owner-confirmation once without
         throw new ExactHeadSnapshotError("Exact-head snapshot changed-path limit exceeded");
       },
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED");
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(snapshots).toBe(1);
     expect(launched).toBe(0);
@@ -439,7 +465,7 @@ test("inconclusive lanes remain lifecycle successes for synthesis but publish no
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
+    const queued = recordReview(repositories, "PASSED")!;
     const execution = await runtime.executeReview(repositories.claimNextReviewJob()!);
     expect(execution.verdict).toBe("OWNER_CONFIRMATION_REQUIRED");
     expect(reviews).toHaveLength(0);
@@ -511,7 +537,7 @@ test("#4784 all lanes preserve provider root errors, retry transient failures on
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const queued = recordReview(repositories, "PASSED");
     expect(queued).not.toBeNull();
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(invoked.value).toBe(0);
@@ -544,7 +570,7 @@ test("AbortError terminally cancels a production job without retry", async () =>
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
+    const queued = recordReview(repositories, "PASSED")!;
     const claimed = repositories.claimNextReviewJob()!;
     const execution = runtime.executeReview(claimed);
     await started;
@@ -581,7 +607,7 @@ test("a stale pre-controller head rolls over once to a stable latest head under 
       const runtime = await createProductionRuntime({ config: { ...config, repositories: [policyRepository] }, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
         gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
       } });
-      const old = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId })!;
+      const old = recordReview(repositories, "PASSED", { title: "Rollover", body: "Stable description" })!;
       const claimed = repositories.claimNextReviewJob()!;
       await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
       if (repositories.hasLiveReviewClaim(old.id, claimed.claimToken!)) repositories.cancelReviewJob(old.id, claimed.claimToken!, "Review job became stale before controller execution.");
@@ -622,7 +648,7 @@ test("a head that changes while rollover checks are observed is not queued", asy
     const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
       gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED", { title: "Second rollover description", body: "Stable description" });
     const claimed = repositories.claimNextReviewJob()!;
     await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(1);
@@ -655,7 +681,7 @@ test("a head change immediately before formal POST publishes nothing stale and q
       createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
       materializeSnapshot: async (input) => snapshot(input.generation),
     } });
-    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    recordReview(repositories, "PASSED", { title: "Rollover", body: "Stable description" });
     const claimed = repositories.claimNextReviewJob()!;
     await expect(runtime.executeReview(claimed)).resolves.toMatchObject({ completion: { kind: "stale_head" } });
     expect(posts).toBe(0);
@@ -695,7 +721,7 @@ test("production legacy migration queues failed CI exactly once when passed-CI g
 });
 
 
-test("migrated ambiguous publication marker resolves without a second POST", async () => {
+test("legacy ambiguous publication marker fails closed without a second POST", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -709,7 +735,7 @@ test("migrated ambiguous publication marker resolves without a second POST", asy
     const intent = repositories.upsertReviewPublicationIntent({ repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: base, reviewConfigId: configId, evidenceEpoch: "4".repeat(64), actionKey, verdict: "APPROVED", body, jobId: queued.id, state: "AMBIGUOUS" });
     const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
     if (!candidate) throw new Error("expected migration candidate");
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("reconciling");
+    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("terminal");
     let posts = 0;
     const api: GhGateway = {
       verifyUser: async () => ({ login: "parang-bot" }),
@@ -722,10 +748,11 @@ test("migrated ambiguous publication marker resolves without a second POST", asy
     };
     const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: { gateway: api, launchLane: authoritativeLauncher() } });
     if (!runtime.reconcileAmbiguousPublication) throw new Error("expected publication reconciler");
-    await runtime.reconcileAmbiguousPublication(configured, 7, head, "APPROVED", actionKey);
+    await expect(runtime.reconcileAmbiguousPublication(configured, 7, head, "APPROVED", actionKey)).rejects.toThrow("Ambiguous publication has no complete description identity");
     expect(posts).toBe(0);
-    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "COMPLETED", completion_code: "publication_reconciled" });
-    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("COMPLETED");
+    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "legacy_publication_unprovable" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("AMBIGUOUS");
   } finally { database.close(); }
 });
 
@@ -735,7 +762,7 @@ test("released confirmed-absent action requeues its ambiguous publication intent
     const repositories = new Repositories(database);
     const configured = { ...repository, id: "released-action-reconcile", requirePassedCi: false };
     repositories.upsertRepository(configured);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId });
+    const queued = recordReview(repositories, "PASSED", { repositoryId: configured.id });
     if (!queued) throw new Error("expected queued review");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected claimed review");
