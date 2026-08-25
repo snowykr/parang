@@ -139,6 +139,31 @@ export const CONTROLLER_LANES_RESTART_LIMIT = 25;
 const CONTROLLER_RESTART_EVENT = "review.controller_lanes.restarted";
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
 
+/** Authenticated exact-head observation used only by the edited lifecycle admission. */
+export interface AutomaticDescriptionEditAdmission {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly requestAuthority: "assignment";
+  readonly policyDigest?: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly status: CiStatus;
+  readonly running?: boolean;
+  readonly sourceUrl?: string;
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
+  readonly projection?: ReviewDescriptionProjection;
+}
+
+export type AutomaticDescriptionEditAdmissionOutcome =
+  | { readonly outcome: "unchanged" }
+  | { readonly outcome: "requeued"; readonly job: ReviewJob }
+  | { readonly outcome: "not_admitted" }
+  | { readonly outcome: "stale" };
+
 function validGitHubLogin(login: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login);
 }
@@ -1943,6 +1968,98 @@ export class RepositoryWork extends RepositoryLifecycle {
       "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE repository_id = ? AND (state = 'COMPLETED' OR state = 'FAILED' OR (state = 'CANCELLED' AND error IN ('cancelled_by_dashboard', 'cancelled_by_chat'))) ORDER BY finished_at DESC, rowid DESC LIMIT 100",
     ).all(repositoryId).map((row) => ({ repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha }));
   }
+
+  /**
+   * Atomically admits an authenticated PR-description edit for automatic work.
+   * Webhook prose is intentionally absent: only the refreshed two-digest
+   * identity and durable request/CI evidence participate in this transition.
+   */
+  reconcileAutomaticDescriptionEdit(input: AutomaticDescriptionEditAdmission): AutomaticDescriptionEditAdmissionOutcome {
+    if (input.requestAuthority !== "assignment") return { outcome: "not_admitted" };
+    if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1 || !/^[0-9a-f]{40}$/i.test(input.headSha) || !/^[0-9a-f]{40}$/i.test(input.baseSha) || !/^[0-9a-f]{64}$/i.test(input.reviewConfigId) || !descriptionIdentityIsCurrent({ observedDescriptionDigest: input.observedDescriptionDigest, projectionDigest: input.projectionDigest })) return { outcome: "stale" };
+    if (input.projection !== undefined) {
+      // Validate the bounded projection against the supplied digest before the
+      // transaction can mutate lifecycle state.
+      boundedReviewDescriptionProjection(input.projection, input.projectionDigest);
+    }
+    return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
+      const repository = this.getEnabledRepository(input.repositoryId);
+      if (!repository || (repository.reviewConfigId !== undefined && repository.reviewConfigId !== input.reviewConfigId)) return { outcome: "stale" };
+      const request = this.database.sqlite.query<{ request_epoch: string | null }, [string, number, string]>(
+        "SELECT request_epoch FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND cleared_at IS NULL",
+      ).get(input.repositoryId, input.pullRequestNumber, input.headSha);
+      if (!request) return { outcome: "not_admitted" };
+
+      const snapshotId = this.recordCiSnapshot(input.repositoryId, input.pullRequestNumber, input.headSha, input.status, input.sourceUrl, input.running === true, input.ciFingerprint);
+      if (input.projection !== undefined) this.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: input.repositoryId,
+        pullRequestNumber: input.pullRequestNumber,
+        headSha: input.headSha,
+        baseSha: input.baseSha,
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        projection: input.projection,
+      });
+
+      const current = this.database.sqlite.query<JobRow, [string, number, string]>(
+        "SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, finished_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, completion_code, retry_not_before, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+      ).get(input.repositoryId, input.pullRequestNumber, input.headSha);
+      if (current?.request_authority === "manual" && (current.state === "QUEUED" || current.state === "RUNNING")) return { outcome: "not_admitted" };
+      const identityMatches = current !== null && current !== undefined
+        && current.observed_description_digest?.toLowerCase() === input.observedDescriptionDigest.toLowerCase()
+        && current.projection_digest?.toLowerCase() === input.projectionDigest.toLowerCase();
+      if (identityMatches) return { outcome: "unchanged" };
+
+      // A changed identity supersedes every live automatic job for this PR,
+      // while the inherited cancellation primitive deliberately leaves manual
+      // work untouched.
+      const liveAutomatic = this.database.sqlite.query<{ id: string }, [string, number]>(
+        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND (request_authority IS NULL OR request_authority = 'assignment') AND state IN ('QUEUED', 'RUNNING')",
+      ).all(input.repositoryId, input.pullRequestNumber);
+      for (const row of liveAutomatic) this.cancelLiveReviewJob(row.id, "description_changed");
+      const manualLive = this.database.sqlite.query<{ id: string }, [string, number]>(
+        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
+      ).get(input.repositoryId, input.pullRequestNumber);
+      if (manualLive || (input.running === true) || (requiresPassedCi(repository) && input.status !== "PASSED")) return { outcome: "not_admitted" };
+
+      const requestEpoch = input.requestEpoch ?? request.request_epoch ?? undefined;
+      const policyDigest = input.policyDigest ?? input.reviewConfigId;
+      const identity: ReviewIdentity = {
+        baseSha: input.baseSha,
+        reviewConfigId: input.reviewConfigId,
+        policyDigest,
+        ...(requestEpoch === undefined ? {} : { requestEpoch }),
+        ...(input.ciFingerprint === undefined ? {} : { ciFingerprint: input.ciFingerprint }),
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+      };
+      const epoch = this.getReviewEvidenceEpoch(input.repositoryId, input.pullRequestNumber, input.headSha, identity, snapshotId);
+      const blockingLive = this.database.sqlite.query<{ id: string }, [string, number]>(
+        "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
+      ).get(input.repositoryId, input.pullRequestNumber);
+      if (blockingLive) return { outcome: "not_admitted" };
+      const requestedAt = now();
+      const job: ReviewJob = {
+        id: current !== null && current !== undefined && current.base_sha.toLowerCase() === input.baseSha.toLowerCase() && current.review_config_id === input.reviewConfigId ? current.id : randomUUID(), repositoryId: input.repositoryId, pullRequestNumber: input.pullRequestNumber, headSha: input.headSha, baseSha: input.baseSha, reviewConfigId: input.reviewConfigId,
+        state: "QUEUED", priority: 0, requestedAt, evidenceEpoch: epoch.digest,
+        ...(epoch.requestEpoch === undefined ? {} : { requestEpoch: epoch.requestEpoch }),
+        ...(epoch.ciFingerprint === undefined ? {} : { ciFingerprint: epoch.ciFingerprint }),
+        policyDigest,
+        observedDescriptionDigest: input.observedDescriptionDigest,
+        projectionDigest: input.projectionDigest,
+        requestAuthority: "assignment",
+      };
+      if (current !== null && current !== undefined && current.id === job.id) {
+        this.database.sqlite.query("UPDATE review_jobs SET ci_snapshot_id = ?, state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, policy_digest = ?, observed_description_digest = ?, projection_digest = ?, request_authority = 'assignment', completion_code = NULL, retry_not_before = NULL WHERE id = ?")
+          .run(snapshotId, job.priority, job.requestedAt, epoch.digest, job.requestEpoch ?? null, job.ciFingerprint ?? null, policyDigest, input.observedDescriptionDigest, input.projectionDigest, job.id);
+      } else {
+        this.database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id, state, priority, requested_at, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, request_authority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(job.id, job.repositoryId, job.pullRequestNumber, job.headSha, job.baseSha, job.reviewConfigId, snapshotId, job.state, job.priority, job.requestedAt, epoch.digest, job.requestEpoch ?? null, job.ciFingerprint ?? null, policyDigest, input.observedDescriptionDigest, input.projectionDigest, "assignment");
+      }
+      return { outcome: "requeued", job };
+    });
+  }
+
   recordCiAndEnqueue(repositoryId: string, pullRequestNumber: number, headSha: string, status: CiStatus, sourceUrl?: string, identity?: ReviewIdentity, running = false, force = false, priority = 0, authorizationFingerprint?: string): ReviewJob | null {
     return this.database.transaction(() => {
       const snapshotId = this.recordCiSnapshot(repositoryId, pullRequestNumber, headSha, status, sourceUrl, running, authorizationFingerprint ?? identity?.ciFingerprint);

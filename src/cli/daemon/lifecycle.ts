@@ -800,7 +800,7 @@ export async function dispatchDaemonWebhook(
             ? true
             : await runtime.isReviewRequested(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
         if (requested) {
-          if (action !== "closed" && action !== "review_request_removed" && action !== "converted_to_draft" && (action === "review_requested" || runtime.isReviewRequested !== undefined)) {
+          if (action !== "closed" && action !== "review_request_removed" && action !== "converted_to_draft" && action !== "edited" && (action === "review_requested" || runtime.isReviewRequested !== undefined)) {
             const payload = webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload) ? webhook.payload as Record<string, unknown> : undefined;
             const reviewRequest = payload?.review_request;
             const requestRecord = reviewRequest !== null && typeof reviewRequest === "object" && !Array.isArray(reviewRequest) ? reviewRequest as Record<string, unknown> : undefined;
@@ -808,6 +808,32 @@ export async function dispatchDaemonWebhook(
             repositories.upsertReviewRequest({ repositoryId: pending.repositoryId, pullRequestNumber: pending.pullRequestNumber, headSha: pending.headSha, ...(requestedAt === undefined ? {} : { requestedAt }), source: "webhook" });
           }
           const refreshed = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
+          if (action === "edited") {
+            if (refreshed) {
+              if (refreshed.repositoryId !== pending.repositoryId || refreshed.pullRequestNumber !== pending.pullRequestNumber || refreshed.headSha.toLowerCase() !== pending.headSha.toLowerCase()) throw new Error("CI refresh did not return the webhook pull request's exact head");
+              const runningAutomatic = repositories.listActiveReviewJobs(repository.id)
+                .filter((job) => job.pullRequestNumber === pending.pullRequestNumber && job.state === "RUNNING" && job.requestAuthority !== "manual")
+                .map((job) => job.id);
+              const outcome = repositories.reconcileAutomaticDescriptionEdit({
+                repositoryId: refreshed.repositoryId,
+                pullRequestNumber: refreshed.pullRequestNumber,
+                headSha: refreshed.headSha,
+                baseSha: refreshed.baseSha ?? "",
+                reviewConfigId: refreshed.reviewConfigId ?? repository.reviewConfigId ?? "",
+                requestAuthority: "assignment",
+                ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
+                ...(refreshed.reviewRequestAt === undefined ? {} : { requestEpoch: refreshed.reviewRequestAt }),
+                status: refreshed.status,
+                ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
+                ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
+                observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
+                projectionDigest: refreshed.projectionDigest ?? "",
+                ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
+              });
+              if (outcome.outcome !== "unchanged") for (const jobId of runningAutomatic) runtime.abortReviewJob?.(jobId, "PR description changed");
+              repositories.appendAudit(refreshed.repositoryId, "review.description_edit_admission", `${refreshed.pullRequestNumber}:${refreshed.headSha}`, { outcome: outcome.outcome });
+            }
+          } else {
           const invalidate = action === "closed" || action === "review_request_removed" || action === "converted_to_draft";
           const observation = invalidate && refreshed === undefined
             ? { ...pending, status: "CANCELLED" as const }
@@ -828,6 +854,7 @@ export async function dispatchDaemonWebhook(
           for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
           if (effective.status === "FAILED" && !effective.running) await runtime.publishCiFailure?.(effective);
           repositories.appendAudit(effective.repositoryId, "ci.refreshed", `${effective.pullRequestNumber}:${effective.headSha}`, { status: effective.status });
+          }
           }
         }
       }

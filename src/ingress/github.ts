@@ -82,6 +82,10 @@ export function githubWebhookReviewIntent(webhook: VerifiedGitHubWebhook, target
   const pr = object(payload?.pull_request);
   const sender = object(payload?.sender);
   const action = String(payload?.action);
+  // Description edits are lifecycle-only: the daemon revalidates the
+  // authenticated current observation before admission and this generic
+  // ingress must never manufacture a raw webhook review intent for them.
+  if (webhook.event === "pull_request" && action === "edited") return undefined;
   if (!payload || !repository || !pr || !sender ||
     (webhook.event === "pull_request" && !["opened", "reopened", "synchronize", "review_requested", "review_request_removed", "closed", "converted_to_draft", "ready_for_review"].includes(action)) ||
     (webhook.event === "pull_request_review" && !["submitted", "dismissed"].includes(action))) return undefined;

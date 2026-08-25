@@ -11,6 +11,7 @@ import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewInte
 import type { ParangConfig } from "../src/config/types.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
 const headSha = "a".repeat(40);
@@ -421,6 +422,102 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
   } finally {
     database.close();
   }
+});
+
+test("edited lifecycle ignores generic ingress and is idempotent for unchanged description identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const observation = createDescriptionObservationV1({ title: "Title", body: "Body" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-25T00:00:00.000Z" });
+    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
+      observedDescriptionDigest: observation.observedDescriptionDigest,
+      projectionDigest: observation.projection.projectionDigest,
+    });
+    if (!initial) throw new Error("expected initial automatic job");
+    const webhook = {
+      deliveryId: "edited-unchanged",
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
+        pull_request: { number: 7, html_url: "https://github.com/acme/widget/pull/7", head: { sha: headSha }, base: { sha: baseSha }, title: "webhook title must not be used", body: "webhook body must not be used" },
+        sender: { login: "owner" },
+      },
+    };
+    expect(githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories))).toBeUndefined();
+    let refreshes = 0;
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, {
+      isReviewRequested: async () => true,
+      refreshCi: async () => { refreshes += 1; return { repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, intentProjection: observation.projection }; },
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    }, webhook);
+    expect(refreshes).toBe(1);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ state: string; observed_description_digest: string | null }, [string]>("SELECT state, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ state: "QUEUED", observed_description_digest: observation.observedDescriptionDigest });
+  } finally { database.close(); }
+});
+
+test("edited lifecycle supersedes changed automatic identity once and leaves manual work untouched", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
+    const secondObservation = createDescriptionObservationV1({ title: "Title", body: "Second" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-25T00:00:00.000Z" });
+    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId!, observedDescriptionDigest: firstObservation.observedDescriptionDigest, projectionDigest: firstObservation.projection.projectionDigest });
+    if (!initial) throw new Error("expected initial automatic job");
+    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" }, sender: { login: "owner" } } });
+    const runtime = {
+      isReviewRequested: async () => true,
+      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: secondObservation.observedDescriptionDigest, projectionDigest: secondObservation.projection.projectionDigest, intentProjection: secondObservation.projection }),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    };
+    expect(githubWebhookReviewIntent(webhook("edited-changed"), durableGitHubTargets(repositories))).toBeUndefined();
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-changed"));
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-duplicate"));
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ state: string; request_authority: string; observed_description_digest: string | null }, [string]>("SELECT state, request_authority, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ state: "QUEUED", request_authority: "assignment", observed_description_digest: secondObservation.observedDescriptionDigest });
+    expect(database.sqlite.query<{ state: string; request_authority: string; observed_description_digest: string | null }, []>("SELECT state, request_authority, observed_description_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get()).toEqual({ state: "QUEUED", request_authority: "assignment", observed_description_digest: secondObservation.observedDescriptionDigest });
+  } finally { database.close(); }
+});
+
+test("edited lifecycle does not queue an automatic draft when the authoritative refresh is absent", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll" });
+    const webhook = { deliveryId: "edited-draft", event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha } }, sender: { login: "owner" } } };
+    expect(githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories))).toBeUndefined();
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, { isReviewRequested: async () => true, refreshCi: async () => undefined, executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }) }, webhook);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+  } finally { database.close(); }
+});
+
+test("edited lifecycle remains ignored and idempotent when assignment is absent", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    let refreshes = 0;
+    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha } }, sender: { login: "owner" } } });
+    const runtime = { isReviewRequested: async () => false, refreshCi: async () => { refreshes += 1; return undefined; }, executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }) };
+    expect(githubWebhookReviewIntent(webhook("edited-no-assignment"), durableGitHubTargets(repositories))).toBeUndefined();
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-no-assignment"));
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-no-assignment"));
+    expect(refreshes).toBe(0);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+  } finally { database.close(); }
 });
 test("review-requested webhook persists a fallback card before CI evidence exists", async () => {
   const database = new ParangDatabase(":memory:");
