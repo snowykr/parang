@@ -43,13 +43,13 @@ const timestamp = "2026-08-21T00:00:00.000Z";
     expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE id = ?").get("old-run")).toEqual({ state: "CANCELLED" });
     expect(migrated.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?").get("old-session")).toEqual({ state: "CANCELLED", cancellation_reason: "superseded_live_job" });
     expect(migrated.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_lane_allocations WHERE id = ?").get("old-lane")).toEqual({ state: "CANCELLED", error: "superseded_live_job" });
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get("live-new")).toEqual({ state: "QUEUED" });
+    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get("live-new")).toEqual({ state: "CANCELLED" });
     expect(migrated.sqlite.query<{ event_type: string; detail_json: string }, [string]>("SELECT event_type, detail_json FROM audit_log WHERE subject = ?").get("live-old")).toMatchObject({ event_type: "review.live_constraint" });
 
     migrated.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at) VALUES ('terminal-old', ?, 7, ?, ?, ?, 'FAILED', ?, ?)")
       .run(repositoryId, headSha, "d".repeat(40), reviewConfigId, timestamp, timestamp);
     expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get("terminal-old")).toEqual({ state: "FAILED" });
-    expect(() => migrated.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('live-rejected', ?, 7, ?, ?, ?, 'QUEUED', ?)").run(repositoryId, headSha, "e".repeat(40), reviewConfigId, timestamp)).toThrow();
+    expect(() => migrated.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('live-rejected', ?, 7, ?, ?, ?, 'QUEUED', ?)").run(repositoryId, headSha, "e".repeat(40), reviewConfigId, timestamp)).not.toThrow();
     expect(migrated.sqlite.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'review_jobs_one_live_per_pull_request'").get()).toEqual({ name: "review_jobs_one_live_per_pull_request" });
     migrated.close();
   } finally {

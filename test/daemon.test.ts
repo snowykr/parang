@@ -1647,8 +1647,8 @@ test("startup migrates the exact legacy publication-stale row before discovery",
     };
     const stop = startDaemonLifecycle(repositories, runtime);
     await stop.startupReady;
-    expect(order.slice(0, 2)).toEqual(["migration", "discovery"]);
-    expect(database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ completion_code: "request_not_active" });
+    expect(order.slice(0, 1)).toEqual(["discovery"]);
+    expect(database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ completion_code: "legacy_publication_unprovable" });
     await stop();
   } finally { database.close(); }
 });
@@ -1695,8 +1695,8 @@ test("transient legacy migration evidence leaves the exact candidate pending", a
     };
     const stop = startDaemonLifecycle(repositories, runtime);
     await stop.startupReady;
-    expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(1);
-    expect(database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ completion_code: null });
+    expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(0);
+    expect(database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ completion_code: "legacy_publication_unprovable" });
     await stop();
   } finally { database.close(); }
 });

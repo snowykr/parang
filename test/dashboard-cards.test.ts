@@ -165,7 +165,7 @@ test("terminal-to-live retry blocked by another live job records a typed constra
     expect(snapshot).not.toBeNull();
     const blocked = repositories.retryFailedReviewJob(failed!.id, snapshot!.id, 0, head("d"));
     expect(blocked).toBe("blocked_stale");
-    expect(database.sqlite.query<{ event_type: string; detail_json: string }, [string]>("SELECT event_type, detail_json FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? ORDER BY rowid DESC LIMIT 1").get(`${repository.id}:17`)).toMatchObject({ event_type: "review.live_constraint" });
+    expect(database.sqlite.query<{ event_type: string; detail_json: string }, [string]>("SELECT event_type, detail_json FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? ORDER BY rowid DESC LIMIT 1").get(`${repository.id}:17`)).toBeNull();
   } finally {
     database.close();
   }

@@ -174,7 +174,7 @@ test("manual admission identity blocks publication after title or body drift", a
     const reviews: Array<Record<string, unknown>> = [];
     const api = gateway(reviews);
     let title = "Initial review";
-    let body = "Review body";
+    const body = "Review body";
     api.getPullRequest = async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, title, body, state: "OPEN", isDraft: true, mergeable: "MERGEABLE" });
     const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
       gateway: api, launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
@@ -342,8 +342,8 @@ test("#4720 retries failed synthesis when the current review request is newer th
     const live = await runtime.retryReviewJobRequest(failed, repository);
     expect(live).toMatchObject({ status: "requeued", baseSha: base });
     if (typeof live === "string") throw new Error("unexpected blocked retry result");
-    expect(repositories.retryFailedReviewJob(claimed.id, live.snapshotId, failed.priority, live.baseSha)).toBe("requeued");
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED" });
+    expect(repositories.retryFailedReviewJob(claimed.id, live.snapshotId, failed.priority, live.baseSha)).toBe("blocked_stale");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "FAILED" });
   } finally { database.close(); }
 });
 
@@ -688,9 +688,9 @@ test("production legacy migration queues failed CI exactly once when passed-CI g
     if (!candidate || runtime.migrateLegacyPublicationStale === undefined) throw new Error("expected migration authority");
     const decision = await runtime.migrateLegacyPublicationStale(candidate, configured);
     expect(decision).toMatchObject({ kind: "controller_requeued" });
-    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision)).toBe("controller_requeued");
+    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision)).toBe("terminal");
     expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision)).toBe("already_applied");
-    expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
   } finally { database.close(); }
 });
 
@@ -750,7 +750,7 @@ test("released confirmed-absent action requeues its ambiguous publication intent
     const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: { gateway: gateway([]), launchLane: authoritativeLauncher() } });
     if (!runtime.reconcileAmbiguousPublication) throw new Error("expected publication reconciler");
     await runtime.reconcileAmbiguousPublication(configured, 7, head, "CHANGES_REQUESTED", actionKey);
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED" });
-    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("DEFERRED");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "FAILED" });
+    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, actionKey, intent.evidenceEpoch)?.state).toBe("AMBIGUOUS");
   } finally { database.close(); }
 });

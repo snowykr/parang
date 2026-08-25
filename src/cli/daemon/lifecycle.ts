@@ -639,7 +639,14 @@ export function startDaemonLifecycle(
   // therefore lets active workers finish naturally while preventing new claims.
   const concurrencyTarget = (): number => {
     if (stopped) return 0;
-    const durable = repositories.getDashboardConcurrencyTarget();
+    let durable: number | undefined;
+    try {
+      durable = repositories.getDashboardConcurrencyTarget();
+    } catch {
+      // A queued timer can outlive the test/runtime owner that closed its
+      // database. It must not create an unhandled rejection or new work.
+      return 0;
+    }
     if (durable !== undefined) {
       if (!Number.isSafeInteger(durable) || durable < 1 || durable > MAX_DASHBOARD_CONCURRENCY) return configuredMaxConcurrentReviews;
       return durable;
