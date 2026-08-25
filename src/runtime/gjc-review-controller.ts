@@ -7,8 +7,9 @@ import type { LaneAllocationRequest, LaneRetryPermit, ReviewGeneration } from ".
 import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import { GjcControllerEvents } from "./gjc-controller-events.js";
 import { createGjcControllerSession, type GjcControllerSessionFactory } from "./gjc-controller-session.js";
-import { buildControllerChangeEvidence, controllerEvidenceDigest, ControllerChangeSummaryValidationError, type ControllerSummaryAttemptDiagnostic, GJC_CONTROLLER_LANE_TASKS, GjcControllerSummaryRejectedError, synthesizeControllerResults, validateControllerChangeSummary } from "./review-controller-contract.js";
+import { buildControllerChangeEvidence, controllerEvidenceDigest, ControllerChangeSummaryValidationError, type ControllerHostProvenanceContextV1, type ControllerSummaryAttemptDiagnostic, GJC_CONTROLLER_LANE_TASKS, GjcControllerSummaryRejectedError, synthesizeControllerResults, validateControllerA1Provenance, validateControllerChangeSummary } from "./review-controller-contract.js";
 import { sha256Hex } from "../contracts/canonical.js";
+import type { GjcLaneCoverageProof } from "./gjc-lane-broker.js";
 
 import { parseControllerChangeSummarySubmissionV1, parseControllerSynthesisDecisionV2 } from "../../contracts/review-controller-v1/schemas.js";
 import { GjcControllerCapabilities } from "./gjc-controller-capabilities.js";
@@ -114,6 +115,9 @@ export interface GjcLaneLaunch {
   readonly sdkSessionId: string;
   readonly sdkTaskId: string;
   readonly result: ControllerLaneResultV1;
+  /** Host broker receipts retained for controller-side provenance validation. */
+  readonly coverageProof?: GjcLaneCoverageProof;
+  readonly coverage?: GjcLaneCoverageProof;
 }
 export type GjcLaneLauncher = (input: {
   readonly allocationId: string;
@@ -133,6 +137,7 @@ export type GjcLaneLauncher = (input: {
 export class GjcReviewController {
   readonly events: GjcControllerEvents;
   private readonly failures: GjcLaneExhaustionDiagnostic[] = [];
+  private readonly coverageProofs = new Map<ReviewLaneV1, GjcLaneCoverageProof | undefined>();
   constructor(private readonly stores: Repositories, private readonly launcher: GjcLaneLauncher, private readonly maxAttempts = 2, private readonly metrics?: ControlPlaneMetrics) {
     this.events = new GjcControllerEvents(stores);
   }
@@ -141,8 +146,13 @@ export class GjcReviewController {
     return Object.freeze([...this.failures].sort((left, right) => left.lane.localeCompare(right.lane) || left.attempt - right.attempt));
   }
 
+  get hostCoverageProofs(): ReadonlyMap<ReviewLaneV1, GjcLaneCoverageProof | undefined> {
+    return new Map(this.coverageProofs);
+  }
+
   async run(generation: ReviewGeneration, controllerSessionId: string, controllerTaskId: string, preset: string, snapshot: ReviewFactSnapshotV1, signal: AbortSignal): Promise<readonly ControllerLaneResultV1[]> {
     this.failures.length = 0;
+    this.coverageProofs.clear();
     if (!preset.trim()) throw new Error("controller requires an effective preset");
     if (snapshot.generation !== String(generation.generation) || snapshot.headSha !== generation.headSha || snapshot.baseSha !== generation.baseSha) {
       throw new Error("controller requires an exact-head snapshot for its generation");
@@ -170,7 +180,10 @@ export class GjcReviewController {
           throw new Error(`lane ${lane} durable resume rejected: ${outcome.reason}`);
         }
         if (outcome.kind === "owned") throw new Error(`lane ${lane} is owned by another live allocation`);
-        if (outcome.kind === "adopted") return outcome.artifact as ControllerLaneResultV1;
+        if (outcome.kind === "adopted") {
+          this.coverageProofs.set(lane, undefined);
+          return outcome.artifact as ControllerLaneResultV1;
+        }
         if (outcome.kind === "exhausted") {
           const allocation = outcome.allocation;
           const detail = outcome.detail !== null && typeof outcome.detail === "object" && !Array.isArray(outcome.detail) ? outcome.detail as Record<string, unknown> : undefined;
@@ -223,6 +236,8 @@ export class GjcReviewController {
           }
           if (launched.protocolSessionNonce !== allocation.protocolSessionNonce || launched.protocolLaneNonce !== allocation.protocolLaneNonce) throw new Error("lane returned an unreserved protocol authority nonce");
           if (!launched.sdkSessionId || !launched.sdkTaskId) throw new Error("lane returned no SDK lifecycle identity");
+          const launchResult = launched.result as ControllerLaneResultV1 & { readonly coverageProof?: GjcLaneCoverageProof; readonly coverage?: GjcLaneCoverageProof };
+          this.coverageProofs.set(lane, launched.coverageProof ?? launched.coverage ?? launchResult.coverageProof ?? launchResult.coverage);
           const state = launched.result.status === "COMPLETE" || launched.result.status === "INCONCLUSIVE" ? "SUCCEEDED" : launched.result.status === "CANCELLED" ? "CANCELLED" : "FAILED";
           this.events.terminal(allocation, launched.protocolSessionNonce, launched.protocolLaneNonce, launched.sdkSessionId, launched.sdkTaskId, state, launched.result);
           consumed = true;
@@ -336,6 +351,7 @@ export async function runGjcReviewController(input: {
   let laneResults: readonly ControllerLaneResultV1[] | undefined;
   let workflow: Promise<readonly ControllerLaneResultV1[]> | undefined;
   const controller = new GjcReviewController(input.stores, input.launchLane, 2, input.metrics);
+  const hostProvenanceContext = (): ControllerHostProvenanceContextV1 => ({ snapshot: input.snapshot, coverageProofs: controller.hostCoverageProofs });
   const changeEvidence = buildControllerChangeEvidence(input.snapshot);
   const customTools = new GjcControllerCapabilities({
     stores: input.stores,
@@ -346,7 +362,7 @@ export async function runGjcReviewController(input: {
       if (admittedLanes) throw new Error("controller may admit lanes exactly once");
       admittedLanes = true;
       workflow = controller.run(input.generation, controllerSessionId, input.controllerTaskId, input.preset, input.snapshot, abortController);
-      laneResults = await workflow;
+      laneResults = validateControllerA1Provenance(await workflow, hostProvenanceContext());
       if (laneResults.some((result) => result.status !== "COMPLETE" && result.status !== "INCONCLUSIVE")) {
         const exhaustionDetail = { lanes: controller.laneExhaustionDiagnostics } as unknown as import("../contracts/canonical.js").JsonValue;
         input.stores.failReviewGeneration(input.generation, "All lanes exhausted or produced non-retryable failures; synthesis was not attempted", exhaustionDetail);
@@ -405,7 +421,7 @@ export async function runGjcReviewController(input: {
         const results = laneResults ?? await workflow!;
         const expectedEvidenceDigest = controllerEvidenceDigest(input.snapshot.digest, results);
         if (parsed.evidenceDigest !== expectedEvidenceDigest) throw new Error("controller synthesis evidence digest does not bind the current A1-A5 artifacts and snapshot");
-        const safety = synthesizeControllerResults(results);
+        const safety = synthesizeControllerResults(results, hostProvenanceContext());
         if (parsed.decision !== safety.decision || REVIEW_LANES_V1.some((lane) => parsed.axisVerdicts[lane] !== safety.axisVerdicts[lane])) throw new Error("controller synthesis must use the deterministic lane verdicts");
         if (parsed.changeSummary !== acceptedChangeSummary) throw new Error("controller synthesis must use the accepted change summary");
         if (!input.stores.allCurrentLanesSucceeded(controllerSessionId!, input.generation.generation)) throw new Error("synthesis rejected: lanes are not all current successes");
@@ -528,7 +544,7 @@ export async function runGjcReviewController(input: {
       }
     }
     if (acceptedChangeSummary === undefined) throw new GjcControllerSummaryRejectedError(undefined, summaryAttemptDiagnostics);
-    const deterministicDecision = { ...synthesizeControllerResults(laneResults!), schemaVersion: 2 as const, changeSummary: acceptedChangeSummary };
+    const deterministicDecision = { ...synthesizeControllerResults(laneResults!, hostProvenanceContext()), schemaVersion: 2 as const, changeSummary: acceptedChangeSummary };
     await executeHostTool(synthesisTool, deterministicDecision as unknown as Record<string, unknown>);
     await executeHostTool(formalTool);
     if (!admittedLanes || !artifactsRead || acceptedChangeSummary === undefined || !synthesized || !submitted || !decision) throw new Error("controller omitted a required closed workflow step");

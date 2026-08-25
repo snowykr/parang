@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
-import { buildControllerChangeEvidence, GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults, validateControllerChangeSummary } from "../src/runtime/review-controller-contract.js";
+import { buildControllerChangeEvidence, GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults, validateControllerA1Provenance, validateControllerChangeSummary } from "../src/runtime/review-controller-contract.js";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { ControllerFindingV1 } from "../contracts/review-controller-v1/contract.js";
 
 test("controller defines fixed A1-A5 lane tasks and closed synthesis", () => {
   expect(Object.keys(GJC_CONTROLLER_LANE_TASKS)).toEqual(["A1", "A2", "A3", "A4", "A5"]);
@@ -25,6 +27,54 @@ test("controller defines fixed A1-A5 lane tasks and closed synthesis", () => {
     axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
   });
   expect(() => synthesizeControllerResults(results.slice(0, 4))).toThrow("exactly one current result");
+});
+
+test("host validation removes invalid A1 claim findings without changing generic lane findings", () => {
+  const intent = createDescriptionObservationV1({ title: "Add cache", body: "Keep cache invalidation after writes." }).projection;
+  const file = new TextEncoder().encode("export function cache() {\n  return true;\n}\n");
+  const snapshot = createReviewFactSnapshotV1({
+    repository: { owner: "acme", name: "widget" }, pullRequestNumber: 1,
+    headSha: "a".repeat(40), baseSha: "b".repeat(40), generation: "1", manifest: [], diff: new Uint8Array(),
+    files: new Map([["src/cache.ts", file]]), ciSummary: {}, prMetadata: {}, intentProjection: intent,
+  });
+  const result = (lane: "A1" | "A2" | "A3" | "A4" | "A5") => ({
+    schemaVersion: 1 as const, allocationId: lane, generation: "1", lane, status: "COMPLETE" as const,
+    snapshotDigest: snapshot.digest, output: lane, outputDigest: "a".repeat(64), findings: [] as ControllerFindingV1[], limitations: [], coverage: "complete",
+  });
+  const a1 = result("A1");
+  a1.findings = [{ priority: "P1", text: "Claim mismatch || evil.ts:900 || Do not trust this reference.", provenance: {
+    kind: "claim_implementation_mismatch", lane: "A1",
+    intent: { field: "title", projectionDigest: intent.projectionDigest, startByte: 0, endByte: 3, receiptSequence: 0 },
+    implementation: { path: "evil.ts", startByte: 0, endByte: 4, receiptSequence: 1 },
+  } }];
+  const a2 = result("A2");
+  a2.findings = [{ priority: "P1", text: "Generic issue || src/cache.ts:1 || Keep the guard." }];
+  const results = [a1, a2, result("A3"), result("A4"), result("A5")];
+  const coverage = { manifestRead: true, prMetadataRead: true, intentProjectionRead: true, ciSummaryRead: true, diffRanges: [], diffByteLength: 0, complete: true, receipts: [
+    { sequence: 0, operation: "intent_projection" as const, offset: 0, bytesRead: 1, eof: true, snapshotDigest: snapshot.digest },
+    { sequence: 1, operation: "read_file" as const, path: "src/cache.ts", offset: 0, bytesRead: file.byteLength, eof: true, snapshotDigest: snapshot.digest },
+  ] };
+  const validated = validateControllerA1Provenance(results, { snapshot, coverageProofs: new Map([["A1", coverage]]) });
+  expect(validated[0]!.findings).toEqual([]);
+  expect(validated[0]!.limitations).toContain("A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.");
+  expect(validated[1]!.findings).toHaveLength(1);
+  expect(synthesizeControllerResults(results, { snapshot, coverageProofs: new Map([["A1", coverage]]) })).toMatchObject({ decision: "CHANGES_REQUESTED", findings: [{ text: "Generic issue || src/cache.ts:1 || Keep the guard." }] });
+});
+
+test("host validation accepts only scalar-boundary intent spans and rewrites citations from head bytes", () => {
+  const intent = createDescriptionObservationV1({ title: "Add 🚀 cache", body: "Keep cache invalidation." }).projection;
+  const file = new TextEncoder().encode("export function cache() {\n  return true;\n}\n");
+  const snapshot = createReviewFactSnapshotV1({ repository: { owner: "acme", name: "widget" }, pullRequestNumber: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), generation: "1", manifest: [], diff: new Uint8Array(), files: new Map([["src/cache.ts", file]]), ciSummary: {}, prMetadata: {}, intentProjection: intent });
+  const result = { schemaVersion: 1 as const, allocationId: "a1", generation: "1", lane: "A1" as const, status: "COMPLETE" as const, snapshotDigest: snapshot.digest, output: "A1", outputDigest: "a".repeat(64), findings: [{ priority: "P1" as const, text: "Claim || model.ts:99 || Align behavior.", provenance: { kind: "claim_implementation_mismatch" as const, lane: "A1" as const, intent: { field: "title" as const, projectionDigest: intent.projectionDigest, startByte: 0, endByte: new TextEncoder().encode("Add ").byteLength, receiptSequence: 0 }, implementation: { path: "src/cache.ts", startByte: 28, endByte: 40, receiptSequence: 1 } } }], limitations: [], coverage: "complete" };
+  const coverage = { manifestRead: true, prMetadataRead: true, intentProjectionRead: true, ciSummaryRead: true, diffRanges: [], diffByteLength: 0, complete: true, receipts: [
+    { sequence: 0, operation: "intent_projection" as const, offset: 0, bytesRead: 1, eof: true, snapshotDigest: snapshot.digest },
+    { sequence: 1, operation: "read_file" as const, path: "src/cache.ts", offset: 0, bytesRead: file.byteLength, eof: true, snapshotDigest: snapshot.digest },
+  ] };
+  const validated = validateControllerA1Provenance([result], { snapshot, coverageProofs: new Map([["A1", coverage]]) });
+  expect(validated[0]!.findings[0]!.text).toContain("src/cache.ts:2");
+  expect(validated[0]!.findings[0]!.text).toContain("Host excerpt: return true;");
+  const invalid = validateControllerA1Provenance([{ ...result, findings: [{ ...result.findings[0]!, provenance: { ...result.findings[0]!.provenance, intent: { ...result.findings[0]!.provenance.intent, startByte: 5, endByte: 6 } } }] }], { snapshot, coverageProofs: new Map([["A1", coverage]]) });
+  expect(invalid[0]!.findings).toEqual([]);
 });
 
 test("change evidence projection is canonical, bounded, and excludes CI metadata", () => {

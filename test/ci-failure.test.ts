@@ -266,6 +266,29 @@ test("formal rendering follows the reference section order and preserves only va
   expect(rendered.match(/CI is pending for integration coverage/g)).toHaveLength(1);
 });
 
+test("A1 renderer derives references and excerpts from host bytes instead of model coordinates", () => {
+  const file = new TextEncoder().encode("first line\nconst guarded = true;\nlast line\n");
+  const rendered = renderFormalReview({
+    verdict: "CHANGES_REQUESTED", summary: "A change is required.",
+    findings: [{
+      priority: "P1", text: "Claim mismatch || attacker.ts:999 || Keep the behavior aligned.",
+      provenance: {
+        kind: "claim_implementation_mismatch", lane: "A1",
+        intent: { field: "title", projectionDigest: "a".repeat(64), startByte: 0, endByte: 1, receiptSequence: 0 },
+        implementation: { path: "src/guard.ts", startByte: 11, endByte: 32, receiptSequence: 1 },
+      },
+    }],
+    verification: [], limitations: [],
+    axisCoverage: { A1: "Reviewed.", A2: "Reviewed.", A3: "Reviewed.", A4: "Reviewed.", A5: "Reviewed." },
+    axisVerdicts: { A1: "CHANGES_REQUESTED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    reviewedHeadSha: headSha, baseSha, evidenceDigest: "f".repeat(64), marker: `review:${headSha}`,
+    hostSnapshot: { files: new Map([["src/guard.ts", file]]) },
+  });
+  expect(rendered).toContain("`src/guard.ts:2`");
+  expect(rendered).toContain("**Excerpt:** `const guarded = true;`");
+  expect(rendered).not.toContain("attacker.ts:999");
+});
+
 test("formal CI summaries do not dump passing or pending check names", () => {
   const rendered = renderFormalReview({
     verdict: "APPROVED", summary: "Reviewed.", findings: [], verification: ["CI results were observed."],

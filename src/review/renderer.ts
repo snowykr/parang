@@ -1,5 +1,11 @@
+import type { ControllerFindingProvenanceV1 } from "../../contracts/review-controller-v1/contract.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+export interface FormalReviewHostSnapshot {
+  readonly files: ReadonlyMap<string, Uint8Array>;
+}
 
 export interface CiFailureRenderInput {
   readonly reviewedHeadSha: string;
@@ -12,7 +18,7 @@ export interface CiFailureRenderInput {
 export interface FormalReviewRenderInput {
   readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
   readonly summary: string;
-  readonly findings: readonly { readonly priority: "P0" | "P1" | "P2" | "P3"; readonly text: string }[];
+  readonly findings: readonly { readonly priority: "P0" | "P1" | "P2" | "P3"; readonly text: string; readonly provenance?: ControllerFindingProvenanceV1 }[];
   readonly verification: readonly string[];
   readonly ciChecks?: readonly { readonly name: string; readonly state: string; readonly bucket: string; readonly link?: string | null }[];
   readonly limitations: readonly string[];
@@ -22,6 +28,11 @@ export interface FormalReviewRenderInput {
   readonly baseSha: string;
   readonly evidenceDigest: string;
   readonly marker: string;
+  /** Optional host snapshot used to derive A1 citations and excerpts. */
+  readonly hostSnapshot?: FormalReviewHostSnapshot;
+  /** Alias retained for callers that already name the sealed input snapshot. */
+  readonly snapshot?: FormalReviewHostSnapshot;
+  readonly hostFiles?: ReadonlyMap<string, Uint8Array>;
 }
 
 export function neutralizeUntrustedText(value: string): string {
@@ -49,7 +60,8 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     if (!normalized) return "None.";
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };
-  const findings = input.findings.slice(0, 50).map((finding, index) => renderFinding(finding, index + 1, clean));
+  const hostSnapshot = input.hostSnapshot ?? input.snapshot ?? (input.hostFiles === undefined ? undefined : { files: input.hostFiles });
+  const findings = input.findings.slice(0, 50).map((finding, index) => renderFinding(finding, index + 1, clean, hostSnapshot));
   const verification = input.verification.slice(0, 25).map((item) => `- ${clean(item, 512)}`);
   const checks = renderCiSummary(input.ciChecks ?? [], clean);
   const limitations = [...new Set(input.limitations.map((item) => clean(item, 512)).filter((item) => item !== "None."))].slice(0, 25).map((item) => `- ${item}`);
@@ -89,7 +101,20 @@ function renderFinding(
   finding: FormalReviewRenderInput["findings"][number],
   index: number,
   clean: (value: string, limit?: number) => string,
+  hostSnapshot?: FormalReviewHostSnapshot,
 ): string {
+  if (finding.provenance !== undefined) {
+    const host = hostFindingReference(finding.provenance, hostSnapshot);
+    if (host !== undefined) {
+      const parts = finding.text.split(" || ");
+      const title = clean(parts[0] ?? "Finding", 256).replace(/[.\s]+$/, "") || "Finding";
+      const detail = clean(parts.length >= 3 ? parts.slice(2).join(" || ") : finding.text, 2_500).replace(/\s+Host excerpt: [\s\S]*$/i, "").replace(/\\`/g, "`").replace(/```/g, "\\`\\`\\`");
+      return `${index}. **[${finding.priority}] ${title}.**  \n   **Reference:** \`${clean(host.reference, 512)}\`  \n   ${detail}${host.excerpt ? `  \n   **Excerpt:** \`${clean(host.excerpt, 512)}\`` : ""}`;
+    }
+    // A provenance-bearing finding without host bytes cannot safely render a
+    // model-supplied path or line reference.
+    return `${index}. **[${finding.priority}]** ${clean(finding.text.split(" || ")[0] ?? finding.text)}`;
+  }
   const parts = finding.text.split(" || ");
   if (parts.length === 3 && /^[^\s:][^:]*:\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)*$/.test(parts[1]!)) {
     const title = clean(parts[0]!, 256).replace(/[.\s]+$/, "") || "Finding";
@@ -97,6 +122,35 @@ function renderFinding(
     return `${index}. **[${finding.priority}] ${title}.**  \n   **Reference:** \`${clean(parts[1]!, 512)}\`  \n   ${detail}`;
   }
   return `${index}. **[${finding.priority}]** ${clean(finding.text)}`;
+}
+
+function hostFindingReference(
+  provenance: ControllerFindingProvenanceV1,
+  hostSnapshot: FormalReviewHostSnapshot | undefined,
+): { readonly reference: string; readonly excerpt: string } | undefined {
+  if (hostSnapshot === undefined || provenance === null || typeof provenance !== "object" || provenance.lane !== "A1" || provenance.kind !== "claim_implementation_mismatch" || provenance.implementation === null || typeof provenance.implementation !== "object" || typeof provenance.implementation.path !== "string" || !Number.isSafeInteger(provenance.implementation.startByte) || !Number.isSafeInteger(provenance.implementation.endByte)) return undefined;
+  const bytes = hostSnapshot.files.get(provenance.implementation.path);
+  if (bytes === undefined || bytes.includes(0)) return undefined;
+  const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  try {
+    strictDecoder.decode(bytes);
+  } catch {
+    return undefined;
+  }
+  if (provenance.implementation.startByte < 0 || provenance.implementation.endByte <= provenance.implementation.startByte || provenance.implementation.endByte > bytes.byteLength) return undefined;
+  let prefix: string;
+  let through: string;
+  let excerpt: string;
+  try {
+    prefix = strictDecoder.decode(bytes.slice(0, provenance.implementation.startByte));
+    through = strictDecoder.decode(bytes.slice(0, provenance.implementation.endByte - 1));
+    excerpt = strictDecoder.decode(bytes.slice(provenance.implementation.startByte, provenance.implementation.endByte));
+  } catch {
+    return undefined;
+  }
+  const startLine = 1 + (prefix.match(/\n/g)?.length ?? 0);
+  const endLine = 1 + (through.match(/\n/g)?.length ?? 0);
+  return { reference: `${provenance.implementation.path}:${startLine}${endLine === startLine ? "" : `-${endLine}`}`, excerpt: excerpt.replace(/\r\n?/g, "\n").replace(/\n+/g, " ").trim().slice(0, 512) };
 }
 
 function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
