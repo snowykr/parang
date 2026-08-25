@@ -17,7 +17,7 @@ export interface DaemonDiagnostic {
   readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup"; readonly error: unknown;
 }
 export interface DaemonRuntime {
-  readonly refreshCi: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string) => Promise<CiObservation | undefined>;
+  readonly refreshCi: (repository: RepositoryConfig, pullRequestNumber: number, headSha: string, allowDraft?: boolean) => Promise<CiObservation | undefined>;
   readonly refreshCiBatch?: (repository: RepositoryConfig, pending: readonly { readonly pullRequestNumber: number; readonly headSha: string }[]) => Promise<ReadonlyMap<string, CiObservation | undefined>>;
   readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
@@ -507,7 +507,13 @@ export function startDaemonLifecycle(
             continue;
           }
           for (const entry of eligible) refreshedExactHeads.add(`${entry.pending.repositoryId}:${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`);
-          const refreshed = await runtime.refreshCiBatch(eligible[0]!.repository, eligible.map((entry) => ({ pullRequestNumber: entry.pending.pullRequestNumber, headSha: entry.pending.headSha })));
+          const manualPending = eligible.some((entry) => entry.pending.requestAuthority === "manual");
+          const refreshed = manualPending
+            ? new Map(await Promise.all(eligible.map(async (entry) => {
+                const observation = await runtime.refreshCi(entry.repository, entry.pending.pullRequestNumber, entry.pending.headSha, entry.pending.requestAuthority === "manual");
+                return [`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`, observation] as const;
+              })))
+            : await runtime.refreshCiBatch(eligible[0]!.repository, eligible.map((entry) => ({ pullRequestNumber: entry.pending.pullRequestNumber, headSha: entry.pending.headSha })));
           if (stopped) break;
           for (const entry of eligible) {
             const observation = refreshed.get(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`);
@@ -535,7 +541,7 @@ export function startDaemonLifecycle(
           repositories.clearReviewRequest(pending.repositoryId, pending.pullRequestNumber, "Review request is no longer active", pending.headSha);
           continue;
         }
-        const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha);
+        const observation = await runtime.refreshCi(policyRepository(repository), pending.pullRequestNumber, pending.headSha, pending.requestAuthority === "manual");
         if (stopped) break;
         if (!observation) continue;
         if (observation.repositoryId !== pending.repositoryId || observation.pullRequestNumber !== pending.pullRequestNumber || observation.headSha !== pending.headSha) {

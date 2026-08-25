@@ -30,6 +30,8 @@ export interface PublicationDependencies {
   readonly body: string;
   /** Publish a PR comment rather than an unavailable self-review. */
   readonly commentOnSelfReview?: boolean;
+  /** Allow explicit manual draft reviews to fall back to an issue comment. */
+  readonly allowDraft?: boolean;
   /** Overrides verdict-scoped deduplication for a distinct publication generation. */
   actionKey?: string;
   /** Durable job which owns this publication reservation. */
@@ -107,7 +109,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     // classifying this as a duplicate; live owners remain protected.
     repositories.reconcileExpiredLeases?.();
     try {
-      const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview);
+      const existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview, false, dependencies.allowDraft);
       if (existing) {
         if (repositories.releaseAmbiguousActionReservation(repositoryId, pr.number, pr.headSha, actionKey)) {
           const recovered = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, { body: dependencies.body }, undefined, dependencies.jobId, dependencies.evidenceEpoch);
@@ -148,7 +150,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     }
     let existing: PublishedVerdict | null;
     try {
-      existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview);
+      existing = await findPublishedVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview, false, dependencies.allowDraft);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         repositories.releaseActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
@@ -197,7 +199,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
     }
     const publication = await withActionHeartbeat(
       () => repositories.heartbeatActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken),
-      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview),
+      async () => publishVerdict(dependencies.gateway, verdict, pr, dependencies.body, dependencies.commentOnSelfReview, dependencies.allowDraft),
     );
     repositories.completeActionReservation(repositoryId, pr.number, pr.headSha, actionKey, claimToken);
     return { kind: "published", publication, code: "publication_confirmed", detail: { phase: "publication", code: "publication_confirmed" } };

@@ -9,10 +9,10 @@ const headSha = "a".repeat(40);
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
 
-function gateway(run: GhGateway["run"], authorLogin = "another-user"): GhGateway {
+function gateway(run: GhGateway["run"], authorLogin = "another-user", isDraft = false): GhGateway {
   return {
     verifyUser: async () => ({ login: "owner" }),
-    getPullRequest: async () => ({ number: pr.number, authorLogin, headRefOid: headSha, baseRefOid: "b".repeat(40), state: "OPEN" as const, isDraft: false, mergeable: "MERGEABLE" as const }),
+    getPullRequest: async () => ({ number: pr.number, authorLogin, headRefOid: headSha, baseRefOid: "b".repeat(40), state: "OPEN" as const, isDraft, mergeable: "MERGEABLE" as const }),
     getPullRequestChecks: async () => { throw new Error("unexpected"); },
     run,
   };
@@ -37,6 +37,24 @@ test("self-authored reviews fail closed because issue comments cannot bind an ex
     expect(requests).toEqual([
       ["api", "repos/acme/widget/issues/7/comments", "--method", "GET", "--paginate", "--slurp"],
     ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("manual draft publication falls back to an issue comment", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const body = "Draft review verdict\n<!-- parang:draft:APPROVED -->";
+    const requests: string[][] = [];
+    const api = gateway(async (args) => { requests.push([...args]); return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" }; }, "another-user", true);
+    await expect(publishReview("APPROVED", {
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, allowDraft: true,
+    })).resolves.toMatchObject({ kind: "published", publication: { publication: "pr_comment" } });
+    expect(requests.some((args) => args.includes("repos/acme/widget/issues/7/comments") && args.includes("POST"))).toBeTrue();
+    expect(requests.some((args) => args.includes("repos/acme/widget/pulls/7/reviews"))).toBeFalse();
   } finally {
     database.close();
   }
