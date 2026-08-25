@@ -808,9 +808,13 @@ export class Repositories extends RepositoryWork {
   }
 
   /** Atomically deduplicates ingress before admitting its durable controller work. */
-  admitReviewIngress<T>(source: string, dedupeKey: string, payloadHash: string, admit: () => T): T | undefined {
+  admitReviewIngress<T>(source: string, dedupeKey: string, payloadHash: string, admit: () => T, reopenTerminalDuplicate?: () => boolean): T | undefined {
     return this.database.transaction(() => {
-      if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) return undefined;
+      if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) {
+        if (source !== "manual" || reopenTerminalDuplicate?.() !== true) return undefined;
+        this.database.sqlite.query("UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?")
+          .run(payloadHash, now(), source, dedupeKey);
+      }
       return admit();
     });
   }

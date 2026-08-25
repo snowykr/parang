@@ -233,6 +233,12 @@ export interface DashboardCancellationResult {
 }
 
 export class RepositoryWork extends RepositoryLifecycle {
+  manualReviewCanRetry(repositoryId: string, pullRequestNumber: number, headSha: string): boolean {
+    const job = this.database.sqlite.query<{ state: JobState; request_authority: "assignment" | "manual"; publication_committed_at: string | null }, [string, number, string]>(
+      "SELECT state, request_authority, publication_committed_at FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC LIMIT 1",
+    ).get(repositoryId, pullRequestNumber, headSha);
+    return job === null || job === undefined || (job.request_authority === "manual" && (job.state === "FAILED" || job.state === "CANCELLED") && job.publication_committed_at === null);
+  }
   recordPullRequestAuthor(repositoryId: string, pullRequestNumber: number, authorLogin: string): void {
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1 || !validGitHubLogin(authorLogin)) throw new TypeError("pull request author metadata requires a valid PR number and GitHub login");
     this.database.sqlite.query(`INSERT INTO pull_request_metadata (repository_id, pull_request_number, author_login, observed_at) VALUES (?, ?, ?, ?)

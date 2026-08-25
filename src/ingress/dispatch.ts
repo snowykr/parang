@@ -36,7 +36,7 @@ export class ReviewIngressDispatcher {
     const admitted = this.options.repositories.admitReviewIngress(intent.source, exactDedupeKey, payloadHash, () => {
       this.options.queue(resolved);
       return true;
-    });
+    }, intent.source === "manual" ? () => this.options.repositories.manualReviewCanRetry(intent.repositoryId, intent.pullRequestNumber, resolved.headSha) : undefined);
     if (admitted === undefined) return this.measured("duplicate");
     this.options.metrics?.queue(this.options.repositories.queuedReviewDepth());
     return this.measured("accepted");
