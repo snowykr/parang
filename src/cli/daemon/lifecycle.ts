@@ -108,7 +108,7 @@ function webhookPullRequest(repositories: readonly RepositoryConfig[], webhook: 
   const configured = repositories.find((candidate) => candidate.enabled && candidate.useWebhook === true && candidate.externalId === fullName);
   const pr = pullRequest as Record<string, unknown>;
   const action = typeof payload.action === "string" ? payload.action : "synchronize";
-  if (!["opened", "reopened", "synchronize", "review_requested", "review_request_removed", "closed", "converted_to_draft", "ready_for_review"].includes(action)) return undefined;
+  if (!["opened", "reopened", "synchronize", "edited", "review_requested", "review_request_removed", "closed", "converted_to_draft", "ready_for_review"].includes(action)) return undefined;
   if (action === "review_requested") {
     const requested = payload.requested_reviewer ?? pr.requested_reviewer;
     const login = requested !== null && typeof requested === "object" && !Array.isArray(requested) ? (requested as Record<string, unknown>).login : undefined;
