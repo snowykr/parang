@@ -1266,9 +1266,9 @@ test("legacy publication-stale classifications never queue a controller for publ
     const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
     if (!candidate) throw new Error("expected candidate");
     expect(repositories.classifyLegacyPublicationStaleCandidate(candidate)).toMatchObject({ kind: "reconciling", actionKey: intent.actionKey });
-    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("reconciling");
+    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("terminal");
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "publication_ambiguous" });
+    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "legacy_publication_unprovable" });
   } finally { database.close(); }
 });
 

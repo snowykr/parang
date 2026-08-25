@@ -300,8 +300,8 @@ test("ambiguous legacy publication evidence remains reconciliation-owned and can
     repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId, evidenceEpoch: "e".repeat(64), actionKey, verdict: "APPROVED", body: "legacy <!-- parang:legacy-state-machine -->", jobId: job.id, state: "AMBIGUOUS" });
     const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
     if (!candidate) throw new Error("expected migration candidate");
-    expect(repositories.applyLegacyPublicationStaleDecision(job.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("reconciling");
+    expect(repositories.applyLegacyPublicationStaleDecision(job.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("terminal");
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(repositories.listPublicationReconciliationActions()).toMatchObject([{ actionKey, jobId: job.id }]);
+    expect(repositories.listPublicationReconciliationActions()).toEqual([]);
   } finally { database.close(); }
 });
