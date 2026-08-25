@@ -329,7 +329,14 @@ export function createProductionLaneLauncher(input: {
         artifact.limitations = [...artifact.limitations as unknown[], limitation].slice(-25);
       }
       input.metrics?.sandbox("exited");
-      return { protocolSessionNonce: terminal.protocolSessionId, protocolLaneNonce: terminal.protocolTaskId, sdkSessionId: terminal.sdkSessionId, sdkTaskId: terminal.sdkTaskId, result: parseControllerLaneResultV1(terminal.result) };
+      return {
+        protocolSessionNonce: terminal.protocolSessionId,
+        protocolLaneNonce: terminal.protocolTaskId,
+        sdkSessionId: terminal.sdkSessionId,
+        sdkTaskId: terminal.sdkTaskId,
+        result: parseControllerLaneResultV1(terminal.result),
+        coverageProof: hostCoverage,
+      };
     } catch (error) {
       input.metrics?.sandbox(signal?.aborted ? "cancelled" : "fault");
       throw error;

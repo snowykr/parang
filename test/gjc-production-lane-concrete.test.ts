@@ -57,6 +57,7 @@ test("production launcher runs actual bwrap FD-3 worker/seccomp with a hermetic 
     const launch = createProductionLaneLauncher({ bwrapPath: Bun.which("bwrap")!, workerPath: resolve("src/runtime/gjc-lane-worker.ts"), modelTransport: transport, laneTimeoutMs: 30_000, onWorkerStarted: (pid) => started.push(pid), onWorkerExited: (pid) => exited.push(pid) });
     const result = await launch({ allocationId: "allocation-1", lane: "A1", task: "Review exact facts.", preset: "test-preset", protocolSessionNonce: "session-nonce", protocolLaneNonce: "lane-nonce", snapshot, signal: new AbortController().signal, onAgentRunStarted: (sessionId, taskId) => { identity = [sessionId, taskId]; } });
     expect(result).toMatchObject({ protocolSessionNonce: "session-nonce", protocolLaneNonce: "lane-nonce", result: { allocationId: "allocation-1", lane: "A1", snapshotDigest: snapshot.digest, status: "INCONCLUSIVE", output, coverage: "Read exact-head snapshot." } });
+    expect(result.coverageProof).toMatchObject({ manifestRead: false, intentProjectionRead: false, receipts: [] });
     expect(result.result.limitations).toContain("Host evidence coverage is incomplete; manifest, PR metadata, CI summary, and the full diff must be read.");
     expect(identity).toEqual([result.sdkSessionId, result.sdkTaskId]);
     expect(started).toHaveLength(1); expect(exited).toEqual(started);
