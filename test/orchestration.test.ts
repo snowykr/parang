@@ -16,6 +16,11 @@ const reviewConfigId = "c".repeat(64);
 const requestEpoch = "2026-08-25T00:00:00.000Z";
 const description = createDescriptionObservationV1({ title: "Review", body: "Review body" });
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
+const publicationIdentity = (repositoryId: string) => ({
+  snapshotKey: makeDescriptionSnapshotKey({ repositoryId, pullRequestNumber: pr.number, headSha, baseSha, observedDescriptionDigest: description.observedDescriptionDigest }),
+  observedDescriptionDigest: description.observedDescriptionDigest,
+  projectionDigest: description.projection.projectionDigest,
+});
 
 function sealedObservation(repositories: Repositories, status: "PENDING" | "PASSED", sourceUrl?: string) {
   repositories.upsertReviewRequest({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch, requestEpoch });
@@ -56,7 +61,7 @@ test("a stale head prevents formal-review publication before GitHub mutation", a
     verifyUser: async () => ({ login: "owner" }), getPullRequest: async () => { throw new Error("must not read PR"); },
     getPullRequestChecks: async () => { throw new Error("must not read checks"); }, run: async () => { throw new Error("must not publish"); },
   };
-  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, body: "body" })).toMatchObject({ kind: "stale", code: "request_not_active" });
+  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, baseSha, descriptionIdentity: publicationIdentity("repo"), body: "body" })).toMatchObject({ kind: "stale", code: "request_not_active" });
   expect(repositoryCalls).toEqual([]);
 });
 test("publication rechecks the exact head after reservation before mutating GitHub", async () => {
@@ -77,7 +82,7 @@ test("publication rechecks the exact head after reservation before mutating GitH
   let checks = 0;
 
   expect(await publishReview("APPROVED", {
-    repositories, repositoryId: "repo", gateway, pr, body: "body\n<!-- parang:test:APPROVED -->",
+    repositories, repositoryId: "repo", gateway, pr, baseSha, descriptionIdentity: publicationIdentity("repo"), body: "body\n<!-- parang:test:APPROVED -->",
     isCurrent: async () => ++checks === 1,
   })).toMatchObject({ kind: "stale", code: "head_changed" });
   expect(calls).toEqual(["reserve", "release"]);

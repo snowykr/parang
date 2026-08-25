@@ -4,12 +4,24 @@ import { Repositories } from "../src/storage/repositories.js";
 import { publishReview } from "../src/workers/publication.js";
 import { findPublishedVerdict, publishVerdict } from "../src/github-user/publisher.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 
 const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
 const formalTarget = async () => "formal_review" as const;
 const commentTarget = async () => "pr_comment" as const;
+
+function publicationIdentity(currentPr = pr, currentBaseSha = baseSha) {
+  const observedDescriptionDigest = "d".repeat(64);
+  const projectionDigest = "e".repeat(64);
+  return {
+    snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: currentPr.number, headSha: currentPr.headSha, baseSha: currentBaseSha, observedDescriptionDigest }),
+    observedDescriptionDigest,
+    projectionDigest,
+  } as const;
+}
 
 function gateway(run: GhGateway["run"], authorLogin = "another-user", isDraft = false): GhGateway {
   return {
@@ -33,7 +45,7 @@ test("self-authored reviews fail closed because issue comments cannot bind an ex
     }, "OWNER");
 
     await expect(publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, verifyMutationTarget: commentTarget,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: publicationIdentity(), verifyMutationTarget: commentTarget,
     })).resolves.toMatchObject({ kind: "stale", code: "self_review_unpublishable" });
 
     expect(requests).toEqual([
@@ -53,7 +65,7 @@ test("manual draft publication falls back to an issue comment", async () => {
     const requests: string[][] = [];
     const api = gateway(async (args) => { requests.push([...args]); return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" }; }, "another-user", true);
     await expect(publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, allowDraft: true, verifyMutationTarget: commentTarget,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, allowDraft: true, descriptionIdentity: publicationIdentity(), verifyMutationTarget: commentTarget,
     })).resolves.toMatchObject({ kind: "published", publication: { publication: "pr_comment" } });
     expect(requests.some((args) => args.includes("repos/acme/widget/issues/7/comments") && args.includes("POST"))).toBeTrue();
     expect(requests.some((args) => args.includes("repos/acme/widget/pulls/7/reviews") && args.includes("GET"))).toBeTrue();
@@ -73,7 +85,7 @@ test("an aborted publication releases its reservation rather than becoming ambig
     });
 
     await expect(publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body: "body\n<!-- parang:review:cancelled -->", verifyMutationTarget: formalTarget,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body: "body\n<!-- parang:review:cancelled -->", descriptionIdentity: publicationIdentity(), verifyMutationTarget: formalTarget,
     })).resolves.toMatchObject({ kind: "stale", code: "request_not_active" });
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY reserved_at DESC LIMIT 1").get()).toEqual({ state: "RELEASED" });
   } finally { database.close(); }
@@ -91,13 +103,14 @@ test("self-authored review comments reconcile by their deterministic marker", as
       posts += 1;
       return { exitCode: 0, stdout: "{}", stderr: "" };
     }, "owner");
-    const reservation = repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", { body });
+    const identity = publicationIdentity();
+    const reservation = repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", { body }, undefined, undefined, undefined, identity);
     if (!reservation) throw new Error("reservation must be created");
     repositories.markActionAmbiguous(repository.id, pr.number, headSha, "publish:APPROVED", reservation.claimToken);
 
     await expect(publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, commentOnSelfReview: true,
-      verifyMutationTarget: commentTarget,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, commentOnSelfReview: true,
+      descriptionIdentity: identity, verifyMutationTarget: commentTarget,
     })).resolves.toMatchObject({ kind: "reconciled", publication: { publication: "pr_comment" } });
     expect(posts).toBe(0);
   } finally {
@@ -151,7 +164,7 @@ test("non-self and disabled self-review fallback retain formal review publicatio
         return { exitCode: 0, stdout: args.includes("GET") ? "[]" : "{}", stderr: "" };
       }, authorLogin);
       await expect(publishReview("APPROVED", {
-        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, commentOnSelfReview, verifyMutationTarget: formalTarget,
+        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, commentOnSelfReview, descriptionIdentity: publicationIdentity(), verifyMutationTarget: formalTarget,
       })).resolves.toMatchObject({ kind: "published", publication: { publication: "formal_review", body } });
       expect(requests[0]?.[1]).toBe("repos/acme/widget/pulls/7/reviews");
       expect(requests[1]?.[1]).toBe("repos/acme/widget/pulls/7/reviews");
@@ -175,8 +188,8 @@ test("mutation target verification is the final awaited step before either publi
       api.preflightFormalReview = async () => { events.push("preflight"); };
 
       await expect(publishReview("APPROVED", {
-        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
-        body: `Review body\n<!-- parang:boundary:${isDraft ? "comment" : "formal"} -->`, allowDraft,
+        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha,
+        body: `Review body\n<!-- parang:boundary:${isDraft ? "comment" : "formal"} -->`, allowDraft, descriptionIdentity: publicationIdentity(),
         verifyMutationTarget: async () => { events.push("verify"); return isDraft ? "pr_comment" : "formal_review"; },
       })).resolves.toMatchObject({ kind: "published" });
 
@@ -206,8 +219,8 @@ test("stale mutation target verification releases its reservation without postin
       });
 
       await expect(publishReview("APPROVED", {
-        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
-        body: "Review body\n<!-- parang:stale-boundary -->", verifyMutationTarget,
+        repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha,
+        body: "Review body\n<!-- parang:stale-boundary -->", descriptionIdentity: publicationIdentity(), verifyMutationTarget,
       })).resolves.toMatchObject({ kind: "stale", code: "head_changed" });
       expect(posts).toBe(0);
       expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations ORDER BY reserved_at DESC LIMIT 1").get()).toEqual({ state: "RELEASED" });
@@ -225,12 +238,13 @@ test("ambiguous publication remains reserved for marker reconciliation and is no
     const body = "Review body\n<!-- parang:verdict:APPROVED -->";
     let publishes = 0;
     const failed = gateway(async () => { publishes++; throw new Error("transport lost"); });
-    const outcome = await publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: failed, isCurrent: async () => true, pr, body, verifyMutationTarget: formalTarget });
+    const identity = publicationIdentity();
+    const outcome = await publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: failed, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: identity, verifyMutationTarget: formalTarget });
     expect(outcome.kind).toBe("ambiguous");
-    expect(repositories.listAmbiguousActionReservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: pr.number, headSha, actionKey: "publish:APPROVED" }]);
+    expect(repositories.listAmbiguousActionReservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: pr.number, headSha, actionKey: "publish:APPROVED", observedDescriptionDigest: identity.observedDescriptionDigest, projectionDigest: identity.projectionDigest, descriptionSnapshotKey: identity.snapshotKey }]);
 
     const reconciled = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([{ body, user: { login: "owner" }, state: "APPROVED", commit_id: headSha }]), stderr: "" }));
-    const retry = await publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: reconciled, isCurrent: async () => true, pr, body, verifyMutationTarget: formalTarget });
+    const retry = await publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: reconciled, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: identity, verifyMutationTarget: formalTarget });
     expect(retry).toMatchObject({ kind: "reconciled" });
     expect(publishes).toBe(1);
     expect(repositories.listAmbiguousActionReservations()).toEqual([]);
@@ -245,7 +259,8 @@ test("expired reserved publication is demoted before duplicate classification", 
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const body = "Review body\n<!-- parang:expired:APPROVED -->";
-    const reservation = repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", { body });
+    const identity = publicationIdentity();
+    const reservation = repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", { body }, undefined, undefined, undefined, identity);
     if (!reservation) throw new Error("reservation must be created");
     database.sqlite.query("UPDATE action_reservations SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?").run(repository.id, pr.number, headSha, "publish:APPROVED");
     let posts = 0;
@@ -254,7 +269,7 @@ test("expired reserved publication is demoted before duplicate classification", 
       posts += 1;
       return { exitCode: 0, stdout: "{}", stderr: "" };
     });
-    await expect(publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, verifyMutationTarget: formalTarget })).resolves.toMatchObject({ kind: "published" });
+    await expect(publishReview("APPROVED", { repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: identity, verifyMutationTarget: formalTarget })).resolves.toMatchObject({ kind: "published" });
     expect(posts).toBe(1);
     expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM action_reservations WHERE action_key = 'publish:APPROVED'").get()).toEqual({ state: "COMPLETED" });
   } finally { database.close(); }
@@ -269,17 +284,18 @@ test("ambiguous CI-failure publication reconciles under its distinct reservation
     const actionKey = "publish-ci:CHANGES_REQUESTED";
     const failed = gateway(async () => { throw new Error("transport lost"); });
 
+    const identity = publicationIdentity();
     const outcome = await publishReview("CHANGES_REQUESTED", {
-      repositories, repositoryId: repository.id, gateway: failed, isCurrent: async () => true, pr, body, actionKey, verifyMutationTarget: formalTarget,
+      repositories, repositoryId: repository.id, gateway: failed, isCurrent: async () => true, pr, baseSha, body, actionKey, descriptionIdentity: identity, verifyMutationTarget: formalTarget,
     });
     expect(outcome.kind).toBe("ambiguous");
     expect(repositories.listAmbiguousActionReservations()).toEqual([
-      { repositoryId: repository.id, pullRequestNumber: pr.number, headSha, actionKey },
+      { repositoryId: repository.id, pullRequestNumber: pr.number, headSha, actionKey, observedDescriptionDigest: identity.observedDescriptionDigest, projectionDigest: identity.projectionDigest, descriptionSnapshotKey: identity.snapshotKey },
     ]);
 
     const reconciled = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([{ body, user: { login: "owner" }, state: "CHANGES_REQUESTED", commit_id: headSha }]), stderr: "" }));
     await expect(publishReview("CHANGES_REQUESTED", {
-      repositories, repositoryId: repository.id, gateway: reconciled, isCurrent: async () => true, pr, body, actionKey, verifyMutationTarget: formalTarget,
+      repositories, repositoryId: repository.id, gateway: reconciled, isCurrent: async () => true, pr, baseSha, body, actionKey, descriptionIdentity: identity, verifyMutationTarget: formalTarget,
     })).resolves.toMatchObject({ kind: "reconciled" });
     expect(repositories.listAmbiguousActionReservations()).toEqual([]);
   } finally {
@@ -305,7 +321,7 @@ test("marker reconciliation rejects spoofed author, state, and commit", async ()
     });
 
     await expect(publishReview("CHANGES_REQUESTED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, verifyMutationTarget: formalTarget,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: publicationIdentity(), verifyMutationTarget: formalTarget,
     })).resolves.toMatchObject({ kind: "published" });
     expect(posts).toBe(1);
   } finally {
@@ -329,7 +345,7 @@ test("marker reconciliation rejects a remote review containing more than one Par
       return { exitCode: 0, stdout: "{}", stderr: "" };
     });
     await expect(publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, body, verifyMutationTarget: formalTarget,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: publicationIdentity(), verifyMutationTarget: formalTarget,
     })).resolves.toMatchObject({ kind: "published" });
     expect(posts).toBe(1);
   } finally {
@@ -342,7 +358,8 @@ test("an active duplicate publication reservation is never treated as confirmati
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const body = "Review body\n<!-- parang:verdict:APPROVED -->";
-    expect(repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED")).not.toBeNull();
+    const identity = publicationIdentity();
+    expect(repositories.reserveAction(repository.id, pr.number, headSha, "publish:APPROVED", undefined, undefined, undefined, undefined, identity)).not.toBeNull();
     let mutations = 0;
     const outcome = await publishReview("APPROVED", {
       repositories, repositoryId: repository.id,
@@ -350,7 +367,7 @@ test("an active duplicate publication reservation is never treated as confirmati
         if (args.includes("POST")) mutations++;
         return { exitCode: 0, stdout: "[]", stderr: "" };
       }),
-      isCurrent: async () => true, pr, body,
+      isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: identity,
     });
     expect(outcome).toMatchObject({ kind: "duplicate", code: "publication_duplicate_active" });
     expect(mutations).toBe(0);
@@ -370,7 +387,9 @@ test("unknown currentness evidence defers without declaring request removal", as
       gateway: gateway(async () => ({ exitCode: 0, stdout: "[]", stderr: "" })),
       isCurrent: async () => { throw new Error("provider evidence read failed"); },
       pr,
+      baseSha,
       body,
+      descriptionIdentity: publicationIdentity(),
     });
     expect(outcome).toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
     expect(repositories.listAmbiguousActionReservations()).toEqual([]);
@@ -403,8 +422,9 @@ test("a head change before the final formal-review preflight prevents the formal
       },
     };
     const outcome = await publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, pr,
+      repositories, repositoryId: repository.id, gateway: api, pr, baseSha,
       body: "Review body\n<!-- parang:race:test -->",
+      descriptionIdentity: publicationIdentity(),
       isCurrent: async () => {
         if (++observations === 3) currentHead = "c".repeat(40);
         return true;
@@ -462,7 +482,9 @@ test("base and description drift during pre-final marker work prevents publicati
       gateway: api,
       isCurrent: async () => true,
       pr,
+      baseSha: expectedBase,
       body: expectedBody,
+      descriptionIdentity: publicationIdentity(pr, expectedBase),
       verifyMutationTarget: async () => {
         const before = await api.getPullRequest(pr);
         await api.getPullRequestChecks(pr, headSha);
@@ -497,8 +519,9 @@ test("self-review issue comments never cross the exact-head publication boundary
       },
     };
     const outcome = await publishReview("APPROVED", {
-      repositories, repositoryId: repository.id, gateway: api, pr,
+      repositories, repositoryId: repository.id, gateway: api, pr, baseSha,
       body: "Canonical review body\n<!-- parang:comment-race:test -->",
+      descriptionIdentity: publicationIdentity(),
       commentOnSelfReview: true,
       isCurrent: async () => true,
       verifyMutationTarget: async () => { throw new Error("mutation target changed"); },
@@ -523,14 +546,16 @@ test("CI failure and later code-review request changes use distinct durable publ
     });
 
     const ci = await publishReview("CHANGES_REQUESTED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha,
       body: "CI failed\n<!-- parang:ci-failure:test -->",
       actionKey: "publish-ci:CHANGES_REQUESTED",
+      descriptionIdentity: publicationIdentity(),
       verifyMutationTarget: formalTarget,
     });
     const code = await publishReview("CHANGES_REQUESTED", {
-      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr,
+      repositories, repositoryId: repository.id, gateway: api, isCurrent: async () => true, pr, baseSha,
       body: "Code review failed\n<!-- parang:code-review:test -->",
+      descriptionIdentity: publicationIdentity(),
       verifyMutationTarget: formalTarget,
     });
 

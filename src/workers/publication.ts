@@ -5,7 +5,7 @@ import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.j
 import { withActionHeartbeat } from "./action-heartbeat.js";
 import type { Repositories } from "../storage/repositories.js";
 import type { JsonValue } from "../contracts/canonical.js";
-import { makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent, type PublicationDescriptionIdentityInput } from "../storage/repository-types.js";
+import { publicationDescriptionIdentityIsCurrent, type PublicationDescriptionIdentityInput } from "../storage/repository-types.js";
 
 export type PublicationOutcome =
   | { readonly kind: "published"; readonly publication: PublishedVerdict; readonly code: "publication_confirmed"; readonly detail?: JsonValue }
@@ -47,12 +47,8 @@ export interface PublicationDependencies {
   readonly reviewConfigId?: string;
   readonly policyDigest?: string;
   readonly publicationIntentId?: string;
-  /** Complete sealed description identity for a fresh publication boundary. */
-  readonly descriptionIdentity?: PublicationDescriptionIdentityInput;
-  /** Flat aliases accepted at the publication boundary for the same tuple. */
-  readonly snapshotKey?: string;
-  readonly observedDescriptionDigest?: string;
-  readonly projectionDigest?: string;
+  /** Complete sealed description identity for this exact publication head. */
+  readonly descriptionIdentity: PublicationDescriptionIdentityInput;
 }
 
 async function staleCode(dependencies: PublicationDependencies, fallback: Extract<PublicationOutcome, { readonly kind: "stale" }>["code"]): Promise<Extract<PublicationOutcome, { readonly kind: "stale" }>["code"]> {
@@ -111,14 +107,16 @@ function transientFailure(error: unknown): boolean {
 
 /** Reserves one durable action; uncertain mutations are retained for marker reconciliation. */
 export async function publishReview(verdict: Verdict, dependencies: PublicationDependencies): Promise<PublicationOutcome> {
-  const identity = dependencies.descriptionIdentity ?? (dependencies.snapshotKey !== undefined && dependencies.observedDescriptionDigest !== undefined && dependencies.projectionDigest !== undefined
-    ? { snapshotKey: dependencies.snapshotKey, observedDescriptionDigest: dependencies.observedDescriptionDigest, projectionDigest: dependencies.projectionDigest }
-    : undefined);
-  if (identity !== undefined && (dependencies.baseSha === undefined || !publicationDescriptionIdentityIsCurrent({
+  const identity = dependencies.descriptionIdentity;
+  if (identity === undefined || identity === null || dependencies.baseSha === undefined || !publicationDescriptionIdentityIsCurrent({
     observedDescriptionDigest: identity.observedDescriptionDigest,
     projectionDigest: identity.projectionDigest,
     descriptionSnapshotKey: identity.snapshotKey,
-  }) || identity.snapshotKey !== makeDescriptionSnapshotKey({ repositoryId: dependencies.repositoryId, pullRequestNumber: dependencies.pr.number, headSha: dependencies.pr.headSha, baseSha: dependencies.baseSha, observedDescriptionDigest: identity.observedDescriptionDigest }))) {
+    repositoryId: dependencies.repositoryId,
+    pullRequestNumber: dependencies.pr.number,
+    headSha: dependencies.pr.headSha,
+    baseSha: dependencies.baseSha,
+  })) {
     return { kind: "stale", code: "description_changed", detail: { phase: "publication", code: "description_changed", reason: "Publication identity is incomplete or not sealed to this exact head." } };
   }
   try {
@@ -132,7 +130,7 @@ export async function publishReview(verdict: Verdict, dependencies: PublicationD
   }
   const { repositories, repositoryId, pr } = dependencies;
   const actionKey = dependencies.actionKey ?? (dependencies.evidenceEpoch === undefined ? `publish:${verdict}` : `publish:${verdict}:${dependencies.evidenceEpoch}`);
-  const reservationDetail = { body: dependencies.body, ...(identity === undefined ? {} : { snapshotKey: identity.snapshotKey, observedDescriptionDigest: identity.observedDescriptionDigest, projectionDigest: identity.projectionDigest }), ...(dependencies.evidenceEpoch === undefined ? {} : { evidenceEpoch: dependencies.evidenceEpoch }), ...(dependencies.requestEpoch === undefined ? {} : { requestEpoch: dependencies.requestEpoch }), ...(dependencies.ciFingerprint === undefined ? {} : { ciFingerprint: dependencies.ciFingerprint }) } as const;
+  const reservationDetail = { body: dependencies.body, snapshotKey: identity.snapshotKey, observedDescriptionDigest: identity.observedDescriptionDigest, projectionDigest: identity.projectionDigest, ...(dependencies.evidenceEpoch === undefined ? {} : { evidenceEpoch: dependencies.evidenceEpoch }), ...(dependencies.requestEpoch === undefined ? {} : { requestEpoch: dependencies.requestEpoch }), ...(dependencies.ciFingerprint === undefined ? {} : { ciFingerprint: dependencies.ciFingerprint }) } as const;
   let reservation = repositories.reserveAction(repositoryId, pr.number, pr.headSha, actionKey, reservationDetail, undefined, dependencies.jobId, dependencies.evidenceEpoch, identity);
   if (reservation === null) {
     // A lease may have expired after the external POST but before the durable
