@@ -1270,11 +1270,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         else cards.set(key, inactiveCard(currentJob, requestedAt));
         continue;
       }
-      if (currentJob !== undefined && currentJob.state === "COMPLETED" && currentJob.completed_verdict !== null) {
-        const reviewState: CompletedReviewState = currentJob.completed_verdict === "APPROVED" ? "APPROVED" : currentJob.completed_verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "COMMENTED";
-        cards.set(key, completedCard({ repositoryId: currentJob.repository_id, pullRequestNumber: currentJob.pull_request_number, pullRequestUrl: urlOf(currentJob.repository_id, currentJob.pull_request_number, currentJob.owner, currentJob.name, currentJob.github_host), headSha: currentJob.head_sha, reviewState, submittedAt: currentJob.completed_submitted_at ?? currentJob.publication_committed_at ?? currentJob.finished_at ?? currentJob.requested_at, completionSource: currentJob.completion_code === "publication_reconciled" ? "LOCAL_VERIFIED" : "LOCAL_PROVISIONAL" }, requestedAt));
-        continue;
-      }
       const completed = completedReviews.find((review) => review.repositoryId === request.repository_id && review.pullRequestNumber === request.pull_request_number && sameHead(review.headSha, request.head_sha) && !isNewer(requestEpochOf(request), review.submittedAt));
       if (completed !== undefined) cards.set(key, completedCard({ ...completed, completionSource: "REMOTE_VERIFIED" }, requestedAt));
       else if (ci?.running === 1 && sameHead(ci.head_sha, request.head_sha)) cards.set(key, {

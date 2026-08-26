@@ -52,6 +52,23 @@ function completion(code: string): ReviewCompletion {
   }
 });
 
+test("owner confirmation without publication remains a review request, not a COMMENTED review", async () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("f");
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 4934, headSha: sha, source: "poll" });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 4934, sha, "PASSED", undefined, identity);
+    expect(queued).not.toBeNull();
+    await runOneReview(repositories, async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "description_changed" } }));
+
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 4934)).toEqual([
+      expect.objectContaining({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" }),
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
 test("CI running never projects a Running card", () => {
   const { database, repositories } = fixture();
   try {
