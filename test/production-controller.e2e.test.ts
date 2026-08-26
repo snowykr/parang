@@ -11,6 +11,7 @@ import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { reconcileStartup } from "../src/workers/reconciler.js";
+import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { cancelControllerReview } from "../src/cli/daemon/run.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
@@ -189,6 +190,58 @@ test("explicit manual authority reviews an open PR without a bot reviewer assign
     await runtime.executeReview(claimed!);
     expect(reviews).toHaveLength(1);
     expect(reviews[0]).toMatchObject({ commit_id: head });
+  } finally { database.close(); }
+});
+
+test("production review-request authority admits same-head edits only with a fresh request epoch", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, useWebhook: true };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const initialDescription = createDescriptionObservationV1({ title: "Initial review", body: "Review body" });
+    const editedDescription = createDescriptionObservationV1({ title: "Edited review", body: "Edited body" });
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    const priorReviewAt = "2026-08-24T00:00:00.000Z";
+    let title = "Initial review";
+    let body = "Review body";
+    let assignment = true;
+    let currentRequestEpoch: string | undefined = requestEpoch;
+    const api: GhGateway = {
+      verifyUser: async () => ({ login: "parang-bot" }),
+      getPullRequest: async () => ({ number: 7, authorLogin: "another-user", headRefOid: head, baseRefOid: base, title, body, state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+      listReviewRequestedPullRequests: async () => assignment ? [{ number: 7, headSha: head, baseSha: base }] : [],
+      getPullRequestReviews: async () => [{ state: "APPROVED", commitId: head, login: "parang-bot", submittedAt: priorReviewAt }],
+      getPullRequestReviewRequests: async () => currentRequestEpoch === undefined ? [] : [{ login: "parang-bot", requestedAt: currentRequestEpoch }],
+      getPullRequestChecks: async () => [{ name: "required", state: "SUCCESS", bucket: "pass", link: null, workflow: null }],
+      preflightFormalReview: async () => undefined,
+      run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
+    };
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: head, source: "poll", requestedAt: requestEpoch, requestEpoch });
+    repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: base, observedDescriptionDigest: initialDescription.observedDescriptionDigest, projectionDigest: initialDescription.projection.projectionDigest, projection: initialDescription.projection });
+    const initial = repositories.recordCiAndEnqueue(configured.id, 7, head, "PASSED", undefined, { baseSha: base, reviewConfigId: configId, ciFingerprint: sealedCiFingerprint(head, base), observedDescriptionDigest: initialDescription.observedDescriptionDigest, projectionDigest: initialDescription.projection.projectionDigest });
+    if (!initial) throw new Error("expected initial automatic job");
+    const runtime = await createProductionRuntime({ config: { ...config, repositories: [configured] }, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: { gateway: api, launchLane: authoritativeLauncher() } });
+    expect(await runtime.isReviewRequested?.(configured, 7, head)).toEqual({ requested: true, requestEpoch });
+
+    title = "Edited review";
+    body = "Edited body";
+    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: head } }, sender: { login: "owner" } } });
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-active"));
+    expect(database.sqlite.query<{ state: string; request_epoch: string | null; observed_description_digest: string | null }, [string]>("SELECT state, request_epoch, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ state: "QUEUED", request_epoch: requestEpoch, observed_description_digest: editedDescription.observedDescriptionDigest });
+
+    currentRequestEpoch = priorReviewAt;
+    expect(await runtime.isReviewRequested?.(configured, 7, head)).toEqual({ requested: false, requestEpoch: "" });
+    title = "Stale edit";
+    body = "Stale body";
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-stale"));
+    expect(database.sqlite.query<{ request_epoch: string | null; observed_description_digest: string | null }, [string]>("SELECT request_epoch, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ request_epoch: requestEpoch, observed_description_digest: editedDescription.observedDescriptionDigest });
+
+    assignment = false;
+    currentRequestEpoch = undefined;
+    expect(await runtime.isReviewRequested?.(configured, 7, head)).toEqual({ requested: false, requestEpoch: "" });
+    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-absent"));
+    expect(database.sqlite.query<{ request_epoch: string | null; observed_description_digest: string | null }, [string]>("SELECT request_epoch, observed_description_digest FROM review_jobs WHERE id = ?").get(initial.id)).toEqual({ request_epoch: requestEpoch, observed_description_digest: editedDescription.observedDescriptionDigest });
   } finally { database.close(); }
 });
 

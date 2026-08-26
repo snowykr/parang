@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 43;
+export const SCHEMA_VERSION = 44;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -987,6 +987,68 @@ WHERE state IN ('PENDING', 'DEFERRED')
           OR jobs.projection_digest <> lower(jobs.projection_digest)
         )
     )
+  );
+`,
+  },
+  {
+    version: 44,
+    sql: `
+-- Legacy AMBIGUOUS publication rows without sealed description identity are
+-- retained as forensic evidence but quarantined from automatic reconciliation.
+-- Do not release them: that would claim the external mutation was absent.
+UPDATE action_reservations
+SET heartbeat_at = NULL,
+    lease_expires_at = NULL,
+    claim_token = NULL,
+    detail_json = json_set(
+  CASE
+    WHEN json_valid(detail_json) = 1 THEN
+      CASE WHEN json_type(detail_json) = 'object' THEN detail_json ELSE json_object('legacy_detail_json', detail_json) END
+    ELSE json_object('legacy_detail_json', detail_json)
+  END,
+  '$.phase', 'recovery',
+  '$.code', 'legacy_publication_unprovable',
+  '$.reconciliation', 'quarantined'
+)
+WHERE state = 'AMBIGUOUS'
+  AND (
+    observed_description_digest IS NULL
+    OR length(observed_description_digest) <> 64
+    OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
+    OR observed_description_digest <> lower(observed_description_digest)
+    OR projection_digest IS NULL
+    OR length(projection_digest) <> 64
+    OR projection_digest GLOB '*[^0-9a-fA-F]*'
+    OR projection_digest <> lower(projection_digest)
+    OR description_snapshot_key IS NULL
+    OR length(description_snapshot_key) = 0
+    OR description_snapshot_key NOT LIKE '%' || observed_description_digest
+  );
+
+UPDATE review_publication_intents
+SET detail_json = json_set(
+  CASE
+    WHEN json_valid(detail_json) = 1 THEN
+      CASE WHEN json_type(detail_json) = 'object' THEN detail_json ELSE json_object('legacy_detail_json', detail_json) END
+    ELSE json_object('legacy_detail_json', detail_json)
+  END,
+  '$.phase', 'recovery',
+  '$.code', 'legacy_publication_unprovable',
+  '$.reconciliation', 'quarantined'
+),
+    retry_not_before = NULL
+WHERE state = 'AMBIGUOUS'
+  AND (
+    observed_description_digest IS NULL
+    OR length(observed_description_digest) <> 64
+    OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
+    OR observed_description_digest <> lower(observed_description_digest)
+    OR projection_digest IS NULL
+    OR length(projection_digest) <> 64
+    OR projection_digest GLOB '*[^0-9a-fA-F]*'
+    OR description_snapshot_key IS NULL
+    OR length(description_snapshot_key) = 0
+    OR description_snapshot_key NOT LIKE '%' || observed_description_digest
   );
 `,
   },

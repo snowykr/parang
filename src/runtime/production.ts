@@ -9,7 +9,6 @@ import { randomUUID } from "node:crypto";
 
 import type { CompletedReviewObservation, CompletedReviewState, Repositories, RetryableFailedJob } from "../storage/repositories.js";
 import { descriptionIdentityIsCurrent, makeDescriptionSnapshotKey, type LegacyPublicationStaleCandidate, type LegacyPublicationStaleRemoteDecision, type PublicationDescriptionIdentityInput, type ReviewCompletion, type ReviewEvidenceEpoch } from "../storage/repository-types.js";
-import { MERGED_REVIEW_RETENTION_MS } from "../storage/repository-work.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import type { DaemonRuntime } from "../cli/main.js";
 import type { RetryReviewRequestResult } from "../cli/daemon/lifecycle.js";
@@ -219,10 +218,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       .sort((left, right) => Date.parse(right.submittedAt) - Date.parse(left.submittedAt))[0];
     return latestReview === undefined || Date.parse(latestRequest.requestedAt) > Date.parse(latestReview.submittedAt) ? latestRequest.requestedAt : undefined;
   };
-  const hasNewReviewRequest = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> => {
+  const reviewRequestAuthority = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<{ readonly requested: boolean; readonly requestEpoch: string }> => {
     if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
     const requestedList = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
-    return await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha) !== undefined;
+    const requestEpoch = await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha);
+    return { requested: requestEpoch !== undefined, requestEpoch: requestEpoch ?? "" };
   };
   /** Final publication authority bypasses discovery's short-lived list cache. */
   const hasNewReviewRequestFresh = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> => {
@@ -326,35 +326,30 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
     }
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
-    const cachedMerged = new Set<number>();
-    for (const snapshot of storedSnapshots) {
-      if (snapshot.repositoryId !== repository.id || snapshot.status !== "MERGED" || snapshot.observedAt === undefined) continue;
-      const observedAt = Date.parse(snapshot.observedAt);
-      if (Number.isFinite(observedAt) && observedAt >= Date.now() - MERGED_REVIEW_RETENTION_MS) cachedMerged.add(snapshot.pullRequestNumber);
-    }
-    // Retained completions are the only durable signal that a previously
-    // reviewed PR still needs its terminal GitHub state refreshed.  Insert
-    // them before broad open-PR discovery so the fixed per-pass cap cannot
-    // starve a manually requested review behind a busy repository's open PRs.
-    const candidates = new Map<number, string>();
-    for (const snapshot of storedSnapshots) {
-      if (snapshot.repositoryId === repository.id && !cachedMerged.has(snapshot.pullRequestNumber)) candidates.set(snapshot.pullRequestNumber, snapshot.headSha);
-    }
-    for (const candidate of options.repositories.listTerminalReviewCandidates(repository.id)) {
-      if (!cachedMerged.has(candidate.pullRequestNumber)) candidates.set(candidate.pullRequestNumber, candidate.headSha);
-    }
+    const candidateClasses: Array<Array<readonly [number, string]>> = [];
     if (gateway.listReviewRequestedPullRequests) {
-      for (const pullRequest of await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })) {
-        if (!cachedMerged.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
-      }
+      candidateClasses.push((await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name }))
+        .map((pullRequest) => [pullRequest.number, pullRequest.headSha] as const));
     }
+    candidateClasses.push(options.repositories.listTerminalReviewCandidates(repository.id)
+      .map((candidate) => [candidate.pullRequestNumber, candidate.headSha] as const));
+    candidateClasses.push(storedSnapshots
+      .filter((snapshot) => snapshot.repositoryId === repository.id)
+      .map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const));
     if (gateway.listReviewedByMePullRequests) {
-      for (const pullRequest of await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })) {
-        if (!cachedMerged.has(pullRequest.number) && !candidates.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
+      candidateClasses.push((await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name }))
+        .map((pullRequest) => [pullRequest.number, pullRequest.headSha] as const));
+    }
+    const candidates = new Map<number, string>();
+    for (let index = 0; candidates.size < 100 && candidateClasses.some((candidateClass) => index < candidateClass.length); index += 1) {
+      for (const candidateClass of candidateClasses) {
+        const candidate = candidateClass[index];
+        if (candidate !== undefined && !candidates.has(candidate[0])) candidates.set(candidate[0], candidate[1]);
+        if (candidates.size === 100) break;
       }
     }
     const viewerLogin = viewer.login.toLowerCase();
-    const bounded = [...candidates.entries()].slice(0, 100);
+    const bounded = [...candidates.entries()];
     const observeCandidate = async ([pullRequestNumber, candidateHeadSha]: readonly [number, string]): Promise<CompletedReviewObservation | undefined> => {
       try {
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
@@ -730,7 +725,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     reconcileControllerWorkspaces: reconcileControllerWorkspacesProduction,
     isWorktreeReclaimable: worktreeReclaimable,
     reconcileClosedPullRequest,
-    isReviewRequested: hasNewReviewRequest,
+    isReviewRequested: reviewRequestAuthority,
     retryReviewJobRequest,
     migrateLegacyPublicationStale,
     refreshCi,

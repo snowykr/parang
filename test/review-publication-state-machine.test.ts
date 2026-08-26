@@ -2,13 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { runOneReview } from "../src/workers/scheduler.js";
-import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+import { LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 import type { ReviewCompletion } from "../src/storage/repository-types.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const reviewIdentity = { baseSha, reviewConfigId, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) };
+const descriptionIdentity = {
+  snapshotKey: makeDescriptionSnapshotKey({ repositoryId: "outcomes-repo", pullRequestNumber: 7, headSha, baseSha, observedDescriptionDigest: reviewIdentity.observedDescriptionDigest }),
+  observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+  projectionDigest: reviewIdentity.projectionDigest,
+};
 const repository = {
   id: "outcomes-repo", provider: "github" as const, externalId: "acme/outcomes", owner: "acme", name: "outcomes", defaultBranch: "main",
   requirePassedCi: false, reviewConfigId,
@@ -220,11 +225,12 @@ describe("typed review execution outcomes", () => {
       const claimed = repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected claim");
       const actionKey = "publish:APPROVED:epoch-1";
-      const reservation = repositories.reserveAction(repository.id, 7, headSha, actionKey, { body: "<!-- parang:owner -->" }, undefined, jobId, claimed.evidenceEpoch);
+      const reservation = repositories.reserveAction(repository.id, 7, headSha, actionKey, { body: "<!-- parang:owner -->", ...descriptionIdentity }, undefined, jobId, claimed.evidenceEpoch, descriptionIdentity);
       if (!reservation) throw new Error("expected owner reservation");
       const intent = repositories.upsertReviewPublicationIntent({
         repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId,
         evidenceEpoch: claimed.evidenceEpoch ?? "epoch-1", actionKey, verdict: "APPROVED", body: "<!-- parang:owner -->", jobId,
+        observedDescriptionDigest: descriptionIdentity.observedDescriptionDigest, projectionDigest: descriptionIdentity.projectionDigest, descriptionSnapshotKey: descriptionIdentity.snapshotKey,
       });
       repositories.updateReviewPublicationIntent(intent.id, "RECONCILING", { phase: "reconciliation", code: "publication_duplicate_active" });
       expect(repositories.listPublicationReconciliationActions()).toMatchObject([{ state: "RESERVED", jobId }]);
@@ -241,11 +247,11 @@ describe("typed review execution outcomes", () => {
       const claimed = repositories.claimNextReviewJob();
       if (!claimed?.claimToken) throw new Error("expected claim");
       const actionKey = "publish:APPROVED:released-absent";
-      const reservation = repositories.reserveAction(repository.id, 7, headSha, actionKey, { body: "<!-- parang:released-absent -->" }, undefined, jobId, claimed.evidenceEpoch);
+      const reservation = repositories.reserveAction(repository.id, 7, headSha, actionKey, { body: "<!-- parang:released-absent -->", ...descriptionIdentity }, undefined, jobId, claimed.evidenceEpoch, descriptionIdentity);
       if (!reservation) throw new Error("expected reservation");
       repositories.markActionAmbiguous(repository.id, 7, headSha, actionKey, reservation.claimToken, { phase: "reconciliation", code: "publication_ambiguous" });
       expect(repositories.confirmAmbiguousActionAbsent(repository.id, 7, headSha, actionKey)).toBeTrue();
-      const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId, evidenceEpoch: claimed.evidenceEpoch ?? "released-absent", actionKey, verdict: "APPROVED", body: "<!-- parang:released-absent -->", jobId });
+      const intent = repositories.upsertReviewPublicationIntent({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId, evidenceEpoch: claimed.evidenceEpoch ?? "released-absent", actionKey, verdict: "APPROVED", body: "<!-- parang:released-absent -->", jobId, observedDescriptionDigest: descriptionIdentity.observedDescriptionDigest, projectionDigest: descriptionIdentity.projectionDigest, descriptionSnapshotKey: descriptionIdentity.snapshotKey });
       repositories.updateReviewPublicationIntent(intent.id, "AMBIGUOUS", { phase: "reconciliation", code: "publication_duplicate_active" });
       expect(repositories.listPublicationReconciliationActions()).toContainEqual(expect.objectContaining({ state: "RELEASED", intentState: "AMBIGUOUS", jobId }));
     } finally {

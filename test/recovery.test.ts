@@ -5,10 +5,16 @@ import { RepositoryIdentityConflictError } from "../src/storage/repository-lifec
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
 import { startDaemonLifecycle, type DaemonRuntime, seedRepositoryPolicies } from "../src/cli/main.js";
 import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
+import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
 const head = "a".repeat(40);
 const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64), observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) };
+const descriptionIdentity = {
+  snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, observedDescriptionDigest: reviewIdentity.observedDescriptionDigest }),
+  observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+  projectionDigest: reviewIdentity.projectionDigest,
+};
 const at = "2026-01-01T00:00:00.000Z";
 
 test("startup recovers active leases while periodic recovery only reclaims expired and NULL legacy rows", () => {
@@ -238,7 +244,7 @@ test("lifecycle routes ambiguous formal-review reservations to their reconciler"
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     for (const actionKey of ["publish:APPROVED"]) {
-      const reservation = repositories.reserveAction(repository.id, 7, head, actionKey);
+      const reservation = repositories.reserveAction(repository.id, 7, head, actionKey, descriptionIdentity, undefined, undefined, undefined, descriptionIdentity);
       if (reservation === null) throw new Error(`failed to reserve ${actionKey}`);
       repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
     }

@@ -3,7 +3,7 @@ import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { requiresPassedCi } from "../config/types.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryWork } from "./repository-work.js";
-import { CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, makeDescriptionSnapshotKey, type ActionReservation, type AmbiguousActionReservation, type ControllerRestartRequest, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationDescriptionIdentity, type PublicationDescriptionIdentityInput, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
+import { CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent, type ActionReservation, type AmbiguousActionReservation, type ControllerRestartRequest, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyControllerBudgetRecoveryRequest, type LegacyControllerRecoveryOutcome, type LegacyControllerRecoveryRequest, type OutboxMessage, type PublicationDescriptionIdentity, type PublicationDescriptionIdentityInput, type PublicationReconciliationAction, type PublicationIntentState, type ReviewGeneration, type ReviewLaneState, type RetryReviewOutcome, type StartupReconciliation } from "./repository-types.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
@@ -57,6 +57,12 @@ function parseStoredJson(value: string | null): JsonValue | undefined {
     // or retry recovery from proceeding.
   }
   return undefined;
+}
+
+function isPublicationReconciliationQuarantined(value: string | null): boolean {
+  const parsed = parseStoredJson(value);
+  return parsed !== undefined && parsed !== null && !Array.isArray(parsed) && typeof parsed === "object"
+    && (parsed as Readonly<Record<string, JsonValue>>).reconciliation === "quarantined";
 }
 
 function laneDiagnosticProjection(state: string, terminalJson: string | null, error: string | null): JsonValue | undefined {
@@ -1044,15 +1050,23 @@ export class Repositories extends RepositoryWork {
     }));
   }
 
-  /** Action owners/dependents that require marker reconciliation. */
+  /** Sealed action owners/dependents that require marker reconciliation. */
   listPublicationReconciliationActions(): readonly PublicationReconciliationAction[] {
     const rows = this.database.sqlite.query<{
       repository_id: string; pull_request_number: number; head_sha: string; action_key: string;
       state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED"; intent_state: PublicationIntentState | null;
-      job_id: string | null; evidence_epoch: string | null;
+      job_id: string | null; evidence_epoch: string | null; intent_base_sha: string | null;
+      action_detail_json: string | null; intent_detail_json: string | null;
+      intent_observed_description_digest: string | null; intent_projection_digest: string | null;
+      intent_description_snapshot_key: string | null;
       observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null;
     }, []>(`SELECT actions.repository_id, actions.pull_request_number, actions.head_sha, actions.action_key,
       actions.state, intents.state AS intent_state, actions.job_id, actions.evidence_epoch,
+      intents.base_sha AS intent_base_sha, actions.detail_json AS action_detail_json,
+      intents.detail_json AS intent_detail_json,
+      intents.observed_description_digest AS intent_observed_description_digest,
+      intents.projection_digest AS intent_projection_digest,
+      intents.description_snapshot_key AS intent_description_snapshot_key,
       actions.observed_description_digest, actions.projection_digest, actions.description_snapshot_key
       FROM action_reservations AS actions
       LEFT JOIN review_publication_intents AS intents
@@ -1064,19 +1078,41 @@ export class Repositories extends RepositoryWork {
       WHERE actions.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED', 'RELEASED')
         AND (actions.state IN ('AMBIGUOUS', 'RESERVED') OR intents.state IN ('RECONCILING', 'AMBIGUOUS'))
       ORDER BY actions.reserved_at, actions.id`).all();
-    return rows.map((row) => ({
-      repositoryId: row.repository_id,
-      pullRequestNumber: row.pull_request_number,
-      headSha: row.head_sha,
-      actionKey: row.action_key,
-      state: row.state,
-      ...(row.intent_state === null ? {} : { intentState: row.intent_state }),
-      ...(row.job_id === null ? {} : { jobId: row.job_id }),
-      ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
-      ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
-      ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
-      ...(row.description_snapshot_key === null ? {} : { descriptionSnapshotKey: row.description_snapshot_key }),
-    }));
+    return rows.flatMap((row) => {
+      const actionIdentityCurrent = publicationDescriptionIdentityIsCurrent({
+        observedDescriptionDigest: row.observed_description_digest,
+        projectionDigest: row.projection_digest,
+        descriptionSnapshotKey: row.description_snapshot_key,
+      });
+      if (!actionIdentityCurrent) return [];
+      const intentIdentityCurrent = row.intent_state === null ? undefined : publicationDescriptionIdentityIsCurrent({
+        repositoryId: row.repository_id,
+        pullRequestNumber: row.pull_request_number,
+        headSha: row.head_sha,
+        baseSha: row.intent_base_sha,
+        observedDescriptionDigest: row.intent_observed_description_digest,
+        projectionDigest: row.intent_projection_digest,
+        descriptionSnapshotKey: row.intent_description_snapshot_key,
+      });
+      if (row.intent_state !== null && (!intentIdentityCurrent
+        || row.intent_observed_description_digest !== row.observed_description_digest
+        || row.intent_projection_digest !== row.projection_digest
+        || row.intent_description_snapshot_key !== row.description_snapshot_key)) return [];
+      if (isPublicationReconciliationQuarantined(row.action_detail_json) || isPublicationReconciliationQuarantined(row.intent_detail_json)) return [];
+      return [{
+        repositoryId: row.repository_id,
+        pullRequestNumber: row.pull_request_number,
+        headSha: row.head_sha,
+        actionKey: row.action_key,
+        state: row.state,
+        ...(row.intent_state === null ? {} : { intentState: row.intent_state }),
+        ...(row.job_id === null ? {} : { jobId: row.job_id }),
+        ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
+        ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
+        ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
+        ...(row.description_snapshot_key === null ? {} : { descriptionSnapshotKey: row.description_snapshot_key }),
+      }];
+    });
   }
 
 
