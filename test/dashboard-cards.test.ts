@@ -283,11 +283,15 @@ test("no active request retains local completion while hiding unrelated terminal
     expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 27, kind: "COMPLETED", tag: "APPROVED" }));
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 26, headSha: head("6"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:02:00.000Z" });
-    expect(cards(repositories)).not.toContainEqual(expect.objectContaining({ pullRequestNumber: 26 }));
+    expect(cards(repositories)).toContainEqual(expect.objectContaining({ pullRequestNumber: 26, kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" }));
 
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 29, headSha: head("9"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:03:00.000Z" });
     repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 29, headSha: head("a"), status: "STALE", staleReason: "merged" });
     expect(cards(repositories)).not.toContainEqual(expect.objectContaining({ pullRequestNumber: 29 }));
+
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: head("b"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-22T00:04:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: head("c"), status: "STALE", staleReason: "closed" });
+    expect(cards(repositories)).not.toContainEqual(expect.objectContaining({ pullRequestNumber: 30 }));
   } finally {
     database.close();
   }
