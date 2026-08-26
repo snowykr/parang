@@ -332,7 +332,17 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const observedAt = Date.parse(snapshot.observedAt);
       if (Number.isFinite(observedAt) && observedAt >= Date.now() - MERGED_REVIEW_RETENTION_MS) cachedMerged.add(snapshot.pullRequestNumber);
     }
+    // Retained completions are the only durable signal that a previously
+    // reviewed PR still needs its terminal GitHub state refreshed.  Insert
+    // them before broad open-PR discovery so the fixed per-pass cap cannot
+    // starve a manually requested review behind a busy repository's open PRs.
     const candidates = new Map<number, string>();
+    for (const snapshot of storedSnapshots) {
+      if (snapshot.repositoryId === repository.id && !cachedMerged.has(snapshot.pullRequestNumber)) candidates.set(snapshot.pullRequestNumber, snapshot.headSha);
+    }
+    for (const candidate of options.repositories.listTerminalReviewCandidates(repository.id)) {
+      if (!cachedMerged.has(candidate.pullRequestNumber)) candidates.set(candidate.pullRequestNumber, candidate.headSha);
+    }
     if (gateway.listReviewRequestedPullRequests) {
       for (const pullRequest of await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name })) {
         if (!cachedMerged.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
@@ -342,12 +352,6 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       for (const pullRequest of await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })) {
         if (!cachedMerged.has(pullRequest.number) && !candidates.has(pullRequest.number)) candidates.set(pullRequest.number, pullRequest.headSha);
       }
-    }
-    for (const snapshot of storedSnapshots) {
-      if (snapshot.repositoryId === repository.id && !cachedMerged.has(snapshot.pullRequestNumber)) candidates.set(snapshot.pullRequestNumber, snapshot.headSha);
-    }
-    for (const candidate of options.repositories.listTerminalReviewCandidates(repository.id)) {
-      if (!cachedMerged.has(candidate.pullRequestNumber)) candidates.set(candidate.pullRequestNumber, candidate.headSha);
     }
     const viewerLogin = viewer.login.toLowerCase();
     const bounded = [...candidates.entries()].slice(0, 100);

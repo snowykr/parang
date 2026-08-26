@@ -206,3 +206,29 @@ test("dismissed merged reviews remain revalidation candidates and reopen evidenc
     database.close();
   }
 });
+
+test("retained completed reviews are revalidated before the open-PR discovery cap", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const closedNumber = 4946;
+    const closedHead = head("f");
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: closedNumber, headSha: closedHead, status: "RESOLVED", reviewState: "APPROVED", submittedAt: reviewAt });
+    const pullRequests = new Map<number, PullRequestData>();
+    for (let number = 1; number <= 100; number += 1) pullRequests.set(number, pullRequest(number, "OPEN"));
+    pullRequests.set(closedNumber, pullRequest(closedNumber, "CLOSED", closedHead));
+    const runtime = await createProductionRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-priority-test" },
+      seams: { gateway: gatewayFor(pullRequests, new Map()), launchLane: async () => { throw new Error("discovery test must not launch review lanes"); } },
+    });
+
+    await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(expect.arrayContaining([
+      { repositoryId: repository.id, pullRequestNumber: closedNumber, headSha: closedHead, status: "STALE", staleReason: "closed" },
+    ]));
+  } finally {
+    database.close();
+  }
+});
