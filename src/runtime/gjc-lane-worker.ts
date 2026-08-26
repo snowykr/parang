@@ -13,7 +13,7 @@ import {
 } from "../providers/gjc-review-broker-protocol.js";
 import { sha256Hex } from "../contracts/canonical.js";
 import { installGjcReviewSeccompFilter } from "../providers/gjc-review-seccomp.js";
-import { composeGjcLaneUserPrompt, GJC_LANE_SYSTEM_PROMPT } from "./gjc-lane-prompt.js";
+import { composeGjcLaneUserPrompt, gjcLaneFactOperations, GJC_LANE_SYSTEM_PROMPT } from "./gjc-lane-prompt.js";
 import { classifyLaneTerminalMessage, isRetryableLaneFailure, prepareLaneModelContext, readLaneTerminalMessage, type LaneTerminalMessage } from "./gjc-lane-diagnostics.js";
 
 const [allocationId, lane, preset, task, protocolSessionId, protocolTaskId, snapshotDigest, generation] = process.argv.slice(2);
@@ -87,13 +87,14 @@ const factReceiptReferences = new Map<number, {
   readonly snapshotDigest: string;
 }>();
 let intentProjectionDigest: string | undefined;
+const factOperations = gjcLaneFactOperations(lane as "A1" | "A2" | "A3" | "A4" | "A5");
 const laneFactTool: AgentTool = {
   name: "parang_lane_fact_read",
   label: "Lane fact read",
   description: "Read one immutable exact-head review fact from the host broker.",
   strict: true,
   parameters: z.object({
-    operation: z.enum(["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata", "intent_projection"]),
+    operation: z.enum(factOperations),
     path: z.string().max(4096).optional(),
     offset: z.number().int().min(0).optional(),
     length: z.number().int().min(1).max(1_000_000).optional(),
@@ -285,7 +286,7 @@ const agentRun = new Agent({
       parameters: {
         type: "object",
         properties: {
-          operation: { type: "string", enum: ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata", "intent_projection"] },
+          operation: { type: "string", enum: [...factOperations] },
           path: { type: "string", maxLength: 4096 },
           offset: { type: "integer", minimum: 0 },
           length: { type: "integer", minimum: 1, maximum: 1_000_000 },

@@ -13,12 +13,18 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { createGjcControllerSession } from "../src/runtime/gjc-controller-session.js";
 import { GjcLaneAdmissionError, GjcLaneAdmissionRegistry, type GjcControllerSessionId, type GjcLaneAllocationId } from "../src/runtime/gjc-lane-admission.js";
 import { createReviewFactSnapshotV1, GjcLaneReadBroker } from "../src/runtime/gjc-lane-broker.js";
+import { gjcLaneFactOperations } from "../src/runtime/gjc-lane-prompt.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import { parseControllerLaneResultV1 } from "../contracts/review-controller-v1/schemas.js";
 
 const controllerId = "controller-1" as GjcControllerSessionId;
 const allocationId = "allocation-1" as GjcLaneAllocationId;
 const protocolLaneNonce = "lane-nonce-1";
+
+test("only A1 advertises the intent projection fact operation", () => {
+  expect(gjcLaneFactOperations("A1")).toContain("intent_projection");
+  for (const lane of ["A2", "A3", "A4", "A5"] as const) expect(gjcLaneFactOperations(lane)).not.toContain("intent_projection");
+});
 const protocolSessionNonce = "session-nonce-1";
 
 function admitted() {
