@@ -1137,7 +1137,14 @@ test("dashboard history suppresses stale terminal PRs and tags only retained mer
     repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 8, headSha: "b".repeat(40), status: "STALE", staleReason: "closed" });
     repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 9, headSha: "c".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z" });
     repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "STALE", staleReason: "closed" });
+    const historical = repositories.recordCiAndEnqueue(configured.id, 11, "1".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!historical) throw new Error("expected a historical completed job");
+    const historicalClaim = repositories.claimNextReviewJob();
+    if (!historicalClaim?.claimToken) throw new Error("expected a historical completed claim");
+    repositories.completeReviewJob(historicalClaim.id, historicalClaim.claimToken, "APPROVED", { publicationBody: "historical completion" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 11, headSha: "2".repeat(40), status: "STALE", staleReason: "merged" });
     expect(repositories.dashboardStatus().jobs.map((job) => job.pullRequestNumber)).toEqual([7]);
+    expect(repositories.dashboardStatus().cards.some((card) => card.pullRequestNumber === 11)).toBeFalse();
     expect(repositories.dashboardStatus().completedReviews).toMatchObject([{
       pullRequestNumber: 9,
       reviewState: "CHANGES_REQUESTED",
