@@ -43,7 +43,9 @@ export async function runOneReview(
     if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
       if (result.completion !== undefined) assertReviewCompletion(result.completion);
       const durableDetail = result.completion?.detail ?? result.detail;
-      if (result.completion === undefined || result.completion.kind === "completed_publication") {
+      if (result.verdict === "OWNER_CONFIRMATION_REQUIRED" && (result.completion === undefined || result.completion.kind === "completed_publication")) {
+        repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
+      } else if (result.completion === undefined || result.completion.kind === "completed_publication") {
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
       } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);

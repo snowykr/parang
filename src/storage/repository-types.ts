@@ -670,6 +670,7 @@ const NON_RETRYABLE_COMPLETION_CODES = new Set([
 
 /** Single server-side retry allow-list shared by dashboard projection and retry controller. */
 export function isRetryableReviewFailure(error: string | undefined, completionCode?: string): boolean {
+  if (error === "owner_confirmation_required") return true;
   if (completionCode !== undefined && NON_RETRYABLE_COMPLETION_CODES.has(completionCode)) return false;
   if (error === undefined || error.length === 0) return false;
   if (isControllerLanesExhaustedFailure(error, completionCode)) return false;

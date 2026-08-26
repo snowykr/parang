@@ -52,7 +52,7 @@ function completion(code: string): ReviewCompletion {
   }
 });
 
-test("owner confirmation without publication remains a review request, not a COMMENTED review", async () => {
+test("owner confirmation without publication is a retryable failed review, not a COMMENTED review", async () => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("f");
@@ -62,7 +62,7 @@ test("owner confirmation without publication remains a review request, not a COM
     await runOneReview(repositories, async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "description_changed" } }));
 
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 4934)).toEqual([
-      expect.objectContaining({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" }),
+      expect.objectContaining({ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "owner_confirmation_required", retryable: true }),
     ]);
   } finally {
     database.close();

@@ -102,7 +102,7 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
     database.close();
   }
 });
-test("a stale-head terminal verdict completes its durable job without a retry", async () => {
+test("an unposted owner-confirmation verdict fails its durable job for explicit retry", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -113,7 +113,7 @@ test("a stale-head terminal verdict completes its durable job without a retry", 
       verdict: "OWNER_CONFIRMATION_REQUIRED",
       detail: { reason: "stale_head" },
     }))).toBeTrue();
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("COMPLETED");
+    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id)).toEqual({ state: "FAILED", error: "owner_confirmation_required" });
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();

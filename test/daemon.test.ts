@@ -371,7 +371,7 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
   } finally { database.close(); }
 });
 
-test("lifecycle auto-recovers admissible exhaustion once and skips rejects, backoff, and budget", async () => {
+test("lifecycle leaves exhausted controllers failed for an explicit dashboard retry", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -393,7 +393,7 @@ test("lifecycle auto-recovers admissible exhaustion once and skips rejects, back
     };
     const stop = startDaemonLifecycle(repositories, runtime);
     await stop.startupReady;
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(transient.jobId)).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(transient.jobId)).toEqual({ count: 0 });
     expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(rejected.jobId)).toEqual({ count: 0 });
     expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(backoff.jobId)).toEqual({ count: 1 });
     expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(budget.jobId)).toEqual({ count: 3 });
