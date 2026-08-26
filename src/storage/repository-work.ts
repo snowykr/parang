@@ -1000,6 +1000,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly submittedAt: string;
       readonly tag?: "MERGED WITHOUT FIX";
     }[],
+    mergedPullRequestKeys: ReadonlySet<string>,
   ): readonly DashboardCard[] {
     const authorByKey = new Map<string, string>(this.database.sqlite.query<{ repository_id: string; pull_request_number: number; author_login: string }, []>("SELECT repository_id, pull_request_number, author_login FROM pull_request_metadata").all()
       .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.author_login] as const));
@@ -1220,6 +1221,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
     for (const request of requests) {
       const key = keyOf(request.repository_id, request.pull_request_number);
+      if (mergedPullRequestKeys.has(key)) continue;
       const ci = ciByKey.get(key);
       const exactJobs = jobs.filter((job) => job.repository_id === request.repository_id && job.pull_request_number === request.pull_request_number && sameHead(job.head_sha, request.head_sha));
       const currentJobs = exactJobs.filter((job) => (job.request_epoch === null || job.request_epoch === undefined || !isNewer(requestEpochOf(request), job.request_epoch)) && (isCurrentJob(job, ci) || (job.state === "QUEUED" && job.completion_code === "ci_running" && ci !== undefined && sameHead(ci.head_sha, request.head_sha))));
@@ -1279,18 +1281,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       else cards.set(key, requestedCard(request, ci));
     }
 
-    // A positive merged-without-fix observation closes the lifecycle even when
-    // an older publication boundary is still retained for reconciliation.
-    for (const review of completedReviews) {
-      if (review.tag !== MERGED_WITHOUT_FIX_TAG) continue;
-      const key = keyOf(review.repositoryId, review.pullRequestNumber);
-      if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
-    }
     // Publication intents/actions and locally completed jobs remain card
     // authorities after request cleanup.  Their identity is still the PR key,
     // so this loop fills the no-request gap without creating a second card.
     for (const publication of publicationByKey.values()) {
       const key = keyOf(publication.repository_id, publication.pull_request_number);
+      if (mergedPullRequestKeys.has(key)) continue;
       if (cards.has(key)) continue;
       const publicationJob = publication.job_id === null ? undefined : jobs.find((job) => job.id === publication.job_id);
       if (!remoteCompletedKeys.has(key) && publicationJob?.request_authority !== "manual" && Date.parse(publication.completed_at ?? publication.updated_at) < localCompletionCutoff) continue;
@@ -1304,6 +1300,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     for (const job of jobs) {
       const key = keyOf(job.repository_id, job.pull_request_number);
+      if (mergedPullRequestKeys.has(key)) continue;
       if (cards.has(key)) continue;
       if (job.state === "FAILED" && job.request_authority === "manual" && job.completion_code === "controller_summary_rejected") {
         cards.set(key, inactiveCard(job));
@@ -1333,6 +1330,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
+      if (mergedPullRequestKeys.has(key)) continue;
       if (!cards.has(key)) cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }));
     }
     for (const ci of currentCi) {
@@ -1517,7 +1515,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
       WHERE requests.cleared_at IS NULL ORDER BY requests.observed_at DESC, requests.repository_id, requests.pull_request_number
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all();
-    const cards = this.dashboardCards(requestedRows, rawCompletedReviews);
+    const mergedPullRequestKeys = new Set(this.database.sqlite.query<{ repository_id: string; pull_request_number: number }, []>(`SELECT current.repository_id, current.pull_request_number
+      FROM completed_review_snapshots AS current
+      WHERE (current.status = 'MERGED' OR (current.status = 'STALE' AND current.stale_reason IN ('merged', 'merged_with_fix')))
+      AND NOT EXISTS (
+        SELECT 1 FROM completed_review_snapshots AS newer
+        WHERE newer.repository_id = current.repository_id
+          AND newer.pull_request_number = current.pull_request_number
+          AND newer.rowid > current.rowid
+      )`).all().map((row) => `${row.repository_id}:${row.pull_request_number}`));
+    const cards = this.dashboardCards(requestedRows, rawCompletedReviews, mergedPullRequestKeys);
     const cardByKey = new Map(cards.map((card) => [`${card.repositoryId}:${card.pullRequestNumber}`, card]));
     const jobs = [...new Map([...rawJobs, ...rawInactive].map((job) => [job.id, job] as const)).values()];
     const waitingForCi = rawWaitingForCi;
