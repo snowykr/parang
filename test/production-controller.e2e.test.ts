@@ -373,6 +373,39 @@ test("#4720 retries failed synthesis when the current review request is newer th
   } finally { database.close(); }
 });
 
+test("explicit retry queues behind running CI instead of returning ci_blocked", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const gatedRepository = { ...repository, requirePassedCi: true };
+    repositories.upsertRepository(gatedRepository);
+    const retryGateway = gateway([], [], [{ login: "parang-bot", requestedAt: "2026-08-21T18:58:00Z" }]);
+    retryGateway.listReviewRequestedPullRequests = async () => [{ number: 4721, headSha: head, baseSha: base }];
+    retryGateway.getPullRequestChecks = async () => [{ name: "required", state: "IN_PROGRESS", bucket: "pending", link: null, workflow: null, running: true }];
+    const runtime = await createProductionRuntime({ config, repositories, environment: { PARANG_GITHUB_USER_TOKEN: "test", PARANG_WORKSPACE_ROOT: "/workspace", PARANG_GJC_AGENT_DIR: "/agent" }, seams: {
+      gateway: retryGateway,
+      launchLane: authoritativeLauncher(), sessionFactory: fakeSessionFactory({ value: 0 }),
+      createWorktree: async () => ({ path: "/worktree", cleanup: async () => undefined }),
+      materializeSnapshot: async (input) => snapshot(input.generation),
+    } });
+    const queued = recordReview(repositories, "PASSED", { pullRequestNumber: 4721 });
+    if (!queued) throw new Error("expected #4721 review job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected #4721 claimed review job");
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "controller synthesis failed: transient provider response");
+    const failed = repositories.getRetryableFailedJob(claimed.id);
+    if (!failed || runtime.retryReviewJobRequest === undefined) throw new Error("expected retry authority for #4721");
+
+    const live = await runtime.retryReviewJobRequest(failed, gatedRepository);
+    expect(live).toMatchObject({ status: "requeued", baseSha: base });
+    if (typeof live === "string") throw new Error("unexpected blocked retry result");
+    expect(repositories.retryFailedReviewJob(claimed.id, live.snapshotId, failed.priority, live.baseSha)).toBe("requeued");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED" });
+    expect(database.sqlite.query<{ status: string; running: number }, [string]>("SELECT status, running FROM ci_snapshots WHERE id = ?").get(live.snapshotId)).toEqual({ status: "PENDING", running: 1 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally { database.close(); }
+});
+
 test("a submitted review suppresses an older still-visible review request", async () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -529,8 +529,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     }
     if (observation.status === "CANCELLED") return "blocked_stale";
     if (!manualAuthority && !await hasNewReviewRequestFresh(repository, job.pullRequestNumber, job.headSha)) return "blocked_stale";
-    if (observation.running === true || (requiresPassedCi(repository) && observation.status !== "PASSED")) return "ci_blocked";
-    const snapshotId = options.repositories.recordCiSnapshot(repository.id, job.pullRequestNumber, job.headSha, observation.status, observation.sourceUrl, false, observation.ciFingerprint);
+    const snapshotId = options.repositories.recordCiSnapshot(repository.id, job.pullRequestNumber, job.headSha, observation.status, observation.sourceUrl, observation.running === true, observation.ciFingerprint);
     return { status: "requeued", snapshotId, baseSha: observation.baseSha };
   };
   const migrateLegacyPublicationStale = async (candidate: LegacyPublicationStaleCandidate, repository: RepositoryConfig): Promise<LegacyPublicationStaleRemoteDecision> => {
