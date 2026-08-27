@@ -82,6 +82,15 @@ test("required CI proof rejects absent or duplicate required checks while option
   expect(ciProofPassed({ requirePassedCi: true, requiredCiChecks: [] }, [])).toBeFalse();
 });
 
+test("needs-human CI checks are excluded from review authorization", () => {
+  const policy = { requirePassedCi: true, requiredCiChecks: [] };
+  const passing = { name: "unit", state: "SUCCESS", bucket: "pass" };
+  const approvalWaiting = { name: "PR contract bootstrap", state: "FAILURE", bucket: "fail", needsHuman: true };
+  const exactHeadApproval = { name: "Validate exact-head PR contract", state: "FAILURE", bucket: "fail" };
+  expect(ciProofPassed(policy, [passing, approvalWaiting, exactHeadApproval])).toBeTrue();
+  expect(ciStatus(policy, [passing, approvalWaiting, exactHeadApproval])).toBe("PASSED");
+});
+
 test("GitHub API URLs resolve to the corresponding web host", () => {
   expect(githubApiHost("https://api.github.com")).toBe("github.com");
   expect(githubApiHost("https://github.example.com")).toBe("github.example.com");

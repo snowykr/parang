@@ -3,7 +3,7 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resolveModelChainWithAuth } from "@gajae-code/coding-agent/config/model-resolver";
 import { streamSimple, type Model } from "@gajae-code/ai";
 import type { JsonValue } from "../contracts/canonical.js";
-import type { GjcHostModelTransport } from "./gjc-production-lane-launcher.js";
+import type { GjcHostModelTransport } from "./gjc-production-tree-launcher.js";
 
 /** Resolves the configured SDK profile and host-only credential before the daemon opens storage. */
 export async function createGjcHostModelTransport(preset: string, agentDir: string): Promise<GjcHostModelTransport> {

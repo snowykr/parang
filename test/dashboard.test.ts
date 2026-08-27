@@ -12,6 +12,7 @@ function handler(overrides: Partial<DashboardControl> = {}) {
     setPriority: () => "updated",
     cancel: async () => "cancelled",
     dismissMerged: () => "dismissed",
+    dismissCompleted: () => "dismissed",
     concurrency: () => ({ target: 3, active: 0 }),
     setConcurrency: (value) => ({ target: value, active: 0 }),
     ...overrides,
@@ -79,34 +80,8 @@ test("dashboard accepts the external HTTPS origin forwarded by the trusted proxy
   expect(await response.json()).toEqual({ target: 4, active: 0 });
 });
 
-test("dashboard retry reports legacy recovery as a successful precise outcome", async () => {
-  const dashboard = handler({ retry: () => "legacy_recovered" });
-  const response = await dashboard(new Request("http://localhost/dashboard/api/retry", {
-    method: "POST",
-    headers: { authorization: auth, "content-type": "application/json" },
-    body: JSON.stringify({ jobId: "legacy-job" }),
-  }));
-  expect(response.status).toBe(202);
-  expect(await response.json()).toEqual({ status: "legacy_recovered", jobId: "legacy-job" });
-});
-
-test("dashboard restart outcome is authenticated, precise, and accepted", async () => {
-  let outcome: "restart_queued" | "restart_rejected_auth" = "restart_queued";
-  const dashboard = handler({ retry: async () => outcome });
-  const request = () => new Request("http://localhost/dashboard/api/retry", {
-    method: "POST",
-    headers: { authorization: auth, "content-type": "application/json" },
-    body: JSON.stringify({ jobId: "restart-job" }),
-  });
-  expect((await dashboard(request())).status).toBe(202);
-  outcome = "restart_rejected_auth";
-  const rejected = await dashboard(request());
-  expect(rejected.status).toBe(409);
-  expect(await rejected.json()).toEqual({ error: "restart_rejected_auth" });
-});
-
 test("dashboard restores ordered circular card controls before the PR link", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "worker_failure", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "job", cancellable: false, retryable: true, restartable: true }], jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true, restartable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
+  const dashboard = handler({ status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "worker_failure", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "job", cancellable: false, retryable: true }], jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true }], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 } }) });
   const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
   const rendererStart = html.indexOf("function renderTypedCard");
   const rendererEnd = html.indexOf("function drawCards", rendererStart);
@@ -114,30 +89,28 @@ test("dashboard restores ordered circular card controls before the PR link", asy
   const renderer = html.slice(rendererStart, rendererEnd);
   expect(renderer).toContain("icon-button danger");
   expect(renderer).toContain("icon-button retry-button");
-  expect(renderer).toContain("icon-button restart-button");
   expect(renderer).toContain("icon-button dismiss-button");
   expect(renderer).toContain("icon-button pr-link-button");
+  expect(renderer).toContain("'Hide completed card'");
+  expect(renderer).toContain("'Hide completed card for pull request #'+String(item.pullRequestNumber)");
+  expect(renderer).toContain("item.kind==='COMPLETED'&&item.lane==='Completed'");
   expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
-  expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(restart)"));
-  expect(renderer.indexOf("topActions.append(restart)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));
   expect(renderer.indexOf("topActions.append(dismiss)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
+  expect(renderer.indexOf("topActions.append(hide)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
   expect(renderer).toContain("M6 6h12v12H6V6Z");
   expect(renderer).toContain("M12 5a7 7 0 1 1-6.7 5H3");
-  expect(renderer).toContain("m6.4 5 1.4-1.4");
+  expect(renderer).toContain("M6.4 7.8 7.8 6.4");
   expect(renderer).toContain("linkSvg.append(linkPath)");
   expect(renderer).not.toContain("textContent='Stop'");
   expect(renderer).not.toContain("textContent='Retry'");
-  expect(renderer).not.toContain("textContent='Restart'");
   expect(renderer).not.toContain("textContent='Dismiss'");
   expect(renderer).toContain("jsonOptions({jobId:item.jobId})");
   expect(html).toContain("jsonOptions({jobId:job.jobId})");
   expect(html).toContain("jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})");
+  expect(html).toContain("jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha})");
   expect(html).toContain("state.focusReturn");
-  expect(html).toContain("function openRestart");
   expect(html).toContain("function openDismiss");
-  expect(html).toContain('id="restart-dialog"');
-  expect(html).toContain('aria-labelledby="restart-title"');
-  expect(html).toContain("restart-dialog");
+  expect(html).not.toContain("restart-dialog");
 });
 
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
@@ -170,6 +143,65 @@ test("dashboard merged-review dismissal enforces auth, origin, body, and outcome
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
   expect(calls).toHaveLength(3);
   expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss", { method: "GET", headers: { authorization: auth } }))).status).toBe(405);
+});
+
+test("dashboard completed-card dismissal enforces auth, origin, body, and outcomes", async () => {
+  const headSha = "a".repeat(40);
+  const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string }> = [];
+  let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
+  const dashboard = handler({ dismissCompleted: (repositoryId, pullRequestNumber, headSha) => { calls.push({ repositoryId, pullRequestNumber, headSha }); return outcome; } });
+  const request = (body: unknown, origin?: string) => new Request("http://localhost/dashboard/api/dismiss-completed", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
+    body: JSON.stringify(body),
+  });
+  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss-completed", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }))).status).toBe(401);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example"))).status).toBe(403);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(400);
+  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({ status: "dismissed", repositoryId: "repo", pullRequestNumber: 7, headSha });
+  outcome = "not_found";
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(404);
+  outcome = "conflict";
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
+  expect(calls).toHaveLength(3);
+  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss-completed", { method: "GET", headers: { authorization: auth } }))).status).toBe(405);
+});
+
+test("completed-card dismissal is local and a later review request supersedes it", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const headSha = "a".repeat(40);
+    repositories.upsertRepository(repository);
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-20T00:00:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z" });
+    expect(repositories.dismissCompletedCard(repository.id, 7, headSha)).toBe("dismissed");
+    expect(repositories.dashboardStatus().completedReviews).toEqual([]);
+    expect(database.sqlite.query<{ cleared_at: string | null }, [string, number]>("SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?").get(repository.id, 7)).toEqual({ cleared_at: null });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-22T00:00:00.000Z" });
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha }]);
+    expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity("b".repeat(40), repository.reviewConfigId))).toBeTruthy();
+  } finally {
+    database.close();
+  }
+});
+
+test("completed-card dismissal hides a local provisional completion without remote resolved evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64) };
+    const headSha = "d".repeat(40);
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewJobIdentity("b".repeat(40), repository.reviewConfigId));
+    const running = repositories.claimNextReviewJob();
+    if (!queued || !running?.claimToken) throw new Error("expected a claimed local review");
+    repositories.completeReviewJob(running.id, running.claimToken, "APPROVED", { publicationBody: "<!-- parang:local-dismiss -->" });
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", repositoryId: repository.id, pullRequestNumber: 8, headSha }]);
+    expect(repositories.dismissCompletedCard(repository.id, 8, headSha)).toBe("dismissed");
+    expect(repositories.dashboardStatus().cards.some((card) => card.repositoryId === repository.id && card.pullRequestNumber === 8)).toBeFalse();
+  } finally { database.close(); }
 });
 
 test("dashboard cancellation only terminates the controller session linked to its running job", () => {
@@ -452,7 +484,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(11);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
@@ -460,12 +492,11 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const state: { busy: number; refreshPending: boolean } = { busy: 1, refreshPending: false };
   const stopDialog = { open: false };
   const dismissDialog = { open: false };
-  const restartDialog = { open: false };
   let requests = 0;
   let draws = 0;
   const refresh = makeRefresh(
     state,
-    (id: string) => id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : id === "restart-dialog" ? restartDialog : undefined,
+    (id: string) => id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : undefined,
     () => { draws += 1; },
     async () => { requests += 1; return {}; },
     () => {},
@@ -521,10 +552,6 @@ test("dashboard DOM stop dialog restores the initiating control focus", async ()
     ["stop-dialog", new FakeElement()],
     ["stop-copy", new FakeElement()],
     ["stop-close", new FakeElement()],
-    ["restart-dialog", new FakeElement()],
-    ["restart-copy", new FakeElement()],
-    ["restart-close", new FakeElement()],
-    ["restart-confirm", new FakeElement()],
     ["refresh", new FakeElement()],
   ]);
   const state: { dialogJob: unknown; focusReturn: FakeElement | null; refreshPending: boolean; busy: number } = { dialogJob: null, focusReturn: null, refreshPending: false, busy: 0 };

@@ -19,7 +19,7 @@ export interface PullRequestData {
   readonly isDraft: boolean;
   readonly mergeable: string;
 }
-export interface PullRequestCheck { readonly name: string; readonly state: string; readonly bucket: string; readonly link: string | null; readonly workflow: string | null; readonly running?: boolean; }
+export interface PullRequestCheck { readonly name: string; readonly state: string; readonly bucket: string; readonly link: string | null; readonly workflow: string | null; readonly running?: boolean; readonly needsHuman?: boolean; }
 export interface PullRequestReview { readonly state: string; readonly commitId: string; readonly login: string; readonly submittedAt: string; }
 export interface PullRequestReviewRequest { readonly login: string; readonly requestedAt: string; }
 export interface OpenPullRequest { readonly number: number; readonly headSha: string; readonly baseSha: string; }

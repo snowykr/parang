@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 44;
+export const SCHEMA_VERSION = 48;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -1050,6 +1050,301 @@ WHERE state = 'AMBIGUOUS'
     OR length(description_snapshot_key) = 0
     OR description_snapshot_key NOT LIKE '%' || observed_description_digest
   );
+`,
+  },
+  {
+    version: 45,
+    sql: `
+-- G003 native review tree state. Legacy terminal history remains untouched;
+-- nonterminal legacy controller rows are drained into a closed migration state.
+UPDATE review_jobs
+SET state = 'CANCELLED',
+    finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+    error = 'orchestration_migration',
+    completion_code = 'orchestration_migration',
+    retry_not_before = NULL,
+    heartbeat_at = NULL,
+    lease_expires_at = NULL,
+    claim_token = NULL
+WHERE state IN ('QUEUED','RUNNING');
+UPDATE review_runs
+SET state = 'CANCELLED',
+    finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+    error = 'orchestration_migration',
+    outcome_kind = 'operator_stopped',
+    outcome_code = 'orchestration_migration',
+    phase = 'operator'
+WHERE state = 'RUNNING';
+UPDATE review_publication_intents
+SET state = 'RELEASED',
+    last_error = 'orchestration_migration',
+    retry_not_before = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE state IN ('PENDING','DEFERRED');
+UPDATE action_reservations
+SET state = 'RELEASED',
+    lease_expires_at = NULL
+WHERE state = 'RESERVED';
+CREATE TABLE review_agent_trees_v2 (
+  id TEXT PRIMARY KEY CHECK (length(CAST(id AS BLOB)) <= 256),
+  authority_digest TEXT NOT NULL CHECK (length(authority_digest) = 64 AND authority_digest NOT GLOB '*[^0-9a-f]*' AND authority_digest = lower(authority_digest)),
+  repository_id TEXT NOT NULL CHECK (length(CAST(repository_id AS BLOB)) <= 256) REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL CHECK (length(head_sha) IN (40,64) AND head_sha NOT GLOB '*[^0-9a-f]*' AND head_sha = lower(head_sha)),
+  base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64) AND base_sha NOT GLOB '*[^0-9a-f]*' AND base_sha = lower(base_sha)),
+  preset_id TEXT NOT NULL CHECK (length(CAST(preset_id AS BLOB)) <= 256),
+  review_config_id TEXT NOT NULL CHECK (length(CAST(review_config_id AS BLOB)) <= 256),
+  policy_digest TEXT CHECK (policy_digest IS NULL OR (length(policy_digest) = 64 AND policy_digest NOT GLOB '*[^0-9a-f]*' AND policy_digest = lower(policy_digest))),
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  state TEXT NOT NULL CHECK (state IN ('ADMITTED','RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING','COMPLETED','FAILED','CANCELLED')),
+  master_session_id TEXT,
+  state_path TEXT,
+  lease_token TEXT,
+  lease_epoch INTEGER NOT NULL DEFAULT 0 CHECK (lease_epoch >= 0),
+  lease_expires_at TEXT,
+  accepted_synthesis_digest TEXT CHECK (accepted_synthesis_digest IS NULL OR (length(accepted_synthesis_digest) = 64 AND accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*' AND accepted_synthesis_digest = lower(accepted_synthesis_digest))),
+  publication_intent_id TEXT,
+  failure_code TEXT CHECK (failure_code IS NULL OR length(CAST(failure_code AS BLOB)) <= 128),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (state = 'ADMITTED' OR (master_session_id IS NOT NULL AND state_path IS NOT NULL)),
+  CHECK (state IN ('ADMITTED','RUNNING','SYNTHESIS_READY','SYNTHESIZING') OR lease_token IS NULL),
+  CHECK (state IN ('FINALIZING','COMPLETED') OR publication_intent_id IS NULL),
+  CHECK (state IN ('FINALIZING','COMPLETED') OR accepted_synthesis_digest IS NULL),
+  CHECK (state NOT IN ('FINALIZING','COMPLETED') OR (publication_intent_id IS NOT NULL AND accepted_synthesis_digest IS NOT NULL)),
+  CHECK (state NOT IN ('FAILED','CANCELLED') OR failure_code IS NOT NULL)
+);
+CREATE UNIQUE INDEX review_agent_trees_v2_authority_live ON review_agent_trees_v2(authority_digest)
+  WHERE state NOT IN ('COMPLETED','FAILED','CANCELLED');
+CREATE INDEX review_agent_trees_v2_recovery ON review_agent_trees_v2(state, lease_expires_at, updated_at);
+
+CREATE TABLE review_tree_attempt_batches_v2 (
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL CHECK (length(CAST(idempotency_key AS BLOB)) <= 256),
+  request_json TEXT NOT NULL CHECK (json_valid(request_json) = 1 AND length(CAST(request_json AS BLOB)) <= 4096),
+  descriptors_json TEXT NOT NULL CHECK (json_valid(descriptors_json) = 1 AND length(CAST(descriptors_json AS BLOB)) <= 65536),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (tree_id, idempotency_key)
+);
+
+CREATE TABLE review_lane_attempts_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')),
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  max_attempts INTEGER NOT NULL CHECK (max_attempts > 0 AND max_attempts <= 20),
+  state TEXT NOT NULL CHECK (state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL','CHECKPOINTED','RETRYABLE','EXHAUSTED','CANCELLED')),
+  child_session_id TEXT,
+  task_id TEXT,
+  launch_nonce TEXT NOT NULL,
+  checkpoint_key TEXT NOT NULL,
+  descriptor_expires_at TEXT NOT NULL,
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*' AND descriptor_digest = lower(descriptor_digest)),
+  lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0),
+  lease_expires_at TEXT,
+  failure_class TEXT,
+  artifact_digest TEXT CHECK (artifact_digest IS NULL OR (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest))),
+  terminal_status TEXT CHECK (terminal_status IS NULL OR terminal_status IN ('COMPLETE','INCONCLUSIVE','FAILED','CANCELLED')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (state NOT IN ('BOUND','RUNNING','TERMINAL') OR (child_session_id IS NOT NULL AND task_id IS NOT NULL)),
+  CHECK (child_session_id IS NULL OR length(CAST(child_session_id AS BLOB)) <= 256),
+  CHECK (task_id IS NULL OR length(CAST(task_id AS BLOB)) <= 256),
+  CHECK (state IN ('ALLOCATED','BOUND','RUNNING') OR lease_expires_at IS NULL),
+  CHECK (state IN ('TERMINAL','RETRYABLE','EXHAUSTED','CANCELLED') OR failure_class IS NULL)
+);
+CREATE UNIQUE INDEX review_lane_attempts_v2_identity ON review_lane_attempts_v2(tree_id, lane, attempt);
+CREATE UNIQUE INDEX review_lane_attempts_v2_live_lane ON review_lane_attempts_v2(tree_id, lane)
+  WHERE state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL');
+CREATE UNIQUE INDEX review_lane_attempts_v2_nonce ON review_lane_attempts_v2(launch_nonce);
+CREATE UNIQUE INDEX review_lane_attempts_v2_checkpoint ON review_lane_attempts_v2(checkpoint_key);
+CREATE INDEX review_lane_attempts_v2_recovery ON review_lane_attempts_v2(state, lease_expires_at, updated_at);
+
+CREATE TABLE review_lane_artifacts_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')),
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  status TEXT NOT NULL CHECK (status IN ('COMPLETE','INCONCLUSIVE','FAILED','CANCELLED')),
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  output_digest TEXT NOT NULL CHECK (length(output_digest) = 64 AND output_digest NOT GLOB '*[^0-9a-f]*' AND output_digest = lower(output_digest)),
+  findings_json TEXT NOT NULL CHECK (length(CAST(findings_json AS BLOB)) <= 65536),
+  limitations_json TEXT NOT NULL CHECK (length(CAST(limitations_json AS BLOB)) <= 32768),
+  coverage_proof_json TEXT NOT NULL CHECK (length(CAST(coverage_proof_json AS BLOB)) <= 32768),
+  coverage_proof_digest TEXT NOT NULL CHECK (length(coverage_proof_digest) = 64 AND coverage_proof_digest NOT GLOB '*[^0-9a-f]*' AND coverage_proof_digest = lower(coverage_proof_digest)),
+  irc_digest TEXT NOT NULL CHECK (length(irc_digest) = 64 AND irc_digest NOT GLOB '*[^0-9a-f]*' AND irc_digest = lower(irc_digest)),
+  terminal_sdk_session_id TEXT NOT NULL CHECK (length(CAST(terminal_sdk_session_id AS BLOB)) <= 256),
+  terminal_task_id TEXT NOT NULL CHECK (length(CAST(terminal_task_id AS BLOB)) <= 256),
+  checkpoint_key TEXT NOT NULL,
+  artifact_digest TEXT NOT NULL CHECK (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest)),
+  canonical_json TEXT NOT NULL CHECK (length(CAST(canonical_json AS BLOB)) <= 1048576),
+  created_at TEXT NOT NULL,
+  UNIQUE(tree_id, lane, attempt)
+);
+CREATE UNIQUE INDEX review_lane_artifacts_v2_complete ON review_lane_artifacts_v2(tree_id, lane)
+  WHERE status = 'COMPLETE';
+CREATE TRIGGER review_lane_artifacts_v2_complete_immutable
+BEFORE UPDATE ON review_lane_artifacts_v2
+WHEN OLD.status = 'COMPLETE'
+BEGIN SELECT RAISE(ABORT, 'COMPLETE lane artifact is immutable'); END;
+CREATE TRIGGER review_lane_artifacts_v2_complete_no_delete
+BEFORE DELETE ON review_lane_artifacts_v2
+WHEN OLD.status = 'COMPLETE'
+BEGIN SELECT RAISE(ABORT, 'COMPLETE lane artifact is immutable'); END;
+
+CREATE TABLE review_tree_retry_permits_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')),
+  prior_attempt_id TEXT NOT NULL REFERENCES review_lane_attempts_v2(id) ON DELETE CASCADE,
+  prior_artifact_digest TEXT NOT NULL CHECK (length(prior_artifact_digest) = 64 AND prior_artifact_digest NOT GLOB '*[^0-9a-f]*' AND prior_artifact_digest = lower(prior_artifact_digest)),
+  failure_class TEXT NOT NULL,
+  descriptor_json TEXT NOT NULL CHECK (length(CAST(descriptor_json AS BLOB)) <= 4096),
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*' AND descriptor_digest = lower(descriptor_digest)),
+  consumed_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(tree_id, prior_attempt_id)
+);
+
+CREATE TABLE review_synthesis_attempts_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  attempt INTEGER NOT NULL CHECK (attempt > 0 AND attempt <= 2),
+  max_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_attempts = 2),
+  state TEXT NOT NULL CHECK (state IN ('ALLOCATED','SUBMITTED','ACCEPTED','REJECTED','EXHAUSTED')),
+  candidate_digest TEXT CHECK (candidate_digest IS NULL OR (length(candidate_digest) = 64 AND candidate_digest NOT GLOB '*[^0-9a-f]*' AND candidate_digest = lower(candidate_digest))),
+  accepted_digest TEXT CHECK (accepted_digest IS NULL OR (length(accepted_digest) = 64 AND accepted_digest NOT GLOB '*[^0-9a-f]*' AND accepted_digest = lower(accepted_digest))),
+  rejection_code TEXT CHECK (rejection_code IS NULL OR rejection_code IN ('schema_invalid','evidence_digest_mismatch','axis_verdict_mismatch','summary_binding_mismatch','stale_authority','sdk_protocol_failure')),
+  candidate_json TEXT CHECK (candidate_json IS NULL OR (json_valid(candidate_json) = 1 AND length(CAST(candidate_json AS BLOB)) <= 262144)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tree_id, attempt),
+  UNIQUE(tree_id, candidate_digest)
+);
+CREATE UNIQUE INDEX review_synthesis_attempts_v2_live ON review_synthesis_attempts_v2(tree_id)
+  WHERE state IN ('ALLOCATED','SUBMITTED');
+
+CREATE TABLE review_tree_publication_intents_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  authority_digest TEXT NOT NULL CHECK (length(authority_digest) = 64 AND authority_digest NOT GLOB '*[^0-9a-f]*' AND authority_digest = lower(authority_digest)),
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  accepted_synthesis_digest TEXT NOT NULL CHECK (length(accepted_synthesis_digest) = 64 AND accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*' AND accepted_synthesis_digest = lower(accepted_synthesis_digest)),
+  evidence_epoch TEXT NOT NULL,
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  description_identity_json TEXT,
+  action_key TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','COMPLETED','RELEASED')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tree_id),
+  UNIQUE(action_key)
+);
+CREATE TRIGGER review_agent_trees_v2_publication_binding
+BEFORE UPDATE OF state ON review_agent_trees_v2
+WHEN NEW.state IN ('FINALIZING','COMPLETED')
+  AND NOT EXISTS (
+    SELECT 1 FROM review_tree_publication_intents_v2 i
+    WHERE i.id = NEW.publication_intent_id
+      AND i.tree_id = NEW.id
+      AND i.authority_digest = NEW.authority_digest
+      AND i.snapshot_digest = NEW.snapshot_digest
+      AND i.accepted_synthesis_digest = NEW.accepted_synthesis_digest
+      AND (NEW.state <> 'COMPLETED' OR i.state = 'COMPLETED')
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'review tree publication intent does not match tree identity');
+END;
+
+-- Preserve terminal legacy evidence, but prevent the old orchestration engine
+-- from owning a row after the v2 cutover.
+CREATE TABLE review_tree_migration_drain_v2 (
+  id TEXT PRIMARY KEY,
+  legacy_session_id TEXT NOT NULL UNIQUE,
+  observed_at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','DRAINED')),
+  detail_json TEXT NOT NULL
+);
+INSERT OR IGNORE INTO review_tree_migration_drain_v2 (id, legacy_session_id, observed_at, state, detail_json)
+SELECT lower(hex(randomblob(16))), id, CURRENT_TIMESTAMP, 'DRAINED', json_object('reason', 'orchestration_migration')
+FROM review_sessions
+WHERE state IN ('ADMITTED','SYNTHESIZING');
+UPDATE review_lane_allocations
+SET state = 'CANCELLED', error = COALESCE(error, 'orchestration_migration'),
+    lease_token = NULL, lease_expires_at = NULL,
+    updated_at = CURRENT_TIMESTAMP, finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+WHERE state IN ('ALLOCATED','RUNNING');
+UPDATE review_sessions
+SET state = 'CANCELLED', cancellation_reason = COALESCE(cancellation_reason, 'orchestration_migration'),
+    updated_at = CURRENT_TIMESTAMP, finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+WHERE state IN ('ADMITTED','SYNTHESIZING');
+`,
+  },
+  {
+    version: 46,
+    sql: `
+ALTER TABLE review_agent_trees_v2 ADD COLUMN engine_digest TEXT
+  CHECK (engine_digest IS NULL OR (length(engine_digest) = 64 AND engine_digest NOT GLOB '*[^0-9a-f]*' AND engine_digest = lower(engine_digest)));
+`,
+  },
+  {
+    version: 47,
+    sql: `
+DROP TRIGGER review_agent_trees_v2_publication_binding;
+ALTER TABLE review_tree_publication_intents_v2 RENAME TO review_tree_publication_intents_v2_old;
+CREATE TABLE review_tree_publication_intents_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  authority_digest TEXT NOT NULL CHECK (length(authority_digest) = 64 AND authority_digest NOT GLOB '*[^0-9a-f]*' AND authority_digest = lower(authority_digest)),
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  accepted_synthesis_digest TEXT NOT NULL CHECK (length(accepted_synthesis_digest) = 64 AND accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*' AND accepted_synthesis_digest = lower(accepted_synthesis_digest)),
+  evidence_epoch TEXT NOT NULL,
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  description_identity_json TEXT,
+  action_key TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','COMPLETED','RELEASED')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tree_id)
+);
+INSERT INTO review_tree_publication_intents_v2
+  SELECT * FROM review_tree_publication_intents_v2_old;
+DROP TABLE review_tree_publication_intents_v2_old;
+CREATE UNIQUE INDEX review_tree_publication_intents_v2_live_action
+  ON review_tree_publication_intents_v2(action_key) WHERE state <> 'RELEASED';
+CREATE TRIGGER review_agent_trees_v2_publication_binding
+BEFORE UPDATE OF state ON review_agent_trees_v2
+WHEN NEW.state IN ('FINALIZING','COMPLETED')
+  AND NOT EXISTS (
+    SELECT 1 FROM review_tree_publication_intents_v2 i
+    WHERE i.id = NEW.publication_intent_id
+      AND i.tree_id = NEW.id
+      AND i.authority_digest = NEW.authority_digest
+      AND i.snapshot_digest = NEW.snapshot_digest
+      AND i.accepted_synthesis_digest = NEW.accepted_synthesis_digest
+      AND (NEW.state <> 'COMPLETED' OR i.state = 'COMPLETED')
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'review tree publication intent does not match tree identity');
+END;
+`,
+  },
+  {
+    version: 48,
+    sql: `
+CREATE TABLE completed_review_card_dismissals (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  submitted_at TEXT NOT NULL,
+  request_epoch TEXT NOT NULL,
+  dismissed_at TEXT NOT NULL,
+  PRIMARY KEY (repository_id, pull_request_number, head_sha, submitted_at)
+);
+CREATE INDEX completed_review_card_dismissals_identity
+  ON completed_review_card_dismissals(repository_id, pull_request_number, head_sha, submitted_at);
 `,
   },
 ];

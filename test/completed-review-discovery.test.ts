@@ -115,7 +115,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-test" },
       seams: {
         gateway: gatewayFor(pullRequests, reviews, commits),
-        launchLane: async () => { throw new Error("discovery test must not launch review lanes"); },
+        launchTree: async () => { throw new Error("discovery test must not launch review trees"); },
       },
     });
 
@@ -166,7 +166,7 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
       config,
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-consumed-test" },
-      seams: { gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])), launchLane: async () => { throw new Error("discovery test must not launch review lanes"); } },
+      seams: { gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])), launchTree: async () => { throw new Error("discovery test must not launch review trees"); } },
     });
     await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(expect.arrayContaining([{ repositoryId: repository.id, pullRequestNumber: 11, headSha: head("1"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: reviewAt }]));
   } finally {
@@ -223,7 +223,7 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
       config,
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-priority-test" },
-      seams: { gateway: gatewayFor(pullRequests, new Map()), launchLane: async () => { throw new Error("discovery test must not launch review lanes"); } },
+      seams: { gateway: gatewayFor(pullRequests, new Map()), launchTree: async () => { throw new Error("discovery test must not launch review trees"); } },
     });
 
     await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(expect.arrayContaining([

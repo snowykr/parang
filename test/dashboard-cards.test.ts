@@ -52,7 +52,7 @@ function completion(code: string): ReviewCompletion {
   }
 });
 
-test("owner confirmation without publication is a retryable failed review, not a COMMENTED review", async () => {
+test("owner confirmation without publication is terminal and not scheduler-retryable", async () => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("f");
@@ -62,7 +62,7 @@ test("owner confirmation without publication is a retryable failed review, not a
     await runOneReview(repositories, async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: { code: "description_changed" } }));
 
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 4934)).toEqual([
-      expect.objectContaining({ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "owner_confirmation_required", retryable: true }),
+      expect.objectContaining({ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "owner_confirmation_required" }),
     ]);
   } finally {
     database.close();
@@ -81,6 +81,24 @@ test("CI running never projects a Running card", () => {
     const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 8);
     expect(card?.kind).not.toBe("RUNNING");
     expect(card).toMatchObject({ kind: "QUEUED", gate: { kind: "CI_RUNNING" } });
+  } finally {
+    database.close();
+  }
+});
+
+test("non-gating CI updates do not demote an actively running review card", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 81, headSha: sha, source: "poll" });
+    repositories.recordCiAndEnqueue(repository.id, 81, sha, "PASSED", undefined, identity);
+    expect(repositories.claimNextReviewJob()).not.toBeNull();
+    repositories.recordCiSnapshot(repository.id, 81, sha, "PENDING", undefined, true);
+    expect(cards(repositories).find((candidate) => candidate.pullRequestNumber === 81)).toMatchObject({
+      kind: "RUNNING",
+      lane: "In progress",
+      tag: "IN PROGRESS",
+    });
   } finally {
     database.close();
   }
@@ -513,22 +531,19 @@ test("dashboard renderer consumes the typed card projection", async () => {
   const renderer = html.slice(rendererStart, rendererEnd);
   expect(renderer).toContain("icon-button danger");
   expect(renderer).toContain("icon-button retry-button");
-  expect(renderer).toContain("icon-button restart-button");
   expect(renderer).toContain("icon-button dismiss-button");
   expect(renderer).toContain("icon-button pr-link-button");
   expect(html).toContain(".card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}");
   expect(renderer).toContain("svg.setAttribute('aria-hidden','true')");
   expect(renderer).toContain("item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')");
   expect(renderer).toContain("item.kind==='INACTIVE'&&item.jobId&&item.retryable===true");
-  expect(renderer).toContain("item.kind==='INACTIVE'&&item.jobId&&item.restartable===true");
   expect(renderer).toContain("item.kind==='COMPLETED'&&item.mergedWithoutFix");
   expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
-  expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(restart)"));
-  expect(renderer.indexOf("topActions.append(restart)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));
+  expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));
   expect(renderer.indexOf("topActions.append(dismiss)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
   expect(renderer).toContain("M6 6h12v12H6V6Z");
   expect(renderer).toContain("M12 5a7 7 0 1 1-6.7 5H3");
-  expect(renderer).toContain("m6.4 5 1.4-1.4");
+  expect(renderer).toContain("M6.4 7.8 7.8 6.4");
   expect(renderer).toContain("M14 3h7v7h-2V6.41");
   expect(renderer).toContain("linkSvg.append(linkPath)");
   expect(renderer).not.toMatch(/textContent='(?:Stop|Retry|Restart|Dismiss)'/);

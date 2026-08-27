@@ -33,7 +33,5 @@ export * as schedulerWorker from "./workers/scheduler.js";
 export * as reconcilerWorker from "./workers/reconciler.js";
 export * as workspaceCleanup from "./workspace/cleanup.js";
 export * as productionRuntime from "./runtime/production.js";
-export * as gjcReviewController from "./runtime/gjc-review-controller.js";
 export * as gjcControllerEvents from "./runtime/gjc-controller-events.js";
 export * as reviewControllerContract from "./runtime/review-controller-contract.js";
-export * as gjcProductionLaneLauncher from "./runtime/gjc-production-lane-launcher.js";

@@ -56,15 +56,18 @@ test("routine pull request checks use bounded REST check-runs pagination", async
       stderr: "",
     };
     if (input.args[1]?.includes("check-runs?per_page=100&page=1")) return { exitCode: 0, stdout: JSON.stringify({ total_count: 2, check_runs: [
-      { name: "unit", status: "COMPLETED", conclusion: "SUCCESS", details_url: "https://ci/unit", html_url: null, app: null },
+      { id: 123, name: "unit", status: "COMPLETED", conclusion: "FAILURE", details_url: "https://ci/unit", html_url: null, app: null, output: { title: null, summary: null, text: null, annotations_count: 1 } },
     ] }), stderr: "" };
     if (input.args[1]?.includes("check-runs?per_page=100&page=2")) return { exitCode: 0, stdout: JSON.stringify({ total_count: 2, check_runs: [
       { name: "lint", status: "IN_PROGRESS", conclusion: null, details_url: null, html_url: "https://ci/lint", app: null },
     ] }), stderr: "" };
+    if (input.args[1]?.includes("check-runs/123/annotations?per_page=100&page=1")) return { exitCode: 0, stdout: JSON.stringify([
+      { title: "", message: "Verdict needs-human intentionally blocks merge.", raw_details: "" },
+    ]), stderr: "" };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
   await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
-    { name: "unit", state: "SUCCESS", bucket: "pass", link: "https://ci/unit", workflow: null, running: false },
+    { name: "unit", state: "FAILURE", bucket: "fail", link: "https://ci/unit", workflow: null, running: false, needsHuman: true },
     { name: "lint", state: "IN_PROGRESS", bucket: "pending", link: "https://ci/lint", workflow: null, running: true },
   ]);
   expect(calls.some((args) => args.includes("graphql"))).toBeFalse();

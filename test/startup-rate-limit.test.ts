@@ -34,7 +34,7 @@ const runtimeOptions = (repositories: Repositories, gateway: GhGateway) => ({
   config,
   repositories,
   environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/workspace" },
-  seams: { gateway, launchLane: async () => { throw new Error("lane launch is not part of startup identity verification"); } },
+  seams: { gateway, launchTree: async () => { throw new Error("tree launch is not part of startup identity verification"); } },
 });
 
 test("rate-limited startup uses a durable GitHub identity cache and gates reconciliation", async () => {

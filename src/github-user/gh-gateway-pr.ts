@@ -129,16 +129,23 @@ function mapRestCheckRun(value: unknown): PullRequestCheck {
   const link = nullableStringRest(check.details_url, "check_run.details_url") ?? nullableStringRest(check.html_url, "check_run.html_url");
   const app = check.app === null || check.app === undefined ? null : object(check.app);
   const workflow = app === null ? null : nullableStringRest(app.name, "check_run.app.name");
+  const output = check.output === null || check.output === undefined ? undefined : object(check.output);
+  const needsHuman = output !== undefined && [
+    nullableStringRest(output.title, "check_run.output.title"),
+    nullableStringRest(output.summary, "check_run.output.summary"),
+    nullableStringRest(output.text, "check_run.output.text"),
+  ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
+  const humanMarker = needsHuman ? { needsHuman: true as const } : {};
   if (status === "COMPLETED") {
     if (conclusion === undefined) throw new Error("gh REST check_run.conclusion must be present for completed checks");
-    if (conclusion === "SUCCESS") return { name, state: conclusion, bucket: "pass", link, workflow, running: false };
-    if (["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "ACTION_REQUIRED"].includes(conclusion)) return { name, state: conclusion, bucket: "fail", link, workflow, running: false };
-    if (["SKIPPED", "NEUTRAL"].includes(conclusion)) return { name, state: conclusion, bucket: "skipping", link, workflow, running: false };
-    if (["CANCELLED", "STALE"].includes(conclusion)) return { name, state: conclusion, bucket: "cancel", link, workflow, running: false };
+    if (conclusion === "SUCCESS") return { name, state: conclusion, bucket: "pass", link, workflow, running: false, ...humanMarker };
+    if (["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "ACTION_REQUIRED"].includes(conclusion)) return { name, state: conclusion, bucket: "fail", link, workflow, running: false, ...humanMarker };
+    if (["SKIPPED", "NEUTRAL"].includes(conclusion)) return { name, state: conclusion, bucket: "skipping", link, workflow, running: false, ...humanMarker };
+    if (["CANCELLED", "STALE"].includes(conclusion)) return { name, state: conclusion, bucket: "cancel", link, workflow, running: false, ...humanMarker };
     throw new Error(`Unsupported REST check-run conclusion ${conclusion}`);
   }
-  if (["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(status)) return { name, state: status, bucket: "pending", link, workflow, running: false };
-  if (status === "IN_PROGRESS") return { name, state: status, bucket: "pending", link, workflow, running: true };
+  if (["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(status)) return { name, state: status, bucket: "pending", link, workflow, running: false, ...humanMarker };
+  if (status === "IN_PROGRESS") return { name, state: status, bucket: "pending", link, workflow, running: true, ...humanMarker };
   throw new Error(`Unsupported REST check-run status ${status}`);
 }
 
@@ -166,7 +173,33 @@ export async function getPullRequestRestChecks(run: Run, pr: PullRequestRef, hea
   if (totalCount === undefined || values.length < totalCount) throw new Error("gh REST check-runs response was incomplete");
   const confirmed = await getPullRequest(run, pr);
   if (confirmed.headRefOid.toLowerCase() !== expectedHead.toLowerCase() || confirmed.baseRefOid.toLowerCase() !== pullRequest.baseRefOid.toLowerCase()) throw new Error("Pull request head or base changed while observing CI");
-  return values.map(mapRestCheckRun);
+  return Promise.all(values.map(async (value) => {
+    const mapped = mapRestCheckRun(value);
+    if (mapped.needsHuman === true || mapped.bucket !== "fail") return mapped;
+    const check = object(value);
+    const output = check.output === null || check.output === undefined ? undefined : object(check.output);
+    const annotationsCount = output === undefined || output.annotations_count === undefined ? 0 : number(output.annotations_count, "check_run.output.annotations_count");
+    if (annotationsCount === 0) return mapped;
+    if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
+    const id = number(check.id, "check_run.id");
+    const annotations: unknown[] = [];
+    for (let page = 1; annotations.length < annotationsCount; page += 1) {
+      if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
+      const pageValues = array(parseJson((await run(["api", `repos/${repositorySlug(pr)}/check-runs/${id}/annotations?per_page=100&page=${page}`, "--method", "GET"])).stdout), "gh check-run annotations must be an array");
+      annotations.push(...pageValues);
+      if (pageValues.length < 100) break;
+    }
+    if (annotations.length < annotationsCount) throw new Error("check-run annotations response was incomplete");
+    const humanBlocked = annotations.some((value) => {
+      const annotation = object(value);
+      return [
+        nullableStringRest(annotation.title, "check_run.annotation.title"),
+        nullableStringRest(annotation.message, "check_run.annotation.message"),
+        nullableStringRest(annotation.raw_details, "check_run.annotation.raw_details"),
+      ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
+    });
+    return humanBlocked ? { ...mapped, needsHuman: true as const } : mapped;
+  }));
 }
 
 function rollupPage(value: unknown): { readonly nodes: readonly unknown[]; readonly hasNextPage: boolean; readonly endCursor: string | null } {

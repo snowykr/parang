@@ -2,9 +2,13 @@ import { randomUUID } from "node:crypto";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
-import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, ControllerRestartClassification, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissMergedReviewOutcome, JobState, LaneExhaustionEvidence, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationDescriptionIdentity, PublicationDescriptionIdentityInput, PublicationIntentState, ReviewCompletion, ReviewDescriptionProjection, ReviewDescriptionSnapshot, ReviewDescriptionSnapshotIdentity, ReviewDescriptionSnapshotInput, ReviewEvidenceEpoch, ReviewPublicationIntent, RestartableControllerJob, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
-import { assertReviewCompletion, classifyLanesExhaustion, CONTROLLER_LANES_RESTART_BUDGET, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, publicationDescriptionIdentityIsCurrent, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
+import type { CiStatus, CompletedReviewObservation, CompletedReviewSnapshot, CompletedReviewState, DashboardCard, DashboardQueuedCard, DashboardStatus, DismissCompletedCardOutcome, DismissMergedReviewOutcome, JobState, LegacyPublicationStaleAction, LegacyPublicationStaleCandidate, LegacyPublicationStaleIntent, LegacyPublicationStaleLocalClassification, LegacyPublicationStaleMigrationOutcome, LegacyPublicationStaleRemoteDecision, PendingCiObservation, PublicationDescriptionIdentity, PublicationDescriptionIdentityInput, PublicationIntentState, ReviewCompletion, ReviewDescriptionProjection, ReviewDescriptionSnapshot, ReviewDescriptionSnapshotIdentity, ReviewDescriptionSnapshotInput, ReviewEvidenceEpoch, ReviewPublicationIntent, RetryableFailedJob, RetryReviewOutcome, ReviewIdentity, ReviewJob, ReviewRequestProjection, Verdict } from "./repository-types.js";
+import { assertReviewCompletion, descriptionIdentityIsCurrent, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES, publicationDescriptionIdentityIsCurrent, ReviewDescriptionSnapshotConflictError } from "./repository-types.js";
 import { requiresPassedCi } from "../config/types.js";
+import { synthesizeControllerResults } from "../runtime/review-controller-contract.js";
+import type { ControllerLaneResultV1 } from "../../contracts/review-controller-v1/contract.js";
+import type { AttemptDescriptorV2, LaneArtifactV2, LaneAttemptV2, LaneArtifactStatusV2, ReviewAgentTreeAdmissionV2, ReviewAgentTreeV2, ReviewTreeLaneV2, ReviewTreeRetryPermitV2, ReviewTreeMasterBindV2, ReviewTreeAttemptBatchRequestV2, ReviewTreeAttemptBindV2, ReviewTreeAttemptLifecycleV2, ReviewTreeArtifactCheckpointV2, ReviewTreeRetryRequestV2, ReviewTreeSynthesisCandidateV2, ReviewTreeSynthesisSubmitV2, ReviewTreeSynthesisAcceptV2, ReviewTreeTerminalV2, SynthesisAttemptV2, SynthesisRejectionCodeV2, TreeRecoverySnapshotV2 } from "./repository-types.js";
+import { REVIEW_TREE_LANES_V2, MAX_REVIEW_TREE_CANDIDATE_BYTES_V2, MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2, MAX_REVIEW_TREE_FINDINGS_V2, MAX_REVIEW_TREE_LIMITATIONS_V2, MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2, MAX_REVIEW_TREE_TEXT_BYTES_V2, REVIEW_TREE_LANE_MAX_ATTEMPTS_V2, REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2, attemptDescriptorV2Digest, withAttemptDescriptorV2Digest } from "./repository-types.js";
 type JobRow = {
   id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; review_config_id: string; state: JobState; priority: number; requested_at: string;
   finished_at?: string | null; evidence_epoch?: string | null; request_epoch?: string | null; ci_fingerprint?: string | null; policy_digest?: string | null; observed_description_digest?: string | null; projection_digest?: string | null; completion_code?: string | null; retry_not_before?: string | null; request_authority?: "assignment" | "manual" | null;
@@ -133,9 +137,6 @@ export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_c
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
-/** Maximum number of failed lane generations considered by one recovery turn. */
-export const CONTROLLER_LANES_RESTART_LIMIT = 25;
-const CONTROLLER_RESTART_EVENT = "review.controller_lanes.restarted";
 export type DiscoveryHealthComponent = "completed_reviews" | "open_prs" | "ci";
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
@@ -278,6 +279,118 @@ function publicationBodyFromDetail(value: JsonValue | undefined): string | undef
 function publicationMarkerDigest(body: string): string | undefined {
   const marker = body.match(publicationMarkerPattern);
   return marker?.length === 1 ? sha256Hex(marker[0]!) : undefined;
+}
+
+const REVIEW_TREE_LANE_SET_V2 = new Set<ReviewTreeLaneV2>(REVIEW_TREE_LANES_V2);
+const REVIEW_TREE_TERMINAL_ATTEMPT_STATES_V2 = new Set(["CHECKPOINTED", "RETRYABLE", "EXHAUSTED", "CANCELLED"]);
+const REVIEW_TREE_LIVE_ATTEMPT_STATES_V2 = new Set(["ALLOCATED", "BOUND", "RUNNING", "TERMINAL"]);
+const REVIEW_TREE_BATCH_REPLAY_ATTEMPT_STATES_V2 = new Set(["ALLOCATED", "BOUND", "RUNNING"]);
+const REVIEW_TREE_ARTIFACT_KEYS_V2 = ["attempt", "coverageProof", "coverageProofDigest", "findings", "ircDigest", "lane", "limitations", "outputDigest", "schemaVersion", "snapshotDigest", "status", "terminalSdkSessionId", "terminalTaskId", "treeId"] as const;
+const REVIEW_TREE_COVERAGE_KEYS_V2 = ["complete", "missingCoverage", "receiptsDigest"] as const;
+
+function assertReviewTreeLaneV2(lane: string): asserts lane is ReviewTreeLaneV2 {
+  if (!REVIEW_TREE_LANE_SET_V2.has(lane as ReviewTreeLaneV2)) throw new TypeError("review tree lane must be A1 through A5");
+}
+function assertSha256(value: string, label: string): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value)) throw new TypeError(`${label} must be a SHA-256 digest`);
+  return value.toLowerCase();
+}
+function boundedTreeText(value: string, label: string, maxBytes = MAX_REVIEW_TREE_TEXT_BYTES_V2): string {
+  if (typeof value !== "string" || value.length === 0 || Buffer.byteLength(value, "utf8") > maxBytes) throw new TypeError(`${label} exceeds its bounded text limit`);
+  return value;
+}
+function boundedTreeStrings(values: readonly string[], label: string, max: number, maxBytes: number): readonly string[] {
+  if (!Array.isArray(values) || values.length > max) throw new TypeError(`${label} exceeds its bounded item limit`);
+  const result = values.map((value) => boundedTreeText(value, label, maxBytes));
+  if (Buffer.byteLength(canonicalizeJson(result), "utf8") > maxBytes * 2) throw new TypeError(`${label} exceeds its bounded payload limit`);
+  return result;
+}
+function boundedTreeJsonArray(values: readonly JsonValue[], label: string): readonly JsonValue[] {
+  if (!Array.isArray(values) || values.length > MAX_REVIEW_TREE_FINDINGS_V2) throw new TypeError(`${label} exceeds its bounded item limit`);
+  if (Buffer.byteLength(canonicalizeJson(values), "utf8") > MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2 * 4) throw new TypeError(`${label} exceeds its bounded payload limit`);
+  return values;
+}
+
+function assertExactObjectKeys(value: unknown, keys: readonly string[], label: string, optionalKeys: readonly string[] = []): asserts value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${label} must be an object`);
+  const record = value as Record<string, unknown>;
+  const allowed = new Set([...keys, ...optionalKeys]);
+  if (Object.keys(record).some((key) => !allowed.has(key)) || keys.some((key) => !(key in record))) throw new TypeError(`${label} has unknown or missing fields`);
+}
+
+function assertPreCanonicalJsonBound(value: unknown, label: string, maxBytes: number): void {
+  let encoded: string | undefined;
+  try {
+    encoded = JSON.stringify(value);
+  } catch {
+    throw new TypeError(`${label} is not serializable`);
+  }
+  if (encoded === undefined || Buffer.byteLength(encoded, "utf8") > maxBytes) throw new TypeError(`${label} exceeds its pre-canonical size bound`);
+}
+type ReviewTreeRowV2 = {
+  id: string; authority_digest: string; repository_id: string; pull_request_number: number;
+  head_sha: string; base_sha: string; preset_id: string; review_config_id: string;
+  policy_digest: string | null; engine_digest: string | null; snapshot_digest: string; state: ReviewAgentTreeV2["state"];
+  master_session_id: string | null; state_path: string | null; lease_token: string | null;
+  lease_epoch: number; lease_expires_at: string | null; accepted_synthesis_digest: string | null;
+  publication_intent_id: string | null; failure_code: string | null; created_at: string; updated_at: string;
+};
+
+function mapReviewTreeV2(row: ReviewTreeRowV2): ReviewAgentTreeV2 {
+  const canonicalAuthorityDigest = sha256Hex(canonicalizeJson({ repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number, headSha: row.head_sha.toLowerCase(), baseSha: row.base_sha.toLowerCase(), presetId: row.preset_id, reviewConfigId: row.review_config_id, policyDigest: row.policy_digest === null ? null : row.policy_digest.toLowerCase(), ...(row.engine_digest === null ? {} : { engineDigest: row.engine_digest.toLowerCase() }), snapshotDigest: row.snapshot_digest.toLowerCase() }));
+  if (row.authority_digest !== canonicalAuthorityDigest) throw new Error(`review tree ${row.id} has an invalid authority digest`);
+  return {
+    schemaVersion: 2, id: row.id, authorityDigest: row.authority_digest,
+    repositoryId: row.repository_id, pullRequestNumber: row.pull_request_number,
+    headSha: row.head_sha, baseSha: row.base_sha, presetId: row.preset_id,
+    reviewConfigId: row.review_config_id, snapshotDigest: row.snapshot_digest,
+    state: row.state, leaseEpoch: row.lease_epoch, createdAt: row.created_at, updatedAt: row.updated_at,
+    ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }),
+    ...(row.engine_digest === null ? {} : { engineDigest: row.engine_digest }),
+    ...(row.master_session_id === null ? {} : { masterSessionId: row.master_session_id }),
+    ...(row.state_path === null ? {} : { statePath: row.state_path }),
+    ...(row.lease_token === null ? {} : { leaseToken: row.lease_token }),
+    ...(row.lease_expires_at === null ? {} : { leaseExpiresAt: row.lease_expires_at }),
+    ...(row.accepted_synthesis_digest === null ? {} : { acceptedSynthesisDigest: row.accepted_synthesis_digest }),
+    ...(row.publication_intent_id === null ? {} : { publicationIntentId: row.publication_intent_id }),
+    ...(row.failure_code === null ? {} : { failureCode: row.failure_code }),
+  };
+}
+
+type ReviewTreeAttemptRowV2 = {
+  id: string; tree_id: string; lane: ReviewTreeLaneV2; attempt: number; max_attempts: number;
+  state: LaneAttemptV2["state"]; child_session_id: string | null; task_id: string | null;
+  launch_nonce: string; checkpoint_key: string; descriptor_digest: string; lease_epoch: number;
+  lease_expires_at: string | null; descriptor_expires_at: string; failure_class: string | null; artifact_digest: string | null;
+  terminal_status: LaneArtifactStatusV2 | null;
+  created_at: string; updated_at: string; snapshot_digest: string;
+};
+
+function descriptorFromAttemptRowV2(row: ReviewTreeAttemptRowV2): AttemptDescriptorV2 {
+  const descriptor = {
+    schemaVersion: 2 as const, treeAuthorityId: row.tree_id, lane: row.lane, attemptId: row.id,
+    attempt: row.attempt, maxAttempts: row.max_attempts, launchNonce: row.launch_nonce,
+    checkpointKey: row.checkpoint_key, leaseEpoch: row.lease_epoch, snapshotDigest: row.snapshot_digest,
+    expiresAt: row.descriptor_expires_at,
+  };
+  const descriptorDigest = attemptDescriptorV2Digest(descriptor);
+  if (descriptorDigest !== row.descriptor_digest) throw new Error(`review tree attempt ${row.id} has an invalid descriptor digest`);
+  return { ...descriptor, descriptorDigest };
+}
+
+function mapReviewTreeAttemptV2(row: ReviewTreeAttemptRowV2): LaneAttemptV2 {
+  const descriptor = descriptorFromAttemptRowV2(row);
+  return {
+    schemaVersion: 2, id: row.id, treeId: row.tree_id, lane: row.lane, attempt: row.attempt,
+    maxAttempts: row.max_attempts, state: row.state, launchNonce: row.launch_nonce,
+    checkpointKey: row.checkpoint_key, leaseEpoch: row.lease_epoch, descriptorDigest: row.descriptor_digest,
+    createdAt: row.created_at, updatedAt: row.updated_at, descriptor,
+    ...(row.child_session_id === null ? {} : { childSessionId: row.child_session_id }),
+    ...(row.task_id === null ? {} : { taskId: row.task_id }),
+    ...(row.lease_expires_at === null ? {} : { leaseExpiresAt: row.lease_expires_at }),
+    ...(row.failure_class === null ? {} : { failureClass: row.failure_class }),
+    ...(row.artifact_digest === null ? {} : { artifactDigest: row.artifact_digest }),
+  };
 }
 
 function publicationVerdictFromAction(actionKey: string, detail?: JsonValue): Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED"> | undefined {
@@ -1115,19 +1228,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       return expected !== undefined && job.evidence_epoch !== null && job.evidence_epoch === expected;
     };
     const currentCiAuthorized = (job: DashboardCardJobRow, ci: DashboardCurrentCiRow | undefined): boolean =>
-      ci !== undefined && sameHead(ci.head_sha, job.head_sha) && ci.running === 0 && (job.require_passed_ci === 0 || ci.status === "PASSED");
+      job.require_passed_ci === 0 || (ci !== undefined && sameHead(ci.head_sha, job.head_sha) && ci.running === 0 && ci.status === "PASSED");
     const liveReviewRun = (job: DashboardCardJobRow): boolean =>
       job.state === "RUNNING" && job.claim_token !== null && job.lease_expires_at !== null && job.lease_expires_at > timestamp
       && this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ? AND state = 'RUNNING' LIMIT 1").get(job.id) !== null;
-    const liveClaim = (job: DashboardCardJobRow): boolean =>
-      liveReviewRun(job)
-      && this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') LIMIT 1").get(job.id) !== null;
-    const actionFields = (job: DashboardCardJobRow): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "retryable" | "restartable"> => ({
+    const liveClaim = (job: DashboardCardJobRow): boolean => liveReviewRun(job);
+    const actionFields = (job: DashboardCardJobRow): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "retryable"> => ({
       jobId: job.id,
       priority: job.priority,
       cancellable: job.state === "QUEUED" || job.state === "RUNNING",
       ...(job.state === "FAILED" && job.publication_committed_at === null && isRetryableReviewFailure(job.error ?? undefined, job.completion_code ?? undefined) ? { retryable: true } : {}),
-      ...(job.state === "FAILED" && job.publication_committed_at === null && this.controllerExhaustionRestartAdmissible(job.id, job.completion_code, job.error) ? { restartable: true } : {}),
     });
     const queuedCard = (job: DashboardCardJobRow, ci: DashboardCurrentCiRow | undefined, requestedAt?: string): DashboardCard => {
       const gate: DashboardQueuedCard["gate"] = (ci !== undefined && sameHead(ci.head_sha, job.head_sha) && (ci.running === 1 || ci.status === "PENDING")) || job.completion_code === "ci_running"
@@ -1224,7 +1334,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (terminalExactHeadKeys.has(`${key}:${request.head_sha.toLowerCase()}`)) continue;
       const ci = ciByKey.get(key);
       const exactJobs = jobs.filter((job) => job.repository_id === request.repository_id && job.pull_request_number === request.pull_request_number && sameHead(job.head_sha, request.head_sha));
-      const currentJobs = exactJobs.filter((job) => (job.request_epoch === null || job.request_epoch === undefined || !isNewer(requestEpochOf(request), job.request_epoch)) && (isCurrentJob(job, ci) || (job.state === "QUEUED" && job.completion_code === "ci_running" && ci !== undefined && sameHead(ci.head_sha, request.head_sha))));
+      const currentJobs = exactJobs.filter((job) => (job.request_epoch === null || job.request_epoch === undefined || !isNewer(requestEpochOf(request), job.request_epoch)) && (liveClaim(job) || isCurrentJob(job, ci) || (job.state === "QUEUED" && job.completion_code === "ci_running" && ci !== undefined && sameHead(ci.head_sha, request.head_sha))));
       const currentJob = currentJobs.find((job) => job.state === "RUNNING" || job.state === "QUEUED") ?? currentJobs[0];
       const requestedAt = request.requested_at ?? undefined;
       const publication = publicationByKey.get(key);
@@ -1352,7 +1462,21 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (request !== undefined && isNewer(requestEpochOf(request), review.submittedAt)) continue;
       cards.set(key, completedCard({ ...review, completionSource: "REMOTE_VERIFIED" }, request?.requested_at ?? undefined));
     }
-    return [...cards.values()].map((card) => {
+    const completedDismissals = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; submitted_at: string; request_epoch: string }, []>(
+      "SELECT repository_id, pull_request_number, head_sha, submitted_at, request_epoch FROM completed_review_card_dismissals",
+    ).all();
+    return [...cards.values()].filter((card) => {
+      if (card.kind !== "COMPLETED") return true;
+      const dismissal = completedDismissals.find((candidate) =>
+        candidate.repository_id === card.repositoryId
+        && candidate.pull_request_number === card.pullRequestNumber
+        && sameHead(candidate.head_sha, card.headSha)
+        && candidate.submitted_at === card.submittedAt,
+      );
+      if (dismissal === undefined) return true;
+      const request = requestByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
+      return request !== undefined && isNewer(requestEpochOf(request), dismissal.request_epoch);
+    }).map((card) => {
       const authorLogin = authorByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
       return authorLogin === undefined ? card : { ...card, authorLogin };
     });
@@ -1427,7 +1551,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
       cancellable,
       ...(row.state === "FAILED" && row.publication_committed_at === null && isRetryableReviewFailure(row.error ?? undefined, row.completion_code ?? undefined) ? { retryable: true } : {}),
-      ...(row.state === "FAILED" && row.publication_committed_at === null && this.controllerExhaustionRestartAdmissible(row.id, row.completion_code, row.error) ? { restartable: true } : {}),
+
     });
     const rawJobs = rows.map((row) => mapDashboardJob(row, true));
     const exactRequestedInactive = this.database.sqlite.query<DashboardJobRow, [string]>(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before, (SELECT intents.state FROM review_publication_intents AS intents WHERE intents.job_id = review_jobs.id ORDER BY intents.updated_at DESC LIMIT 1) AS publication_state, review_jobs.publication_committed_at
@@ -1493,6 +1617,19 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND current.status = 'MERGED'
           AND dismissed.head_sha = current.head_sha
           AND dismissed.submitted_at = current.submitted_at
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM completed_review_card_dismissals AS dismissed
+        WHERE dismissed.repository_id = current.repository_id
+          AND dismissed.pull_request_number = current.pull_request_number
+          AND dismissed.head_sha = current.head_sha
+          AND dismissed.submitted_at = current.submitted_at
+          AND NOT EXISTS (
+            SELECT 1 FROM review_requests AS newer_request
+            WHERE newer_request.repository_id = dismissed.repository_id
+              AND newer_request.pull_request_number = dismissed.pull_request_number
+              AND COALESCE(newer_request.request_epoch, newer_request.requested_at, newer_request.observed_at) > dismissed.request_epoch
+          )
       )
       ORDER BY current.rowid DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`).all().map((row) => ({
@@ -1584,177 +1721,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
   }
 
-  /**
-   * Reads one complete generation of bounded lane evidence.  Current sessions
-   * owned by this failed job are authoritative; detached legacy sessions are
-   * considered only when no current owner exists, and only one latest complete
-   * generation is selected.  This prevents cross-generation lane synthesis.
-   */
-  protected controllerExhaustionEvidence(jobId: string): readonly LaneExhaustionEvidence[] {
-    const job = this.database.sqlite.query<{
-      repository_id: string;
-      pull_request_number: number;
-      head_sha: string;
-      base_sha: string;
-    }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?").get(jobId);
-    if (job === null || job === undefined) return [];
-    const diagnosticFrom = (lane: string, terminalJson: string | null, error: string | null): LaneExhaustionEvidence | undefined => {
-      const source = detailRecord(parsedDetail(terminalJson));
-      const category = typeof source?.category === "string" ? source.category : undefined;
-      const rawErrorStatus = source?.errorStatus;
-      const errorStatus = typeof rawErrorStatus === "number" && Number.isSafeInteger(rawErrorStatus) ? rawErrorStatus : undefined;
-      const legacySignature = typeof source?.legacySignature === "string" ? source.legacySignature : undefined;
-      const rootError = typeof source?.rootError === "string" ? source.rootError : (typeof source?.error === "string" ? source.error : error ?? undefined);
-      const rootCause = typeof source?.rootCause === "string" ? source.rootCause : undefined;
-      const evidence = typeof source?.evidence === "string" ? source.evidence : undefined;
-      const retryable = typeof source?.retryable === "boolean" ? source.retryable : undefined;
-      if (category === undefined && errorStatus === undefined && legacySignature === undefined && rootError === undefined && rootCause === undefined && evidence === undefined && retryable === undefined) return undefined;
-      return { lane, ...(category === undefined ? {} : { category }), ...(errorStatus === undefined ? {} : { errorStatus }), ...(legacySignature === undefined ? {} : { legacySignature }), ...(rootError === undefined ? {} : { rootError }), ...(rootCause === undefined ? {} : { rootCause }), ...(evidence === undefined ? {} : { evidence }), ...(retryable === undefined ? {} : { retryable }) };
-    };
-    const lanes = ["A1", "A2", "A3", "A4", "A5"] as const;
-    const generationEvidence = (sessionId: string, generation: number): readonly LaneExhaustionEvidence[] | undefined => {
-      const rows = this.database.sqlite.query<{ lane: string; attempt: number; terminal_json: string | null; error: string | null }, [string, number]>(
-        "SELECT lane, attempt, terminal_json, error FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND state = 'FAILED' ORDER BY lane, attempt DESC",
-      ).all(sessionId, generation);
-      const byLane = new Map<string, LaneExhaustionEvidence>();
-      for (const row of rows) {
-        if (byLane.has(row.lane)) continue;
-        const diagnostic = diagnosticFrom(row.lane, row.terminal_json, row.error);
-        if (diagnostic === undefined) return undefined;
-        byLane.set(row.lane, diagnostic);
-      }
-      if (byLane.size !== lanes.length || lanes.some((lane) => !byLane.has(lane))) return undefined;
-      return lanes.map((lane) => byLane.get(lane)!);
-    };
-    const ownedSessions = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string, string]>(
-      "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND job_id = ? ORDER BY generation DESC, updated_at DESC LIMIT 8",
-    ).all(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha, jobId);
-    // A current owner is authoritative even when its diagnostics are partial;
-    // never fall through to detached rows from an older generation.
-    if (ownedSessions.length > 0) return generationEvidence(ownedSessions[0]!.id, ownedSessions[0]!.generation) ?? [];
-    const detachedSessions = this.database.sqlite.query<{ id: string; generation: number }, [string, number, string, string]>(
-      "SELECT id, generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND job_id IS NULL ORDER BY generation DESC, updated_at DESC",
-    ).all(job.repository_id, job.pull_request_number, job.head_sha, job.base_sha);
-    for (const session of detachedSessions) {
-      const evidence = generationEvidence(session.id, session.generation);
-      if (evidence !== undefined) return evidence;
-    }
-    // Presence of detached generations without one complete generation is
-    // authoritative evidence of a damaged/partial legacy epoch; do not merge
-    // it with a review-run detail or another generation.
-    if (detachedSessions.length > 0) return [];
-    const run = this.database.sqlite.query<{ detail_json: string | null }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ? AND state = 'FAILED' ORDER BY attempt DESC LIMIT 1").get(jobId);
-    const detail = detailRecord(parsedDetail(run?.detail_json));
-    const candidates = detail?.laneDiagnostics ?? detail?.lanes;
-    if (!Array.isArray(candidates)) return [];
-    const fallback = candidates.flatMap((candidate, index): LaneExhaustionEvidence[] => {
-      const source = detailRecord(candidate);
-      if (source === undefined) return [];
-      const lane = typeof source.lane === "string" ? source.lane : `lane-${index + 1}`;
-      const category = typeof source.category === "string" ? source.category : undefined;
-      const errorStatus = typeof source.errorStatus === "number" && Number.isSafeInteger(source.errorStatus) ? source.errorStatus : undefined;
-      const legacySignature = typeof source.legacySignature === "string" ? source.legacySignature : undefined;
-      const rootError = typeof source.rootError === "string" ? source.rootError : typeof source.output === "string" ? source.output : undefined;
-      const rootCause = typeof source.rootCause === "string" ? source.rootCause : undefined;
-      const evidence = typeof source.evidence === "string" ? source.evidence : undefined;
-      const retryable = typeof source.retryable === "boolean" ? source.retryable : undefined;
-      if (category === undefined && errorStatus === undefined && legacySignature === undefined && rootError === undefined && rootCause === undefined && evidence === undefined && retryable === undefined) return [];
-      return [{ lane, ...(category === undefined ? {} : { category }), ...(errorStatus === undefined ? {} : { errorStatus }), ...(legacySignature === undefined ? {} : { legacySignature }), ...(rootError === undefined ? {} : { rootError }), ...(rootCause === undefined ? {} : { rootCause }), ...(evidence === undefined ? {} : { evidence }), ...(retryable === undefined ? {} : { retryable }) }];
-    });
-    const fallbackByLane = new Map(fallback.map((diagnostic) => [diagnostic.lane, diagnostic] as const));
-    if (fallbackByLane.size !== lanes.length || lanes.some((lane) => !fallbackByLane.has(lane))) return [];
-    return lanes.map((lane) => fallbackByLane.get(lane)!);
-  }
-
-  /** Shared server-side classification used by projection, API, and lifecycle. */
-  controllerLanesExhaustionClassification(jobId: string): ControllerRestartClassification {
-    return classifyLanesExhaustion(this.controllerExhaustionEvidence(jobId));
-  }
-
-  /** Derives one stable restart epoch from the validated exact-head snapshot. */
-  getControllerRestartEvidenceEpoch(jobId: string, snapshotId: string, baseSha: string): string {
-    const job = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; review_config_id: string; policy_digest: string | null; observed_description_digest: string | null; projection_digest: string | null }, [string]>(
-      "SELECT repository_id, pull_request_number, head_sha, review_config_id, policy_digest, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?",
-    ).get(jobId);
-    const snapshot = this.database.sqlite.query<{ authorization_fingerprint: string | null; status: CiStatus; running: number }, [string]>(
-      "SELECT authorization_fingerprint, status, running FROM ci_snapshots WHERE id = ?",
-    ).get(snapshotId);
-    if (!job || !snapshot) return snapshotId;
-    const request = this.database.sqlite.query<{ request_epoch: string | null; requested_at: string | null; observed_at: string }, [string, number, string]>(
-      "SELECT request_epoch, requested_at, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND cleared_at IS NULL",
-    ).get(job.repository_id, job.pull_request_number, job.head_sha);
-    const requestEpoch = request?.request_epoch ?? request?.requested_at ?? request?.observed_at;
-    const fingerprint = snapshot.authorization_fingerprint ?? ciFingerprint(job.head_sha, snapshot.status, snapshot.running === 1);
-    return this.getReviewEvidenceEpoch(job.repository_id, job.pull_request_number, job.head_sha, {
-      baseSha,
-      reviewConfigId: job.review_config_id,
-      ...(job.policy_digest === null ? {} : { policyDigest: job.policy_digest }),
-      ...(requestEpoch === undefined || requestEpoch === null ? {} : { requestEpoch }),
-      ciFingerprint: fingerprint,
-      ...(job.observed_description_digest === null ? {} : { observedDescriptionDigest: job.observed_description_digest }),
-      ...(job.projection_digest === null ? {} : { projectionDigest: job.projection_digest }),
-    }, snapshotId).digest;
-  }
-
-  private controllerExhaustionRestartAdmissible(jobId: string, completionCode: string | null, error: string | null): boolean {
-    if (!isControllerLanesExhaustedFailure(error ?? undefined, completionCode ?? undefined)) return false;
-    const identity = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
-      "SELECT repository_id, pull_request_number, head_sha FROM review_jobs WHERE id = ?",
-    ).get(jobId);
-    if (!identity) return false;
-    const boundary = this.database.sqlite.query<{ id: string }, [string, string, number, string, string, string, number, string]>(`SELECT id FROM review_publication_intents WHERE (job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?)) AND state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING')
-      UNION ALL
-      SELECT id FROM action_reservations WHERE (job_id = ? OR (job_id IS NULL AND repository_id = ? AND pull_request_number = ? AND head_sha = ?)) AND state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED') LIMIT 1`).get(jobId, identity.repository_id, identity.pull_request_number, identity.head_sha, jobId, identity.repository_id, identity.pull_request_number, identity.head_sha);
-    if (boundary !== null && boundary !== undefined) return false;
-    const restartCount = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(jobId)?.count ?? 0;
-    if (restartCount >= CONTROLLER_LANES_RESTART_BUDGET) return false;
-    return this.controllerLanesExhaustionClassification(jobId).kind === "restartable";
-  }
-
-  /** Returns bounded, classified failed controller-lane jobs eligible for automatic recovery. */
-  listRestartableExhaustedControllerJobs(limit = CONTROLLER_LANES_RESTART_LIMIT): readonly RestartableControllerJob[] {
-    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("controller restart job limit must be a positive safe integer");
-    const rows = this.database.sqlite.query<{
-      id: string;
-      repository_id: string;
-      pull_request_number: number;
-      head_sha: string;
-      base_sha: string;
-      review_config_id: string;
-      priority: number;
-      error: string | null;
-      completion_code: string | null;
-      evidence_epoch: string | null;
-      request_epoch: string | null;
-      ci_fingerprint: string | null;
-      policy_digest: string | null;
-      observed_description_digest: string | null;
-      projection_digest: string | null;
-      publication_committed_at: string | null;
-    }, [number]>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, publication_committed_at
-      FROM review_jobs
-      WHERE state = 'FAILED' AND publication_committed_at IS NULL
-        AND (completion_code = 'controller_lanes_exhausted' OR lower(COALESCE(error, '')) LIKE '%lanes%exhausted%' OR lower(COALESCE(error, '')) LIKE '%lane context%json%')
-        AND NOT EXISTS (SELECT 1 FROM review_publication_intents WHERE review_publication_intents.repository_id = review_jobs.repository_id AND review_publication_intents.pull_request_number = review_jobs.pull_request_number AND review_publication_intents.head_sha = review_jobs.head_sha AND review_publication_intents.state IN ('PENDING', 'DEFERRED', 'AMBIGUOUS', 'RECONCILING'))
-        AND NOT EXISTS (SELECT 1 FROM action_reservations WHERE action_reservations.repository_id = review_jobs.repository_id AND action_reservations.pull_request_number = review_jobs.pull_request_number AND action_reservations.head_sha = review_jobs.head_sha AND action_reservations.state IN ('RESERVED', 'AMBIGUOUS', 'COMPLETED'))
-      ORDER BY finished_at, rowid, id LIMIT ?`).all(Math.min(limit, CONTROLLER_LANES_RESTART_LIMIT));
-    const result: RestartableControllerJob[] = [];
-    for (const row of rows) {
-      const classification = this.controllerLanesExhaustionClassification(row.id);
-      if (classification.kind !== "restartable") continue;
-      const audit = this.database.sqlite.query<{ count: number; last_created_at: string | null }, [string, string]>(`SELECT COUNT(*) AS count, MAX(created_at) AS last_created_at FROM audit_log WHERE event_type = ? AND subject = ?`).get(CONTROLLER_RESTART_EVENT, row.id);
-      const restartCount = audit?.count ?? 0;
-      if (restartCount >= CONTROLLER_LANES_RESTART_BUDGET) continue;
-      const lastRestartedAt = audit?.last_created_at ?? undefined;
-      if (lastRestartedAt !== undefined) {
-        const elapsed = Date.now() - Date.parse(lastRestartedAt);
-        const backoffMs = Math.min(15 * 60 * 1_000, 60 * 1_000 * 2 ** Math.max(0, restartCount - 1));
-        if (Number.isFinite(elapsed) && elapsed < backoffMs) continue;
-      }
-      result.push({ ...this.retryableFailedJobFromRow(row), classification, restartCount, ...(lastRestartedAt === undefined ? {} : { lastRestartedAt }), ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }) });
-    }
-    return result;
-  }
 
   getRetryableFailedJob(jobId: string): RetryableFailedJob | undefined {
     const row = this.database.sqlite.query<{
@@ -1779,54 +1745,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.retryableFailedJobFromRow(row);
   }
 
-  /** Idempotence probe for a manual/automatic restart submitted after requeue. */
-  controllerRestartAlreadyApplied(jobId: string): boolean {
-    const row = this.database.sqlite.query<{ id: string }, [string]>(
-      "SELECT id FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ? LIMIT 1",
-    ).get(jobId);
-    return row !== null && row !== undefined;
-  }
-
-  /** Returns a bounded set of failed jobs carrying the pre-fix budget error. */
-  listLegacyControllerBudgetJobs(limit = 50): readonly RetryableFailedJob[] {
-    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("legacy recovery job limit must be a positive safe integer");
-    const rows = this.database.sqlite.query<{
-      id: string;
-      repository_id: string;
-      pull_request_number: number;
-      head_sha: string;
-      base_sha: string;
-      review_config_id: string;
-      priority: number;
-      error: string | null;
-      completion_code: string | null;
-      evidence_epoch: string | null;
-      request_epoch: string | null;
-      ci_fingerprint: string | null;
-      policy_digest: string | null;
-      observed_description_digest: string | null;
-      projection_digest: string | null;
-      publication_committed_at: string | null;
-    }, [number]>("SELECT id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, priority, error, completion_code, evidence_epoch, request_epoch, ci_fingerprint, policy_digest, observed_description_digest, projection_digest, publication_committed_at FROM review_jobs WHERE state = 'FAILED' AND publication_committed_at IS NULL AND error LIKE '%bounded controller generation restart budget%' ORDER BY finished_at, rowid LIMIT ?").all(limit);
-    return rows.filter((row) => isLegacyControllerGenerationBudgetError(row.error ?? undefined)).map((row) => ({
-      id: row.id,
-      repositoryId: row.repository_id,
-      pullRequestNumber: row.pull_request_number,
-      headSha: row.head_sha,
-      baseSha: row.base_sha,
-      reviewConfigId: row.review_config_id,
-      priority: row.priority,
-      ...(row.error === null ? {} : { error: row.error }),
-      ...(row.completion_code === null ? {} : { completionCode: row.completion_code }),
-      ...(row.evidence_epoch === null ? {} : { evidenceEpoch: row.evidence_epoch }),
-      ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
-      ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
-      ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }),
-      ...(row.observed_description_digest === null ? {} : { observedDescriptionDigest: row.observed_description_digest.toLowerCase() }),
-      ...(row.projection_digest === null ? {} : { projectionDigest: row.projection_digest.toLowerCase() }),
-      publicationCommittedAt: row.publication_committed_at !== null,
-    }));
-  }
 
   /** Requeues only a currently failed, uncommitted job; claims remain queue-owned. */
   retryFailedReviewJob(jobId: string, ciSnapshotId: string, priority: number, baseSha?: string): RetryReviewOutcome {
@@ -2032,6 +1950,43 @@ export class RepositoryWork extends RepositoryLifecycle {
       return "dismissed";
     });
   }
+  dismissCompletedCard(repositoryId: string, pullRequestNumber: number, headSha: string): DismissCompletedCardOutcome {
+    if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1) throw new TypeError("completed card pull request number must be a positive safe integer");
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) throw new TypeError("completed card head SHA must be a 40-character Git commit ID");
+    return this.database.transaction((): DismissCompletedCardOutcome => {
+      const repository = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?").get(repositoryId);
+      if (!repository) return "not_found";
+      let current = this.database.sqlite.query<{ head_sha: string; submitted_at: string }, [string, number, string]>(
+        "SELECT head_sha, status, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED','MERGED') AND submitted_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+      ).get(repositoryId, pullRequestNumber, headSha);
+      current ??= this.database.sqlite.query<{ head_sha: string; submitted_at: string }, [string, number, string]>(
+        `SELECT jobs.head_sha, COALESCE(
+           (SELECT intents.completed_at FROM review_publication_intents AS intents WHERE intents.job_id = jobs.id AND intents.state = 'COMPLETED' ORDER BY intents.completed_at DESC, intents.id DESC LIMIT 1),
+           (SELECT actions.completed_at FROM action_reservations AS actions WHERE actions.job_id = jobs.id AND actions.state = 'COMPLETED' ORDER BY actions.completed_at DESC, actions.id DESC LIMIT 1),
+           jobs.publication_committed_at, jobs.finished_at, jobs.requested_at
+         ) AS submitted_at
+         FROM review_jobs AS jobs
+         WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = lower(?) AND jobs.state = 'COMPLETED'
+           AND (
+             EXISTS (SELECT 1 FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'COMPLETED' AND runs.verdict IN ('APPROVED','CHANGES_REQUESTED'))
+             OR EXISTS (SELECT 1 FROM action_reservations AS actions WHERE actions.job_id = jobs.id AND actions.state = 'COMPLETED')
+           )
+         ORDER BY jobs.rowid DESC LIMIT 1`,
+      ).get(repositoryId, pullRequestNumber, headSha);
+      if (!current) return "not_found";
+      if (current.head_sha.toLowerCase() !== headSha.toLowerCase()) return "conflict";
+      const dismissedAt = now();
+      const request = this.database.sqlite.query<{ request_epoch: string | null; observed_at: string }, [string, number]>(
+        "SELECT request_epoch, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+      ).get(repositoryId, pullRequestNumber);
+      const requestEpoch = request?.request_epoch ?? request?.observed_at ?? current.submitted_at;
+      this.database.sqlite.query(`INSERT INTO completed_review_card_dismissals (repository_id, pull_request_number, head_sha, submitted_at, request_epoch, dismissed_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repository_id, pull_request_number, head_sha, submitted_at) DO UPDATE SET request_epoch = excluded.request_epoch, dismissed_at = excluded.dismissed_at`)
+        .run(repositoryId, pullRequestNumber, current.head_sha, current.submitted_at, requestEpoch, dismissedAt);
+      return "dismissed";
+    });
+  }
   /** Historical terminal jobs are candidate seeds only; they never render directly. */
   listTerminalReviewCandidates(repositoryId: string): readonly { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }[] {
     return this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
@@ -2162,7 +2117,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;
       }
-      if (running) {
+      if (running && requiresPassedCi(repository)) {
         if (existingAuthority === "manual") {
           return this.enqueueReviewForPassedHead(repositoryId, pullRequestNumber, headSha, identity, snapshotId, force, priority, "manual");
         }
@@ -2789,6 +2744,1025 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
     });
   }
+
+  /** Creates or returns the durable v2 tree for one exact review authority. */
+  admitReviewAgentTreeV2(input: ReviewAgentTreeAdmissionV2): ReviewAgentTreeV2 {
+    if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1) throw new TypeError("review tree pull request number is invalid");
+    const repositoryId = boundedTreeText(input.repositoryId, "repositoryId", 256);
+    const presetId = boundedTreeText(input.presetId, "presetId", 256);
+    const reviewConfigId = boundedTreeText(input.reviewConfigId, "reviewConfigId", 256);
+    if (input.id !== undefined) boundedTreeText(input.id, "treeId", 256);
+    const snapshotDigest = assertSha256(input.snapshotDigest, "snapshotDigest");
+    const policyDigest = input.policyDigest === undefined ? undefined : assertSha256(input.policyDigest, "policyDigest");
+    const engineDigest = input.engineDigest === undefined ? undefined : assertSha256(input.engineDigest, "engineDigest");
+    if (typeof input.headSha !== "string" || !reviewDescriptionCommitPattern.test(input.headSha) || typeof input.baseSha !== "string" || !reviewDescriptionCommitPattern.test(input.baseSha)) throw new TypeError("review tree head/base must be exact commit IDs");
+    const headSha = input.headSha.toLowerCase();
+    const baseSha = input.baseSha.toLowerCase();
+    const canonicalAuthorityDigest = sha256Hex(canonicalizeJson({ repositoryId, pullRequestNumber: input.pullRequestNumber, headSha, baseSha, presetId, reviewConfigId, policyDigest: policyDigest ?? null, ...(engineDigest === undefined ? {} : { engineDigest }), snapshotDigest }));
+    const authorityDigest = input.authorityDigest === undefined ? canonicalAuthorityDigest : assertSha256(input.authorityDigest, "authorityDigest");
+    if (authorityDigest !== canonicalAuthorityDigest) throw new TypeError("authorityDigest does not match canonical review tree identity");
+    const leaseToken = randomUUID();
+    const leaseMs = input.leaseMs ?? DEFAULT_LEASE_MS;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree lease must be positive");
+    return this.database.transaction(() => {
+      const existing = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE authority_digest = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY rowid DESC LIMIT 1").get(authorityDigest);
+      if (existing !== null && existing !== undefined) {
+        if (existing.repository_id !== repositoryId || existing.pull_request_number !== input.pullRequestNumber || existing.head_sha.toLowerCase() !== headSha || existing.base_sha.toLowerCase() !== baseSha || existing.preset_id !== presetId || existing.review_config_id !== reviewConfigId || (existing.policy_digest ?? undefined) !== policyDigest || existing.snapshot_digest.toLowerCase() !== snapshotDigest) throw new Error("review tree authority conflicts with existing identity");
+        if (existing.state === "ADMITTED" && existing.master_session_id === null && (existing.lease_expires_at === null || existing.lease_expires_at <= now())) {
+          const timestamp = now();
+          const nextToken = randomUUID();
+          const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_token = ?, lease_epoch = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND state = 'ADMITTED' AND master_session_id IS NULL AND lease_epoch = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)").run(nextToken, existing.lease_epoch + 1, leaseExpiry(leaseMs), timestamp, existing.id, existing.lease_epoch, timestamp);
+          if (changed.changes !== 1) throw new Error("review tree admission lease recovery CAS failed");
+          this.appendAudit(existing.repository_id, "review.tree.admission_lease_recovered", existing.id, { priorLeaseEpoch: existing.lease_epoch, leaseEpoch: existing.lease_epoch + 1 });
+          const recovered = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(existing.id);
+          if (recovered === null || recovered === undefined) throw new Error("review tree admission lease recovery did not persist");
+          return mapReviewTreeV2(recovered);
+        }
+        return mapReviewTreeV2(existing);
+      }
+      const timestamp = now();
+      const id = input.id ?? randomUUID();
+      this.database.sqlite.query(`INSERT INTO review_agent_trees_v2
+        (id, authority_digest, repository_id, pull_request_number, head_sha, base_sha, preset_id, review_config_id, policy_digest, engine_digest, snapshot_digest, state, lease_token, lease_epoch, lease_expires_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, 1, ?, ?, ?)`).run(id, authorityDigest, repositoryId, input.pullRequestNumber, headSha, baseSha, presetId, reviewConfigId, policyDigest ?? null, engineDigest ?? null, snapshotDigest, leaseToken, leaseExpiry(leaseMs), timestamp, timestamp);
+      this.appendAudit(repositoryId, "review.tree.admitted", id, { authorityDigest, snapshotDigest });
+      const row = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(id);
+      if (row === null || row === undefined) throw new Error("review tree admission did not persist");
+      return mapReviewTreeV2(row);
+    });
+  }
+
+  admitReviewTreeV2(input: ReviewAgentTreeAdmissionV2): ReviewAgentTreeV2 { return this.admitReviewAgentTreeV2(input); }
+
+  readReviewAgentTreeV2(treeId: string): ReviewAgentTreeV2 | undefined {
+    const row = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+    return row === null || row === undefined ? undefined : mapReviewTreeV2(row);
+  }
+
+  bindReviewAgentTreeMasterV2(input: ReviewTreeMasterBindV2): ReviewAgentTreeV2 {
+    const sessionId = boundedTreeText(input.masterSessionId, "masterSessionId", 256);
+    const statePath = boundedTreeText(input.statePath, "statePath", 4096);
+    if (!input.leaseToken || !Number.isSafeInteger(input.leaseEpoch) || input.leaseEpoch < 0) throw new TypeError("review tree lease authority is invalid");
+    const leaseMs = input.leaseMs ?? DEFAULT_LEASE_MS;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree lease must be positive");
+    return this.database.transaction(() => {
+      const row = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+      if (row === null || row === undefined) throw new Error("review tree does not exist");
+      if (row.master_session_id !== null) {
+        if (row.master_session_id !== sessionId || row.state_path !== statePath) throw new Error("review tree master identity is already bound");
+        if (row.lease_token !== input.leaseToken || row.lease_epoch !== input.leaseEpoch) throw new Error("review tree lease is stale or foreign");
+        if (row.state !== "RUNNING" && row.state !== "SYNTHESIS_READY" && row.state !== "SYNTHESIZING") throw new Error("review tree is not live");
+        const timestamp = now();
+        if (row.lease_expires_at !== null && row.lease_expires_at > timestamp) {
+          const renewed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND master_session_id = ? AND lease_token = ? AND lease_epoch = ? AND state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING')").run(leaseExpiry(leaseMs), timestamp, input.treeId, sessionId, input.leaseToken, input.leaseEpoch);
+          if (renewed.changes !== 1) throw new Error("review tree live reconnect CAS failed");
+          const recovery = this.recoverLostReviewTreeAttemptsV2(row, input.leaseEpoch, leaseMs, timestamp);
+          this.appendAudit(row.repository_id, "review.tree.master_reconnected", input.treeId, { masterSessionId: sessionId, leaseEpoch: input.leaseEpoch, preservedCompleteArtifacts: true, processLostLanes: recovery.processLostLanes, replacementLanes: recovery.replacementLanes, exhaustedLanes: recovery.exhaustedLanes });
+          const reconnected = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+          if (reconnected === null || reconnected === undefined) throw new Error("review tree live reconnect did not persist");
+          return mapReviewTreeV2(reconnected);
+        }
+        const nextToken = randomUUID();
+        const expiresAt = leaseExpiry(leaseMs);
+        const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND master_session_id = ? AND state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING') AND lease_token = ? AND lease_epoch = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)").run(nextToken, expiresAt, timestamp, input.treeId, sessionId, input.leaseToken, input.leaseEpoch, timestamp);
+        if (changed.changes !== 1) throw new Error("review tree expired lease recovery CAS failed");
+        const recovery = this.recoverLostReviewTreeAttemptsV2(row, input.leaseEpoch, leaseMs, timestamp);
+        this.appendAudit(row.repository_id, "review.tree.master_recovered", input.treeId, { masterSessionId: sessionId, leaseEpoch: input.leaseEpoch, preservedCompleteArtifacts: true, processLostLanes: recovery.processLostLanes, replacementLanes: recovery.replacementLanes, exhaustedLanes: recovery.exhaustedLanes });
+        const recovered = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+        if (recovered === null || recovered === undefined) throw new Error("review tree expired lease recovery did not persist");
+        return mapReviewTreeV2(recovered);
+      }
+      if (row.state !== "ADMITTED") throw new Error("review tree master bind is not allowed in its current state");
+      const timestamp = now();
+      const expired = row.lease_expires_at === null || row.lease_expires_at <= timestamp;
+      const nextToken = expired ? randomUUID() : input.leaseToken;
+      const nextEpoch = expired ? row.lease_epoch + 1 : input.leaseEpoch;
+      const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET master_session_id = ?, state_path = ?, state = 'RUNNING', lease_token = ?, lease_epoch = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND state = 'ADMITTED' AND lease_token = ? AND lease_epoch = ? AND master_session_id IS NULL AND (? = 1 OR lease_expires_at > ?)").run(sessionId, statePath, nextToken, nextEpoch, leaseExpiry(leaseMs), timestamp, input.treeId, input.leaseToken, input.leaseEpoch, expired ? 1 : 0, timestamp);
+      if (changed.changes !== 1) throw new Error("review tree master bind CAS failed");
+      this.appendAudit(row.repository_id, "review.tree.master_bound", input.treeId, { masterSessionId: sessionId, recoveredExpiredLease: expired, ...(expired ? { priorLeaseEpoch: row.lease_epoch, leaseEpoch: nextEpoch } : {}) });
+      const bound = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+      if (bound === null || bound === undefined) throw new Error("review tree master bind did not persist");
+      return mapReviewTreeV2(bound);
+    });
+  }
+
+  /**
+   * Reclaims an expired master lease and atomically fences attempts owned by
+   * the dead worker. COMPLETE artifacts remain immutable; only unfinished
+   * lanes receive replacement descriptors. The lease token is the fencing
+   * value, while the epoch stays stable because it is part of every durable
+   * AttemptDescriptorV2 digest. A different master identity is always a
+   * dual-owner conflict, and a live matching owner is an idempotent no-op.
+   */
+  recoverExpiredReviewAgentTreeMasterV2(input: ReviewTreeMasterBindV2): ReviewAgentTreeV2 {
+    const sessionId = boundedTreeText(input.masterSessionId, "masterSessionId", 256);
+    const statePath = boundedTreeText(input.statePath, "statePath", 4096);
+    if (!input.leaseToken || !Number.isSafeInteger(input.leaseEpoch) || input.leaseEpoch < 0) throw new TypeError("review tree lease authority is invalid");
+    const leaseMs = input.leaseMs ?? DEFAULT_LEASE_MS;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree lease must be positive");
+    return this.database.transaction(() => {
+      const row = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+      if (row === null || row === undefined) throw new Error("review tree does not exist");
+      if (row.master_session_id === null || row.state_path === null) throw new Error("review tree master identity is not bound");
+      if (row.master_session_id !== sessionId || row.state_path !== statePath) throw new Error("review tree master identity is already bound to another owner");
+      if (row.lease_token !== input.leaseToken || row.lease_epoch !== input.leaseEpoch) throw new Error("review tree lease is stale or foreign");
+      if (row.state !== "RUNNING" && row.state !== "SYNTHESIS_READY" && row.state !== "SYNTHESIZING") throw new Error("review tree is not live");
+      const timestamp = now();
+      if (row.lease_expires_at !== null && row.lease_expires_at > timestamp) return mapReviewTreeV2(row);
+      const nextToken = randomUUID();
+      const expiresAt = leaseExpiry(leaseMs);
+      const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND master_session_id = ? AND state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING') AND lease_token = ? AND lease_epoch = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)").run(nextToken, expiresAt, timestamp, input.treeId, sessionId, input.leaseToken, input.leaseEpoch, timestamp);
+      if (changed.changes !== 1) throw new Error("review tree expired master recovery CAS failed");
+      const recovery = this.recoverLostReviewTreeAttemptsV2(row, input.leaseEpoch, leaseMs, timestamp);
+      this.appendAudit(row.repository_id, "review.tree.master_recovered", input.treeId, { masterSessionId: sessionId, leaseEpoch: input.leaseEpoch, preservedCompleteArtifacts: true, processLostLanes: recovery.processLostLanes, replacementLanes: recovery.replacementLanes, exhaustedLanes: recovery.exhaustedLanes });
+      const recovered = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+      if (recovered === null || recovered === undefined) throw new Error("review tree expired master recovery did not persist");
+      return mapReviewTreeV2(recovered);
+    });
+  }
+
+  /**
+   * Atomically fences every uncheckpointed live lane after a worker loss.
+   * COMPLETE artifacts are immutable and remain accepted; only their missing
+   * lanes receive a new descriptor and a durable, lane-local retry permit.
+   */
+  private recoverLostReviewTreeAttemptsV2(
+    tree: ReviewTreeRowV2,
+    leaseEpoch: number,
+    leaseMs: number,
+    timestamp: string,
+  ): { readonly processLostLanes: readonly ReviewTreeLaneV2[]; readonly replacementLanes: readonly ReviewTreeLaneV2[]; readonly exhaustedLanes: readonly ReviewTreeLaneV2[] } {
+    const acceptedRows = this.database.sqlite.query<{ lane: ReviewTreeLaneV2 }, [string]>("SELECT lane FROM review_lane_artifacts_v2 WHERE tree_id = ? AND status = 'COMPLETE'").all(tree.id);
+    const acceptedLanes = new Set(acceptedRows.map((row) => row.lane));
+    const liveRows = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, number]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.lease_epoch = ? AND a.state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL') ORDER BY a.lane, a.attempt").all(tree.id, leaseEpoch);
+    // A live row is never a durable COMPLETE artifact. Fence every such row;
+    // rows for an already accepted lane are tombstoned without replacement,
+    // while genuinely unfinished lanes receive the bounded replacement.
+    const processLost = liveRows;
+    const processLostLanes = [...new Set(processLost.map((row) => row.lane))].sort() as ReviewTreeLaneV2[];
+    if (processLost.length === 0) return { processLostLanes, replacementLanes: [], exhaustedLanes: [] };
+
+    const exhaustedLanes: ReviewTreeLaneV2[] = [];
+    const replacementLanes: ReviewTreeLaneV2[] = [];
+    for (const row of processLost) {
+      const markerDigest = sha256Hex(canonicalizeJson({ reason: "process_lost", treeId: tree.id, attemptId: row.id } as unknown as JsonValue));
+      const tombstoned = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = ?, child_session_id = NULL, task_id = NULL, failure_class = ?, artifact_digest = NULL, terminal_status = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND tree_id = ? AND lease_epoch = ? AND state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL')").run(row.attempt >= row.max_attempts ? "EXHAUSTED" : "RETRYABLE", "process_lost", timestamp, row.id, tree.id, leaseEpoch);
+      if (tombstoned.changes !== 1) throw new Error("review tree process-lost tombstone CAS failed");
+      this.appendAudit(tree.repository_id, "review.tree.child.process_lost", row.id, { treeId: tree.id, lane: row.lane, attempt: row.attempt, failureClass: "process_lost", artifactDigest: markerDigest });
+      if (acceptedLanes.has(row.lane)) continue;
+      if (row.attempt >= row.max_attempts) {
+        exhaustedLanes.push(row.lane);
+        continue;
+      }
+      const replacement = this.allocateReviewTreeAttemptV2(tree, row.lane, row.attempt + 1, row.max_attempts, leaseMs);
+      const permitId = `recovery:${sha256Hex(`${tree.id}:${row.id}`)}`;
+      this.database.sqlite.query("INSERT INTO review_tree_retry_permits_v2 (id, tree_id, lane, prior_attempt_id, prior_artifact_digest, failure_class, descriptor_json, descriptor_digest, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(permitId, tree.id, row.lane, row.id, markerDigest, "process_lost", canonicalizeJson(replacement.descriptor as unknown as JsonValue), replacement.descriptor.descriptorDigest, timestamp);
+      replacementLanes.push(row.lane);
+      this.appendAudit(tree.repository_id, "review.tree.child.replacement_issued", replacement.id, { treeId: tree.id, lane: row.lane, priorAttemptId: row.id, permitId, failureClass: "process_lost" });
+    }
+    if (exhaustedLanes.length > 0) {
+      this.closeAllLiveTreeAttemptsV2(tree.id, "lane_exhausted");
+      this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = 'lane_exhausted', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')").run(timestamp, tree.id);
+    }
+    return { processLostLanes, replacementLanes: [...new Set(replacementLanes)].sort() as ReviewTreeLaneV2[], exhaustedLanes: [...new Set(exhaustedLanes)].sort() as ReviewTreeLaneV2[] };
+  }
+
+  private reviewTreeLeaseV2(treeId: string, leaseToken: string, leaseEpoch: number, snapshotDigest?: string): ReviewTreeRowV2 {
+    const row = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+    if (row === null || row === undefined) throw new Error("review tree does not exist");
+    if (!leaseToken || row.lease_token !== leaseToken || row.lease_epoch !== leaseEpoch || row.lease_expires_at === null || row.lease_expires_at <= now()) throw new Error("review tree lease is stale or foreign");
+    if (snapshotDigest !== undefined && row.snapshot_digest !== assertSha256(snapshotDigest, "snapshotDigest")) throw new Error("review tree snapshot digest is stale");
+    if (row.state !== "RUNNING" && row.state !== "SYNTHESIS_READY" && row.state !== "SYNTHESIZING") throw new Error("review tree is not live");
+    return row;
+  }
+
+  private reviewTreeAttemptRowV2(treeId: string, attemptId: string): ReviewTreeAttemptRowV2 {
+    const row = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, string]>(`SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.id = ?`).get(treeId, attemptId);
+    if (row === null || row === undefined) throw new Error("review tree attempt does not exist");
+    return row;
+  }
+
+  private assertChildIdentityV2(value: string, label: string): string {
+    return boundedTreeText(value, label, 256);
+  }
+
+  private reviewTreeAttemptAuthorityV2(row: ReviewTreeAttemptRowV2, input: { readonly treeId: string; readonly descriptorDigest: string; readonly leaseToken?: string; readonly leaseEpoch: number; readonly snapshotDigest?: string }): ReviewTreeRowV2 {
+    const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken ?? "", input.leaseEpoch, input.snapshotDigest);
+    if (row.lease_epoch !== input.leaseEpoch || row.descriptor_digest !== input.descriptorDigest || (row.descriptor_expires_at <= now() && row.state !== "TERMINAL" && (row.lease_expires_at === null || row.lease_expires_at <= now()))) throw new Error("review tree attempt authority is stale or expired");
+    if ((row.state === "ALLOCATED" || row.state === "BOUND" || row.state === "RUNNING") && (row.lease_expires_at === null || row.lease_expires_at <= now())) throw new Error("review tree attempt lease is stale or expired");
+    return tree;
+  }
+
+  private canonicalReviewTreeArtifactV2(artifact: LaneArtifactV2): { readonly artifact: LaneArtifactV2; readonly findings: readonly JsonValue[]; readonly limitations: readonly string[]; readonly missingCoverage: readonly string[]; readonly canonical: string } {
+    assertExactObjectKeys(artifact, REVIEW_TREE_ARTIFACT_KEYS_V2, "review tree lane artifact", ["failureClass", "summary", "coverageSummary"]);
+    assertPreCanonicalJsonBound(artifact, "review tree lane artifact", MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2);
+    if (artifact.schemaVersion !== 2 || typeof artifact.treeId !== "string" || typeof artifact.lane !== "string" || typeof artifact.attempt !== "number" || !Number.isSafeInteger(artifact.attempt) || typeof artifact.status !== "string") throw new TypeError("review tree lane artifact identity is invalid");
+    if (!new Set(["COMPLETE", "INCONCLUSIVE", "FAILED", "CANCELLED"]).has(artifact.status)) throw new TypeError("review tree lane artifact status is invalid");
+    const coverageProof = artifact.coverageProof;
+    assertExactObjectKeys(coverageProof, REVIEW_TREE_COVERAGE_KEYS_V2.slice(0, 2), "review tree coverage proof", [REVIEW_TREE_COVERAGE_KEYS_V2[2]]);
+    if (typeof coverageProof.complete !== "boolean") throw new TypeError("artifact coverage proof is invalid");
+    const findings = boundedTreeJsonArray(artifact.findings, "artifact findings");
+    const limitations = boundedTreeStrings(artifact.limitations, "artifact limitations", MAX_REVIEW_TREE_LIMITATIONS_V2, 1_000);
+    const missingCoverage = boundedTreeStrings(coverageProof.missingCoverage, "artifact missing coverage", MAX_REVIEW_TREE_LIMITATIONS_V2, 1_000);
+    if (artifact.failureClass !== undefined) boundedTreeText(artifact.failureClass, "artifact failureClass", 128);
+    if (artifact.summary !== undefined) boundedTreeText(artifact.summary, "artifact summary", 4_000);
+    if (artifact.coverageSummary !== undefined) boundedTreeText(artifact.coverageSummary, "artifact coverageSummary", 180);
+    if (artifact.outputDigest !== assertSha256(artifact.outputDigest, "outputDigest") || artifact.snapshotDigest !== assertSha256(artifact.snapshotDigest, "snapshotDigest") || artifact.coverageProofDigest !== assertSha256(artifact.coverageProofDigest, "coverageProofDigest") || artifact.ircDigest !== assertSha256(artifact.ircDigest, "ircDigest")) throw new TypeError("review tree lane artifact digests must be lowercase SHA-256 values");
+    if (coverageProof.receiptsDigest !== undefined && coverageProof.receiptsDigest !== assertSha256(coverageProof.receiptsDigest, "coverage proof receiptsDigest")) throw new TypeError("coverage proof receiptsDigest must be a lowercase SHA-256 value");
+    const canonical = canonicalizeJson({ ...artifact, findings, limitations, coverageProof: { ...coverageProof, missingCoverage } } as unknown as JsonValue);
+    if (Buffer.byteLength(canonical, "utf8") > MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2) throw new TypeError("review tree lane artifact exceeds its canonical size bound");
+    return { artifact, findings, limitations, missingCoverage, canonical };
+  }
+
+  private closeLiveTreeAttemptsV2(treeId: string, failureClass: string, epoch?: number): void {
+    boundedTreeText(failureClass, "failureClass", 128);
+    const rows = this.database.sqlite.query<{ id: string; lane: ReviewTreeLaneV2 }, [string, number | null, number | null]>("SELECT id, lane FROM review_lane_attempts_v2 WHERE tree_id = ? AND state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL') AND (? IS NULL OR lease_epoch = ?) ORDER BY lane, attempt").all(treeId, epoch ?? null, epoch ?? null);
+    const timestamp = now();
+    this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'CANCELLED', failure_class = ?, lease_expires_at = NULL, updated_at = ? WHERE tree_id = ? AND state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL') AND (? IS NULL OR lease_epoch = ?)").run(failureClass, timestamp, treeId, epoch ?? null, epoch ?? null);
+    for (const row of rows) this.appendAudit(null, "review.tree.child.cancelled", row.id, { treeId, lane: row.lane, failureClass });
+  }
+
+  private closeAllLiveTreeAttemptsV2(treeId: string, failureClass: string): void {
+    this.closeLiveTreeAttemptsV2(treeId, failureClass);
+  }
+
+  private clearReviewTreeAttemptBatchReceiptsV2(treeId: string): void {
+    this.database.sqlite.query("DELETE FROM review_tree_attempt_batches_v2 WHERE tree_id = ?").run(treeId);
+  }
+
+  private failReviewTreeAfterAuthorityLossV2(treeId: string, failureCode: string, epoch?: number): void {
+    boundedTreeText(failureCode, "failureCode", 128);
+    this.closeLiveTreeAttemptsV2(treeId, failureCode, epoch);
+    this.clearReviewTreeAttemptBatchReceiptsV2(treeId);
+    this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')").run(failureCode, now(), treeId);
+  }
+
+  private failExpiredReviewTreeAttemptAuthorityV2(input: ReviewTreeArtifactCheckpointV2): void {
+    this.database.transaction(() => {
+      const tree = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+      if (tree === null || tree === undefined || tree.lease_token !== input.leaseToken || tree.lease_epoch !== input.leaseEpoch || tree.lease_expires_at === null || tree.lease_expires_at <= now() || (tree.state !== "RUNNING" && tree.state !== "SYNTHESIS_READY" && tree.state !== "SYNTHESIZING")) return;
+      const row = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, string]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.id = ?").get(input.treeId, input.attemptId);
+      if (row === null || row === undefined || row.lease_epoch !== input.leaseEpoch || row.descriptor_digest !== input.descriptorDigest || (row.descriptor_expires_at <= now() && (row.lease_expires_at === null || row.lease_expires_at <= now()))) return;
+      this.failReviewTreeAfterAuthorityLossV2(input.treeId, "lease_expired", input.leaseEpoch);
+    });
+  }
+
+  private allocateReviewTreeAttemptV2(tree: ReviewTreeRowV2, lane: ReviewTreeLaneV2, attempt: number, maxAttempts: number, leaseMs: number): LaneAttemptV2 {
+    const timestamp = now();
+    const id = randomUUID();
+    const launchNonce = randomUUID();
+    const checkpointKey = randomUUID();
+    const expiresAt = leaseExpiry(leaseMs);
+    const descriptor = withAttemptDescriptorV2Digest({ schemaVersion: 2, treeAuthorityId: tree.id, lane, attemptId: id, attempt, maxAttempts, launchNonce, checkpointKey, leaseEpoch: tree.lease_epoch, snapshotDigest: tree.snapshot_digest, expiresAt });
+    this.database.sqlite.query(`INSERT INTO review_lane_attempts_v2
+      (id, tree_id, lane, attempt, max_attempts, state, launch_nonce, checkpoint_key, descriptor_expires_at, descriptor_digest, lease_epoch, lease_expires_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, tree.id, lane, attempt, maxAttempts, launchNonce, checkpointKey, expiresAt, descriptor.descriptorDigest, tree.lease_epoch, expiresAt, timestamp, timestamp);
+    this.appendAudit(tree.repository_id, "review.tree.child.allocated", id, { treeId: tree.id, lane, attempt, descriptorDigest: descriptor.descriptorDigest });
+    return mapReviewTreeAttemptV2(this.reviewTreeAttemptRowV2(tree.id, id));
+  }
+
+  private recycleCancelledReviewTreeAttemptV2(tree: ReviewTreeRowV2, row: ReviewTreeAttemptRowV2, leaseMs: number): LaneAttemptV2 {
+    const timestamp = now();
+    const expiresAt = leaseExpiry(leaseMs);
+    const launchNonce = randomUUID();
+    const checkpointKey = randomUUID();
+    const descriptor = withAttemptDescriptorV2Digest({ schemaVersion: 2, treeAuthorityId: tree.id, lane: row.lane, attemptId: row.id, attempt: row.attempt, maxAttempts: row.max_attempts, launchNonce, checkpointKey, leaseEpoch: tree.lease_epoch, snapshotDigest: tree.snapshot_digest, expiresAt });
+    const changed = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'ALLOCATED', child_session_id = NULL, task_id = NULL, launch_nonce = ?, checkpoint_key = ?, descriptor_expires_at = ?, descriptor_digest = ?, lease_epoch = ?, lease_expires_at = ?, terminal_status = NULL, failure_class = NULL, artifact_digest = NULL, updated_at = ? WHERE id = ? AND state = 'CANCELLED'").run(launchNonce, checkpointKey, expiresAt, descriptor.descriptorDigest, tree.lease_epoch, expiresAt, timestamp, row.id);
+    if (changed.changes !== 1) throw new Error("review tree retry allocation recovery CAS failed");
+    this.appendAudit(tree.repository_id, "review.tree.child.allocated", row.id, { treeId: tree.id, lane: row.lane, attempt: row.attempt, descriptorDigest: descriptor.descriptorDigest, recycled: true });
+    return mapReviewTreeAttemptV2(this.reviewTreeAttemptRowV2(tree.id, row.id));
+  }
+
+  allocateReviewTreeAttemptBatchV2(input: ReviewTreeAttemptBatchRequestV2): readonly AttemptDescriptorV2[] {
+    const lanes = [...(input.lanes ?? REVIEW_TREE_LANES_V2)].sort();
+    lanes.forEach(assertReviewTreeLaneV2);
+    const maxAttempts = input.maxAttempts ?? REVIEW_TREE_LANE_MAX_ATTEMPTS_V2;
+    const leaseMs = input.leaseMs ?? DEFAULT_LEASE_MS;
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 20) throw new TypeError("review tree attempt budget is invalid");
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree lease must be positive");
+    if (input.idempotencyKey !== undefined) boundedTreeText(input.idempotencyKey, "idempotencyKey", 256);
+    let rejection: string | undefined;
+    const result = this.database.transaction(() => {
+      const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch, input.snapshotDigest);
+      const requestJson = canonicalizeJson({ lanes, snapshotDigest: tree.snapshot_digest, maxAttempts, leaseMs } as unknown as JsonValue);
+      if (input.idempotencyKey !== undefined) {
+        const prior = this.database.sqlite.query<{ request_json: string; descriptors_json: string }, [string, string]>("SELECT request_json, descriptors_json FROM review_tree_attempt_batches_v2 WHERE tree_id = ? AND idempotency_key = ?").get(tree.id, input.idempotencyKey);
+        if (prior !== null && prior !== undefined) {
+          if (prior.request_json !== requestJson) throw new Error("review tree attempt batch idempotency key conflicts");
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(prior.descriptors_json) as unknown;
+          } catch {
+            this.database.sqlite.query("DELETE FROM review_tree_attempt_batches_v2 WHERE tree_id = ? AND idempotency_key = ?").run(tree.id, input.idempotencyKey);
+            rejection = "review tree attempt batch receipt is invalid";
+            return [];
+          }
+          if (!Array.isArray(parsed)) {
+            this.database.sqlite.query("DELETE FROM review_tree_attempt_batches_v2 WHERE tree_id = ? AND idempotency_key = ?").run(tree.id, input.idempotencyKey);
+            rejection = "review tree attempt batch receipt is invalid";
+            return [];
+          }
+          const timestamp = now();
+          const descriptors: AttemptDescriptorV2[] = [];
+          let stale = false;
+          let authorityExpired = false;
+          for (const value of parsed) {
+            if (value === null || typeof value !== "object" || Array.isArray(value)) { stale = true; break; }
+            const descriptor = value as AttemptDescriptorV2;
+            if (!REVIEW_TREE_LANE_SET_V2.has(descriptor.lane) || descriptor.treeAuthorityId !== tree.id || typeof descriptor.attemptId !== "string") { stale = true; break; }
+            const row = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, string]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.id = ?").get(tree.id, descriptor.attemptId);
+            if (row === null || row === undefined) { stale = true; break; }
+            if (row.lease_epoch !== tree.lease_epoch || row.lease_expires_at === null || row.lease_expires_at <= timestamp || row.descriptor_expires_at <= timestamp) authorityExpired = true;
+            if (!REVIEW_TREE_BATCH_REPLAY_ATTEMPT_STATES_V2.has(row.state) || authorityExpired) { stale = true; break; }
+            let expected: AttemptDescriptorV2;
+            try {
+              expected = descriptorFromAttemptRowV2(row);
+            } catch {
+              stale = true;
+              break;
+            }
+            if (canonicalizeJson(descriptor as unknown as JsonValue) !== canonicalizeJson(expected as unknown as JsonValue)) { stale = true; break; }
+            descriptors.push(expected);
+          }
+          if (stale) {
+            this.database.sqlite.query("DELETE FROM review_tree_attempt_batches_v2 WHERE tree_id = ? AND idempotency_key = ?").run(tree.id, input.idempotencyKey);
+            if (authorityExpired) this.failReviewTreeAfterAuthorityLossV2(tree.id, "lease_expired");
+            rejection = "review tree attempt batch receipt is stale or expired";
+            return [];
+          }
+          return descriptors;
+        }
+      }
+      const descriptors: AttemptDescriptorV2[] = [];
+      for (const lane of lanes) {
+        const complete = this.database.sqlite.query<{ id: string }, [string, string]>("SELECT id FROM review_lane_artifacts_v2 WHERE tree_id = ? AND lane = ? AND status = 'COMPLETE' LIMIT 1").get(tree.id, lane);
+        if (complete !== null && complete !== undefined) continue;
+        const current = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, string]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.lane = ? AND a.state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL') ORDER BY a.attempt DESC LIMIT 1").get(tree.id, lane);
+        if (current !== null && current !== undefined) {
+          if ((current.lease_expires_at !== null && current.lease_expires_at <= now() && REVIEW_TREE_LIVE_ATTEMPT_STATES_V2.has(current.state)) || current.lease_expires_at === null || current.lease_expires_at <= now()) {
+            this.failReviewTreeAfterAuthorityLossV2(tree.id, "lease_expired");
+            this.appendAudit(tree.repository_id, "review.tree.child.reaped", current.id, { treeId: tree.id, lane, reason: "lease_expired", treeTerminal: true });
+            rejection = "review tree attempt lease expired; tree was terminalized";
+            return [];
+          }
+          if (current.lease_expires_at !== null && current.lease_expires_at > now()) descriptors.push(descriptorFromAttemptRowV2(current));
+          continue;
+        }
+        const latest = this.database.sqlite.query<{ attempt: number }, [string, string]>("SELECT attempt FROM review_lane_attempts_v2 WHERE tree_id = ? AND lane = ? ORDER BY attempt DESC LIMIT 1").get(tree.id, lane);
+        if (latest !== null && latest !== undefined) continue;
+        descriptors.push(this.allocateReviewTreeAttemptV2(tree, lane, 1, maxAttempts, leaseMs).descriptor);
+      }
+      if (input.idempotencyKey !== undefined) this.database.sqlite.query("INSERT INTO review_tree_attempt_batches_v2 (tree_id, idempotency_key, request_json, descriptors_json, created_at) VALUES (?, ?, ?, ?, ?)").run(tree.id, input.idempotencyKey, requestJson, canonicalizeJson(descriptors as unknown as JsonValue), now());
+      return descriptors;
+    });
+    if (rejection !== undefined) throw new Error(rejection);
+    return result;
+  }
+
+  allocateReviewTreeAttemptsV2(input: ReviewTreeAttemptBatchRequestV2): readonly AttemptDescriptorV2[] { return this.allocateReviewTreeAttemptBatchV2(input); }
+
+  bindReviewTreeAttemptV2(input: ReviewTreeAttemptBindV2): LaneAttemptV2 {
+    const childSessionId = this.assertChildIdentityV2(input.childSessionId, "childSessionId");
+    const taskId = this.assertChildIdentityV2(input.taskId, "taskId");
+    return this.database.transaction(() => {
+      const row = this.reviewTreeAttemptRowV2(input.treeId, input.attemptId);
+      this.reviewTreeAttemptAuthorityV2(row, input);
+      if (row.descriptor_digest !== input.descriptorDigest || row.launch_nonce !== input.launchNonce) throw new Error("review tree attempt descriptor is stale or foreign");
+      if (row.attempt === 1 && input.permitId !== undefined) throw new Error("initial review tree attempt cannot consume a retry permit");
+      const permit = row.attempt > 1
+        ? input.permitId !== undefined
+          ? this.database.sqlite.query<{ id: string; tree_id: string; lane: ReviewTreeLaneV2; prior_attempt_id: string; prior_artifact_digest: string; failure_class: string; descriptor_json: string; descriptor_digest: string; consumed_at: string | null }, [string, string]>("SELECT * FROM review_tree_retry_permits_v2 WHERE id = ? AND tree_id = ?").get(input.permitId, input.treeId)
+          : this.database.sqlite.query<{ id: string; tree_id: string; lane: ReviewTreeLaneV2; prior_attempt_id: string; prior_artifact_digest: string; failure_class: string; descriptor_json: string; descriptor_digest: string; consumed_at: string | null }, [string, string]>("SELECT * FROM review_tree_retry_permits_v2 WHERE tree_id = ? AND descriptor_digest = ? AND failure_class = 'process_lost' LIMIT 1").get(input.treeId, row.descriptor_digest)
+        : null;
+      if (row.attempt > 1) {
+        if (permit === null || permit === undefined) throw new Error("retry attempts require a retry permit");
+        const prior = this.reviewTreeAttemptRowV2(input.treeId, permit.prior_attempt_id);
+        const descriptor = descriptorFromAttemptRowV2(row);
+        const priorArtifactMatches = prior.artifact_digest === permit.prior_artifact_digest || (permit.failure_class === "process_lost" && prior.artifact_digest === null && prior.failure_class === "process_lost");
+        if (permit.lane !== row.lane || prior.attempt + 1 !== row.attempt || prior.lane !== row.lane || prior.state !== "RETRYABLE" || !priorArtifactMatches || prior.failure_class !== permit.failure_class || permit.descriptor_digest !== row.descriptor_digest || permit.descriptor_json !== canonicalizeJson(descriptor as unknown as JsonValue)) throw new Error("review tree retry permit does not match attempt descriptor");
+        if (permit.consumed_at !== null && (row.child_session_id === null || row.task_id === null)) throw new Error("review tree retry permit was already consumed");
+        if (permit.consumed_at === null) {
+          const consumed = this.database.sqlite.query("UPDATE review_tree_retry_permits_v2 SET consumed_at = ? WHERE id = ? AND tree_id = ? AND consumed_at IS NULL").run(now(), permit.id, input.treeId);
+          if (consumed.changes !== 1) throw new Error("review tree retry permit was already consumed");
+        }
+      }
+      if (row.child_session_id !== null || row.task_id !== null) {
+        if (row.child_session_id === childSessionId && row.task_id === taskId) return mapReviewTreeAttemptV2(row);
+        throw new Error("review tree attempt is already bound to another child");
+      }
+      const changed = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET child_session_id = ?, task_id = ?, state = 'BOUND', updated_at = ? WHERE id = ? AND state = 'ALLOCATED' AND descriptor_digest = ? AND launch_nonce = ? AND lease_epoch = ? AND (descriptor_expires_at > ? OR lease_expires_at > ?) AND lease_expires_at > ?").run(childSessionId, taskId, now(), input.attemptId, input.descriptorDigest, input.launchNonce, input.leaseEpoch, now(), now(), now());
+      if (changed.changes !== 1) throw new Error("review tree attempt bind CAS failed");
+      this.appendAudit(null, "review.tree.child.bound", input.attemptId, { treeId: input.treeId, childSessionId, taskId });
+      return mapReviewTreeAttemptV2(this.reviewTreeAttemptRowV2(input.treeId, input.attemptId));
+    });
+  }
+
+  transitionReviewTreeAttemptV2(input: ReviewTreeAttemptLifecycleV2): LaneAttemptV2 {
+    const childSessionId = this.assertChildIdentityV2(input.childSessionId, "childSessionId");
+    const taskId = this.assertChildIdentityV2(input.taskId, "taskId");
+    return this.database.transaction(() => {
+      const row = this.reviewTreeAttemptRowV2(input.treeId, input.attemptId);
+      this.reviewTreeAttemptAuthorityV2(row, input);
+      if (row.descriptor_digest !== input.descriptorDigest || row.child_session_id !== childSessionId || row.task_id !== taskId) throw new Error("review tree child lifecycle identity is foreign or stale");
+      if (input.status === undefined) {
+        if (row.state === "RUNNING") return mapReviewTreeAttemptV2(row);
+        if (row.state !== "BOUND") throw new Error("review tree attempt cannot start from its current state");
+        const started = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'RUNNING', updated_at = ? WHERE id = ? AND state = 'BOUND' AND (descriptor_expires_at > ? OR lease_expires_at > ?) AND lease_expires_at > ?").run(now(), input.attemptId, now(), now(), now());
+        if (started.changes !== 1) throw new Error("review tree attempt start CAS failed");
+      } else {
+        if (row.state === "TERMINAL" && row.artifact_digest === null) {
+          if (row.terminal_status === input.status && (input.status === "COMPLETE" || row.failure_class === (input.status === "CANCELLED" ? "cancelled" : input.failureClass))) return mapReviewTreeAttemptV2(row);
+          throw new Error("review tree attempt terminal status conflicts with durable lifecycle");
+        }
+        if (row.state !== "RUNNING") throw new Error("review tree attempt cannot terminalize from its current state");
+        const status = input.status;
+        const failureClass = status === "CANCELLED" ? "cancelled" : input.failureClass;
+        if (status !== "COMPLETE" && status !== "CANCELLED" && !failureClass) throw new Error("terminal retryable attempt requires failureClass");
+        if (failureClass !== undefined) boundedTreeText(failureClass, "failureClass", 128);
+        const terminalized = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'TERMINAL', terminal_status = ?, failure_class = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'RUNNING' AND descriptor_digest = ? AND (descriptor_expires_at > ? OR lease_expires_at > ?) AND lease_expires_at > ?").run(status, failureClass ?? null, now(), input.attemptId, input.descriptorDigest, now(), now(), now());
+        if (terminalized.changes !== 1) throw new Error("review tree attempt terminal CAS failed");
+      }
+      this.appendAudit(null, "review.tree.child.lifecycle", input.attemptId, { treeId: input.treeId, status: input.status ?? "RUNNING" });
+      return mapReviewTreeAttemptV2(this.reviewTreeAttemptRowV2(input.treeId, input.attemptId));
+    });
+  }
+
+  checkpointReviewTreeArtifactV2(input: ReviewTreeArtifactCheckpointV2): LaneAttemptV2 {
+    let result: LaneAttemptV2 | undefined;
+    try {
+      result = this.database.transaction(() => {
+      const row = this.reviewTreeAttemptRowV2(input.treeId, input.attemptId);
+      const artifactDigest = assertSha256(input.artifactDigest, "artifactDigest");
+      if (row.descriptor_digest !== input.descriptorDigest || row.checkpoint_key !== input.checkpointKey) {
+        this.failReviewTreeAfterAuthorityLossV2(input.treeId, "descriptor_conflict");
+        return undefined;
+      }
+      const artifact = input.artifact;
+      const normalized = this.canonicalReviewTreeArtifactV2(artifact);
+      const canonical = normalized.canonical;
+      const terminalSessionId = this.assertChildIdentityV2(artifact.terminalSdkSessionId, "terminalSdkSessionId");
+      const terminalTaskId = this.assertChildIdentityV2(artifact.terminalTaskId, "terminalTaskId");
+      if (artifact.treeId !== row.tree_id || artifact.lane !== row.lane || artifact.attempt !== row.attempt || artifact.snapshotDigest !== row.snapshot_digest || row.child_session_id === null || row.task_id === null || terminalSessionId !== row.child_session_id || terminalTaskId !== row.task_id) throw new Error("review tree artifact identity is invalid");
+      if (row.terminal_status !== artifact.status) throw new Error("review tree artifact status does not match durable lifecycle");
+      if ((artifact.failureClass ?? null) !== row.failure_class) throw new Error("review tree artifact failure class does not match durable lifecycle");
+      const findings = normalized.findings;
+      const limitations = normalized.limitations;
+      const missingCoverage = normalized.missingCoverage;
+      if (artifact.status === "COMPLETE" && (!artifact.coverageProof.complete || artifact.coverageProof.missingCoverage.length > 0)) throw new Error("COMPLETE artifact lacks complete coverage proof");
+      if (artifact.status === "INCONCLUSIVE" && missingCoverage.length === 0) throw new Error("INCONCLUSIVE artifact requires missing coverage");
+      if (artifact.status === "INCONCLUSIVE" && !artifact.failureClass) throw new Error("INCONCLUSIVE artifact requires failureClass");
+      if (artifact.status === "FAILED" && !artifact.failureClass) throw new Error("FAILED artifact requires failureClass");
+      const digest = sha256Hex(canonical);
+      if (digest !== artifactDigest) throw new Error("review tree artifact digest mismatch");
+      const existing = this.database.sqlite.query<{ artifact_digest: string; canonical_json: string }, [string, string, number]>("SELECT artifact_digest, canonical_json FROM review_lane_artifacts_v2 WHERE tree_id = ? AND lane = ? AND attempt = ?").get(row.tree_id, row.lane, row.attempt);
+      if (existing !== null && existing !== undefined) {
+        if (existing.artifact_digest === artifactDigest && existing.canonical_json === canonical && REVIEW_TREE_TERMINAL_ATTEMPT_STATES_V2.has(row.state) && row.artifact_digest === artifactDigest) return mapReviewTreeAttemptV2(row);
+        // A conflicting replay is a tree-fatal integrity violation even when
+        // the descriptor lease has expired. Recovery may extend the lease for
+        // byte-identical replay, but it never permits descriptor/artifact
+        // tampering to pass through the authority gate.
+        let tree: ReviewTreeRowV2;
+        try {
+          tree = this.reviewTreeAttemptAuthorityV2(row, input);
+        } catch {
+          this.failReviewTreeAfterAuthorityLossV2(row.tree_id, "artifact_checksum_conflict");
+          return undefined;
+        }
+        this.closeAllLiveTreeAttemptsV2(tree.id, "artifact_checksum_conflict");
+        this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = 'artifact_checksum_conflict', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')").run(now(), tree.id);
+        this.appendAudit(tree.repository_id, "review.tree.artifact.rejected", row.id, { treeId: tree.id, lane: row.lane, reason: "artifact_checksum_conflict" });
+        return undefined;
+      }
+      const tree = this.reviewTreeAttemptAuthorityV2(row, input);
+      if (row.state !== "TERMINAL") throw new Error("review tree attempt is not awaiting a checkpoint");
+      const timestamp = now();
+      this.database.sqlite.query(`INSERT INTO review_lane_artifacts_v2
+        (id, tree_id, lane, attempt, status, snapshot_digest, output_digest, findings_json, limitations_json, coverage_proof_json, coverage_proof_digest, irc_digest, terminal_sdk_session_id, terminal_task_id, checkpoint_key, artifact_digest, canonical_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), tree.id, row.lane, row.attempt, artifact.status, tree.snapshot_digest, artifact.outputDigest, canonicalizeJson(findings), canonicalizeJson(limitations), canonicalizeJson(artifact.coverageProof as unknown as JsonValue), artifact.coverageProofDigest, artifact.ircDigest, terminalSessionId, terminalTaskId, row.checkpoint_key, artifactDigest, canonical, timestamp);
+      const nextState: LaneAttemptV2["state"] = artifact.status === "COMPLETE" ? "CHECKPOINTED" : artifact.status === "CANCELLED" ? "CANCELLED" : row.attempt >= row.max_attempts ? "EXHAUSTED" : "RETRYABLE";
+      const checkpointFailureClass = artifact.status === "COMPLETE" ? null : (artifact.failureClass ?? (artifact.status === "CANCELLED" ? "cancelled" : row.failure_class));
+      const checkpointed = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = ?, artifact_digest = ?, failure_class = ?, updated_at = ? WHERE id = ? AND state = 'TERMINAL' AND terminal_status = ?").run(nextState, artifactDigest, checkpointFailureClass, timestamp, row.id, artifact.status);
+      if (checkpointed.changes !== 1) throw new Error("review tree artifact checkpoint CAS failed");
+      if (artifact.status === "COMPLETE") {
+        const count = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_lane_artifacts_v2 WHERE tree_id = ? AND status = 'COMPLETE'").get(tree.id)?.count ?? 0;
+        if (count === 5) {
+          const ready = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'SYNTHESIS_READY', updated_at = ? WHERE id = ? AND state = 'RUNNING'").run(timestamp, tree.id);
+          if (ready.changes !== 1) throw new Error("review tree synthesis readiness CAS failed");
+        }
+      } else if (nextState === "CANCELLED") {
+        this.closeAllLiveTreeAttemptsV2(tree.id, "lane_cancelled");
+        this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'CANCELLED', failure_code = 'lane_cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')").run(timestamp, tree.id);
+      } else if (nextState === "EXHAUSTED") {
+        this.closeAllLiveTreeAttemptsV2(tree.id, "lane_exhausted");
+        this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = 'lane_exhausted', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')").run(timestamp, tree.id);
+      }
+      this.appendAudit(tree.repository_id, "review.tree.artifact.accepted", row.id, { treeId: tree.id, lane: row.lane, status: artifact.status, artifactDigest: input.artifactDigest });
+        return mapReviewTreeAttemptV2(this.reviewTreeAttemptRowV2(tree.id, row.id));
+      });
+    } catch (error) {
+      if (error instanceof Error && (error.message === "review tree attempt authority is stale or expired" || error.message === "review tree attempt lease is stale or expired")) this.failExpiredReviewTreeAttemptAuthorityV2(input);
+      throw error;
+    }
+    if (result === undefined) throw new Error("review tree artifact checkpoint conflicts with immutable evidence");
+    return result;
+  }
+
+  issueReviewTreeRetryPermitV2(input: ReviewTreeRetryRequestV2): ReviewTreeRetryPermitV2 | undefined {
+    assertReviewTreeLaneV2(input.lane);
+    const maxAttempts = input.maxAttempts ?? REVIEW_TREE_LANE_MAX_ATTEMPTS_V2;
+    const leaseMs = input.leaseMs ?? DEFAULT_LEASE_MS;
+    boundedTreeText(input.failureClass, "failureClass", 128);
+    if (input.permitId !== undefined) boundedTreeText(input.permitId, "permitId", 256);
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 20 || !Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree retry budget or lease is invalid");
+    return this.database.transaction(() => {
+      const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
+      const prior = this.reviewTreeAttemptRowV2(input.treeId, input.priorAttemptId);
+      const priorArtifactDigest = assertSha256(input.priorArtifactDigest, "priorArtifactDigest");
+      if (prior.lane !== input.lane || prior.state !== "RETRYABLE" || prior.artifact_digest !== priorArtifactDigest || prior.failure_class !== input.failureClass) throw new Error("review tree retry request does not bind a retryable attempt");
+      const existing = this.database.sqlite.query<{ id: string; lane: ReviewTreeLaneV2; prior_artifact_digest: string; failure_class: string; descriptor_json: string; descriptor_digest: string; consumed_at: string | null }, [string, string]>("SELECT id, lane, prior_artifact_digest, failure_class, descriptor_json, descriptor_digest, consumed_at FROM review_tree_retry_permits_v2 WHERE tree_id = ? AND prior_attempt_id = ?").get(tree.id, prior.id);
+      if (existing !== null && existing !== undefined) {
+        if (existing.consumed_at !== null) throw new Error("review tree retry permit was already consumed");
+        let target = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, string]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.id = ? AND a.tree_id = ?").get(JSON.parse(existing.descriptor_json).attemptId as string, tree.id);
+        if (target === null || target === undefined || existing.lane !== prior.lane || existing.prior_artifact_digest !== priorArtifactDigest || existing.failure_class !== input.failureClass || existing.descriptor_digest !== target.descriptor_digest || existing.descriptor_json !== canonicalizeJson(descriptorFromAttemptRowV2(target) as unknown as JsonValue)) throw new Error("review tree retry permit conflicts with its target descriptor");
+        if (target.state === "CANCELLED" || target.lease_expires_at === null || target.lease_expires_at <= now() || target.descriptor_expires_at <= now()) {
+          if (target.state !== "CANCELLED") {
+            const cancelled = this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'CANCELLED', failure_class = 'lease_expired', lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL')").run(now(), target.id);
+            if (cancelled.changes !== 1) throw new Error("review tree expired retry allocation CAS failed");
+          }
+          target = this.reviewTreeAttemptRowV2(tree.id, target.id);
+          const recycled = this.recycleCancelledReviewTreeAttemptV2(tree, target, leaseMs);
+          const descriptorJson = canonicalizeJson(recycled.descriptor as unknown as JsonValue);
+          const refreshed = this.database.sqlite.query("UPDATE review_tree_retry_permits_v2 SET descriptor_json = ?, descriptor_digest = ? WHERE id = ? AND consumed_at IS NULL").run(descriptorJson, recycled.descriptor.descriptorDigest, existing.id);
+          if (refreshed.changes !== 1) throw new Error("review tree retry permit recovery CAS failed");
+          return { permitId: existing.id, treeId: tree.id, lane: prior.lane, priorAttemptId: prior.id, priorArtifactDigest, descriptor: recycled.descriptor, failureClass: existing.failure_class };
+        }
+        const descriptor = JSON.parse(existing.descriptor_json) as AttemptDescriptorV2;
+        return { permitId: existing.id, treeId: tree.id, lane: prior.lane, priorAttemptId: prior.id, priorArtifactDigest, descriptor, failureClass: existing.failure_class };
+      }
+      if (prior.attempt >= prior.max_attempts) {
+        this.database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'EXHAUSTED', updated_at = ? WHERE id = ? AND state = 'RETRYABLE'").run(now(), prior.id);
+        this.closeAllLiveTreeAttemptsV2(tree.id, "lane_exhausted");
+        this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = 'lane_exhausted', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')").run(now(), tree.id);
+        return undefined;
+      }
+      const priorBudget = prior.max_attempts || maxAttempts;
+      const cancelledTarget = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string, string, number]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.lane = ? AND a.attempt = ? AND a.state = 'CANCELLED'").get(tree.id, prior.lane, prior.attempt + 1);
+      const next = cancelledTarget === null || cancelledTarget === undefined ? this.allocateReviewTreeAttemptV2(tree, prior.lane, prior.attempt + 1, priorBudget, leaseMs) : this.recycleCancelledReviewTreeAttemptV2(tree, cancelledTarget, leaseMs);
+      const permitId = input.permitId ?? randomUUID();
+      this.database.sqlite.query("INSERT INTO review_tree_retry_permits_v2 (id, tree_id, lane, prior_attempt_id, prior_artifact_digest, failure_class, descriptor_json, descriptor_digest, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(permitId, tree.id, prior.lane, prior.id, priorArtifactDigest, input.failureClass, canonicalizeJson(next.descriptor as unknown as JsonValue), next.descriptor.descriptorDigest, now());
+      this.appendAudit(tree.repository_id, "review.tree.child.retried", next.id, { treeId: tree.id, lane: prior.lane, priorAttemptId: prior.id, permitId });
+      return { permitId, treeId: tree.id, lane: prior.lane, priorAttemptId: prior.id, priorArtifactDigest, descriptor: next.descriptor, failureClass: input.failureClass };
+    });
+  }
+
+  createReviewTreeRetryPermitV2(input: ReviewTreeRetryRequestV2): ReviewTreeRetryPermitV2 | undefined { return this.issueReviewTreeRetryPermitV2(input); }
+
+  readReviewTreeRecoverySnapshotV2(treeId: string): TreeRecoverySnapshotV2 {
+    return this.database.transaction(() => {
+      const treeRow = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (treeRow === null || treeRow === undefined) throw new Error("review tree does not exist");
+      const tree = mapReviewTreeV2(treeRow);
+      const acceptedRows = this.database.sqlite.query<{ lane: ReviewTreeLaneV2; attempt: number; id: string; artifact_digest: string; checkpoint_key: string; terminal_sdk_session_id: string; terminal_task_id: string; attempt_id: string; child_session_id: string | null; task_id: string | null }, [string]>("SELECT a.lane, a.attempt, a.id, a.artifact_digest, a.checkpoint_key, a.terminal_sdk_session_id, a.terminal_task_id, l.id AS attempt_id, l.child_session_id, l.task_id FROM review_lane_artifacts_v2 a LEFT JOIN review_lane_attempts_v2 l ON l.tree_id = a.tree_id AND l.lane = a.lane AND l.attempt = a.attempt WHERE a.tree_id = ? AND a.status = 'COMPLETE' ORDER BY a.lane").all(treeId);
+      const acceptedArtifacts = acceptedRows.map((row) => {
+        if (row.attempt_id === null || row.child_session_id === null || row.task_id === null || row.child_session_id !== row.terminal_sdk_session_id || row.task_id !== row.terminal_task_id) throw new Error("review tree recovery found an unbound accepted artifact");
+        return { lane: row.lane, attemptId: row.attempt_id, artifactDigest: row.artifact_digest, checkpointKey: row.checkpoint_key, childSessionId: row.terminal_sdk_session_id, taskId: row.terminal_task_id };
+      });
+      const attemptRows = this.database.sqlite.query<ReviewTreeAttemptRowV2, [string]>("SELECT a.*, t.snapshot_digest FROM review_lane_attempts_v2 a JOIN review_agent_trees_v2 t ON t.id = a.tree_id WHERE a.tree_id = ? AND a.state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL') ORDER BY a.lane, a.attempt").all(treeId);
+      const currentAttempts = attemptRows.map((row) => ({ descriptor: descriptorFromAttemptRowV2(row), state: row.state, ...(row.child_session_id === null ? {} : { childSessionId: row.child_session_id }), ...(row.task_id === null ? {} : { taskId: row.task_id }), ...(row.lease_expires_at === null ? {} : { leaseExpiresAt: row.lease_expires_at }), ...(row.artifact_digest === null ? {} : { artifactDigest: row.artifact_digest }) }));
+      const remainingAttempts = Object.fromEntries(REVIEW_TREE_LANES_V2.map((lane) => {
+        const row = this.database.sqlite.query<{ attempt: number; max_attempts: number }, [string, string]>("SELECT attempt, max_attempts FROM review_lane_attempts_v2 WHERE tree_id = ? AND lane = ? ORDER BY attempt DESC LIMIT 1").get(treeId, lane);
+        const complete = acceptedRows.some((artifact) => artifact.lane === lane);
+        return [lane, complete ? 0 : Math.max(0, (row?.max_attempts ?? 2) - (row?.attempt ?? 0))];
+      })) as Record<ReviewTreeLaneV2, number>;
+      const synthesisRow = this.database.sqlite.query<{ id: string; attempt: number; state: SynthesisAttemptV2["state"]; candidate_digest: string | null; accepted_digest: string | null }, [string]>("SELECT id, attempt, state, candidate_digest, accepted_digest FROM review_synthesis_attempts_v2 WHERE tree_id = ? ORDER BY attempt DESC LIMIT 1").get(treeId);
+      const publicationRow = this.database.sqlite.query<{ id: string; state: string; action_key: string; evidence_epoch: string }, [string]>("SELECT id, state, action_key, evidence_epoch FROM review_tree_publication_intents_v2 WHERE tree_id = ?").get(treeId);
+      const snapshot: TreeRecoverySnapshotV2 = { schemaVersion: 2, tree, acceptedArtifacts, currentAttempts, remainingAttempts, synthesis: synthesisRow === null || synthesisRow === undefined ? null : { id: synthesisRow.id, attempt: synthesisRow.attempt, state: synthesisRow.state, ...(synthesisRow.candidate_digest === null ? {} : { candidateDigest: synthesisRow.candidate_digest }), ...(synthesisRow.accepted_digest === null ? {} : { acceptedDigest: synthesisRow.accepted_digest }) }, publication: publicationRow === null || publicationRow === undefined ? null : { intentId: publicationRow.id, state: publicationRow.state, actionKey: publicationRow.action_key, evidenceEpoch: publicationRow.evidence_epoch }, lastDurableSequences: [] };
+      if (Buffer.byteLength(canonicalizeJson(snapshot as unknown as JsonValue), "utf8") > MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2) throw new Error("review tree recovery snapshot exceeds bounded size");
+      return snapshot;
+    });
+  }
+
+  recoverReviewTreeV2(treeId: string): TreeRecoverySnapshotV2 { return this.readReviewTreeRecoverySnapshotV2(treeId); }
+
+  reviewTreeSynthesisEvidenceDigestV2(treeId: string): string {
+    const rows = this.database.sqlite.query<{ lane: ReviewTreeLaneV2; artifact_digest: string }, [string]>("SELECT lane, artifact_digest FROM review_lane_artifacts_v2 WHERE tree_id = ? AND status = 'COMPLETE' ORDER BY lane").all(treeId);
+    if (rows.length !== REVIEW_TREE_LANES_V2.length || rows.some((row, index) => row.lane !== REVIEW_TREE_LANES_V2[index])) throw new Error("review synthesis requires exactly one COMPLETE artifact for each lane");
+    return sha256Hex(canonicalizeJson(rows.map((row) => ({ lane: row.lane, artifactDigest: row.artifact_digest })) as unknown as JsonValue));
+  }
+
+  private canonicalReviewTreeSynthesisCandidateV2(candidate: ReviewTreeSynthesisCandidateV2): string {
+    if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) throw new TypeError("synthesis candidate must be an object");
+    const keys = Object.keys(candidate).sort();
+    if (keys.join(",") !== "axisVerdicts,coverage,evidenceDigest,findings,limitations,summary") throw new TypeError("synthesis candidate has unknown or missing fields");
+    boundedTreeText(candidate.summary, "synthesis summary", MAX_REVIEW_TREE_TEXT_BYTES_V2);
+    boundedTreeJsonArray(candidate.findings, "synthesis findings");
+    boundedTreeStrings(candidate.limitations, "synthesis limitations", MAX_REVIEW_TREE_LIMITATIONS_V2, 1_000);
+    const coverage = candidate.coverage;
+    const axisVerdicts = candidate.axisVerdicts;
+    if (coverage === null || typeof coverage !== "object" || Array.isArray(coverage) || axisVerdicts === null || typeof axisVerdicts !== "object" || Array.isArray(axisVerdicts)) throw new TypeError("synthesis lane maps are invalid");
+    const laneKeys = [...REVIEW_TREE_LANES_V2].sort().join(",");
+    if (Object.keys(coverage).sort().join(",") !== laneKeys || Object.keys(axisVerdicts).sort().join(",") !== laneKeys) throw new TypeError("synthesis lane maps have unknown or missing lanes");
+    for (const lane of REVIEW_TREE_LANES_V2) {
+      boundedTreeText(coverage[lane], `synthesis coverage ${lane}`, 2_000);
+      if (axisVerdicts[lane] !== "APPROVED" && axisVerdicts[lane] !== "CHANGES_REQUESTED") throw new TypeError("synthesis axis verdict is invalid");
+    }
+    assertSha256(candidate.evidenceDigest, "evidenceDigest");
+    const canonical = canonicalizeJson(candidate as unknown as JsonValue);
+    if (Buffer.byteLength(canonical, "utf8") > MAX_REVIEW_TREE_CANDIDATE_BYTES_V2) throw new TypeError("synthesis candidate is too large");
+    return canonical;
+  }
+
+  /**
+   * Rebuilds the synthesis payload from the immutable COMPLETE artifacts.  A
+   * native master may propose a candidate, but it cannot choose the verdict,
+   * findings, coverage, or summary that cross the host publication boundary.
+   */
+  private hostReviewTreeSynthesisCandidateV2(treeId: string): ReviewTreeSynthesisCandidateV2 {
+    const tree = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+    if (tree === null || tree === undefined) throw new Error("review tree does not exist");
+    if (tree.state === "FINALIZING" || tree.state === "COMPLETED") {
+      const accepted = this.database.sqlite.query<{ accepted_digest: string | null }, [string]>("SELECT accepted_digest FROM review_synthesis_attempts_v2 WHERE tree_id = ? AND state = 'ACCEPTED' ORDER BY attempt DESC LIMIT 1").get(treeId);
+      if (accepted === null || accepted === undefined || accepted.accepted_digest === null || tree.accepted_synthesis_digest !== accepted.accepted_digest) throw new Error("review synthesis acceptance is not durably bound to the tree");
+    }
+    const rows = this.database.sqlite.query<{ lane: ReviewTreeLaneV2; artifact_digest: string; output_digest: string; canonical_json: string }, [string]>(
+      "SELECT lane, artifact_digest, output_digest, canonical_json FROM review_lane_artifacts_v2 WHERE tree_id = ? AND status = 'COMPLETE' ORDER BY lane",
+    ).all(treeId);
+    if (rows.length !== REVIEW_TREE_LANES_V2.length || rows.some((row, index) => row.lane !== REVIEW_TREE_LANES_V2[index])) {
+      throw new Error("review synthesis requires exactly one COMPLETE artifact for each lane");
+    }
+    let publicSummary: string | undefined;
+    const results: ControllerLaneResultV1[] = rows.map((row) => {
+      let value: unknown;
+      try {
+        value = JSON.parse(row.canonical_json) as unknown;
+      } catch {
+        throw new Error("review synthesis found malformed canonical artifact");
+      }
+      const artifact = this.canonicalReviewTreeArtifactV2(value as LaneArtifactV2);
+      if (row.lane === "A1") publicSummary = artifact.artifact.summary;
+      if (artifact.artifact.status !== "COMPLETE" || !artifact.artifact.coverageProof.complete || artifact.artifact.coverageProof.missingCoverage.length > 0 || artifact.artifact.lane !== row.lane || artifact.artifact.treeId !== treeId || artifact.artifact.snapshotDigest !== tree.snapshot_digest) throw new Error("review synthesis found a foreign COMPLETE artifact");
+      if (sha256Hex(artifact.canonical) !== row.artifact_digest) throw new Error("review synthesis found a tampered COMPLETE artifact");
+      if (artifact.artifact.outputDigest !== row.output_digest) throw new Error("review synthesis found a tampered COMPLETE output");
+      const findings = artifact.findings.map((finding, index) => {
+        if (finding === null || typeof finding !== "object" || Array.isArray(finding)) throw new Error(`review synthesis finding ${row.lane}[${index}] is invalid`);
+        const source = finding as Record<string, unknown>;
+        if (typeof source.priority !== "string" || !["P0", "P1", "P2", "P3"].includes(source.priority) || typeof source.text !== "string" || source.text.length === 0) {
+          throw new Error(`review synthesis finding ${row.lane}[${index}] is invalid`);
+        }
+        return { priority: source.priority as "P0" | "P1" | "P2" | "P3", text: source.text };
+      });
+      return {
+        schemaVersion: 1,
+        allocationId: row.lane,
+        generation: treeId,
+        lane: row.lane,
+        status: "COMPLETE",
+        snapshotDigest: tree.snapshot_digest,
+        // V2 deliberately stores only the immutable output digest.  The
+        // deterministic host synthesis uses that digest as its output token;
+        // no sandbox output bytes are accepted as authority.
+        output: artifact.artifact.outputDigest,
+        outputDigest: artifact.artifact.outputDigest,
+        findings,
+        limitations: artifact.limitations,
+        coverage: artifact.artifact.coverageSummary ?? (row.lane === "A1"
+          ? "Complete — host verified the manifest, PR metadata, intent projection, CI summary, full diff, and every changed file."
+          : "Complete — host verified the manifest, PR metadata, CI summary, full diff, and every changed file."),
+      };
+    });
+    const decision = synthesizeControllerResults(results);
+    if (decision.decision === "OWNER_CONFIRMATION_REQUIRED") throw new Error("review synthesis artifacts are not publishable");
+    return {
+      summary: publicSummary ?? decision.reason,
+      findings: decision.findings.slice(0, MAX_REVIEW_TREE_FINDINGS_V2) as unknown as JsonValue[],
+      limitations: decision.limitations,
+      coverage: decision.coverage,
+      axisVerdicts: decision.axisVerdicts,
+      evidenceDigest: this.reviewTreeSynthesisEvidenceDigestV2(treeId),
+    };
+  }
+
+  /** Returns the host-composed candidate for diagnostics and crash recovery. */
+  reviewTreeSynthesisCandidateV2(treeId: string): ReviewTreeSynthesisCandidateV2 {
+    return this.database.transaction(() => this.hostReviewTreeSynthesisCandidateV2(treeId));
+  }
+
+  /** Resolves a sealed native publication binding by the reconciler action key. */
+  reviewTreePublicationBindingV2(repositoryId: string, pullRequestNumber: number, headSha: string, actionKey: string): Readonly<{ readonly treeId: string; readonly publicationIntentId: string }> | undefined {
+    const row = this.database.sqlite.query<{ tree_id: string; publication_intent_id: string }, [string, number, string, string]>(
+      "SELECT trees.id AS tree_id, trees.publication_intent_id FROM review_agent_trees_v2 AS trees JOIN review_tree_publication_intents_v2 AS intents ON intents.tree_id = trees.id WHERE trees.repository_id = ? AND trees.pull_request_number = ? AND trees.head_sha = ? AND intents.action_key = ? AND trees.publication_intent_id = intents.id LIMIT 1",
+    ).get(repositoryId, pullRequestNumber, headSha, actionKey);
+    return row === null || row === undefined ? undefined : { treeId: row.tree_id, publicationIntentId: row.publication_intent_id };
+  }
+
+  allocateReviewTreeSynthesisV2(treeId: string, leaseToken: string, leaseEpoch: number): SynthesisAttemptV2 {
+    return this.database.transaction(() => {
+      const tree = this.reviewTreeLeaseV2(treeId, leaseToken, leaseEpoch);
+      if (tree.state !== "SYNTHESIS_READY") throw new Error("review tree is not synthesis-ready");
+      const complete = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_lane_artifacts_v2 WHERE tree_id = ? AND status = 'COMPLETE'").get(treeId)?.count ?? 0;
+      if (complete !== 5) throw new Error("review synthesis requires exactly five COMPLETE artifacts");
+      const existing = this.database.sqlite.query<{ id: string; attempt: number; max_attempts: number; state: SynthesisAttemptV2["state"]; candidate_digest: string | null; accepted_digest: string | null; rejection_code: SynthesisRejectionCodeV2 | null; created_at: string; updated_at: string }, [string]>("SELECT * FROM review_synthesis_attempts_v2 WHERE tree_id = ? AND state IN ('ALLOCATED','SUBMITTED') LIMIT 1").get(treeId);
+      if (existing !== null && existing !== undefined) return { schemaVersion: 2, id: existing.id, treeId, attempt: existing.attempt, maxAttempts: existing.max_attempts, state: existing.state, createdAt: existing.created_at, updatedAt: existing.updated_at, ...(existing.candidate_digest === null ? {} : { candidateDigest: existing.candidate_digest }), ...(existing.accepted_digest === null ? {} : { acceptedDigest: existing.accepted_digest }), ...(existing.rejection_code === null ? {} : { rejectionCode: existing.rejection_code }) };
+      const prior = this.database.sqlite.query<{ attempt: number }, [string]>("SELECT MAX(attempt) AS attempt FROM review_synthesis_attempts_v2 WHERE tree_id = ?").get(treeId);
+      const attempt = (prior?.attempt ?? 0) + 1;
+      if (attempt > REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2) throw new Error("review synthesis budget exhausted");
+      const timestamp = now();
+      const id = randomUUID();
+      this.database.sqlite.query("INSERT INTO review_synthesis_attempts_v2 (id, tree_id, attempt, max_attempts, state, created_at, updated_at) VALUES (?, ?, ?, 2, 'ALLOCATED', ?, ?)").run(id, treeId, attempt, timestamp, timestamp);
+      const synthesizing = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'SYNTHESIZING', updated_at = ? WHERE id = ? AND state = 'SYNTHESIS_READY'").run(timestamp, treeId);
+      if (synthesizing.changes !== 1) throw new Error("review synthesis allocation CAS failed");
+      this.appendAudit(tree.repository_id, "review.tree.synthesis.allocated", id, { treeId, attempt });
+      return { schemaVersion: 2, id, treeId, attempt, maxAttempts: 2, state: "ALLOCATED", createdAt: timestamp, updatedAt: timestamp };
+    });
+  }
+
+  submitReviewTreeSynthesisV2(input: ReviewTreeSynthesisSubmitV2): SynthesisAttemptV2 {
+    return this.database.transaction(() => {
+      const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
+      if (tree.state !== "SYNTHESIZING") throw new Error("review tree is not synthesizing");
+      const row = this.database.sqlite.query<{ id: string; attempt: number; max_attempts: number; state: SynthesisAttemptV2["state"]; candidate_digest: string | null; candidate_json: string | null; accepted_digest: string | null; rejection_code: SynthesisRejectionCodeV2 | null; created_at: string; updated_at: string }, [string, string]>("SELECT * FROM review_synthesis_attempts_v2 WHERE tree_id = ? AND id = ?").get(input.treeId, input.synthesisAttemptId);
+      if (row === null || row === undefined) throw new Error("review synthesis attempt does not exist");
+      const canonicalCandidate = this.canonicalReviewTreeSynthesisCandidateV2(input.candidate);
+      const candidateDigest = sha256Hex(canonicalCandidate);
+      if (candidateDigest !== assertSha256(input.candidateDigest, "candidateDigest")) throw new Error("review synthesis candidate digest mismatch");
+      if (row.state === "SUBMITTED" && row.candidate_digest === candidateDigest && row.candidate_json === canonicalCandidate) return { schemaVersion: 2, id: row.id, treeId: input.treeId, attempt: row.attempt, maxAttempts: row.max_attempts, state: row.state, candidateDigest, createdAt: row.created_at, updatedAt: row.updated_at };
+      if (row.state !== "ALLOCATED") throw new Error("review synthesis attempt cannot be submitted");
+      const timestamp = now();
+      const changed = this.database.sqlite.query("UPDATE review_synthesis_attempts_v2 SET state = 'SUBMITTED', candidate_digest = ?, candidate_json = ?, updated_at = ? WHERE id = ? AND state = 'ALLOCATED'").run(candidateDigest, canonicalCandidate, timestamp, row.id);
+      if (changed.changes !== 1) throw new Error("review synthesis submission CAS failed");
+      this.appendAudit(tree.repository_id, "review.tree.synthesis.submitted", row.id, { treeId: input.treeId, candidateDigest });
+      return { schemaVersion: 2, id: row.id, treeId: input.treeId, attempt: row.attempt, maxAttempts: row.max_attempts, state: "SUBMITTED", candidateDigest, createdAt: row.created_at, updatedAt: timestamp };
+    });
+  }
+
+  acceptReviewTreeSynthesisV2(input: ReviewTreeSynthesisAcceptV2 & Readonly<{ readonly publicationBody?: string; readonly publicationJobId?: string }>): ReviewAgentTreeV2 {
+    return this.database.transaction(() => {
+      const committedTree = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(input.treeId);
+      if (committedTree === null || committedTree === undefined) throw new Error("review tree does not exist");
+      const acceptedDigest = assertSha256(input.acceptedSynthesisDigest, "acceptedSynthesisDigest");
+      boundedTreeText(input.actionKey, "publication action key", 512);
+      boundedTreeText(input.evidenceEpoch, "evidenceEpoch", 256);
+      if (input.requestEpoch !== undefined) boundedTreeText(input.requestEpoch, "requestEpoch", 256);
+      if (input.ciFingerprint !== undefined) boundedTreeText(input.ciFingerprint, "ciFingerprint", 256);
+      if (input.publicationBody !== undefined) boundedTreeText(input.publicationBody, "publication body", MAX_REVIEW_TREE_CANDIDATE_BYTES_V2);
+      if (input.publicationJobId !== undefined) boundedTreeText(input.publicationJobId, "publication job id", 256);
+      let descriptionIdentityJson: string | null = null;
+      let actionObservedDescriptionDigest: string | null = null;
+      let actionProjectionDigest: string | null = null;
+      let actionDescriptionSnapshotKey: string | null = null;
+      if (input.descriptionIdentity !== undefined) {
+        const identity = input.descriptionIdentity;
+        if (identity === null || typeof identity !== "object" || Array.isArray(identity)) throw new TypeError("description identity is invalid");
+        const identityRecord = identity as Readonly<Record<string, JsonValue>>;
+        const identityKeys = Object.keys(identityRecord).sort();
+        if (identityKeys.join(",") !== "descriptionSnapshotKey,observedDescriptionDigest,projectionDigest" && identityKeys.join(",") !== "observedDescriptionDigest,projectionDigest,snapshotKey") throw new TypeError("description identity has unknown or missing fields");
+        const observedDescriptionDigest = identityRecord.observedDescriptionDigest;
+        const projectionDigest = identityRecord.projectionDigest;
+        const snapshotKey = identityRecord.descriptionSnapshotKey ?? identityRecord.snapshotKey;
+        if (typeof observedDescriptionDigest !== "string" || typeof projectionDigest !== "string" || typeof snapshotKey !== "string" || !publicationDescriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest, descriptionSnapshotKey: snapshotKey, repositoryId: committedTree.repository_id, pullRequestNumber: committedTree.pull_request_number, headSha: committedTree.head_sha, baseSha: committedTree.base_sha })) throw new TypeError("description identity does not match exact review head");
+        descriptionIdentityJson = canonicalizeJson({ observedDescriptionDigest: observedDescriptionDigest.toLowerCase(), projectionDigest: projectionDigest.toLowerCase(), descriptionSnapshotKey: snapshotKey });
+        if (Buffer.byteLength(descriptionIdentityJson, "utf8") > MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2) throw new TypeError("description identity is too large");
+        actionObservedDescriptionDigest = observedDescriptionDigest.toLowerCase();
+        actionProjectionDigest = projectionDigest.toLowerCase();
+        actionDescriptionSnapshotKey = snapshotKey;
+      }
+      const row = this.database.sqlite.query<{ id: string; attempt: number; state: SynthesisAttemptV2["state"]; candidate_digest: string | null; candidate_json: string | null; accepted_digest: string | null }, [string, string]>("SELECT id, attempt, state, candidate_digest, candidate_json, accepted_digest FROM review_synthesis_attempts_v2 WHERE tree_id = ? AND id = ?").get(input.treeId, input.synthesisAttemptId);
+      if (row === null) throw new Error("review synthesis attempt does not exist");
+      const canonicalCandidate = this.canonicalReviewTreeSynthesisCandidateV2(input.candidate);
+      if (canonicalCandidate !== canonicalizeJson(this.hostReviewTreeSynthesisCandidateV2(input.treeId) as unknown as JsonValue)) throw new Error("review synthesis candidate is not host-composed");
+      const candidateDigest = sha256Hex(canonicalCandidate);
+      if (input.candidateDigest !== candidateDigest || row.candidate_digest !== candidateDigest || row.candidate_json !== canonicalCandidate) throw new Error("review synthesis candidate does not match submitted bytes");
+      const committedIntent = this.database.sqlite.query<{ id: string; authority_digest: string; snapshot_digest: string; accepted_synthesis_digest: string; evidence_epoch: string; request_epoch: string | null; ci_fingerprint: string | null; description_identity_json: string | null; action_key: string; state: "PENDING" | "COMPLETED" | "RELEASED" }, [string]>("SELECT id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state FROM review_tree_publication_intents_v2 WHERE tree_id = ?").get(input.treeId);
+      const committedMatches = committedIntent !== null && (committedIntent.state === "PENDING" || committedIntent.state === "COMPLETED") && committedIntent.authority_digest === committedTree.authority_digest && committedIntent.snapshot_digest === committedTree.snapshot_digest && committedIntent.accepted_synthesis_digest === acceptedDigest && committedIntent.evidence_epoch === input.evidenceEpoch && committedIntent.request_epoch === (input.requestEpoch ?? null) && committedIntent.ci_fingerprint === (input.ciFingerprint ?? null) && committedIntent.description_identity_json === descriptionIdentityJson && committedIntent.action_key === input.actionKey && committedTree.accepted_synthesis_digest === acceptedDigest && committedTree.publication_intent_id === committedIntent.id && row.state === "ACCEPTED" && row.accepted_digest === acceptedDigest;
+      if (committedTree.state === "FINALIZING" || committedTree.state === "COMPLETED") {
+        if (!committedMatches) throw new Error("review synthesis acceptance conflicts with committed publication identity");
+        return mapReviewTreeV2(committedTree);
+      }
+      const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
+      if (row.state !== "SUBMITTED") throw new Error("review synthesis attempt is not submitted");
+      const intentId = randomUUID();
+      const timestamp = now();
+      const accepted = this.database.sqlite.query("UPDATE review_synthesis_attempts_v2 SET state = 'ACCEPTED', accepted_digest = ?, updated_at = ? WHERE id = ? AND state = 'SUBMITTED' AND candidate_digest = ? AND candidate_json = ?").run(acceptedDigest, timestamp, row.id, candidateDigest, canonicalCandidate);
+      if (accepted.changes !== 1) throw new Error("review synthesis acceptance CAS failed");
+      const intent = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_tree_publication_intents_v2 WHERE tree_id = ?").get(tree.id);
+      const publicationId = intent?.id ?? intentId;
+      const verdict = REVIEW_TREE_LANES_V2.some((lane) => input.candidate.axisVerdicts[lane] === "CHANGES_REQUESTED") ? "CHANGES_REQUESTED" : "APPROVED";
+      if (intent === null || intent === undefined) {
+        this.database.sqlite.query(`INSERT INTO review_tree_publication_intents_v2
+          (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`).run(publicationId, tree.id, tree.authority_digest, tree.snapshot_digest, acceptedDigest, input.evidenceEpoch, input.requestEpoch ?? null, input.ciFingerprint ?? null, descriptionIdentityJson, input.actionKey, timestamp, timestamp);
+      } else {
+        const existing = this.database.sqlite.query<{ authority_digest: string; snapshot_digest: string; accepted_synthesis_digest: string; evidence_epoch: string; request_epoch: string | null; ci_fingerprint: string | null; description_identity_json: string | null; action_key: string }, [string]>("SELECT authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key FROM review_tree_publication_intents_v2 WHERE id = ?").get(publicationId);
+        if (existing === null || existing.authority_digest !== tree.authority_digest || existing.snapshot_digest !== tree.snapshot_digest || existing.accepted_synthesis_digest !== acceptedDigest || existing.evidence_epoch !== input.evidenceEpoch || existing.request_epoch !== (input.requestEpoch ?? null) || existing.ci_fingerprint !== (input.ciFingerprint ?? null) || existing.description_identity_json !== descriptionIdentityJson || existing.action_key !== input.actionKey) throw new Error("review publication intent conflicts with accepted synthesis");
+      }
+      if (input.publicationBody !== undefined && input.publicationJobId !== undefined) {
+        const publicationDetail = canonicalizeJson({ treeId: tree.id, publicationIntentId: publicationId, acceptedSynthesisDigest: acceptedDigest, phase: "publication" } as unknown as JsonValue);
+        this.database.sqlite.query(`INSERT INTO review_publication_intents
+          (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, request_epoch, ci_fingerprint, observed_description_digest, projection_digest, description_snapshot_key, action_key, verdict, body, job_id, state, detail_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+          ON CONFLICT(repository_id, pull_request_number, head_sha, action_key, evidence_epoch, job_id) DO UPDATE SET
+            base_sha = excluded.base_sha, review_config_id = excluded.review_config_id, policy_digest = excluded.policy_digest,
+            request_epoch = excluded.request_epoch, ci_fingerprint = excluded.ci_fingerprint, verdict = excluded.verdict, body = excluded.body,
+            observed_description_digest = excluded.observed_description_digest, projection_digest = excluded.projection_digest, description_snapshot_key = excluded.description_snapshot_key,
+            detail_json = excluded.detail_json, updated_at = excluded.updated_at`).run(
+          publicationId, tree.repository_id, tree.pull_request_number, tree.head_sha, tree.base_sha, tree.review_config_id, tree.policy_digest,
+          input.evidenceEpoch, input.requestEpoch ?? null, input.ciFingerprint ?? null, actionObservedDescriptionDigest, actionProjectionDigest, actionDescriptionSnapshotKey,
+          input.actionKey, verdict, input.publicationBody, input.publicationJobId, publicationDetail, timestamp, timestamp,
+        );
+      }
+      // Bind the native seal to the same exact-once action row consumed by
+      // publishReview and its reconciler.  This transaction deliberately
+      // precedes FINALIZING so a crash cannot leave a tree-only intent.
+      const actionDetail = canonicalizeJson({ treeId: tree.id, publicationIntentId: publicationId, acceptedSynthesisDigest: acceptedDigest, evidenceEpoch: input.evidenceEpoch, verdict, ...(input.publicationBody === undefined ? {} : { body: input.publicationBody }) } as unknown as JsonValue);
+      const existingAction = this.database.sqlite.query<{ id: string; state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED"; detail_json: string | null; observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null }, [string, number, string, string]>(
+        "SELECT id, state, detail_json, observed_description_digest, projection_digest, description_snapshot_key FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?",
+      ).get(tree.repository_id, tree.pull_request_number, tree.head_sha, input.actionKey);
+      if (existingAction === null || existingAction === undefined) {
+        this.database.sqlite.query(`INSERT INTO action_reservations
+          (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, completed_at, detail_json, job_id, evidence_epoch, observed_description_digest, projection_digest, description_snapshot_key)
+          VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, NULL, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), tree.repository_id, tree.pull_request_number, tree.head_sha, input.actionKey, timestamp, actionDetail, input.publicationJobId ?? null, input.evidenceEpoch, actionObservedDescriptionDigest, actionProjectionDigest, actionDescriptionSnapshotKey);
+      } else {
+        const priorDetail = parsedDetail(existingAction.detail_json);
+        const priorRecord = detailRecord(priorDetail);
+        if (typeof priorRecord?.treeId === "string" && priorRecord.treeId !== tree.id) throw new Error("review publication action is bound to another tree");
+        if (typeof priorRecord?.acceptedSynthesisDigest === "string" && priorRecord.acceptedSynthesisDigest !== acceptedDigest) throw new Error("review publication action is bound to another synthesis");
+        if (typeof priorRecord?.publicationIntentId === "string" && priorRecord.publicationIntentId !== publicationId) throw new Error("review publication action is bound to another publication intent");
+        const existingObserved = existingAction.observed_description_digest;
+        const existingProjection = existingAction.projection_digest;
+        const identityConflicts = (existingObserved === null ? actionObservedDescriptionDigest !== null : actionObservedDescriptionDigest === null || existingObserved.toLowerCase() !== actionObservedDescriptionDigest)
+          || (existingProjection === null ? actionProjectionDigest !== null : actionProjectionDigest === null || existingProjection.toLowerCase() !== actionProjectionDigest)
+          || (existingAction.description_snapshot_key === null ? actionDescriptionSnapshotKey !== null : actionDescriptionSnapshotKey === null || existingAction.description_snapshot_key !== actionDescriptionSnapshotKey);
+        if (identityConflicts) throw new Error("review publication action identity conflicts with accepted synthesis");
+        const mergedActionDetail = canonicalizeJson({ ...(priorRecord ?? {}), treeId: tree.id, publicationIntentId: publicationId, acceptedSynthesisDigest: acceptedDigest, evidenceEpoch: input.evidenceEpoch, verdict, ...(input.publicationBody === undefined ? {} : { body: input.publicationBody }) } as unknown as JsonValue);
+        if (existingAction.state === "RELEASED") {
+          this.database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED', reserved_at = ?, completed_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, job_id = ?, evidence_epoch = ?, observed_description_digest = ?, projection_digest = ?, description_snapshot_key = ? WHERE id = ? AND state = 'RELEASED'")
+            .run(timestamp, mergedActionDetail, input.publicationJobId ?? null, input.evidenceEpoch, actionObservedDescriptionDigest, actionProjectionDigest, actionDescriptionSnapshotKey, existingAction.id);
+        } else {
+          this.database.sqlite.query("UPDATE action_reservations SET detail_json = ?, job_id = COALESCE(job_id, ?), evidence_epoch = COALESCE(evidence_epoch, ?), observed_description_digest = COALESCE(observed_description_digest, ?), projection_digest = COALESCE(projection_digest, ?), description_snapshot_key = COALESCE(description_snapshot_key, ?) WHERE id = ?")
+            .run(mergedActionDetail, input.publicationJobId ?? null, input.evidenceEpoch, actionObservedDescriptionDigest, actionProjectionDigest, actionDescriptionSnapshotKey, existingAction.id);
+        }
+      }
+      const finalized = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FINALIZING', accepted_synthesis_digest = ?, publication_intent_id = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'SYNTHESIZING'").run(acceptedDigest, publicationId, timestamp, tree.id);
+      if (finalized.changes !== 1) throw new Error("review synthesis finalization CAS failed");
+      this.appendAudit(tree.repository_id, "review.tree.synthesis.accepted", row.id, { treeId: tree.id, acceptedSynthesisDigest: acceptedDigest, publicationIntentId: publicationId });
+      const updated = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(tree.id);
+      if (updated === null || updated === undefined) throw new Error("review synthesis acceptance did not persist");
+      return mapReviewTreeV2(updated);
+    });
+  }
+
+  rejectReviewTreeSynthesisV2(treeId: string, synthesisAttemptId: string, code: SynthesisRejectionCodeV2, leaseToken: string, leaseEpoch: number): SynthesisAttemptV2 {
+    return this.database.transaction(() => {
+      const treeRow = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (treeRow === null || treeRow === undefined) throw new Error("review tree does not exist");
+      const row = this.database.sqlite.query<{ id: string; attempt: number; max_attempts: number; state: SynthesisAttemptV2["state"]; candidate_digest: string | null; accepted_digest: string | null; rejection_code: SynthesisRejectionCodeV2 | null; created_at: string; updated_at: string }, [string, string]>("SELECT * FROM review_synthesis_attempts_v2 WHERE tree_id = ? AND id = ?").get(treeId, synthesisAttemptId);
+      if (row === null) throw new Error("review synthesis attempt cannot be rejected");
+      if ((row.state === "REJECTED" || row.state === "EXHAUSTED") && row.rejection_code === code) return { schemaVersion: 2, id: row.id, treeId, attempt: row.attempt, maxAttempts: row.max_attempts, state: row.state, ...(row.candidate_digest === null ? {} : { candidateDigest: row.candidate_digest }), ...(row.accepted_digest === null ? {} : { acceptedDigest: row.accepted_digest }), rejectionCode: code, createdAt: row.created_at, updatedAt: row.updated_at };
+      const tree = this.reviewTreeLeaseV2(treeId, leaseToken, leaseEpoch);
+      if (row.state !== "SUBMITTED") throw new Error("review synthesis attempt cannot be rejected");
+      const terminal = code === "stale_authority" || code === "sdk_protocol_failure" || row.attempt >= REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2;
+      const state: SynthesisAttemptV2["state"] = terminal ? "EXHAUSTED" : "REJECTED";
+      const timestamp = now();
+      const rejected = this.database.sqlite.query("UPDATE review_synthesis_attempts_v2 SET state = ?, rejection_code = ?, updated_at = ? WHERE id = ? AND state = 'SUBMITTED'").run(state, code, timestamp, row.id);
+      if (rejected.changes !== 1) throw new Error("review synthesis rejection CAS failed");
+      const nextTreeState = terminal ? (code === "stale_authority" ? "CANCELLED" : "FAILED") : "SYNTHESIS_READY";
+      const treeChanged = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = ?, failure_code = ?, lease_token = CASE WHEN ? = 'SYNTHESIS_READY' THEN lease_token ELSE NULL END, lease_expires_at = CASE WHEN ? = 'SYNTHESIS_READY' THEN lease_expires_at ELSE NULL END, updated_at = ? WHERE id = ? AND state = 'SYNTHESIZING'").run(nextTreeState, terminal ? code : null, nextTreeState, nextTreeState, timestamp, treeId);
+      if (treeChanged.changes !== 1) throw new Error("review synthesis tree transition CAS failed");
+      if (terminal) this.closeAllLiveTreeAttemptsV2(treeId, code);
+      this.appendAudit(tree.repository_id, "review.tree.synthesis.rejected", row.id, { treeId, code, attempt: row.attempt });
+      return { schemaVersion: 2, id: row.id, treeId, attempt: row.attempt, maxAttempts: row.max_attempts, state, ...(row.candidate_digest === null ? {} : { candidateDigest: row.candidate_digest }), rejectionCode: code, createdAt: row.created_at, updatedAt: timestamp };
+    });
+  }
+
+  /** Bounded forward-migration drain evidence; this does not launch or reconcile runtime work. */
+  recordReviewTreeMigrationDrainV2(legacySessionId: string, detail: JsonValue = { reason: "orchestration_migration" }): "recorded" | "already_recorded" {
+    boundedTreeText(legacySessionId, "legacySessionId", 256);
+    const id = randomUUID();
+    const detailJson = canonicalizeJson(detail);
+    if (Buffer.byteLength(detailJson, "utf8") > MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2) throw new TypeError("migration drain detail is too large");
+    return this.database.transaction(() => {
+      const existing = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_tree_migration_drain_v2 WHERE legacy_session_id = ?").get(legacySessionId);
+      if (existing !== null && existing !== undefined) return "already_recorded";
+      this.database.sqlite.query("INSERT INTO review_tree_migration_drain_v2 (id, legacy_session_id, observed_at, state, detail_json) VALUES (?, ?, ?, 'DRAINED', ?)").run(id, legacySessionId, now(), detailJson);
+      return "recorded";
+    });
+  }
+
+  listReviewTreeMigrationDrainV2(limit = 100): readonly { readonly legacySessionId: string; readonly state: "PENDING" | "DRAINED"; readonly observedAt: string; readonly detail: JsonValue }[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("migration drain limit must be positive");
+    const rows = this.database.sqlite.query<{ legacy_session_id: string; state: "PENDING" | "DRAINED"; observed_at: string; detail_json: string }, [number]>("SELECT legacy_session_id, state, observed_at, detail_json FROM review_tree_migration_drain_v2 ORDER BY observed_at, id LIMIT ?").all(Math.min(limit, 500));
+    return rows.map((row) => ({ legacySessionId: row.legacy_session_id, state: row.state, observedAt: row.observed_at, detail: parsedDetail(row.detail_json) ?? { category: "invalid_detail" } }));
+  }
+
+  renewReviewAgentTreeLeaseV2(treeId: string, leaseToken: string, leaseEpoch: number, leaseMs = DEFAULT_LEASE_MS): ReviewAgentTreeV2 {
+    return this.database.transaction(() => {
+      this.reviewTreeLeaseV2(treeId, leaseToken, leaseEpoch);
+      if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree lease must be positive");
+      const timestamp = now();
+      const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND lease_token = ? AND lease_epoch = ? AND state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING')").run(leaseExpiry(leaseMs), timestamp, treeId, leaseToken, leaseEpoch);
+      if (changed.changes !== 1) throw new Error("review tree lease renewal CAS failed");
+      const updated = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (updated === null || updated === undefined) throw new Error("review tree lease renewal did not persist");
+      return mapReviewTreeV2(updated);
+    });
+  }
+
+  reconnectReviewAgentTreeV2(treeId: string, leaseToken: string, leaseEpoch: number, leaseMs = DEFAULT_LEASE_MS): ReviewAgentTreeV2 {
+    return this.database.transaction(() => {
+      const tree = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (tree === null || tree === undefined) throw new Error("review tree does not exist");
+      if (!leaseToken || tree.lease_token !== leaseToken || tree.lease_epoch !== leaseEpoch) throw new Error("review tree lease is stale or foreign");
+      if (tree.state !== "RUNNING" && tree.state !== "SYNTHESIS_READY" && tree.state !== "SYNTHESIZING") throw new Error("review tree is not live");
+      if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new TypeError("review tree lease must be positive");
+      const nextToken = randomUUID();
+      const nextEpoch = tree.lease_epoch + 1;
+      const timestamp = now();
+      const activeAttempts = this.database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_lane_attempts_v2 WHERE tree_id = ? AND state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL')").get(treeId)?.count ?? 0;
+      const changed = activeAttempts > 0
+        ? this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = 'master_reconnect', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND lease_token = ? AND lease_epoch = ? AND state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING')").run(timestamp, treeId, leaseToken, leaseEpoch)
+        : this.database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_token = ?, lease_epoch = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND lease_token = ? AND lease_epoch = ?").run(nextToken, nextEpoch, leaseExpiry(leaseMs), timestamp, treeId, leaseToken, leaseEpoch);
+      if (changed.changes !== 1) throw new Error("review tree reconnect CAS failed");
+      this.closeAllLiveTreeAttemptsV2(treeId, "master_reconnect");
+      this.database.sqlite.query("DELETE FROM review_tree_retry_permits_v2 WHERE tree_id = ? AND prior_attempt_id IN (SELECT id FROM review_lane_attempts_v2 WHERE tree_id = ? AND lease_epoch = ?)").run(treeId, treeId, leaseEpoch);
+      this.clearReviewTreeAttemptBatchReceiptsV2(treeId);
+      this.appendAudit(tree.repository_id, "review.tree.reconnected", treeId, { priorLeaseEpoch: leaseEpoch, ...(activeAttempts > 0 ? { failureCode: "master_reconnect", treeTerminal: true } : { leaseEpoch: nextEpoch }) });
+      const updated = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (updated === null || updated === undefined) throw new Error("review tree reconnect did not persist");
+      return mapReviewTreeV2(updated);
+    });
+  }
+
+  /** Atomically releases a v2 publication intent and terminalizes its FINALIZING tree. */
+  releaseReviewTreePublicationIntentV2(treeId: string, publicationIntentId: string, failureCode = "publication_released"): boolean {
+    boundedTreeText(publicationIntentId, "publicationIntentId", 256);
+    boundedTreeText(failureCode, "failureCode", 128);
+    return this.database.transaction(() => {
+      const tree = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (tree === null || tree === undefined || tree.publication_intent_id !== publicationIntentId || tree.accepted_synthesis_digest === null) return false;
+      const intent = this.database.sqlite.query<{ id: string; tree_id: string; authority_digest: string; snapshot_digest: string; accepted_synthesis_digest: string; action_key: string; state: "PENDING" | "COMPLETED" | "RELEASED" }, [string, string]>("SELECT id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, action_key, state FROM review_tree_publication_intents_v2 WHERE id = ? AND tree_id = ?").get(publicationIntentId, treeId);
+      if (intent === null || intent === undefined || intent.authority_digest !== tree.authority_digest || intent.snapshot_digest !== tree.snapshot_digest || intent.accepted_synthesis_digest !== tree.accepted_synthesis_digest || (intent.state !== "PENDING" && intent.state !== "RELEASED")) return false;
+      if (tree.state === "COMPLETED") return false;
+      if (tree.state === "FAILED" || tree.state === "CANCELLED") return intent.state === "RELEASED";
+      if (tree.state !== "FINALIZING") return false;
+      const timestamp = now();
+      if (intent.state === "PENDING") {
+        const released = this.database.sqlite.query("UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING' AND authority_digest = ? AND snapshot_digest = ? AND accepted_synthesis_digest = ?").run(timestamp, publicationIntentId, treeId, tree.authority_digest, tree.snapshot_digest, tree.accepted_synthesis_digest);
+        if (released.changes !== 1) throw new Error("review publication intent release CAS failed");
+      }
+      this.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND state IN ('RESERVED','AMBIGUOUS')").run(tree.repository_id, tree.pull_request_number, tree.head_sha, intent.action_key);
+      const terminalized = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = ?, publication_intent_id = NULL, accepted_synthesis_digest = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'FINALIZING' AND publication_intent_id = ? AND accepted_synthesis_digest = ?").run(failureCode, timestamp, treeId, publicationIntentId, tree.accepted_synthesis_digest);
+      if (terminalized.changes !== 1) throw new Error("review tree publication release CAS failed");
+      this.closeAllLiveTreeAttemptsV2(treeId, failureCode);
+      this.appendAudit(null, "review.tree.publication.released", treeId, { publicationIntentId, failureCode });
+      return true;
+    });
+  }
+
+  cancelReviewAgentTreeV2(input: ReviewTreeTerminalV2): boolean {
+    return this.database.transaction(() => {
+      const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
+      const failureCode = input.failureCode ?? "cancelled";
+      boundedTreeText(failureCode, "failureCode", 128);
+      const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'CANCELLED', failure_code = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED') AND lease_token = ? AND lease_epoch = ?").run(failureCode, now(), input.treeId, input.leaseToken, input.leaseEpoch);
+      if (changed.changes !== 1) return false;
+      this.closeAllLiveTreeAttemptsV2(input.treeId, failureCode);
+      this.appendAudit(tree.repository_id, "review.tree.cancelled", input.treeId, { failureCode });
+      return true;
+    });
+  }
+
+  completeReviewAgentTreeV2(treeId: string, publicationIntentId: string): boolean {
+    boundedTreeText(publicationIntentId, "publicationIntentId", 256);
+    return this.database.transaction(() => {
+      const tree = this.database.sqlite.query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?").get(treeId);
+      if (tree === null || tree === undefined) return false;
+      const intent = this.database.sqlite.query<{ id: string; tree_id: string; authority_digest: string; snapshot_digest: string; accepted_synthesis_digest: string; action_key: string; state: "PENDING" | "COMPLETED" | "RELEASED" }, [string, string]>("SELECT id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, action_key, state FROM review_tree_publication_intents_v2 WHERE id = ? AND tree_id = ?").get(publicationIntentId, treeId);
+      if (intent === null || intent === undefined || tree.publication_intent_id !== publicationIntentId || tree.accepted_synthesis_digest === null || intent.authority_digest !== tree.authority_digest || intent.snapshot_digest !== tree.snapshot_digest || intent.accepted_synthesis_digest !== tree.accepted_synthesis_digest || (intent.state !== "PENDING" && intent.state !== "COMPLETED")) return false;
+      if (tree.state === "COMPLETED") return intent.state === "COMPLETED";
+      if (tree.state !== "FINALIZING") return false;
+      const timestamp = now();
+      if (intent.state === "PENDING") {
+        const intentChanged = this.database.sqlite.query("UPDATE review_tree_publication_intents_v2 SET state = 'COMPLETED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING' AND authority_digest = ? AND snapshot_digest = ? AND accepted_synthesis_digest = ?").run(timestamp, publicationIntentId, treeId, tree.authority_digest, tree.snapshot_digest, tree.accepted_synthesis_digest);
+        if (intentChanged.changes !== 1) throw new Error("review publication intent completion CAS failed");
+      }
+      const action = this.database.sqlite.query<{ state: "RESERVED" | "AMBIGUOUS" | "COMPLETED" | "RELEASED" }, [string, number, string, string]>("SELECT state FROM action_reservations WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ?").get(tree.repository_id, tree.pull_request_number, tree.head_sha, intent.action_key);
+      if (action === null || action === undefined || (action.state !== "COMPLETED" && action.state !== "RESERVED" && action.state !== "AMBIGUOUS")) throw new Error("review tree completion has no live publication action");
+      if (action.state !== "COMPLETED") {
+        const actionChanged = this.database.sqlite.query("UPDATE action_reservations SET state = 'COMPLETED', completed_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND action_key = ? AND state IN ('RESERVED','AMBIGUOUS')").run(timestamp, tree.repository_id, tree.pull_request_number, tree.head_sha, intent.action_key);
+        if (actionChanged.changes !== 1) throw new Error("review tree publication action completion CAS failed");
+      }
+      const changed = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = 'COMPLETED', lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'FINALIZING' AND publication_intent_id = ? AND accepted_synthesis_digest = ?").run(timestamp, treeId, publicationIntentId, tree.accepted_synthesis_digest);
+      if (changed.changes !== 1) throw new Error("review tree completion CAS failed");
+      this.appendAudit(null, "review.tree.completed", treeId, { publicationIntentId });
+      return true;
+    });
+  }
+
+  appendAudit(repositoryId: string | null, eventType: string, subject: string, detail: JsonValue): void {
+    this.database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(randomUUID(), repositoryId, eventType, subject, canonicalizeJson(detail), now());
+  }
+
   protected nextAttempt(jobId: string): number {
     const row = this.database.sqlite.query<{ next_attempt: number }, [string]>("SELECT COALESCE(MAX(attempt), 0) + 1 AS next_attempt FROM review_runs WHERE job_id = ?").get(jobId);
     return row?.next_attempt ?? 1;

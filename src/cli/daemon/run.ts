@@ -17,8 +17,8 @@ import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
 import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, policyRepository, type RepositoryCliApi } from "../repository-api.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime, type RetryReviewRequestResult } from "./lifecycle.js";
-import type { ControllerRestartRequest, RestartableControllerJob, RetryReviewOutcome } from "../../storage/repository-types.js";
-import { isControllerLanesExhaustedFailure, isLegacyControllerGenerationBudgetError, isRetryableReviewFailure } from "../../storage/repository-types.js";
+import type { RetryReviewOutcome } from "../../storage/repository-types.js";
+import { isRetryableReviewFailure } from "../../storage/repository-types.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
@@ -147,20 +147,14 @@ interface DashboardRepositoryApi {
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
   readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean) => "updated" | "not_found" | "pending" | Promise<"updated" | "not_found" | "pending">;
   readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
+  readonly dismissCompletedCard: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
   readonly getRetryableFailedJob?: (jobId: string) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
-  readonly controllerRestartAlreadyApplied?: (jobId: string) => boolean;
   readonly retryFailedReviewJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha?: string) => RetryReviewOutcome;
-  readonly recoverLegacyControllerBudgetJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha: string, evidenceEpoch: string) => RetryReviewOutcome;
-  readonly controllerLanesExhaustionClassification?: (jobId: string) => import("../../storage/repository-types.js").ControllerRestartClassification;
-  readonly getControllerRestartEvidenceEpoch?: (jobId: string, snapshotId: string, baseSha: string) => string;
-  readonly listRestartableExhaustedControllerJobs?: (limit?: number) => readonly RestartableControllerJob[];
-  readonly restartExhaustedControllerJob?: (request: ControllerRestartRequest) => RetryReviewOutcome;
 }
 
 function retryValidationOutcome(error: unknown): RetryReviewOutcome | undefined {
   if (isTransientGhError(error) || classifyGhError(error)) return undefined;
   const message = error instanceof Error ? error.message : String(error);
-  if (isLegacyControllerGenerationBudgetError(message)) return "blocked_legacy_budget";
   if (/(?:ci\b|check\b|running|passed)/i.test(message)) return "ci_blocked";
   if (error instanceof TypeError || /(?:review request|exact[- ]head|head (?:changed|moved|does not)|draft|closed|merged|policy|config|repository|evidence unavailable|unsupported production provider|pull request|invalid|missing|unavailable)/i.test(message)) return "blocked_stale";
   return undefined;
@@ -225,31 +219,10 @@ export function createDashboardControls(
   };
   const retry = async (jobId: string): Promise<RetryReviewOutcome> => {
     const job = store.getRetryableFailedJob?.(jobId);
-    if (!job) return store.controllerRestartAlreadyApplied?.(jobId) ? "restart_already_applied" : "not_found";
+    if (!job) return "not_found";
     if (job.publicationCommittedAt) return "blocked_publication_committed";
     if (job.error === "cancelled_by_dashboard" || job.error === "cancelled_by_chat") return "blocked_cancelled";
-    if (isControllerLanesExhaustedFailure(job.error, job.completionCode)) {
-      const classification = store.controllerLanesExhaustionClassification?.(jobId);
-      if (classification === undefined) return "restart_rejected_unclassified";
-      if (classification.kind === "rejected") return classification.outcome;
-      const repository = repositories.getEnabledRepository(job.repositoryId);
-      if (!repository || repository.reviewConfigId !== job.reviewConfigId) return "blocked_stale";
-      const validateRetry = runtime.retryReviewJobRequest;
-      const restart = store.restartExhaustedControllerJob;
-      if (validateRetry === undefined || restart === undefined) return "blocked_stale";
-      let live: RetryReviewRequestResult;
-      try {
-        live = await validateRetry(job, policyRepository(repository));
-      } catch (error) {
-        const blocked = retryValidationOutcome(error);
-        if (blocked !== undefined) return blocked;
-        throw error;
-      }
-      if (typeof live === "string") return live;
-      const evidenceEpoch = store.getControllerRestartEvidenceEpoch?.(jobId, live.snapshotId, live.baseSha) ?? live.snapshotId;
-      return restart.call(store, { jobId, ciSnapshotId: live.snapshotId, priority: job.priority, baseSha: live.baseSha, evidenceEpoch });
-    }
-    if (["request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(job.completionCode ?? "")) {
+    if (["request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(job.completionCode ?? "")) {
       return job.completionCode === "ci_running" ? "ci_blocked" : "blocked_stale";
     }
     if (/(?:ci\b|check\b)/i.test(job.error ?? "")) return "ci_blocked";
@@ -268,9 +241,6 @@ export function createDashboardControls(
       throw error;
     }
     if (typeof live === "string") return live;
-    if (isLegacyControllerGenerationBudgetError(job.error) && store.recoverLegacyControllerBudgetJob !== undefined) {
-      return store.recoverLegacyControllerBudgetJob(jobId, live.snapshotId, job.priority, live.baseSha, live.snapshotId);
-    }
     return enqueueRetry(jobId, live.snapshotId, job.priority, live.baseSha) ?? "terminal";
   };
   return {
@@ -279,6 +249,7 @@ export function createDashboardControls(
     cancel,
     retry,
     dismissMerged: (repositoryId, pullRequestNumber, headSha) => store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
+    dismissCompleted: (repositoryId, pullRequestNumber, headSha) => store.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
     concurrency: () => {
       const current = readConcurrency();
       return { target: current.target, active: current.active };

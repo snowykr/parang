@@ -71,8 +71,11 @@ export function classifyControllerWorktreeOwnership(
   if (evidence === undefined) return "refused";
   const sessions = evidence.sessions.filter((session) => session.id !== ignoredSessionId);
   const liveJobIds = evidence.liveJobIds.filter((jobId) => jobId !== ignoredJobId);
+  // Native review trees do not create a legacy review_sessions row. A live
+  // review job is sufficient durable ownership and must protect its exact-head
+  // worktree from the periodic legacy workspace reclaimer.
+  if (liveJobIds.length > 0) return "active";
   const nonTerminal = sessions.some((session) => !TERMINAL_SESSION_STATES.has(session.state));
-  if (nonTerminal && liveJobIds.length > 0) return "active";
   if (nonTerminal) return "ambiguous";
   return "stale";
 }

@@ -1,5 +1,6 @@
 import type { RepositoryConfig } from "../config/types.js";
 import type { CommandRequest, CommandResult } from "../github-user/types.js";
+import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
@@ -103,10 +104,26 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
 }
 export function passed(checks: readonly { readonly bucket: string }[]): boolean { return checks.length > 0 && checks.every(isPassed); }
 export function isPassed(check: { readonly bucket: string }): boolean { return check.bucket === "pass" || check.bucket === "PASS"; }
-type CiCheck = Readonly<{ readonly name: string; readonly state: string; readonly bucket: string }>;
+type CiCheck = Readonly<{ readonly name: string; readonly state: string; readonly bucket: string; readonly needsHuman?: boolean }>;
 type CiPolicy = Readonly<{ readonly requirePassedCi?: boolean; readonly requiredCiChecks?: readonly string[] }>;
+export function ciAuthorizationFingerprint(
+  repository: Pick<CiPolicy, "requiredCiChecks">,
+  headSha: string,
+  baseSha: string,
+  checks: readonly (CiCheck & { readonly running?: boolean })[],
+): string {
+  const required = [...(repository.requiredCiChecks ?? [])].sort();
+  const requiredSet = new Set(required);
+  const evidence = checks
+    .filter(check => !isNeedsHuman(check) && (required.length === 0 || requiredSet.has(check.name)))
+    .map(check => ({ name: check.name, state: check.state, bucket: check.bucket, running: check.running === true }))
+    .sort((left, right) => canonicalizeJson(left).localeCompare(canonicalizeJson(right)));
+  return sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), baseSha: baseSha.toLowerCase(), requiredChecks: required, evidence }));
+}
 export function isNeedsHuman(check: CiCheck): boolean {
-  return `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human");
+  return check.needsHuman === true
+    || /^(validate exact-head pr contract|pr contract bootstrap)$/i.test(check.name.trim())
+    || `${check.name} ${check.state} ${check.bucket}`.toLowerCase().includes("needs-human");
 }
 /** Proves the exact current CI policy; the gateway supplies only checks for the current PR head. */
 export function ciProofPassed(repository: CiPolicy, checks: readonly CiCheck[]): boolean {
@@ -114,7 +131,7 @@ export function ciProofPassed(repository: CiPolicy, checks: readonly CiCheck[]):
   const gating = checks.filter((check) => !isNeedsHuman(check));
   if (required.length === 0) return gating.length > 0 && gating.every(isPassed);
   return required.every((name) => {
-    const matches = checks.filter((check) => check.name === name);
+    const matches = gating.filter((check) => check.name === name);
     return matches.length === 1 && isPassed(matches[0]!);
   }) && gating.every(isPassed);
 }
@@ -122,7 +139,7 @@ export function ciStatus(repository: CiPolicy, checks: readonly CiCheck[]): "PAS
   if (ciProofPassed(repository, checks)) return "PASSED";
   const required = new Set(repository.requiredCiChecks ?? []);
   const failed = (check: CiCheck): boolean => check.bucket === "fail" || check.bucket === "FAIL";
-  return checks.some((check) => !isNeedsHuman(check) && failed(check)) || checks.some((check) => required.has(check.name) && failed(check))
+  return checks.some((check) => !isNeedsHuman(check) && (failed(check) || required.has(check.name) && failed(check)))
     ? "FAILED"
     : "PENDING";
 }

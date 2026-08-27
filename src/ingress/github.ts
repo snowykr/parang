@@ -58,7 +58,7 @@ export function parseGitHubPullRequestUrl(url: string): { readonly host: string;
   return { host: parsed.host, owner: parts[0]!, name: parts[1]!, pullRequestNumber: number };
 }
 
-export function manualGitHubReviewIntent(url: string, actor: string, targets: GitHubRepositoryTargetInput, presetId?: string): ReviewRequestIntent {
+export function manualGitHubReviewIntent(url: string, actor: string, targets: GitHubRepositoryTargetInput, presetId?: string, requestId?: string): ReviewRequestIntent {
   const parsed = parseGitHubPullRequestUrl(url);
   const validActor = nonEmpty(actor);
   if (!validActor) throw new TypeError("Manual review actor is required");
@@ -68,7 +68,7 @@ export function manualGitHubReviewIntent(url: string, actor: string, targets: Gi
   const effectivePreset = presetId ?? target.reviewConfigId;
   if (!nonEmpty(effectivePreset)) throw new TypeError("Review preset is required");
   return {
-    source: "manual", dedupeKey: `manual:${target.id}:${parsed.pullRequestNumber}:${effectivePreset}`,
+    source: "manual", dedupeKey: `manual:${target.id}:${parsed.pullRequestNumber}:${effectivePreset}${requestId === undefined ? "" : `:${requestId}`}`,
     repositoryId: target.id, pullRequestNumber: parsed.pullRequestNumber, actor: validActor,
     presetId: effectivePreset, pullRequestUrl: url,
   };

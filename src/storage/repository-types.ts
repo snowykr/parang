@@ -1,5 +1,5 @@
 
-import type { JsonValue } from "../contracts/canonical.js";
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 
 export type Provider = "github";
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
@@ -61,6 +61,23 @@ export interface ReviewCompletion {
 }
 export type ReviewExecutionOutcome = ReviewCompletion;
 
+/** Host-owned production tree outcome. A tree is retried only through a
+ * durable lane retry permit; this record never authorizes a whole-tree retry. */
+export interface NativeReviewTreeExecution {
+  readonly schemaVersion: 2;
+  readonly treeId: string;
+  readonly snapshotDigest: string;
+  readonly state: ReviewAgentTreeV2["state"];
+  readonly acceptedCompleteLanes: readonly ReviewTreeLaneV2[];
+  readonly retryableLanes: readonly ReviewTreeLaneV2[];
+  readonly publicationIntentId?: string;
+}
+
+export function nativeReviewTreeActionKey(verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">, evidenceEpoch?: string): string {
+  if (evidenceEpoch === undefined || evidenceEpoch.length === 0) return `publish:${verdict}`;
+  return `publish:${verdict}:${evidenceEpoch}`;
+}
+
 /** Rejects contradictory typed outcomes before they can become durable state. */
 export function assertReviewCompletion(outcome: ReviewCompletion): void {
   const staleCodes = new Set(["head_changed", "base_changed", "description_changed", "request_not_active", "review_config_changed", "controller_policy_changed", "ci_not_authorized", "publication_marker_absent", "self_review_unpublishable"]);
@@ -70,7 +87,8 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
   if (outcome.kind === "publication_reconciliation" && outcome.code !== "publication_ambiguous") throw new TypeError("publication reconciliation requires publication_ambiguous code");
   if (outcome.kind === "publication_duplicate" && outcome.code !== "publication_duplicate_active") throw new TypeError("publication duplicate requires publication_duplicate_active code");
   if ((outcome.kind === "publication_reconciliation" || outcome.kind === "publication_duplicate") && outcome.retry !== "publication") throw new TypeError("publication reconciliation outcome must remain publication-only");
-  if (outcome.kind === "lane_exhausted" && outcome.retry !== "none") throw new TypeError("lane exhaustion cannot retry");
+  if (outcome.kind === "lane_exhausted" && (outcome.code !== "controller_lanes_exhausted" || outcome.retry !== "none" || outcome.phase !== "controller" || outcome.detail === null || Array.isArray(outcome.detail) || typeof outcome.detail !== "object" || ((outcome.detail as { readonly phase?: unknown }).phase !== undefined && (outcome.detail as { readonly phase?: unknown }).phase !== "controller") || ((outcome.detail as { readonly code?: unknown }).code !== undefined && (outcome.detail as { readonly code?: unknown }).code !== "controller_lanes_exhausted"))) throw new TypeError("lane exhaustion must be a closed controller disposition");
+
   if (outcome.kind === "operator_stopped" || outcome.kind === "claim_cancelled") {
     if (outcome.retry !== "none") throw new TypeError("operator/claim cancellation cannot retry");
   }
@@ -278,8 +296,6 @@ export interface DashboardJob {
   readonly cancellable: boolean;
   /** Failed work may be retried only when no publication crossed the commit boundary. */
   readonly retryable?: boolean;
-  /** A failed controller-lane generation has admissible evidence for a fresh restart. */
-  readonly restartable?: boolean;
 }
 export interface DashboardConcurrency {
   readonly target: number;
@@ -336,7 +352,6 @@ export interface DashboardCardBase {
   readonly priority?: number;
   readonly cancellable: boolean;
   readonly retryable?: boolean;
-  readonly restartable?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
 }
@@ -466,167 +481,16 @@ export interface MergedReviewDismissal {
   readonly dismissedAt: string;
 }
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
+/** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
+export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
 export type RetryReviewOutcome =
   | "requeued"
-  /** A pre-fix legacy controller-budget failure was migrated to a fresh attempt. */
-  | "legacy_recovered"
-  /** The same legacy recovery evidence epoch was already migrated. */
-  | "legacy_recovery_already_applied"
   | "not_found"
   | "terminal"
   | "blocked_publication_committed"
-  | "blocked_legacy_budget"
   | "blocked_cancelled"
   | "blocked_stale"
-  | "ci_blocked"
-  /** A controller-lane generation restart was durably queued. */
-  | "restart_queued"
-  /** The same job/evidence epoch was already restarted. */
-  | "restart_already_applied"
-  | "restart_budget_exhausted"
-  | "restart_rejected_auth"
-  | "restart_rejected_schema"
-  | "restart_rejected_deterministic"
-  | "restart_rejected_unclassified";
-
-/** Closed categories emitted by durable controller-lane diagnostics. */
-export type LaneExhaustionCategory =
-  | "assistant_error"
-  | "assistant_truncated"
-  | "no_completion_text"
-  | "completion_schema"
-  | "transport_error"
-  | "timeout"
-  | "sandbox_violation"
-  | "protocol_violation";
-
-/** Bounded evidence copied from a failed lane allocation or completion detail. */
-export interface LaneExhaustionEvidence {
-  readonly lane: string;
-  readonly category?: string;
-  readonly errorStatus?: number;
-  /** Durable discriminator emitted only by the legacy undefined-field harness fix. */
-  readonly legacySignature?: string;
-  readonly rootError?: string;
-  readonly rootCause?: string;
-  readonly evidence?: string;
-  readonly retryable?: boolean;
-}
-
-export type ControllerRestartReason = "transient" | "known_fixed_harness_defect";
-export type ControllerRestartRejectionOutcome =
-  | "restart_rejected_auth"
-  | "restart_rejected_schema"
-  | "restart_rejected_deterministic"
-  | "restart_rejected_unclassified";
-export type ControllerRestartClassification =
-  | { readonly kind: "restartable"; readonly reason: ControllerRestartReason; readonly matchedDefects?: string[] }
-  | { readonly kind: "rejected"; readonly outcome: ControllerRestartRejectionOutcome; readonly offendingLanes: string[] };
-
-/** Stable durable marker for the audited pre-fix undefined-field harness defect. */
-export const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_field_v1" as const;
-
-/** Code-side allow-list: entries are coupled to a specific harness fix. */
-export const KNOWN_FIXED_HARNESS_DEFECTS: readonly {
-  readonly name: string;
-  readonly signature: string;
-  readonly category: LaneExhaustionCategory;
-  readonly rootErrors: readonly string[];
-}[] = Object.freeze([
-  {
-    name: "lane_context_non_json_legacy_epoch",
-    signature: LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE,
-    category: "transport_error",
-    rootErrors: ["lane context is not JSON data", "lane context contains a non-JSON value"],
-  },
-]);
-
-const AUTH_EVIDENCE_PATTERN = /(?:\b401\b|\b403\b|unauthoriz|forbidden|credential|\bauth\b|api[_ -]?key|token expired)/i;
-const GENERIC_NON_JSON_CONTEXT_PATTERN = /lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))/i;
-const SCHEMA_CATEGORIES = new Set(["completion_schema", "sandbox_violation", "protocol_violation"]);
-const TRANSIENT_CATEGORIES = new Set(["timeout", "transport_error", "assistant_error", "assistant_truncated", "no_completion_text"]);
-
-/**
- * Classifies one complete exhausted controller epoch.  This is deliberately
- * fail-closed: auth/schema evidence wins over transient labels, and missing
- * diagnostics never become a restart authority.
- */
-export function classifyLanesExhaustion(diagnostics: readonly LaneExhaustionEvidence[]): ControllerRestartClassification {
-  if (diagnostics.length === 0) return { kind: "rejected", outcome: "restart_rejected_unclassified", offendingLanes: [] };
-  const rejectedAuth: string[] = [];
-  const rejectedSchema: string[] = [];
-  const rejectedDeterministic: string[] = [];
-  const unclassified: string[] = [];
-  const transient: string[] = [];
-  const knownFixed: string[] = [];
-  for (const diagnostic of diagnostics) {
-    const lane = diagnostic.lane;
-    const category = diagnostic.category;
-    const text = [diagnostic.rootError, diagnostic.rootCause, diagnostic.evidence, diagnostic.errorStatus === undefined ? undefined : String(diagnostic.errorStatus)].filter((value): value is string => typeof value === "string").join(" ");
-    if (AUTH_EVIDENCE_PATTERN.test(text)) {
-      rejectedAuth.push(lane);
-      continue;
-    }
-    if (category !== undefined && SCHEMA_CATEGORIES.has(category)) {
-      rejectedSchema.push(lane);
-      continue;
-    }
-    const defect = KNOWN_FIXED_HARNESS_DEFECTS.find((entry) =>
-      diagnostic.legacySignature === entry.signature
-      && category === entry.category
-      && entry.rootErrors.includes(diagnostic.rootError ?? ""),
-    );
-    if (defect !== undefined) {
-      knownFixed.push(defect.name);
-      continue;
-    }
-    // The old generic serialization text is intentionally deterministic.  It
-    // does not prove the fixed undefined-field defect; functions, symbols,
-    // bigint values, and arbitrary malformed context retain a hard block.
-    if (GENERIC_NON_JSON_CONTEXT_PATTERN.test(text)) {
-      rejectedDeterministic.push(lane);
-      continue;
-    }
-    if (category !== undefined && TRANSIENT_CATEGORIES.has(category) && diagnostic.retryable === true) {
-      transient.push(lane);
-      continue;
-    }
-    if (category === undefined) {
-      unclassified.push(lane);
-      continue;
-    }
-    if (category === "bounded_diagnostic" || category === "unknown" || category === "truncated") {
-      unclassified.push(lane);
-      continue;
-    }
-    rejectedDeterministic.push(lane);
-  }
-  if (rejectedAuth.length > 0) return { kind: "rejected", outcome: "restart_rejected_auth", offendingLanes: rejectedAuth };
-  if (rejectedSchema.length > 0) return { kind: "rejected", outcome: "restart_rejected_schema", offendingLanes: rejectedSchema };
-  if (unclassified.length > 0) return { kind: "rejected", outcome: "restart_rejected_unclassified", offendingLanes: unclassified };
-  if (rejectedDeterministic.length > 0) return { kind: "rejected", outcome: "restart_rejected_deterministic", offendingLanes: rejectedDeterministic };
-  if (knownFixed.length > 0 && transient.length > 0) return { kind: "rejected", outcome: "restart_rejected_deterministic", offendingLanes: [...knownFixed, ...transient] };
-  if (knownFixed.length > 0 && transient.length === 0) return { kind: "restartable", reason: "known_fixed_harness_defect", matchedDefects: [...new Set(knownFixed)] };
-  if (transient.length > 0 && knownFixed.length === 0) return { kind: "restartable", reason: "transient" };
-  return { kind: "rejected", outcome: "restart_rejected_unclassified", offendingLanes: diagnostics.map((diagnostic) => diagnostic.lane) };
-}
-
-export const CONTROLLER_LANES_RESTART_BUDGET = 3;
-
-/** Matches both typed completion codes and legacy text-only exhausted rows. */
-export function isControllerLanesExhaustedFailure(error: string | undefined, completionCode?: string): boolean {
-  return completionCode === "controller_lanes_exhausted"
-    || /(?:controller[_ -]+)?lanes[_ -]+exhausted/i.test(error ?? "")
-    || /lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))/i.test(error ?? "");
-}
-
-export interface ControllerRestartRequest {
-  readonly jobId: string;
-  readonly ciSnapshotId: string;
-  readonly priority: number;
-  readonly baseSha: string;
-  readonly evidenceEpoch: string;
-}
+  | "ci_blocked";
 
 export interface RetryableFailedJob {
   readonly id: string;
@@ -646,37 +510,24 @@ export interface RetryableFailedJob {
   readonly projectionDigest?: string;
   readonly publicationCommittedAt: boolean;
 }
-export interface RestartableControllerJob extends RetryableFailedJob {
-  readonly classification: Extract<ControllerRestartClassification, { readonly kind: "restartable" }>;
-  readonly restartCount: number;
-  readonly lastRestartedAt?: string;
-}
-
-/**
- * Exact error text emitted by the pre-classification controller-generation
- * reservation guard.  Current lane retry exhaustion deliberately does not
- * match this predicate and must never be migrated.
- */
-export function isLegacyControllerGenerationBudgetError(error: string | undefined): boolean {
-  return error !== undefined && /exhausted(?: its)? bounded controller generation restart budget/i.test(error);
-}
 
 const NON_RETRYABLE_COMPLETION_CODES = new Set([
   "request_not_active", "review_request_removed", "head_changed", "base_changed", "description_changed", "review_config_changed",
   "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded",
+  "native_tree_runtime_failure", "native_tree_incomplete", "completed_tree_synthesis_unavailable",
   "publication_ambiguous", "publication_duplicate_active", "publication_reconciliation", "publication_retry_exhausted", "legacy_publication_unprovable",
   "self_review_unpublishable", "claim_cancelled", "operator_stopped", "cancelled_by_dashboard", "cancelled_by_chat",
 ]);
 
 /** Single server-side retry allow-list shared by dashboard projection and retry controller. */
 export function isRetryableReviewFailure(error: string | undefined, completionCode?: string): boolean {
-  if (error === "owner_confirmation_required") return true;
+  // Owner confirmation is a terminal human decision. It is deliberately not
+  // a retry authority; only durable native lane permits may re-enter work.
+  if (error === "owner_confirmation_required") return false;
   if (completionCode !== undefined && NON_RETRYABLE_COMPLETION_CODES.has(completionCode)) return false;
   if (error === undefined || error.length === 0) return false;
-  if (isControllerLanesExhaustedFailure(error, completionCode)) return false;
-  if (isLegacyControllerGenerationBudgetError(error)) return true;
   if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error)) return false;
-  if (/(?:all (?:review )?lanes exhausted|transient retry budgets|legacy controller restart budget exhausted)/i.test(error)) return false;
+  if (/(?:all (?:review )?lanes exhausted|transient retry budgets|controller[_ -]+lanes[_ -]+exhausted|lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))|(?:native|completed)[_ -]tree)/i.test(error)) return false;
   if (/(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(error)) return false;
   return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(error);
 }
@@ -984,32 +835,327 @@ export interface LaneResumeRequest extends LaneAllocationRequest {
   readonly retryPermit?: LaneRetryPermit | true;
 }
 
-export interface LegacyControllerRecoveryRequest extends ReviewGeneration {
-  readonly sessionId: string;
-  readonly snapshotDigest: string;
-  readonly maxRestarts?: number;
-}
-
-export interface LegacyControllerBudgetRecoveryRequest {
-  readonly jobId: string;
-  readonly ciSnapshotId: string;
-  readonly priority: number;
-  readonly baseSha: string;
-  /** Stable identifier for the exact-head request/policy/CI evidence epoch. */
-  readonly evidenceEpoch: string;
-}
-
-export type LegacyControllerRecoveryOutcome =
-  | { readonly kind: "valid" }
-  | { readonly kind: "restarted"; readonly generation: number; readonly sessionId: string; readonly taskId: string; readonly restartCount: number }
-  | { readonly kind: "rejected"; readonly reason: string; readonly restartCount: number };
-
 export type LaneResumeOutcome =
   | { readonly kind: "admitted"; readonly allocation: LaneAllocation }
   | { readonly kind: "adopted"; readonly artifact: JsonValue; readonly allocation?: LaneAllocation }
   | { readonly kind: "owned"; readonly allocation?: LaneAllocation }
   | { readonly kind: "exhausted"; readonly allocation?: LaneAllocation; readonly detail?: JsonValue }
   | { readonly kind: "invalid"; readonly reason: string };
+
+/** Native review-tree v2 lanes. The tuple is also the canonical synthesis order. */
+export const REVIEW_TREE_LANES_V2 = ["A1", "A2", "A3", "A4", "A5"] as const;
+export type ReviewTreeLaneV2 = (typeof REVIEW_TREE_LANES_V2)[number];
+
+export type ReviewAgentTreeStateV2 =
+  | "ADMITTED" | "RUNNING" | "SYNTHESIS_READY" | "SYNTHESIZING"
+  | "FINALIZING" | "COMPLETED" | "FAILED" | "CANCELLED";
+export type LaneAttemptStateV2 =
+  | "ALLOCATED" | "BOUND" | "RUNNING" | "TERMINAL" | "CHECKPOINTED"
+  | "RETRYABLE" | "EXHAUSTED" | "CANCELLED";
+export type LaneArtifactStatusV2 = "COMPLETE" | "INCONCLUSIVE" | "FAILED" | "CANCELLED";
+export type SynthesisAttemptStateV2 = "ALLOCATED" | "SUBMITTED" | "ACCEPTED" | "REJECTED" | "EXHAUSTED";
+export type SynthesisRejectionCodeV2 =
+  | "schema_invalid" | "evidence_digest_mismatch" | "axis_verdict_mismatch"
+  | "summary_binding_mismatch" | "stale_authority" | "sdk_protocol_failure";
+
+export const MAX_REVIEW_TREE_FINDINGS_V2 = 25;
+export const MAX_REVIEW_TREE_LIMITATIONS_V2 = 25;
+export const MAX_REVIEW_TREE_TEXT_BYTES_V2 = 16_000;
+export const MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2 = 8_192;
+export const MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2 = 1_048_576;
+/** Maximum canonical candidate payload retained for one synthesis attempt. */
+export const MAX_REVIEW_TREE_CANDIDATE_BYTES_V2 = 262_144;
+/** Initial lane execution plus four lane-local retries. */
+export const REVIEW_TREE_LANE_MAX_ATTEMPTS_V2 = 5;
+export const REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2 = 2;
+
+export interface ReviewAgentTreeV2 {
+  readonly schemaVersion: 2;
+  readonly id: string;
+  readonly authorityDigest: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly presetId: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest?: string;
+  readonly engineDigest?: string;
+  readonly snapshotDigest: string;
+  readonly state: ReviewAgentTreeStateV2;
+  readonly masterSessionId?: string;
+  readonly statePath?: string;
+  readonly leaseToken?: string;
+  readonly leaseEpoch: number;
+  readonly leaseExpiresAt?: string;
+  readonly acceptedSynthesisDigest?: string;
+  readonly publicationIntentId?: string;
+  readonly failureCode?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ReviewAgentTreeAdmissionV2 {
+  readonly id?: string;
+  readonly authorityDigest?: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly presetId: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest?: string;
+  readonly engineDigest?: string;
+  readonly snapshotDigest: string;
+  readonly leaseMs?: number;
+}
+
+/** Canonical identity used by admission and the single-live-tree constraint. */
+export function reviewTreeAuthorityDigestV2(input: Pick<ReviewAgentTreeAdmissionV2, "repositoryId" | "pullRequestNumber" | "headSha" | "baseSha" | "presetId" | "reviewConfigId" | "policyDigest" | "engineDigest" | "snapshotDigest">): string {
+  return sha256Hex(canonicalizeJson({
+    repositoryId: input.repositoryId,
+    pullRequestNumber: input.pullRequestNumber,
+    headSha: input.headSha.toLowerCase(),
+    baseSha: input.baseSha.toLowerCase(),
+    presetId: input.presetId,
+    reviewConfigId: input.reviewConfigId,
+    policyDigest: input.policyDigest === undefined ? null : input.policyDigest.toLowerCase(),
+    ...(input.engineDigest === undefined ? {} : { engineDigest: input.engineDigest.toLowerCase() }),
+    snapshotDigest: input.snapshotDigest.toLowerCase(),
+  } as unknown as JsonValue));
+}
+
+export interface AttemptDescriptorV2 {
+  readonly schemaVersion: 2;
+  readonly treeAuthorityId: string;
+  readonly lane: ReviewTreeLaneV2;
+  readonly attemptId: string;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly launchNonce: string;
+  readonly checkpointKey: string;
+  readonly leaseEpoch: number;
+  readonly snapshotDigest: string;
+  readonly expiresAt: string;
+  readonly descriptorDigest: string;
+}
+
+/** Canonical descriptor bytes exclude descriptorDigest, which is its digest. */
+export function canonicalAttemptDescriptorV2(descriptor: Omit<AttemptDescriptorV2, "descriptorDigest">): string {
+  return canonicalizeJson(descriptor as unknown as JsonValue);
+}
+export function attemptDescriptorV2Digest(descriptor: Omit<AttemptDescriptorV2, "descriptorDigest">): string {
+  return sha256Hex(canonicalAttemptDescriptorV2(descriptor));
+}
+export function withAttemptDescriptorV2Digest(descriptor: Omit<AttemptDescriptorV2, "descriptorDigest">): AttemptDescriptorV2 {
+  return { ...descriptor, descriptorDigest: attemptDescriptorV2Digest(descriptor) };
+}
+
+export interface LaneCoverageProofV2 {
+  readonly complete: boolean;
+  readonly missingCoverage: readonly string[];
+  readonly receiptsDigest?: string;
+}
+export interface LaneArtifactV2 {
+  readonly schemaVersion: 2;
+  readonly treeId: string;
+  readonly lane: ReviewTreeLaneV2;
+  readonly attempt: number;
+  readonly status: LaneArtifactStatusV2;
+  readonly failureClass?: string;
+  readonly snapshotDigest: string;
+  readonly outputDigest: string;
+  /** Concise PR-level summary from this lane; A1 is authoritative for public synthesis. */
+  readonly summary?: string;
+  /** Human-readable axis-specific review conclusion for the public coverage table. */
+  readonly coverageSummary?: string;
+  readonly findings: readonly JsonValue[];
+  readonly limitations: readonly string[];
+  readonly coverageProof: LaneCoverageProofV2;
+  readonly coverageProofDigest: string;
+  readonly ircDigest: string;
+  readonly terminalSdkSessionId: string;
+  readonly terminalTaskId: string;
+}
+
+export interface LaneAttemptV2 {
+  readonly schemaVersion: 2;
+  readonly id: string;
+  readonly treeId: string;
+  readonly lane: ReviewTreeLaneV2;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly state: LaneAttemptStateV2;
+  readonly childSessionId?: string;
+  readonly taskId?: string;
+  readonly launchNonce: string;
+  readonly checkpointKey: string;
+  readonly leaseEpoch: number;
+  readonly leaseExpiresAt?: string;
+  readonly descriptorDigest: string;
+  readonly failureClass?: string;
+  readonly artifactDigest?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly descriptor: AttemptDescriptorV2;
+}
+
+export interface SynthesisAttemptV2 {
+  readonly schemaVersion: 2;
+  readonly id: string;
+  readonly treeId: string;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly state: SynthesisAttemptStateV2;
+  readonly candidateDigest?: string;
+  readonly acceptedDigest?: string;
+  readonly rejectionCode?: SynthesisRejectionCodeV2;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TreeRecoveryArtifactDescriptorV2 {
+  readonly lane: ReviewTreeLaneV2;
+  readonly attemptId: string;
+  readonly artifactDigest: string;
+  readonly checkpointKey: string;
+  readonly childSessionId: string;
+  readonly taskId: string;
+}
+export interface TreeRecoveryCurrentAttemptV2 {
+  readonly descriptor: AttemptDescriptorV2;
+  readonly state: LaneAttemptStateV2;
+  readonly childSessionId?: string;
+  readonly taskId?: string;
+  readonly leaseExpiresAt?: string;
+  readonly artifactDigest?: string;
+}
+export interface TreeRecoverySynthesisDescriptorV2 {
+  readonly id: string;
+  readonly attempt: number;
+  readonly state: SynthesisAttemptStateV2;
+  readonly candidateDigest?: string;
+  readonly acceptedDigest?: string;
+}
+export interface TreeRecoveryPublicationDescriptorV2 {
+  readonly intentId: string;
+  readonly state: string;
+  readonly actionKey: string;
+  readonly evidenceEpoch: string;
+}
+export interface TreeRecoverySnapshotV2 {
+  readonly schemaVersion: 2;
+  readonly tree: ReviewAgentTreeV2;
+  readonly acceptedArtifacts: readonly TreeRecoveryArtifactDescriptorV2[];
+  readonly currentAttempts: readonly TreeRecoveryCurrentAttemptV2[];
+  readonly remainingAttempts: Readonly<Record<ReviewTreeLaneV2, number>>;
+  readonly synthesis: TreeRecoverySynthesisDescriptorV2 | null;
+  readonly publication: TreeRecoveryPublicationDescriptorV2 | null;
+  readonly lastDurableSequences: readonly { readonly streamId: string; readonly sequence: number }[];
+}
+
+export interface ReviewTreeRetryPermitV2 {
+  readonly permitId: string;
+  readonly treeId: string;
+  readonly lane: ReviewTreeLaneV2;
+  readonly priorAttemptId: string;
+  readonly priorArtifactDigest: string;
+  readonly descriptor: AttemptDescriptorV2;
+  readonly failureClass: string;
+}
+
+export interface ReviewTreeMasterBindV2 {
+  readonly treeId: string;
+  readonly masterSessionId: string;
+  readonly statePath: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly leaseMs?: number;
+}
+export interface ReviewTreeAttemptBatchRequestV2 {
+  readonly treeId: string;
+  readonly lanes?: readonly ReviewTreeLaneV2[];
+  readonly snapshotDigest: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly idempotencyKey?: string;
+  readonly maxAttempts?: number;
+  readonly leaseMs?: number;
+}
+export interface ReviewTreeAttemptBindV2 {
+  readonly treeId: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly launchNonce: string;
+  readonly childSessionId: string;
+  readonly taskId: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly permitId?: string;
+}
+export interface ReviewTreeAttemptLifecycleV2 {
+  readonly treeId: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly childSessionId: string;
+  readonly taskId: string;
+  readonly leaseToken?: string;
+  readonly leaseEpoch: number;
+  readonly status?: LaneArtifactStatusV2;
+  readonly failureClass?: string;
+}
+export interface ReviewTreeArtifactCheckpointV2 {
+  readonly treeId: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly checkpointKey: string;
+  readonly artifactDigest: string;
+  readonly artifact: LaneArtifactV2;
+  readonly leaseToken?: string;
+  readonly leaseEpoch: number;
+}
+export interface ReviewTreeRetryRequestV2 {
+  readonly treeId: string;
+  readonly lane: ReviewTreeLaneV2;
+  readonly priorAttemptId: string;
+  readonly priorArtifactDigest: string;
+  readonly failureClass: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly permitId?: string;
+  readonly maxAttempts?: number;
+  readonly leaseMs?: number;
+}
+export interface ReviewTreeSynthesisCandidateV2 {
+  readonly summary: string;
+  readonly findings: readonly JsonValue[];
+  readonly limitations: readonly string[];
+  readonly coverage: Readonly<Record<ReviewTreeLaneV2, string>>;
+  readonly axisVerdicts: Readonly<Record<ReviewTreeLaneV2, "APPROVED" | "CHANGES_REQUESTED">>;
+  readonly evidenceDigest: string;
+}
+export interface ReviewTreeSynthesisSubmitV2 {
+  readonly treeId: string;
+  readonly synthesisAttemptId: string;
+  readonly candidate: ReviewTreeSynthesisCandidateV2;
+  readonly candidateDigest: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+}
+export interface ReviewTreeSynthesisAcceptV2 extends ReviewTreeSynthesisSubmitV2 {
+  readonly acceptedSynthesisDigest: string;
+  readonly evidenceEpoch: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly descriptionIdentity?: JsonValue;
+  readonly actionKey: string;
+}
+export interface ReviewTreeTerminalV2 {
+  readonly treeId: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly failureCode?: string;
+}
 
 
 export class DeliverySecurityError extends Error {

@@ -1,0 +1,818 @@
+import { existsSync, lstatSync, read, realpathSync, write } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { createHash, randomUUID } from "node:crypto";
+import { dirname, join, relative, resolve } from "node:path";
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import type { Repositories } from "../storage/repositories.js";
+import {
+  REVIEW_TREE_LANES_V2,
+  MAX_REVIEW_TREE_CANDIDATE_BYTES_V2,
+  MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2,
+  MAX_REVIEW_TREE_FINDINGS_V2,
+  MAX_REVIEW_TREE_LIMITATIONS_V2,
+  MAX_REVIEW_TREE_TEXT_BYTES_V2,
+  type AttemptDescriptorV2,
+  type ReviewAgentTreeV2,
+  type ReviewTreeLaneV2,
+  type ReviewTreeSynthesisCandidateV2,
+  type SynthesisRejectionCodeV2,
+  type TreeRecoverySnapshotV2,
+  type PublicationDescriptionIdentityInput,
+} from "../storage/repository-types.js";
+import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
+import {
+  GJC_REVIEW_TREE_BROKER_FD_V2,
+  GjcReviewTreeProtocolV2,
+  parseReviewTreeFrameV2,
+  type ReviewTreeFrameV2,
+  type ReviewTreeModelRequestFrameV2,
+  type ReviewTreeModelCancelFrameV2,
+  type TreeProtocolLimitsV2,
+} from "../providers/gjc-review-tree-protocol.js";
+import { GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2, GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2 } from "./gjc-review-tree-worker.js";
+
+const PERMITTED_BUN_ROOTS = ["/usr/", "/bin/", "/lib/", "/lib64/", "/opt/", "/run/user/"] as const;
+const WORKER_BUNDLE_DIRECTORY = "worker-bundles";
+const WORKER_BUNDLE_FILENAME = "tree-worker.js";
+const MAX_WORKER_BUNDLE_BYTES = 128 * 1024 * 1024;
+
+export interface GjcProductionTreeWorkerBundle {
+  readonly digest: string;
+  readonly rootPath: string;
+  readonly entryPath: string;
+  readonly manifestPath: string;
+  readonly outputs: readonly GjcProductionTreeWorkerBundleOutput[];
+  readonly bytes: number;
+}
+
+export interface GjcProductionTreeWorkerBundleOutput {
+  readonly path: string;
+  readonly kind: Bun.BuildArtifact["kind"];
+  readonly digest: string;
+  readonly bytes: number;
+}
+
+/** Resolve a real Bun executable that can be mounted into the isolated root. */
+export function resolveGjcProductionBunPath(): string {
+  const candidates = [process.env.PARANG_GJC_BUN_PATH, "/usr/bin/bun", "/usr/local/bin/bun", "/bin/bun", `/run/user/${process.getuid?.() ?? 1000}/parang-runtime/current/bin/bun`, process.execPath].filter((value): value is string => typeof value === "string" && value.length > 0);
+  for (const candidate of candidates) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const resolved = realpathSync(candidate);
+      const stats = lstatSync(resolved);
+      if (!stats.isFile() || (stats.mode & 0o111) === 0) continue;
+      if (PERMITTED_BUN_ROOTS.some(root => resolved.startsWith(root)) && !resolved.includes("/home/")) return resolved;
+    } catch {
+      // Candidate is not a usable executable; continue to the next fixed path.
+    }
+  }
+  throw new Error("no permitted production Bun runtime is available outside user-home paths");
+}
+
+function buildDiagnostics(logs: readonly unknown[]): string {
+  try {
+    const serialized = JSON.stringify(logs, (_key, value) => {
+      if (typeof value === "bigint") return String(value);
+      if (value instanceof Error) return value.message;
+      return value;
+    });
+    return (serialized ?? "").slice(0, 8_000);
+  } catch {
+    return logs.map((item) => String(item)).join("; ").slice(0, 8_000);
+  }
+}
+
+async function privateDirectory(path: string, label: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const stats = await lstat(path);
+  const uid = process.getuid?.();
+  if (stats.isSymbolicLink() || !stats.isDirectory() || (uid !== undefined && stats.uid !== uid) || (stats.mode & 0o077) !== 0) {
+    throw new Error(`${label} must be a private owner-only directory`);
+  }
+}
+
+function bundleRelativePath(root: string, outputPath: string): string {
+  const value = relative(root, outputPath).replaceAll("\\", "/");
+  if (value.length === 0 || value === "." || value.startsWith("../") || value === ".." || value.startsWith("/")) {
+    throw new Error(`native worker bundle output escapes its build root: ${outputPath}`);
+  }
+  return value;
+}
+
+function outputBuildRoot(paths: readonly string[]): string {
+  let root = dirname(paths[0]!);
+  for (const outputPath of paths.slice(1)) {
+    while (relative(root, outputPath).startsWith("..")) {
+      const parent = dirname(root);
+      if (parent === root) throw new Error("native worker bundle outputs do not share a safe build root");
+      root = parent;
+    }
+  }
+  return root;
+}
+
+async function verifyExistingBundle(rootPath: string, digest: string): Promise<boolean> {
+  try {
+    const rootStats = await lstat(rootPath);
+    if (rootStats.isSymbolicLink() || !rootStats.isDirectory() || (rootStats.mode & 0o077) !== 0) throw new Error("content-addressed worker bundle root is not a private directory");
+    const manifestPath = join(rootPath, "manifest.json");
+    const manifestStats = await lstat(manifestPath);
+    if (manifestStats.isSymbolicLink() || !manifestStats.isFile() || (manifestStats.mode & 0o077) !== 0) throw new Error("content-addressed worker bundle manifest is invalid");
+    const manifestText = await readFile(manifestPath, "utf8");
+    if (sha256Hex(manifestText) !== digest) throw new Error("content-addressed worker bundle manifest digest mismatch");
+    const manifest = JSON.parse(manifestText) as { schemaVersion?: unknown; entryPath?: unknown; outputs?: unknown };
+    if (canonicalizeJson(manifest as unknown as JsonValue) !== manifestText) throw new Error("content-addressed worker bundle manifest is not canonical");
+    if (manifest.schemaVersion !== 1 || manifest.entryPath !== WORKER_BUNDLE_FILENAME || !Array.isArray(manifest.outputs) || manifest.outputs.length === 0) throw new Error("content-addressed worker bundle manifest is malformed");
+    const seenOutputs = new Set<string>();
+    let entryCount = 0;
+    for (const item of manifest.outputs) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("content-addressed worker bundle manifest output is malformed");
+      const output = item as Record<string, unknown>;
+      if (typeof output.path !== "string" || output.path === "manifest.json" || seenOutputs.has(output.path) || typeof output.digest !== "string" || !/^[0-9a-f]{64}$/.test(output.digest) || !Number.isSafeInteger(output.bytes) || (output.bytes as number) < 0) throw new Error("content-addressed worker bundle manifest output is malformed");
+      if (output.path === WORKER_BUNDLE_FILENAME) {
+        if (output.kind !== "entry-point") throw new Error("content-addressed worker bundle entry kind is invalid");
+        entryCount += 1;
+      }
+      seenOutputs.add(output.path);
+      const outputPath = join(rootPath, output.path);
+      if (bundleRelativePath(rootPath, outputPath) !== output.path) throw new Error("content-addressed worker bundle manifest path escapes its root");
+      let currentPath = rootPath;
+      const segments = output.path.split("/");
+      for (const [index, segment] of segments.entries()) {
+        currentPath = join(currentPath, segment);
+        const stats = await lstat(currentPath);
+        if (stats.isSymbolicLink() || (index < segments.length - 1 && (!stats.isDirectory() || (stats.mode & 0o077) !== 0))) throw new Error("content-addressed worker bundle output path is invalid");
+        if (index === segments.length - 1 && (!stats.isFile() || stats.size !== output.bytes || (stats.mode & 0o077) !== 0)) throw new Error("content-addressed worker bundle output is invalid");
+      }
+      const bytes = await readFile(outputPath);
+      const actual = createHash("sha256").update(bytes).digest("hex");
+      if (actual !== output.digest) throw new Error("content-addressed worker bundle output digest mismatch");
+    }
+    if (entryCount !== 1) throw new Error("content-addressed worker bundle manifest has no unique entry point");
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
+ * Bundle the worker and all installed package dependencies before entering
+ * bwrap. Every Bun.build output (entry, chunks, and assets) is staged beneath
+ * one private directory addressed by a canonical manifest digest; nothing is
+ * written into the exact-head worktree.
+ */
+export async function buildGjcProductionTreeWorkerBundle(workerPath: string, sdkStatePath: string): Promise<GjcProductionTreeWorkerBundle> {
+  if (typeof workerPath !== "string" || workerPath.length === 0 || workerPath.includes("\0") || !workerPath.startsWith("/")) throw new Error("native worker bundle source must be an absolute path");
+  if (typeof sdkStatePath !== "string" || sdkStatePath.length === 0 || sdkStatePath.includes("\0") || !sdkStatePath.startsWith("/")) throw new Error("native worker bundle state path must be an absolute path");
+  const source = resolve(workerPath);
+  const stateRoot = resolve(sdkStatePath);
+  const sourceStats = await lstat(source).catch((error) => { throw new Error(`native worker bundle source is unavailable: ${String(error)}`); });
+  if (sourceStats.isSymbolicLink() || !sourceStats.isFile()) throw new Error("native worker bundle source must be a regular file");
+  await privateDirectory(stateRoot, "native worker bundle state root");
+  const bundleRoot = join(stateRoot, WORKER_BUNDLE_DIRECTORY);
+  await privateDirectory(bundleRoot, "native worker bundle directory");
+
+  let build: Bun.BuildOutput;
+  try {
+    build = await Bun.build({
+      entrypoints: [source],
+      target: "bun",
+      format: "esm",
+      splitting: false,
+      packages: "bundle",
+      external: [],
+      plugins: [{
+        name: "disable-unreachable-legacy-plugin-loader",
+        setup(builder) {
+          builder.onLoad({ filter: /legacy-pi-compat\.ts$/ }, () => ({
+            loader: "ts",
+            contents: `export function installLegacyPiSpecifierShim(): void {}\nexport async function loadLegacyPiModule(): Promise<never> { throw new Error("legacy plugin loading is disabled in the review-tree sandbox"); }`,
+          }));
+        },
+      }, {
+        name: "disable-unreachable-document-converter",
+        setup(builder) {
+          builder.onLoad({ filter: /node_modules\/markit-ai\// }, () => ({
+            loader: "js",
+            contents: `export class Markit { async convertFile() { throw new Error("document conversion is disabled in the review-tree sandbox"); } async convert() { throw new Error("document conversion is disabled in the review-tree sandbox"); } }`,
+          }));
+        },
+      }],
+      // The SDK contains an opaque user-eval import.  Eval is not in the
+      // worker's closed tool catalog, so preserve that unreachable hook while
+      // requiring every static package dependency to be bundled.
+      allowUnresolved: [""],
+      throw: false,
+      env: "disable",
+      sourcemap: "none",
+      minify: false,
+      naming: { entry: WORKER_BUNDLE_FILENAME, chunk: "chunks/[name]-[hash].[ext]", asset: "assets/[name]-[hash].[ext]" },
+    });
+  } catch (error) {
+    throw new Error(`native worker bundle build failed closed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!build.success || build.outputs.length === 0) {
+    throw new Error(`native worker bundle build failed closed: ${buildDiagnostics(build.logs)} outputs=${JSON.stringify(build.outputs.map(item => ({ kind: item.kind, path: item.path, size: item.size })))}`);
+  }
+  const entryOutputs = build.outputs.filter((item) => item.kind === "entry-point");
+  if (entryOutputs.length !== 1) throw new Error(`native worker bundle build failed closed: expected one entry point, got ${entryOutputs.length}`);
+  const buildRoot = outputBuildRoot(build.outputs.map((item) => item.path));
+  const stagedOutputs: Array<GjcProductionTreeWorkerBundleOutput & { readonly data: Uint8Array }> = [];
+  let totalBytes = 0;
+  for (const output of build.outputs) {
+    let data: Uint8Array;
+    try { data = new Uint8Array(await output.arrayBuffer()); }
+    catch (error) { throw new Error(`native worker bundle build failed closed while reading output: ${error instanceof Error ? error.message : String(error)}`); }
+    totalBytes += data.byteLength;
+    if (totalBytes > MAX_WORKER_BUNDLE_BYTES) throw new Error(`native worker bundle outputs exceed ${MAX_WORKER_BUNDLE_BYTES} bytes`);
+    stagedOutputs.push({ path: bundleRelativePath(buildRoot, output.path), kind: output.kind, digest: createHash("sha256").update(data).digest("hex"), bytes: data.byteLength, data });
+  }
+  const nativeRoot = resolve(process.cwd(), "node_modules", "@gajae-code", "natives-linux-x64", "native");
+  for (const filename of ["pi_natives.linux-x64-modern.node", "pi_natives.linux-x64-baseline.node"]) {
+    const nativePath = join(nativeRoot, filename);
+    const data = new Uint8Array(await readFile(nativePath).catch((error) => { throw new Error(`native worker bundle is missing ${filename}: ${String(error)}`); }));
+    totalBytes += data.byteLength;
+    if (totalBytes > MAX_WORKER_BUNDLE_BYTES) throw new Error(`native worker bundle outputs exceed ${MAX_WORKER_BUNDLE_BYTES} bytes`);
+    stagedOutputs.push({ path: `native/${filename}`, kind: "asset", digest: createHash("sha256").update(data).digest("hex"), bytes: data.byteLength, data });
+  }
+  const entryPath = bundleRelativePath(buildRoot, entryOutputs[0]!.path);
+  if (entryPath !== WORKER_BUNDLE_FILENAME) throw new Error(`native worker bundle entry must be ${WORKER_BUNDLE_FILENAME}, got ${entryPath}`);
+  if (stagedOutputs.find((output) => output.path === entryPath)?.bytes === 0) throw new Error("native worker bundle entry is empty");
+  const manifestOutputs = stagedOutputs.map(({ path, kind, digest, bytes }) => ({ path, kind, digest, bytes })).sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+  const manifestText = canonicalizeJson({ schemaVersion: 1, entryPath, outputs: manifestOutputs } as unknown as JsonValue);
+  const digest = sha256Hex(manifestText);
+  const bundleDirectory = join(bundleRoot, digest);
+  const entryBundlePath = join(bundleDirectory, entryPath);
+  const manifestPath = join(bundleDirectory, "manifest.json");
+  if (await verifyExistingBundle(bundleDirectory, digest)) return Object.freeze({ digest, rootPath: bundleDirectory, entryPath: entryBundlePath, manifestPath, outputs: manifestOutputs, bytes: totalBytes });
+
+  const stagingDirectory = await mkdtemp(join(bundleRoot, ".staging-"));
+  try {
+    await chmod(stagingDirectory, 0o700);
+    for (const output of stagedOutputs) {
+      const stagingPath = join(stagingDirectory, output.path);
+      await mkdir(dirname(stagingPath), { recursive: true, mode: 0o700 });
+      await writeFile(stagingPath, output.data, { flag: "wx", mode: 0o400 });
+      await chmod(stagingPath, 0o400);
+    }
+    await writeFile(join(stagingDirectory, "manifest.json"), manifestText, { flag: "wx", mode: 0o400 });
+    try {
+      await rename(stagingDirectory, bundleDirectory);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+      if (!(await verifyExistingBundle(bundleDirectory, digest))) throw new Error("content-addressed worker bundle staging raced with an incomplete bundle");
+    }
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true });
+  }
+  if (!(await verifyExistingBundle(bundleDirectory, digest))) throw new Error("content-addressed worker bundle was not durably staged");
+  return Object.freeze({ digest, rootPath: bundleDirectory, entryPath: entryBundlePath, manifestPath, outputs: manifestOutputs, bytes: totalBytes });
+}
+
+/**
+ * Install the only agent definition that the isolated SDK may discover.
+ *
+ * The exact-head worktree is a read-only mount.  Agent discovery therefore
+ * lives below the dedicated writable SDK state root instead of creating (or
+ * validating) a project `.gjc` directory in the source tree.
+ */
+async function provisionReviewLaneAgentDefinition(sdkStatePath: string): Promise<void> {
+  const serviceAgentRoot = resolve(sdkStatePath, "service-agent");
+  const sdkAgentRoot = resolve(serviceAgentRoot, "agent");
+  const agentsDir = resolve(sdkAgentRoot, "agents");
+  const definitionPath = resolve(agentsDir, "review-lane.md");
+  for (const directory of [serviceAgentRoot, sdkAgentRoot, agentsDir]) {
+    try {
+      const stats = await lstat(directory);
+      const uid = process.getuid?.();
+      if (stats.isSymbolicLink() || !stats.isDirectory() || (uid !== undefined && stats.uid !== uid) || (stats.mode & 0o077) !== 0) throw new Error("review-lane service agent root is not a private directory");
+    } catch (error) {
+      if (!(error instanceof Error) || !((error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+    }
+  }
+  try {
+    const stats = await lstat(definitionPath);
+    const uid = process.getuid?.();
+    if (stats.isSymbolicLink() || !stats.isFile() || (uid !== undefined && stats.uid !== uid)) throw new Error("review-lane agent definition is not a private regular file");
+    const existing = await readFile(definitionPath, "utf8");
+    if (existing !== GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2) {
+      const replacement = resolve(agentsDir, `.review-lane-${randomUUID()}.tmp`);
+      await writeFile(replacement, GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2, { encoding: "utf8", mode: 0o400, flag: "wx" });
+      await rename(replacement, definitionPath);
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || !((error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
+    try {
+      await writeFile(definitionPath, GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2, { encoding: "utf8", mode: 0o444, flag: "wx" });
+    } catch (writeError) {
+      if (!(writeError instanceof Error) || !((writeError as NodeJS.ErrnoException).code === "EEXIST")) throw writeError;
+      const existing = await readFile(definitionPath, "utf8");
+      if (existing !== GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2) throw new Error("review-lane agent definition conflicts with the service-owned catalog");
+    }
+  }
+  await chmod(definitionPath, 0o444);
+}
+
+export function sanitizeHostModelEvent(value: unknown, path = "event"): JsonValue {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "string") return value.replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, 64_000);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError(`${path} contains a non-finite number`);
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((item, index) => item === undefined ? null : sanitizeHostModelEvent(item, `${path}[${index}]`));
+  if (typeof value !== "object") throw new TypeError(`${path} is not JSON data`);
+  const output: Record<string, JsonValue> = {};
+  const source = value as Record<string, unknown>;
+  const modelMessage = typeof source.role === "string" && (typeof source.provider === "string" || typeof source.model === "string");
+  for (const [key, child] of Object.entries(source)) {
+    const safeKey = key.replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, 256);
+    if (safeKey === "provenance" || safeKey === "providerPayload" || child === undefined) continue;
+    if (Object.hasOwn(output, safeKey)) throw new TypeError(`${path} contains colliding object keys after text sanitization`);
+    output[safeKey] = modelMessage && safeKey === "provider" ? "parang"
+      : modelMessage && safeKey === "model" ? "tree-broker-v2"
+      : modelMessage && safeKey === "api" ? "openai-completions"
+      : sanitizeHostModelEvent(child, `${path}.${safeKey}`);
+  }
+  return output;
+}
+import {
+  createGjcReviewTreeStateRoot,
+  runGjcReviewTreeSandbox,
+  type GjcReviewTreeSandboxProcess,
+  type GjcReviewTreeSandboxSpawner,
+} from "../providers/gjc-review-tree-sandbox.js";
+
+/** Host-only model authority for native review trees. */
+export interface GjcHostModelTransport {
+  readonly preset: string;
+  stream(request: Readonly<{
+    allocationId: string; generation: string; snapshotDigest: string;
+    protocolSessionId: string; protocolTaskId: string; requestId: number;
+    context: JsonValue; maxTokens: number; signal: AbortSignal;
+  }>): AsyncIterable<JsonValue>;
+}
+
+const readAsync = promisify(read);
+const writeAsync = promisify(write);
+
+export interface GjcProductionTreeLauncherInput {
+  readonly repositories: Repositories;
+  readonly tree: ReviewAgentTreeV2;
+  readonly snapshot: ReviewFactSnapshotV1;
+  readonly worktreePath: string;
+  readonly factsPath: string;
+  readonly statePath: string;
+  readonly workerPath: string;
+  readonly bwrapPath: string;
+  readonly modelTransport: GjcHostModelTransport;
+  readonly actionKeyForCandidate?: (candidate: ReviewTreeSynthesisCandidateV2) => string;
+  /** Host-rendered publication bytes are sealed with the native action row. */
+  readonly publication?: Readonly<{ readonly jobId?: string; readonly bodyForCandidate: (candidate: ReviewTreeSynthesisCandidateV2) => string }>;
+  readonly evidenceEpoch: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+  readonly descriptionIdentity?: PublicationDescriptionIdentityInput;
+  readonly limits?: Partial<TreeProtocolLimitsV2>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly spawn?: GjcReviewTreeSandboxSpawner;
+  readonly onWorkerStarted?: (pid: number) => void;
+  readonly onWorkerExited?: (pid: number) => void;
+}
+
+export interface GjcProductionTreeLauncherResult {
+  readonly tree: ReviewAgentTreeV2;
+  readonly recovery: TreeRecoverySnapshotV2;
+  readonly masterSessionId?: string;
+  readonly masterSessionFile: string;
+  readonly candidate?: ReviewTreeSynthesisCandidateV2;
+  readonly acceptedSynthesisDigest?: string;
+  readonly publicationIntentId?: string;
+  readonly exitCode: number;
+}
+
+function frameRead(fd: number, maxBytes: number): Promise<Uint8Array | undefined> {
+  const operation = async (): Promise<Uint8Array | undefined> => {
+    const header = Buffer.alloc(4);
+    let offset = 0;
+    while (offset < header.length) {
+      try {
+        const result = await readAsync(fd, header, offset, header.length - offset, null);
+        if (result.bytesRead === 0) {
+          if (offset === 0) return undefined;
+          throw new Error("tree broker closed during frame header");
+        }
+        offset += result.bytesRead;
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1));
+          continue;
+        }
+        throw error;
+      }
+    }
+    const size = header.readUInt32BE(0);
+    if (size > maxBytes - 4) throw new Error("tree broker sent an oversized frame");
+    const frame = Buffer.alloc(size + 4);
+    header.copy(frame);
+    offset = 4;
+    while (offset < frame.length) {
+      try {
+        const result = await readAsync(fd, frame, offset, frame.length - offset, null);
+        if (result.bytesRead <= 0) throw new Error("tree broker closed during frame");
+        offset += result.bytesRead;
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1));
+          continue;
+        }
+        throw error;
+      }
+    }
+    return frame;
+  };
+  return operation();
+}
+
+async function frameWrite(fd: number, frame: Uint8Array): Promise<void> {
+  for (let offset = 0; offset < frame.byteLength;) {
+    try {
+      const result = await writeAsync(fd, frame, offset, frame.byteLength - offset, null);
+      if (result.bytesWritten <= 0) throw new Error("tree broker closed while writing");
+      offset += result.bytesWritten;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function boundedCandidate(value: unknown): ReviewTreeSynthesisCandidateV2 {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("native synthesis candidate must be an object");
+  const candidate = value as Record<string, unknown>;
+  if (Object.keys(candidate).sort().join(",") !== "axisVerdicts,coverage,evidenceDigest,findings,limitations,summary") throw new Error("native synthesis candidate is malformed");
+  if (typeof candidate.summary !== "string" || candidate.summary.length === 0 || Buffer.byteLength(candidate.summary, "utf8") > MAX_REVIEW_TREE_TEXT_BYTES_V2 || !Array.isArray(candidate.findings) || candidate.findings.length > MAX_REVIEW_TREE_FINDINGS_V2 || !Array.isArray(candidate.limitations) || candidate.limitations.length > MAX_REVIEW_TREE_LIMITATIONS_V2 || typeof candidate.coverage !== "object" || candidate.coverage === null || Array.isArray(candidate.coverage) || typeof candidate.axisVerdicts !== "object" || candidate.axisVerdicts === null || Array.isArray(candidate.axisVerdicts) || typeof candidate.evidenceDigest !== "string" || !/^[0-9a-f]{64}$/i.test(candidate.evidenceDigest)) throw new Error("native synthesis candidate is malformed");
+  if (Buffer.byteLength(canonicalizeJson(candidate as unknown as JsonValue), "utf8") > MAX_REVIEW_TREE_CANDIDATE_BYTES_V2 || Buffer.byteLength(canonicalizeJson(candidate.findings as unknown as JsonValue[]), "utf8") > MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2 * 4) throw new Error("native synthesis candidate is too large");
+  const coverage = candidate.coverage as Record<string, unknown>;
+  const axisVerdicts = candidate.axisVerdicts as Record<string, unknown>;
+  if (Object.keys(coverage).sort().join(",") !== REVIEW_TREE_LANES_V2.join(",") || Object.keys(axisVerdicts).sort().join(",") !== REVIEW_TREE_LANES_V2.join(",")) throw new Error("native synthesis candidate lane maps are malformed");
+  for (const lane of REVIEW_TREE_LANES_V2) {
+    if (typeof coverage[lane] !== "string" || coverage[lane].length === 0 || Buffer.byteLength(coverage[lane], "utf8") > 2_000 || axisVerdicts[lane] !== "APPROVED" && axisVerdicts[lane] !== "CHANGES_REQUESTED") throw new Error("native synthesis candidate lane maps are malformed");
+  }
+  for (const limitation of candidate.limitations) if (typeof limitation !== "string" || limitation.length === 0 || Buffer.byteLength(limitation, "utf8") > 1_000) throw new Error("native synthesis candidate limitations are malformed");
+  return candidate as unknown as ReviewTreeSynthesisCandidateV2;
+}
+
+function candidateActionKey(candidate: ReviewTreeSynthesisCandidateV2, supplied: ((candidate: ReviewTreeSynthesisCandidateV2) => string) | undefined): string {
+  const explicit = supplied?.(candidate);
+  if (explicit !== undefined) return explicit;
+  const changes = REVIEW_TREE_LANES_V2.some((lane) => candidate.axisVerdicts[lane] === "CHANGES_REQUESTED");
+  return `publish:${changes ? "CHANGES_REQUESTED" : "APPROVED"}`;
+}
+
+function snapshotValue(snapshot: ReviewFactSnapshotV1, lane: ReviewTreeLaneV2, operation: string, path: string | undefined, offset: number | undefined, length: number | undefined): JsonValue {
+  if (operation === "manifest") return snapshot.manifest;
+  if (operation === "ci_summary") return snapshot.ciSummary;
+  if (operation === "pr_metadata") return snapshot.prMetadata;
+  if (operation === "intent_projection") {
+    if (lane !== "A1" || snapshot.intentProjection === undefined) throw new Error("intent projection is restricted to A1");
+    return snapshot.intentProjection as unknown as JsonValue;
+  }
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset! < 0 || length! < 1 || length! > 1_000_000) throw new Error("native evidence read requires a bounded range");
+  const bytes = operation === "read_diff" ? snapshot.diff : snapshot.files.get(path ?? "");
+  if (bytes === undefined) return { available: false, path: path ?? "", encoding: "utf8", offset: offset!, bytesRead: 0, eof: true, text: "" };
+  const end = Math.min(bytes.byteLength, offset! + length!);
+  return { available: true, ...(path === undefined ? {} : { path }), encoding: "utf8", offset: offset!, bytesRead: end - offset!, eof: end >= bytes.byteLength, text: new TextDecoder().decode(bytes.subarray(offset!, end)) };
+}
+
+async function stageReviewTreeFacts(root: string, snapshot: ReviewFactSnapshotV1): Promise<void> {
+  await rm(root, { recursive: true, force: true });
+  await mkdir(join(root, "files"), { recursive: true, mode: 0o700 });
+  await Promise.all([
+    writeFile(join(root, "manifest.json"), canonicalizeJson(snapshot.manifest), { mode: 0o600 }),
+    writeFile(join(root, "diff.patch"), snapshot.diff, { mode: 0o600 }),
+    writeFile(join(root, "ci-summary.json"), canonicalizeJson(snapshot.ciSummary), { mode: 0o600 }),
+    writeFile(join(root, "pr-metadata.json"), canonicalizeJson(snapshot.prMetadata), { mode: 0o600 }),
+    ...(snapshot.intentProjection === undefined ? [] : [writeFile(join(root, "intent-projection.json"), canonicalizeJson(snapshot.intentProjection as unknown as JsonValue), { mode: 0o600 })]),
+    writeFile(join(root, "coverage-authority.json"), canonicalizeJson(Object.fromEntries(REVIEW_TREE_LANES_V2.map(lane => [lane, stagedCoverageAuthority(snapshot, lane)])) as unknown as JsonValue), { mode: 0o600 }),
+  ]);
+  for (const [path, bytes] of snapshot.files) {
+    const target = resolve(root, "files", path);
+    if (relative(resolve(root, "files"), target).startsWith("..")) throw new Error("review fact path escaped the staged root");
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, bytes, { mode: 0o600 });
+  }
+}
+
+function stagedCoverageAuthority(snapshot: ReviewFactSnapshotV1, lane: ReviewTreeLaneV2): Readonly<{ complete: true; missingCoverage: readonly []; receiptsDigest: string }> {
+  const receipts: JsonValue[] = [
+    { operation: "manifest", digest: sha256Hex(canonicalizeJson(snapshot.manifest)) },
+    { operation: "pr_metadata", digest: sha256Hex(canonicalizeJson(snapshot.prMetadata)) },
+    { operation: "ci_summary", digest: sha256Hex(canonicalizeJson(snapshot.ciSummary)) },
+    { operation: "read_diff", offset: 0, bytesRead: snapshot.diff.byteLength, eof: true, digest: createHash("sha256").update(snapshot.diff).digest("hex") },
+    ...[...snapshot.files.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([path, bytes]) => ({ operation: "read_file", path, offset: 0, bytesRead: bytes.byteLength, eof: true, digest: createHash("sha256").update(bytes).digest("hex") } as unknown as JsonValue)),
+  ];
+  if (lane === "A1" && snapshot.intentProjection !== undefined) receipts.push({ operation: "intent_projection", digest: sha256Hex(canonicalizeJson(snapshot.intentProjection as unknown as JsonValue)) });
+  return Object.freeze({ complete: true, missingCoverage: [] as const, receiptsDigest: sha256Hex(canonicalizeJson(receipts)) });
+}
+
+function childIdentity(frame: ReviewTreeFrameV2): { readonly treeId: string; readonly attemptId: string; readonly descriptorDigest: string; readonly childSessionId: string; readonly taskId: string } {
+  if (frame.type !== "child_lifecycle" && frame.type !== "artifact_checkpoint") throw new Error("native tree frame is not child-scoped");
+  if (frame.type === "artifact_checkpoint") return { treeId: frame.treeAuthorityId, attemptId: frame.attemptId, descriptorDigest: frame.descriptorDigest, childSessionId: frame.artifact.terminalSdkSessionId, taskId: frame.artifact.terminalTaskId };
+  if (frame.event === "allocated") throw new Error("allocated lifecycle has no child identity");
+  if (frame.childSessionId === undefined || frame.taskId === undefined) throw new Error("native child lifecycle identity is incomplete");
+  return { treeId: frame.treeAuthorityId, attemptId: frame.attemptId, descriptorDigest: frame.descriptorDigest, childSessionId: frame.childSessionId, taskId: frame.taskId };
+}
+
+/**
+ * Launches one PR-scoped native master tree. All allocation, recovery,
+ * checkpoint, synthesis and publication-intent authority remains in the host
+ * repository; the sandbox only exchanges authenticated v2 frames.
+ */
+export async function runGjcProductionTree(input: GjcProductionTreeLauncherInput): Promise<GjcProductionTreeLauncherResult> {
+  if (input.tree.schemaVersion !== 2 || input.snapshot.digest !== input.tree.snapshotDigest) throw new Error("native tree launcher exact-head identity mismatch");
+  if (!input.tree.leaseToken) throw new Error("native tree launcher requires a live tree lease");
+  const statePath = resolve(input.tree.statePath ?? input.statePath);
+  const masterSessionFile = resolve(statePath, "master-session.jsonl");
+  let leaseToken = input.tree.leaseToken;
+  let leaseEpoch = input.tree.leaseEpoch;
+  createGjcReviewTreeStateRoot(statePath);
+  if (input.tree.masterSessionId !== undefined && !existsSync(masterSessionFile)) {
+    await writeFile(masterSessionFile, `${JSON.stringify({ type: "session", version: 5, id: input.tree.masterSessionId, timestamp: new Date().toISOString(), cwd: "/workspace" })}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  }
+  await provisionReviewLaneAgentDefinition(statePath);
+  const productionBunPath = resolveGjcProductionBunPath();
+  const workerBundle = await buildGjcProductionTreeWorkerBundle(input.workerPath, statePath);
+  await stageReviewTreeFacts(input.factsPath, input.snapshot);
+  const connectionId = randomUUID();
+  const connectionEpoch = input.tree.leaseEpoch;
+  let brokerFd: number | undefined;
+  let protocol: GjcReviewTreeProtocolV2 | undefined;
+  let masterSessionId: string | undefined;
+  let candidate: ReviewTreeSynthesisCandidateV2 | undefined;
+  let acceptedSynthesisDigest: string | undefined;
+  let publicationIntentId: string | undefined;
+  const descriptors = new Map<ReviewTreeLaneV2, AttemptDescriptorV2>();
+  const permitByAttempt = new Map<string, string>();
+  const modelAborters = new Map<string, AbortController>();
+  const modelEventSequences = new Map<string, number>();
+  const outboundSequences = new Map<string, number>();
+  let sendQueue: Promise<void> = Promise.resolve();
+  let requestCounter = 0;
+  let workerPid: number | undefined;
+
+  const hostFrame = (frame: Record<string, unknown>): Uint8Array => {
+    if (!protocol) throw new Error("native tree protocol is not initialized");
+    const streamId = String(frame.streamId);
+    const type = String(frame.type);
+    const fixed = type === "challenge" || type === "challenge_response" || type === "session_ready" || type === "session_ready_ack" || type === "recovery_snapshot";
+    const sequence = fixed ? Number(frame.sequence) : (outboundSequences.get(streamId) ?? 0);
+    const encoded = protocol.encode({ ...frame, sequence } as ReviewTreeFrameV2);
+    if (!fixed) outboundSequences.set(streamId, sequence + 1);
+    else outboundSequences.set(streamId, Math.max(outboundSequences.get(streamId) ?? 0, sequence + 1));
+    return encoded;
+  };
+  const send = async (frame: Record<string, unknown>): Promise<void> => {
+    const operation = sendQueue.then(async () => {
+      if (brokerFd === undefined) throw new Error("native tree broker is closed");
+      const streamId = String(frame.streamId);
+      const encoded = hostFrame(frame);
+      try { await frameWrite(brokerFd, encoded); }
+      finally { protocol?.sequencer.release(streamId, encoded.byteLength); }
+    });
+    sendQueue = operation.catch(() => {});
+    return await operation;
+  };
+  const recover = (): TreeRecoverySnapshotV2 => input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
+
+  const brokerLifecycle = async (child: GjcReviewTreeSandboxProcess): Promise<void> => {
+    workerPid = child.pid;
+    input.onWorkerStarted?.(child.pid);
+    brokerFd = Number(child.stdio[GJC_REVIEW_TREE_BROKER_FD_V2]);
+    if (!Number.isSafeInteger(brokerFd) || brokerFd < GJC_REVIEW_TREE_BROKER_FD_V2) throw new Error("native tree sandbox did not expose the parent broker endpoint for child FD-3");
+    protocol = new GjcReviewTreeProtocolV2({ treeAuthorityId: input.tree.id, connectionId, connectionEpoch, ...(input.limits === undefined ? {} : { limits: input.limits }) });
+    const challenge = GjcReviewTreeProtocolV2.challenge({ treeAuthorityId: input.tree.id, connectionId, connectionEpoch, authorityDigest: input.tree.authorityDigest, snapshotDigest: input.tree.snapshotDigest, ...(input.limits === undefined ? {} : { limits: input.limits }) });
+    const encodedChallenge = protocol.encode(challenge);
+    try { await frameWrite(brokerFd, encodedChallenge); }
+    finally { protocol.sequencer.release("control", encodedChallenge.byteLength); }
+    const responseBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
+    if (!responseBytes) throw new Error("native tree worker closed before challenge response");
+    const response = protocol.decode(responseBytes);
+    protocol.sequencer.release(response.streamId, responseBytes.byteLength);
+    if (response.type !== "challenge_response") throw new Error("native tree worker returned an invalid challenge response");
+    GjcReviewTreeProtocolV2.verifyChallengeResponse(challenge, response);
+    const readyBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
+    if (!readyBytes) throw new Error("native tree worker closed before session binding");
+    const ready = protocol.decode(readyBytes);
+    protocol.sequencer.release(ready.streamId, readyBytes.byteLength);
+    if (ready.type !== "session_ready") throw new Error("native tree worker did not bind a master session");
+    masterSessionId = ready.sdkMasterSessionId;
+    const bound = input.tree.masterSessionId === undefined
+      ? input.repositories.bindReviewAgentTreeMasterV2({ treeId: input.tree.id, masterSessionId, statePath, leaseToken, leaseEpoch })
+      : input.repositories.recoverExpiredReviewAgentTreeMasterV2({ treeId: input.tree.id, masterSessionId, statePath, leaseToken, leaseEpoch });
+    if (!bound.leaseToken) throw new Error("native tree master recovery did not return a lease token");
+    leaseToken = bound.leaseToken;
+    leaseEpoch = bound.leaseEpoch;
+    await send({ version: 2, type: "session_ready_ack", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "control", sequence: 3, sdkMasterSessionId: masterSessionId, authorityDigest: bound.authorityDigest, snapshotDigest: bound.snapshotDigest, limitsDigest: sha256Hex(canonicalizeJson(protocol.limits as unknown as JsonValue)) });
+    const recovery = recover();
+    // Seed the host-side descriptor fence before a resumed master relaunches
+    // recovered lanes. A durable SDK task may replay without another batch
+    // request; only descriptors in this authoritative snapshot are admitted.
+    for (const attempt of recovery.currentAttempts) descriptors.set(attempt.descriptor.lane, attempt.descriptor);
+    const sandboxRecovery = JSON.parse(JSON.stringify(recovery, (key, value) => key === "leaseToken" || key === "statePath" ? undefined : value)) as TreeRecoverySnapshotV2;
+    await send({ version: 2, type: "recovery_snapshot", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "control", sequence: 4, sdkMasterSessionId: masterSessionId, priorConnectionEpoch: input.tree.leaseEpoch, snapshot: sandboxRecovery });
+
+    for (;;) {
+      const bytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
+      if (!bytes) return;
+      const incoming = parseReviewTreeFrameV2(bytes);
+      if (incoming.type === "model_request" && incoming.role !== "master") {
+        if (incoming.lane === undefined || incoming.attemptId === undefined || incoming.childSessionId === undefined || incoming.taskId === undefined || incoming.descriptorDigest === undefined) throw new Error("native child model request is missing its route identity");
+        const descriptor = descriptors.get(incoming.lane);
+        if (!descriptor || descriptor.attemptId !== incoming.attemptId || descriptor.descriptorDigest !== incoming.descriptorDigest) throw new Error("native child model request does not match its host descriptor");
+        const route = { lane: incoming.lane, attemptId: incoming.attemptId, childSessionId: incoming.childSessionId, taskId: incoming.taskId, descriptorDigest: incoming.descriptorDigest };
+        try { protocol.registerStreamRoute(route); }
+        catch (error) {
+          if (descriptor.attempt <= 1) throw error;
+          protocol.replaceStreamRoute(route);
+        }
+      }
+      const frame = protocol.decode(bytes);
+      protocol.sequencer.release(frame.streamId, bytes.byteLength);
+      if (frame.type === "heartbeat") {
+        const heartbeatTree = input.repositories.readReviewAgentTreeV2(input.tree.id);
+        if (heartbeatTree === undefined) throw new Error("native tree disappeared during heartbeat");
+        if (heartbeatTree.state === "ADMITTED" || heartbeatTree.state === "RUNNING" || heartbeatTree.state === "SYNTHESIS_READY" || heartbeatTree.state === "SYNTHESIZING") {
+          input.repositories.renewReviewAgentTreeLeaseV2(input.tree.id, leaseToken, leaseEpoch);
+        } else if (heartbeatTree.state !== "FINALIZING" && heartbeatTree.state !== "COMPLETED") {
+          throw new Error("native tree heartbeat reached a terminal failed authority");
+        }
+        await send({ version: 2, type: "heartbeat_ack", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: frame.streamId, sequence: frame.sequence, sdkMasterSessionId: masterSessionId, leaseEpoch, counter: frame.counter });
+        continue;
+      }
+      if (frame.type === "recovery_snapshot") {
+        await send({ version: 2, type: "recovery_ack", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "control", sequence: 5, sdkMasterSessionId: masterSessionId, priorConnectionEpoch: frame.priorConnectionEpoch, lastDurableSequences: recover().lastDurableSequences });
+        continue;
+      }
+      if (frame.type === "model_request") {
+        const request = frame as ReviewTreeModelRequestFrameV2;
+        const aborter = new AbortController();
+        modelAborters.set(request.requestId, aborter);
+        const numericRequestId = requestCounter++;
+        void (async () => {
+          try {
+            for await (const event of input.modelTransport.stream({ allocationId: request.attemptId ?? input.tree.id, generation: input.tree.id, snapshotDigest: input.tree.snapshotDigest, protocolSessionId: connectionId, protocolTaskId: request.taskId ?? masterSessionId!, requestId: numericRequestId, context: request.context, maxTokens: request.maxTokens, signal: AbortSignal.any([input.signal ?? new AbortController().signal, aborter.signal]) })) {
+              const eventSequence = modelEventSequences.get(request.requestId) ?? 0;
+              modelEventSequences.set(request.requestId, eventSequence + 1);
+              await send({ version: 2, type: "model_event", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: request.streamId, sequence: 0, sdkMasterSessionId: masterSessionId, requestId: request.requestId, event: sanitizeHostModelEvent(event), eventSequence });
+            }
+            await send({ version: 2, type: "model_end", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: request.streamId, sequence: 0, sdkMasterSessionId: masterSessionId, requestId: request.requestId, reason: "stop" });
+          } catch {
+            try { await send({ version: 2, type: "model_end", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: request.streamId, sequence: 0, sdkMasterSessionId: masterSessionId, requestId: request.requestId, reason: "error" }); } catch { /* child teardown owns the terminal error */ }
+          } finally { modelAborters.delete(request.requestId); modelEventSequences.delete(request.requestId); }
+        })();
+        continue;
+      }
+      if (frame.type === "model_cancel") {
+        const cancel = frame as ReviewTreeModelCancelFrameV2;
+        modelAborters.get(cancel.requestId)?.abort();
+        await send({ version: 2, type: "model_cancelled", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: cancel.streamId, sequence: cancel.sequence, sdkMasterSessionId: masterSessionId, requestId: cancel.requestId, cause: cancel.cause });
+        continue;
+      }
+      if (frame.type === "attempt_batch_request") {
+        if (frame.snapshotDigest !== input.tree.snapshotDigest) throw new Error("native tree attempt batch has a stale snapshot");
+        const granted = input.repositories.allocateReviewTreeAttemptBatchV2({ treeId: input.tree.id, lanes: REVIEW_TREE_LANES_V2, snapshotDigest: input.tree.snapshotDigest, leaseToken, leaseEpoch, idempotencyKey: `batch:${input.tree.id}:${leaseEpoch}` });
+        for (const descriptor of granted) descriptors.set(descriptor.lane, descriptor);
+        await send({ version: 2, type: "attempt_batch_grant", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, descriptors: granted });
+        continue;
+      }
+      if (frame.type === "evidence_read") {
+        const value = snapshotValue(input.snapshot, frame.lane, frame.operation, frame.path, frame.offset, frame.length);
+        await send({ version: 2, type: "evidence_result", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: frame.streamId, sequence: frame.sequence, sdkMasterSessionId: masterSessionId, lane: frame.lane, attemptId: frame.attemptId, childSessionId: frame.childSessionId, taskId: frame.taskId, descriptorDigest: frame.descriptorDigest, requestId: frame.requestId, operation: frame.operation, resultDigest: sha256Hex(canonicalizeJson(value)), value, offset: frame.offset ?? 0, bytesRead: Buffer.byteLength(canonicalizeJson(value)), eof: true, ...(frame.path === undefined ? {} : { path: frame.path }) });
+        continue;
+      }
+      if (frame.type === "child_lifecycle") {
+        if (frame.event === "allocated") {
+          const descriptor = descriptors.get(frame.lane);
+          if (!descriptor || descriptor.attemptId !== frame.attemptId || descriptor.descriptorDigest !== frame.descriptorDigest || descriptor.launchNonce !== frame.launchNonce) throw new Error("native allocated lifecycle is foreign");
+        } else {
+          const identity = childIdentity(frame);
+          const permitId = permitByAttempt.get(identity.attemptId);
+          if (frame.event === "bound") input.repositories.bindReviewTreeAttemptV2({ treeId: input.tree.id, attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest, launchNonce: descriptors.get(frame.lane)?.launchNonce ?? "", childSessionId: identity.childSessionId, taskId: identity.taskId, leaseToken, leaseEpoch, ...(permitId === undefined ? {} : { permitId }) });
+          else {
+            if (frame.event === "terminal" && frame.status === undefined) throw new Error("native terminal lifecycle is missing status");
+            input.repositories.transitionReviewTreeAttemptV2({ treeId: input.tree.id, attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest, childSessionId: identity.childSessionId, taskId: identity.taskId, leaseToken, leaseEpoch, ...(frame.event === "terminal" ? { status: frame.status!, ...(frame.failureClass === undefined ? {} : { failureClass: frame.failureClass }) } : {}) });
+          }
+        }
+        continue;
+      }
+      if (frame.type === "artifact_checkpoint") {
+        const expectedCoverage = stagedCoverageAuthority(input.snapshot, frame.lane);
+        const expectedCoverageDigest = sha256Hex(canonicalizeJson(expectedCoverage as unknown as JsonValue));
+        if (canonicalizeJson(frame.artifact.coverageProof as unknown as JsonValue) !== canonicalizeJson(expectedCoverage as unknown as JsonValue) || frame.artifact.coverageProofDigest !== expectedCoverageDigest) {
+          throw new Error(`native lane ${frame.lane} coverage proof is not bound to the host snapshot traversal`);
+        }
+        input.repositories.checkpointReviewTreeArtifactV2({ treeId: input.tree.id, attemptId: frame.attemptId, descriptorDigest: frame.descriptorDigest, checkpointKey: frame.checkpointKey, artifactDigest: frame.artifactDigest, artifact: frame.artifact, leaseToken, leaseEpoch });
+        await send({ version: 2, type: "artifact_ack", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, lane: frame.lane, attemptId: frame.attemptId, checkpointKey: frame.checkpointKey, artifactDigest: frame.artifactDigest });
+        continue;
+      }
+      if (frame.type === "retry_request") {
+        let permit: ReturnType<Repositories["issueReviewTreeRetryPermitV2"]>;
+        try {
+          permit = input.repositories.issueReviewTreeRetryPermitV2({ treeId: input.tree.id, lane: frame.lane, priorAttemptId: frame.priorAttemptId, priorArtifactDigest: frame.priorArtifactDigest, failureClass: frame.failureClass, leaseToken, leaseEpoch, permitId: `retry:${input.tree.id}:${frame.lane}:${frame.priorAttemptId}:${frame.priorArtifactDigest}` });
+        } catch (error) {
+          permit = undefined;
+          const message = error instanceof Error ? error.message : String(error);
+          if (/COMPLETE|retryable|terminal/i.test(message)) {
+            await send({ version: 2, type: "retry_reject", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sdkMasterSessionId: masterSessionId, lane: frame.lane, priorAttemptId: frame.priorAttemptId, rejectCode: "not_retryable" });
+            continue;
+          }
+        }
+        if (!permit) {
+          await send({ version: 2, type: "retry_reject", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, lane: frame.lane, priorAttemptId: frame.priorAttemptId, rejectCode: "exhausted" });
+        } else {
+          descriptors.set(permit.descriptor.lane, permit.descriptor);
+          permitByAttempt.set(permit.descriptor.attemptId, permit.permitId);
+          await send({ version: 2, type: "retry_permit", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, lane: permit.lane, permitId: permit.permitId, priorAttemptId: permit.priorAttemptId, priorArtifactDigest: permit.priorArtifactDigest, descriptor: permit.descriptor, failureClass: permit.failureClass });
+        }
+        continue;
+      }
+      if (frame.type === "synthesis_request") {
+        const suppliedCandidate = boundedCandidate(frame.candidate);
+        const hostCandidate = input.repositories.reviewTreeSynthesisCandidateV2(input.tree.id);
+        const recoveredSynthesis = recover().synthesis;
+        const synthesis = recoveredSynthesis?.state === "SUBMITTED"
+          ? { id: recoveredSynthesis.id }
+          : input.repositories.allocateReviewTreeSynthesisV2(input.tree.id, leaseToken, leaseEpoch);
+        const suppliedCandidateDigest = sha256Hex(canonicalizeJson(suppliedCandidate as unknown as JsonValue));
+        const hostCompositionRequested = canonicalizeJson(suppliedCandidate as unknown as JsonValue) === canonicalizeJson(GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2 as unknown as JsonValue) && suppliedCandidateDigest === frame.candidateDigest.toLowerCase();
+        const submittedCandidate = hostCompositionRequested ? hostCandidate : suppliedCandidate;
+        const submittedCandidateDigest = sha256Hex(canonicalizeJson(submittedCandidate as unknown as JsonValue));
+        const submitted = input.repositories.submitReviewTreeSynthesisV2({ treeId: input.tree.id, synthesisAttemptId: synthesis.id, candidate: submittedCandidate, candidateDigest: submittedCandidateDigest, leaseToken, leaseEpoch });
+        const hostCandidateCanonical = canonicalizeJson(hostCandidate as unknown as JsonValue);
+        const suppliedCandidateCanonical = canonicalizeJson(suppliedCandidate as unknown as JsonValue);
+        const rejectionCode: SynthesisRejectionCodeV2 | undefined = hostCompositionRequested ? undefined : suppliedCandidateDigest !== frame.candidateDigest.toLowerCase()
+          ? "schema_invalid"
+          : suppliedCandidate.evidenceDigest !== hostCandidate.evidenceDigest
+          ? "evidence_digest_mismatch"
+          : REVIEW_TREE_LANES_V2.some((lane) => suppliedCandidate.axisVerdicts[lane] !== hostCandidate.axisVerdicts[lane])
+            ? "axis_verdict_mismatch"
+            : suppliedCandidateCanonical !== hostCandidateCanonical ? "summary_binding_mismatch" : undefined;
+        if (rejectionCode !== undefined) {
+          const rejected = input.repositories.rejectReviewTreeSynthesisV2(input.tree.id, submitted.id, rejectionCode, leaseToken, leaseEpoch);
+          await send({ version: 2, type: "synthesis_reject", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, synthesisAttemptId: frame.synthesisAttemptId, candidateDigest: frame.candidateDigest, rejectCode: rejected.state === "EXHAUSTED" ? "exhausted" : rejectionCode });
+          continue;
+        }
+        candidate = hostCandidate;
+        const hostCandidateDigest = sha256Hex(hostCandidateCanonical);
+        const accepted = input.repositories.acceptReviewTreeSynthesisV2({ treeId: input.tree.id, synthesisAttemptId: submitted.id, candidate, candidateDigest: hostCandidateDigest, acceptedSynthesisDigest: hostCandidateDigest, actionKey: candidateActionKey(candidate, input.actionKeyForCandidate), evidenceEpoch: input.evidenceEpoch, ...(input.requestEpoch === undefined ? {} : { requestEpoch: input.requestEpoch }), ...(input.ciFingerprint === undefined ? {} : { ciFingerprint: input.ciFingerprint }), ...(input.descriptionIdentity === undefined ? {} : { descriptionIdentity: input.descriptionIdentity as unknown as JsonValue }), ...(input.publication === undefined ? {} : { publicationBody: input.publication.bodyForCandidate(candidate), ...(input.publication.jobId === undefined ? {} : { publicationJobId: input.publication.jobId }) }), leaseToken, leaseEpoch });
+        acceptedSynthesisDigest = accepted.acceptedSynthesisDigest;
+        publicationIntentId = accepted.publicationIntentId;
+        await send({ version: 2, type: "synthesis_ack", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, synthesisAttemptId: frame.synthesisAttemptId, candidateDigest: hostCandidateDigest, acceptedSynthesisDigest: acceptedSynthesisDigest!, publicationIntentId: publicationIntentId! });
+        continue;
+      }
+      if (frame.type === "finalization_request") {
+        const current = input.repositories.readReviewAgentTreeV2(input.tree.id);
+        if (!current || current.acceptedSynthesisDigest !== frame.acceptedSynthesisDigest) throw new Error("native finalization request is foreign");
+        await send({ version: 2, type: "finalization_ack", treeAuthorityId: input.tree.id, connectionId, connectionEpoch, streamId: "master", sequence: 0, sdkMasterSessionId: masterSessionId, acceptedSynthesisDigest: frame.acceptedSynthesisDigest, publicationIdentityDigest: frame.publicationIdentityDigest, state: current.state === "COMPLETED" ? "COMPLETED" : current.state === "FINALIZING" ? "FINALIZING" : "CANCELLED" });
+      }
+    }
+  };
+
+  let result: Awaited<ReturnType<typeof runGjcReviewTreeSandbox>>;
+  try {
+    result = await runGjcReviewTreeSandbox({
+    treeId: input.tree.id,
+    authorityTuple: { authorityDigest: input.tree.authorityDigest, repositoryId: input.tree.repositoryId, pullRequestNumber: input.tree.pullRequestNumber, headSha: input.tree.headSha, baseSha: input.tree.baseSha, presetId: input.tree.presetId, reviewConfigId: input.tree.reviewConfigId, ...(input.tree.policyDigest === undefined ? {} : { policyDigest: input.tree.policyDigest }) },
+    snapshotDigest: input.tree.snapshotDigest,
+    readOnlyWorktreePath: input.worktreePath,
+    readOnlyFactsPath: input.factsPath,
+    writableSdkStatePath: statePath,
+    brokerFd: 3,
+    limits: input.limits ?? {},
+    workerPath: workerBundle.entryPath,
+    workerRootPath: workerBundle.rootPath,
+    bwrapPath: input.bwrapPath,
+    runtimePaths: [productionBunPath, "/usr", "/bin", "/lib", "/lib64"],
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    ...(input.spawn === undefined ? {} : { spawn: input.spawn }),
+    brokerLifecycle,
+    });
+  } finally {
+    if (workerPid !== undefined) input.onWorkerExited?.(workerPid);
+  }
+  if (result.exitCode !== 0) throw new Error(`native review tree worker exited with code ${result.exitCode}: ${result.stderr}`);
+  const finalTree = input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree;
+  return { tree: finalTree, recovery: input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id), ...(masterSessionId === undefined ? {} : { masterSessionId }), masterSessionFile, ...(candidate === undefined ? {} : { candidate }), ...(acceptedSynthesisDigest === undefined ? {} : { acceptedSynthesisDigest }), ...(publicationIntentId === undefined ? {} : { publicationIntentId }), exitCode: result.exitCode };
+}
+
+export const createGjcProductionTreeLauncher = runGjcProductionTree;
+export const launchGjcProductionTree = runGjcProductionTree;

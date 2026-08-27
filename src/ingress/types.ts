@@ -28,6 +28,7 @@ export interface ExactHeadReviewRequest {
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
   readonly intentProjection: PullRequestIntentProjectionV1;
+  readonly requestEpoch?: string;
   /** Explicit manual/chat requests remain authorized without a GitHub reviewer assignment. */
   readonly requestAuthority?: "assignment" | "manual";
 }

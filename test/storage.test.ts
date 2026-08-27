@@ -7,7 +7,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import { migrations } from "../src/storage/schema.js";
-import { classifyLanesExhaustion, descriptionIdentityIsCurrent, isControllerLanesExhaustedFailure, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent } from "../src/storage/repository-types.js";
+import { descriptionIdentityIsCurrent, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent } from "../src/storage/repository-types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 
 const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
@@ -18,61 +18,7 @@ const reviewIdentity = {
   projectionDigest: "e".repeat(64),
 };
 const legacyReviewIdentity = { baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId };
-
-test("controller lane exhaustion classifier is closed and precedence ordered", () => {
-  expect(isControllerLanesExhaustedFailure("controller_lanes_exhausted")).toBeTrue();
-  expect(classifyLanesExhaustion([
-    { lane: "A1", category: "timeout", retryable: true },
-    { lane: "A2", category: "transport_error", retryable: true },
-  ])).toMatchObject({ kind: "restartable", reason: "transient" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "transport_error", legacySignature: "lane_context_undefined_field_v1", rootError: "lane context is not JSON data", retryable: false }])).toMatchObject({ kind: "restartable", reason: "known_fixed_harness_defect" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "transport_error", legacySignature: "lane_context_undefined_field_v1", rootError: "lane context contains a non-JSON value", retryable: false }])).toMatchObject({ kind: "restartable", reason: "known_fixed_harness_defect" });
-  for (const rootError of ["lane context contains a non-JSON value", "lane context contains a non-finite number", "lane context contains a function", "lane context contains a symbol", "lane context contains a bigint"]) {
-    expect(classifyLanesExhaustion([{ lane: "A1", category: "transport_error", rootError, retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
-  }
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "completion_schema", retryable: true }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", rootCause: "HTTP 401 from provider", retryable: true }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_auth" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "assistant_error", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
-  expect(classifyLanesExhaustion([{ lane: "A1" }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_unclassified" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", retryable: true }, { lane: "A2", category: "protocol_violation", retryable: true }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", retryable: true }, { lane: "A2", category: "transport_error", legacySignature: "lane_context_undefined_field_v1", rootError: "lane context is not JSON data", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "timeout", retryable: true }])).toMatchObject({ kind: "restartable", reason: "transient" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_auth" });
-  expect(classifyLanesExhaustion([{ lane: "A1", category: "completion_schema", rootError: "schema mismatch", retryable: false }])).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
-});
-
-test("current job-owned generation wins over detached legacy evidence without cross-generation lane merging", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "generation-authority-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
-    repositories.upsertRepository(configured);
-    const headSha = "a".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7001, headSha, "PASSED", undefined, reviewIdentity);
-    if (!queued) throw new Error("generation authority fixture was not queued");
-    const claimed = repositories.claimNextReviewJob();
-    if (!claimed?.claimToken) throw new Error("generation authority fixture was not claimed");
-    repositories.failReviewJob(claimed.id, claimed.claimToken, "controller_lanes_exhausted", { phase: "controller", code: "controller_lanes_exhausted" }, { kind: "lane_exhausted", code: "controller_lanes_exhausted", detail: { phase: "controller", code: "controller_lanes_exhausted" }, retry: "none", phase: "controller" });
-    const timestamp = new Date().toISOString();
-    const insertGeneration = (generation: number, jobId: string | null, lanes: readonly string[], diagnostic: object): void => {
-      const sessionId = `generation-${generation}`;
-      database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, ?)")
-        .run(sessionId, configured.id, 7001, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, generation, `${sessionId}-task`, jobId, timestamp, timestamp);
-      for (const lane of lanes) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, ?, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)")
-        .run(`${sessionId}-${lane}`, sessionId, generation, lane, JSON.stringify(diagnostic), timestamp, timestamp, timestamp, `${sessionId}-protocol`, `${sessionId}-${lane}-protocol`, "d".repeat(64));
-    };
-    insertGeneration(1, null, ["A1", "A2", "A3", "A4", "A5"], { category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false });
-    insertGeneration(2, claimed.id, ["A1", "A2", "A3", "A4", "A5"], { category: "timeout", rootError: "temporary provider timeout", retryable: true });
-    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "restartable", reason: "transient" });
-    database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE id = ?").run("generation-2");
-    database.sqlite.query("DELETE FROM review_lane_allocations WHERE session_id IN (?, ?) AND lane IN ('A4', 'A5')").run("generation-1", "generation-2");
-    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "rejected", outcome: "restart_rejected_unclassified" });
-    insertGeneration(3, claimed.id, ["A1", "A2", "A3", "A4", "A5"], { category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false });
-    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "rejected", outcome: "restart_rejected_auth" });
-    database.sqlite.query("UPDATE review_lane_allocations SET terminal_json = ? WHERE session_id = ?").run(JSON.stringify({ category: "completion_schema", rootError: "schema mismatch", retryable: false }), "generation-3");
-    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "rejected", outcome: "restart_rejected_schema" });
-  } finally { database.close(); }
-});
+const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_field_v1";
 
 test("controller generation reservation and ownership evidence are durable and auditable", () => {
   const database = new ParangDatabase(":memory:");
@@ -253,87 +199,6 @@ test("fresh controller attempts can advance past terminal sessions without consu
   } finally { database.close(); }
 });
 
-test("legacy exhausted-budget jobs migrate once into a fresh normal attempt", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-recovery-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
-    repositories.upsertRepository(configured);
-    const headSha = "f".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 4602, headSha, "PASSED", undefined, reviewIdentity);
-    if (!queued) throw new Error("legacy recovery job was not queued");
-    const claimed = repositories.claimNextReviewJob();
-    if (!claimed?.claimToken) throw new Error("legacy recovery job was not claimed");
-    const generation = repositories.reserveControllerGeneration({
-      sessionId: "legacy-session",
-      jobId: claimed.id,
-      repositoryId: configured.id,
-      pullRequestNumber: 4602,
-      headSha,
-      baseSha: reviewIdentity.baseSha,
-      presetId: reviewIdentity.reviewConfigId,
-    });
-    database.sqlite.query("UPDATE review_sessions SET state = 'FAILED', job_id = NULL, finished_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), generation.sessionId);
-    repositories.failReviewJob(claimed.id, claimed.claimToken, `Review job ${claimed.id} exhausted its bounded controller generation restart budget`);
-    const snapshotId = repositories.recordCiSnapshot(configured.id, 4602, headSha, "PASSED");
-    expect(repositories.recoverLegacyControllerBudgetJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch: snapshotId })).toBe("legacy_recovered");
-    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({ state: "QUEUED", error: null });
-    expect(database.sqlite.query<{ state: string; job_id: string | null }, [string]>("SELECT state, job_id FROM review_sessions WHERE id = ?").get(generation.sessionId)).toEqual({ state: "FAILED", job_id: null });
-    expect(repositories.recoverLegacyControllerBudgetJob(claimed.id, snapshotId, 0, reviewIdentity.baseSha, snapshotId)).toBe("legacy_recovery_already_applied");
-    const fresh = repositories.claimNextReviewJob();
-    if (!fresh?.claimToken) throw new Error("migrated job was not claimed");
-    const replacement = repositories.reserveControllerGeneration({
-      sessionId: "fresh-legacy-session",
-      jobId: fresh.id,
-      repositoryId: configured.id,
-      pullRequestNumber: 4602,
-      headSha,
-      baseSha: reviewIdentity.baseSha,
-      presetId: reviewIdentity.reviewConfigId,
-    });
-    expect(replacement.generation).toBe(generation.generation + 1);
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')").get(fresh.id)).toEqual({ count: 1 });
-  } finally { database.close(); }
-});
-
-test("exhausted controller jobs restart atomically with fresh generation evidence", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "controller-restart-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
-    repositories.upsertRepository(configured);
-    const headSha = "d".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 4603, headSha, "PASSED", undefined, reviewIdentity);
-    if (!queued) throw new Error("restart fixture was not queued");
-    const claimed = repositories.claimNextReviewJob();
-    if (!claimed?.claimToken) throw new Error("restart fixture was not claimed");
-    const generation = repositories.reserveControllerGeneration({ jobId: claimed.id, repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, presetId: reviewIdentity.reviewConfigId, sessionId: "restart-old" });
-    for (const lane of ["A1", "A2", "A3", "A4", "A5"] as const) {
-      const allocation = repositories.resumeLaneAttempt({ jobId: claimed.id, repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, presetId: reviewIdentity.reviewConfigId, generation: generation.generation, sessionId: generation.sessionId, taskId: generation.taskId, lane, attempt: 1, maxAttempts: 2, protocolSessionNonce: `session-${lane}`, protocolLaneNonce: `lane-${lane}`, snapshotDigest: "e".repeat(64) });
-      if (allocation.kind !== "admitted") throw new Error(`lane ${lane} was not admitted`);
-      repositories.failLaneLaunch(allocation.allocation.id, allocation.allocation.leaseToken, { category: "timeout", rootError: "temporary provider timeout", retryable: true }, "temporary provider timeout");
-    }
-    const detail = { phase: "controller", code: "controller_lanes_exhausted", laneDiagnostics: ["A1", "A2", "A3", "A4", "A5"].map((lane) => ({ lane, category: "timeout", retryable: true })) } as const;
-    repositories.failReviewGeneration({ jobId: claimed.id, repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, presetId: reviewIdentity.reviewConfigId, generation: generation.generation }, "All review lanes exhausted their transient retry budgets; synthesis was not attempted", detail);
-    repositories.failReviewJob(claimed.id, claimed.claimToken, "All review lanes exhausted their transient retry budgets; synthesis was not attempted", detail, { kind: "lane_exhausted", code: "controller_lanes_exhausted", detail, retry: "none", phase: "controller" });
-    const snapshotId = repositories.recordCiSnapshot(configured.id, 4603, headSha, "PASSED");
-    const evidenceEpoch = repositories.getControllerRestartEvidenceEpoch(claimed.id, snapshotId, reviewIdentity.baseSha);
-    expect(repositories.controllerLanesExhaustionClassification(claimed.id)).toMatchObject({ kind: "restartable", reason: "transient" });
-    expect(repositories.dashboardStatus().jobs.find((job) => job.id === claimed.id)).toMatchObject({ restartable: true });
-    for (const intentState of ["PENDING", "DEFERRED"] as const) {
-      const intentEpoch = `${intentState.toLowerCase()}-${snapshotId}`;
-      repositories.upsertReviewPublicationIntent({ repositoryId: configured.id, pullRequestNumber: 4603, headSha, baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId, evidenceEpoch: intentEpoch, actionKey: `publish:APPROVED:${intentEpoch}`, verdict: "APPROVED", body: `restart guard <!-- parang:${intentEpoch} -->`, jobId: claimed.id, state: intentState });
-      expect(repositories.listRestartableExhaustedControllerJobs()).toHaveLength(0);
-      expect(repositories.restartExhaustedControllerJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch })).toBe("blocked_stale");
-      database.sqlite.query("DELETE FROM review_publication_intents WHERE job_id = ?").run(claimed.id);
-    }
-    expect(repositories.restartExhaustedControllerJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch })).toBe("restart_queued");
-    expect(database.sqlite.query<{ state: string; job_id: string | null }, [string]>("SELECT state, job_id FROM review_sessions WHERE id = ?").get(generation.sessionId)).toEqual({ state: "FAILED", job_id: null });
-    expect(repositories.restartExhaustedControllerJob({ jobId: claimed.id, ciSnapshotId: snapshotId, priority: 0, baseSha: reviewIdentity.baseSha, evidenceEpoch })).toBe("restart_already_applied");
-    expect(repositories.claimNextReviewJob()).toMatchObject({ id: claimed.id, state: "RUNNING" });
-  } finally { database.close(); }
-});
 
 test("CI schedules only a passed current head and delivery recording is idempotent", () => {
   const database = new ParangDatabase(":memory:");
@@ -436,7 +301,7 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     const migrated = new ParangDatabase(path);
     expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
     expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 44 });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 48 });
     migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
     expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
@@ -470,7 +335,7 @@ test("review description snapshots migrate, insert idempotently, and read only b
     const second = repositories.insertOrGetReviewDescriptionSnapshot({ ...input, observedAt: "2026-08-25T00:01:00.000Z" });
     expect(second).toEqual(first);
     expect(repositories.readReviewDescriptionSnapshot(input)).toEqual(first);
-    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 44 });
+    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 48 });
     expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get()).toEqual({ count: 1 });
     const stored = database.sqlite.query<{ projection_json: string }, [string]>("SELECT projection_json FROM review_description_snapshots WHERE repository_id = ?").get(repository.id);
     expect(stored?.projection_json.includes("suffix-not-retained")).toBeFalse();
@@ -716,7 +581,7 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
   try {
     const legacy = new Database(path, { create: true, strict: true });
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
-    for (const migration of migrations.slice(0, -2)) {
+    for (const migration of migrations.filter((candidate) => candidate.version < 44)) {
       legacy.exec(migration.sql);
       legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
     }
@@ -742,10 +607,10 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
     legacy.close();
 
     const migrated = new ParangDatabase(path);
-    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-live-unsealed")).toEqual({ state: "CANCELLED", completion_code: "description_changed" });
-    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-retry-unsealed")).toEqual({ state: "FAILED", completion_code: "description_changed" });
-    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-pending-unsealed")).toEqual({ state: "RELEASED", last_error: "description_changed" });
-    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-deferred-unsealed")).toEqual({ state: "RELEASED", last_error: "description_changed" });
+    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-live-unsealed")).toEqual({ state: "CANCELLED", completion_code: "orchestration_migration" });
+    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-retry-unsealed")).toEqual({ state: "FAILED", completion_code: "transient failure" });
+    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-pending-unsealed")).toEqual({ state: "RELEASED", last_error: "orchestration_migration" });
+    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-deferred-unsealed")).toEqual({ state: "RELEASED", last_error: "orchestration_migration" });
     expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get("legacy-reserved-unsealed")).toEqual({ state: "RELEASED" });
     expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_publication_intents WHERE id = ?").get("legacy-ambiguous-unsealed")).toEqual({ state: "AMBIGUOUS" });
     expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get("legacy-ambiguous-action")).toEqual({ state: "AMBIGUOUS" });
@@ -900,7 +765,7 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
 
     const reopened = new ParangDatabase(path);
     expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 5 });
-    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 44 });
+    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 48 });
     reopened.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -921,7 +786,7 @@ test("lane-context migration does not authorize generic failures created after m
     for (const lane of ["A1", "A2", "A3", "A4", "A5"]) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, 1, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)")
       .run(`post-migration-${lane}`, "post-migration-session", lane, JSON.stringify({ category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false }), timestamp, timestamp, timestamp, "post-migration-session-protocol", `post-migration-${lane}-protocol`, "d".repeat(64));
     expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("post-migration-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 0 });
-    expect(repositories.controllerLanesExhaustionClassification("post-migration-job")).toMatchObject({ kind: "rejected", outcome: "restart_rejected_deterministic" });
+    expect(isRetryableReviewFailure("lane context contains a non-JSON value", "controller_lanes_exhausted")).toBeFalse();
   } finally {
     database.close();
   }

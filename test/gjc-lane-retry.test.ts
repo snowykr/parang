@@ -72,7 +72,6 @@ test("durable resume adopts exact-head successes and never duplicates a live lan
     database.close();
   }
 });
-
 test("retry requires an exact host permit and exhausts only after the finite lane budget", () => {
   const { database, stores, request } = setup();
   try {
@@ -95,7 +94,6 @@ test("retry requires an exact host permit and exhausts only after the finite lan
     database.close();
   }
 });
-
 test("resume rejects stale policy/session/job identity and reaps an expired lane once", () => {
   const { database, stores, request, job } = setup();
   try {
@@ -109,67 +107,6 @@ test("resume rejects stale policy/session/job identity and reaps an expired lane
     database.sqlite.query("UPDATE review_sessions SET state = 'ADMITTED' WHERE id = ?").run(request.sessionId);
     database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", job.id);
     expect(stores.resumeLaneAttempt({ ...request, retryPermit: permit, attempt: 2 }).kind).toBe("invalid");
-  } finally {
-    database.close();
-  }
-});
-
-test("#4712 legacy recovery closes a canceled/mismatched generation and starts one fresh exact-head generation", () => {
-  const { database, stores, request, job, generation } = setup();
-  try {
-    const old = stores.resumeLaneAttempt({ ...request, snapshotDigest: "e".repeat(64) });
-    if (old.kind !== "admitted") throw new Error("legacy lane was not admitted");
-    database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = 'legacy worker canceled' WHERE id = ?").run(request.sessionId);
-    const recovered = stores.recoverLegacyControllerGeneration({
-      ...generation,
-      sessionId: request.sessionId,
-      snapshotDigest,
-      maxRestarts: 3,
-    });
-    expect(recovered.kind).toBe("restarted");
-    if (recovered.kind !== "restarted") return;
-    expect(recovered.generation).toBe(generation.generation + 1);
-    expect(database.sqlite.query<{ state: string; lease_token: string | null }, [string]>("SELECT state, lease_token FROM review_lane_allocations WHERE id = ?").get(old.allocation.id)).toEqual({ state: "FAILED", lease_token: null });
-    expect(database.sqlite.query<{ state: string; job_id: string | null }, [string]>("SELECT state, job_id FROM review_sessions WHERE id = ?").get(request.sessionId)).toEqual({ state: "CANCELLED", job_id: null });
-    expect(database.sqlite.query<{ state: string; job_id: string | null; generation: number }, [string]>("SELECT state, job_id, generation FROM review_sessions WHERE id = ?").get(recovered.sessionId)).toEqual({ state: "ADMITTED", job_id: job.id, generation: generation.generation + 1 });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(job.id)?.count).toBe(1);
-    expect(stores.recoverLegacyControllerGeneration({ ...generation, sessionId: request.sessionId, snapshotDigest })).toMatchObject({ kind: "rejected", reason: "legacy controller generation was already recovered" });
-    database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED' WHERE id = ?").run(recovered.sessionId);
-    const exhausted = stores.recoverLegacyControllerGeneration({
-      ...generation,
-      generation: recovered.generation,
-      sessionId: recovered.sessionId,
-      snapshotDigest: "f".repeat(64),
-      maxRestarts: 1,
-    });
-    expect(exhausted.kind).toBe("rejected");
-  } finally {
-    database.close();
-  }
-});
-
-test("legacy recovery preserves a live exact-head session with a matching lane snapshot", () => {
-  const { database, stores, request, generation } = setup();
-  try {
-    const admitted = stores.resumeLaneAttempt(request);
-    if (admitted.kind !== "admitted") throw new Error("lane was not admitted");
-    const result = stores.recoverLegacyControllerGeneration({ ...generation, sessionId: request.sessionId, snapshotDigest });
-    expect(result).toEqual({ kind: "valid" });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE repository_id = ?").get(request.repositoryId)?.count).toBe(1);
-  } finally {
-    database.close();
-  }
-});
-
-test("legacy recovery does not spend restart budget on a normal terminal lane-backed attempt", () => {
-  const { database, stores, request, generation, job } = setup();
-  try {
-    const admitted = stores.resumeLaneAttempt(request);
-    if (admitted.kind !== "admitted") throw new Error("lane was not admitted");
-    database.sqlite.query("UPDATE review_sessions SET state = 'FAILED', finished_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), request.sessionId);
-    expect(stores.recoverLegacyControllerGeneration({ ...generation, sessionId: request.sessionId, snapshotDigest })).toEqual({ kind: "valid" });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(job.id)?.count).toBe(0);
   } finally {
     database.close();
   }

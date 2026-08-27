@@ -27,22 +27,6 @@ const reviewObservationIdentity = (repositoryId: string, pullRequestNumber: numb
   ciFingerprint: "f".repeat(64),
 });
 
-function seedControllerLanesExhausted(database: ParangDatabase, repositories: Repositories, configured: typeof repository, pullRequestNumber: number, diagnostics: { readonly category: string; readonly rootError?: string; readonly retryable?: boolean }, generation = 1): { readonly jobId: string; readonly snapshotId: string } {
-  const baseSha = "b".repeat(40);
-  const queued = repositories.recordCiAndEnqueue(configured.id, pullRequestNumber, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, configured.reviewConfigId!));
-  if (!queued) throw new Error("exhausted controller fixture was not queued");
-  const claimed = repositories.claimNextReviewJob();
-  if (!claimed?.claimToken) throw new Error("exhausted controller fixture was not claimed");
-  repositories.failReviewJob(claimed.id, claimed.claimToken, "controller_lanes_exhausted", { phase: "controller", code: "controller_lanes_exhausted" }, { kind: "lane_exhausted", code: "controller_lanes_exhausted", detail: { phase: "controller", code: "controller_lanes_exhausted" }, retry: "none", phase: "controller" });
-  const timestamp = new Date().toISOString();
-  const sessionId = `${claimed.id}-generation-${generation}`;
-  database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, ?)")
-    .run(sessionId, configured.id, pullRequestNumber, headSha, baseSha, configured.reviewConfigId, generation, `${sessionId}-task`, claimed.id, timestamp, timestamp);
-  for (const lane of ["A1", "A2", "A3", "A4", "A5"]) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, ?, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)")
-    .run(`${sessionId}-${lane}`, sessionId, generation, lane, JSON.stringify({ lane, ...diagnostics }), timestamp, timestamp, timestamp, `${sessionId}-protocol`, `${sessionId}-${lane}-protocol`, "d".repeat(64));
-  const snapshotId = repositories.recordCiSnapshot(configured.id, pullRequestNumber, headSha, "PASSED");
-  return { jobId: claimed.id, snapshotId };
-}
 
 test("daemon configuration rejects removed Pi selectors", () => {
   expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" }))
@@ -264,77 +248,6 @@ test("dashboard retry maps runtime validation errors to a precise blocked outcom
   } finally { database.close(); }
 });
 
-test("dashboard retry migrates a legacy exhausted-budget job exactly once", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 4602, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId!));
-    if (!queued) throw new Error("expected legacy retry fixture job");
-    const claimed = repositories.claimNextReviewJob();
-    if (!claimed?.claimToken) throw new Error("expected legacy retry fixture claim");
-    repositories.failReviewJob(claimed.id, claimed.claimToken, `Review job ${claimed.id} exhausted its bounded controller generation restart budget`);
-    const snapshotId = repositories.recordCiSnapshot(repository.id, 4602, headSha, "PASSED");
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      retryReviewJobRequest: async () => ({ status: "requeued" as const, snapshotId, baseSha }),
-    };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
-    const ingress = { targets: durableGitHubTargets(repositories), reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {} }) };
-    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
-    expect(await controls.retry?.(claimed.id)).toBe("legacy_recovered");
-    expect(await controls.retry?.(claimed.id)).toBe("not_found");
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.legacy_controller_budget.recovered' AND subject = ?").get(claimed.id)).toEqual({ count: 1 });
-  } finally { database.close(); }
-});
-
-test("dashboard Restart uses the shared classifier, live guard, and durable idempotence", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const fixture = seedControllerLanesExhausted(database, repositories, repository, 4801, { category: "timeout", rootError: "temporary provider timeout", retryable: true });
-    let validationCalls = 0;
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      retryReviewJobRequest: async () => { validationCalls += 1; return { status: "requeued" as const, snapshotId: fixture.snapshotId, baseSha }; },
-    };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
-    const ingress = { targets: durableGitHubTargets(repositories), reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {} }) };
-    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
-    expect(await controls.retry?.(fixture.jobId)).toBe("restart_queued");
-    expect(await controls.retry?.(fixture.jobId)).toBe("restart_already_applied");
-    expect(validationCalls).toBe(1);
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(fixture.jobId)).toEqual({ count: 1 });
-  } finally { database.close(); }
-});
-
-test("dashboard Restart rejects deterministic/auth/schema generations before live validation", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    let validations = 0;
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      retryReviewJobRequest: async () => { validations += 1; return "blocked_stale" as const; },
-    };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
-    const ingress = { targets: durableGitHubTargets(repositories), reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {} }) };
-    const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
-    const authFixture = seedControllerLanesExhausted(database, repositories, repository, 4802, { category: "assistant_error", rootError: "HTTP 401 invalid API key", retryable: false });
-    const schemaRepository = { ...repository, id: "schema-repo", externalId: "schema", owner: "acme", name: "schema", reviewConfigId: repository.reviewConfigId };
-    repositories.upsertRepository(schemaRepository);
-    const schemaFixture = seedControllerLanesExhausted(database, repositories, schemaRepository, 4803, { category: "completion_schema", rootError: "schema mismatch", retryable: false });
-    expect(await controls.retry?.(authFixture.jobId)).toBe("restart_rejected_auth");
-    expect(await controls.retry?.(schemaFixture.jobId)).toBe("restart_rejected_schema");
-    expect(validations).toBe(0);
-  } finally { database.close(); }
-});
-
 test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -371,35 +284,6 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
   } finally { database.close(); }
 });
 
-test("lifecycle leaves exhausted controllers failed for an explicit dashboard retry", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const transient = seedControllerLanesExhausted(database, repositories, repository, 4901, { category: "timeout", rootError: "temporary timeout", retryable: true });
-    const rejected = seedControllerLanesExhausted(database, repositories, repository, 4902, { category: "completion_schema", rootError: "schema mismatch", retryable: false });
-    const backoff = seedControllerLanesExhausted(database, repositories, repository, 4903, { category: "timeout", rootError: "temporary timeout", retryable: true });
-    const budget = seedControllerLanesExhausted(database, repositories, repository, 4904, { category: "timeout", rootError: "temporary timeout", retryable: true });
-    const timestamp = new Date().toISOString();
-    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.controller_lanes.restarted', ?, '{}', ?)").run("backoff-audit", repository.id, backoff.jobId, timestamp);
-    for (const id of ["budget-a", "budget-b", "budget-c"]) database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.controller_lanes.restarted', ?, '{}', ?)").run(id, repository.id, budget.jobId, "2020-01-01T00:00:00.000Z");
-    const snapshots = new Map([[transient.jobId, transient.snapshotId], [rejected.jobId, rejected.snapshotId], [backoff.jobId, backoff.snapshotId], [budget.jobId, budget.snapshotId]]);
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      retryReviewJobRequest: async (job: { readonly id: string }) => ({ status: "requeued" as const, snapshotId: snapshots.get(job.id)!, baseSha }),
-      reconciliationIntervalMs: 60_000,
-      reviewPollIntervalMs: 60_000,
-    };
-    const stop = startDaemonLifecycle(repositories, runtime);
-    await stop.startupReady;
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(transient.jobId)).toEqual({ count: 0 });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(rejected.jobId)).toEqual({ count: 0 });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(backoff.jobId)).toEqual({ count: 1 });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.controller_lanes.restarted' AND subject = ?").get(budget.jobId)).toEqual({ count: 3 });
-    await stop();
-  } finally { database.close(); }
-});
 const reviewIdentity = reviewJobIdentity(baseSha, repository.reviewConfigId);
 const dispatchPassedReview = (repositories: Repositories) => async (observation: CiObservation): Promise<void> => {
   if (observation.baseSha === undefined || observation.reviewConfigId === undefined || observation.observedDescriptionDigest === undefined || observation.projectionDigest === undefined) return;
@@ -1312,13 +1196,13 @@ test("production refresh persists a closed exact head without querying checks", 
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
       modelTransport: { preset: "lunamaxxing", async *stream() {} },
-      seams: { launchLane: async () => { throw new Error("refresh test must not launch a review lane"); } },
+
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
         PARANG_BWRAP_PATH: "/usr/bin/bwrap",
         PARANG_GJC_SECCOMP_PROFILE: "/tmp/parang-gjc-seccomp",
-        PARANG_GJC_LANE_WORKER: "/tmp/parang-gjc-lane-worker",
+        PARANG_GJC_TREE_WORKER: "/tmp/parang-gjc-review-tree-worker",
         PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
       runner: async ({ args }) => {

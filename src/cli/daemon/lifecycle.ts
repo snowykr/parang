@@ -280,25 +280,6 @@ export function startDaemonLifecycle(
       if (outcome === "controller_requeued") runtime.metrics?.reconcile("poll", "success");
     }
   };
-  const recoverLegacyControllerBudgetJobs = async (): Promise<void> => {
-    if (runtime.retryReviewJobRequest === undefined) return;
-    for (const job of repositories.listLegacyControllerBudgetJobs(25)) {
-      if (stopped) break;
-      const stored = repositories.getEnabledRepository(job.repositoryId);
-      if (!stored || stored.reviewConfigId !== job.reviewConfigId) continue;
-      try {
-        const evidence = await runtime.retryReviewJobRequest(job, policyRepository(stored));
-        if (stopped) return;
-        if (typeof evidence === "string") continue;
-        const outcome = repositories.recoverLegacyControllerBudgetJob(job.id, evidence.snapshotId, job.priority, evidence.baseSha, evidence.snapshotId);
-        if (outcome === "legacy_recovered") runtime.metrics?.reconcile("poll", "success");
-      } catch (error) {
-        const kind = transientFailureKind(error);
-        if (kind) recordRateMetric(error);
-        diagnose("reconciliation", error);
-      }
-    }
-  };
   const reconcile = async (): Promise<void> => {
     if (stopped || reconciling) return;
     reconciling = true;
@@ -307,7 +288,6 @@ export function startDaemonLifecycle(
       runtime.metrics?.reconcile("poll", "success");
       if (runtime.rateLimitGate?.isBlocked()) return;
       await migrateLegacyPublicationStaleJobs();
-      await recoverLegacyControllerBudgetJobs();
       for (const action of repositories.listPublicationReconciliationActions()) {
         if (stopped) break;
         const repository = repositories.getEnabledRepository(action.repositoryId);
