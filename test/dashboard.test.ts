@@ -380,10 +380,15 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("history.replaceState(null,'','#'+name)");
   expect(page).toContain("selectTab(location.hash.slice(1)||'overview',false)");
   expect(page).toContain('id="metric-completed"');
+  expect(page).toContain('id="metric-inactive"');
+  expect(page).not.toContain('id="metric-ci"');
   expect(page).not.toContain('id="metric-concurrency"');
   expect(page.indexOf('id="metric-active"')).toBeLessThan(page.indexOf('id="metric-queued"'));
   expect(page.indexOf('id="metric-queued"')).toBeLessThan(page.indexOf('id="metric-completed"'));
-  expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-ci"'));
+  expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-inactive"'));
+  expect(page).toContain("const queued=cards.filter(item=>item.lane==='Queued').length");
+  expect(page).toContain("const inactive=cards.filter(item=>item.lane==='Inactive').length");
+  expect(page).not.toContain("const ci=cards.filter(");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("state.focusReturn");
   expect(page).toContain("item.pullRequestUrl");
