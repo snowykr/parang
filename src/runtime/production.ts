@@ -1,6 +1,6 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
-import { createGhGateway, type GhGateway, type PullRequestCheck } from "../github-user/gh-gateway.js";
+import { createGhGateway, type GhGateway, type OpenPullRequest, type PullRequestCheck, type PullRequestReview, type PullRequestReviewRequest } from "../github-user/gh-gateway.js";
 import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
@@ -69,6 +69,44 @@ export interface ProductionRuntimeOptions {
     readonly createWorktree?: typeof createControllerWorktree;
     readonly materializeSnapshot?: typeof materializeExactHeadSnapshot;
   }>;
+}
+
+export type ReviewRequestAuthorityDecision =
+  | Readonly<{ kind: "requested"; requestEpoch: string; reason: "no_current_head_review" | "current_head_review_dismissed" | "requested_after_current_head_review" }>
+  | Readonly<{ kind: "not_requested"; reason: "viewer_not_assigned" | "request_event_missing" | "current_head_review_effective" | "invalid_timestamp" }>;
+
+/** Resolves authenticated review authority for one exact PR head. */
+export function resolveReviewRequestAuthority(input: Readonly<{
+  viewerLogin: string;
+  pullRequestNumber: number;
+  headSha: string;
+  requestedPullRequests: readonly OpenPullRequest[];
+  requests: readonly PullRequestReviewRequest[];
+  reviews: readonly PullRequestReview[];
+}>): ReviewRequestAuthorityDecision {
+  const viewer = input.viewerLogin.toLowerCase();
+  const assigned = input.requestedPullRequests.find((pullRequest) =>
+    pullRequest.number === input.pullRequestNumber
+    && pullRequest.headSha.toLowerCase() === input.headSha.toLowerCase()
+    && pullRequest.requestedReviewers?.some((login) => login.toLowerCase() === viewer) === true);
+  if (assigned === undefined) return { kind: "not_requested", reason: "viewer_not_assigned" };
+  const viewerRequests = input.requests.filter((request) => request.login.toLowerCase() === viewer);
+  if (viewerRequests.length === 0) return { kind: "not_requested", reason: "request_event_missing" };
+  if (viewerRequests.some((request) => !Number.isFinite(Date.parse(request.requestedAt)))) return { kind: "not_requested", reason: "invalid_timestamp" };
+  const latestRequest = viewerRequests.reduce((latest, request) => Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest);
+  const currentHeadReviews = input.reviews.filter((review) => review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase());
+  if (currentHeadReviews.length === 0) return { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "no_current_head_review" };
+  const latestReview = currentHeadReviews.reduce((latest, review) => review.id > latest.id ? review : latest);
+  const reviewTime = Date.parse(latestReview.submittedAt);
+  if (!Number.isFinite(reviewTime)) return { kind: "not_requested", reason: "invalid_timestamp" };
+  if (latestReview.state.toUpperCase() === "DISMISSED") return { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "current_head_review_dismissed" };
+  return Date.parse(latestRequest.requestedAt) > reviewTime
+    ? { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "requested_after_current_head_review" }
+    : { kind: "not_requested", reason: "current_head_review_effective" };
+}
+
+export function reviewRequestEpochsConverge(liveEpoch: string, durableEpoch: string | undefined, expectedEpoch: string | undefined): boolean {
+  return expectedEpoch === undefined || (liveEpoch === expectedEpoch && durableEpoch === expectedEpoch);
 }
 
 /** Creates the production daemon runtime with authenticated GitHub and an isolated native review tree. */
@@ -143,31 +181,27 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     required(environment, "PARANG_GJC_TREE_WORKER");
   }
   const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
-  const newReviewRequestAt = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, requestedList: readonly { readonly number: number; readonly headSha: string }[], headSha?: string): Promise<string | undefined> => {
+  const reviewRequestDecision = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, requestedList: readonly OpenPullRequest[], headSha?: string): Promise<ReviewRequestAuthorityDecision> => {
     if (!gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-    const requested = requestedList
-      .find((pullRequest) => pullRequest.number === pullRequestNumber && (headSha === undefined || pullRequest.headSha.toLowerCase() === headSha.toLowerCase()));
-    if (!requested) return undefined;
+    const requested = requestedList.find((pullRequest) => pullRequest.number === pullRequestNumber && (headSha === undefined || pullRequest.headSha.toLowerCase() === headSha.toLowerCase()));
+    if (requested === undefined) return { kind: "not_requested", reason: "viewer_not_assigned" };
     const [requests, reviews] = await Promise.all([gateway.getPullRequestReviewRequests(pr), gateway.getPullRequestReviews(pr)]);
-    const latestRequest = requests.filter((request) => request.login.toLowerCase() === viewer.login.toLowerCase())
-      .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
-    if (!latestRequest) return undefined;
-    const latestReview = reviews.filter((review) => review.login.toLowerCase() === viewer.login.toLowerCase() && review.state.toUpperCase() !== "DISMISSED")
-      .sort((left, right) => Date.parse(right.submittedAt) - Date.parse(left.submittedAt))[0];
-    return latestReview === undefined || Date.parse(latestRequest.requestedAt) > Date.parse(latestReview.submittedAt) ? latestRequest.requestedAt : undefined;
+    const decision = resolveReviewRequestAuthority({ viewerLogin: viewer.login, pullRequestNumber, headSha: headSha ?? requested.headSha, requestedPullRequests: requestedList, requests, reviews });
+    options.metrics?.reviewRequestAuthority(decision.reason);
+    return decision;
   };
   const reviewRequestAuthority = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<{ readonly requested: boolean; readonly requestEpoch: string }> => {
     if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request evidence is unavailable");
     const requestedList = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
-    const requestEpoch = await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha);
-    return { requested: requestEpoch !== undefined, requestEpoch: requestEpoch ?? "" };
+    const decision = await reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha);
+    return decision.kind === "requested" ? { requested: true, requestEpoch: decision.requestEpoch } : { requested: false, requestEpoch: "" };
   };
   /** Final publication authority bypasses discovery's short-lived list cache. */
-  const hasNewReviewRequestFresh = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<boolean> => {
+  const freshReviewRequestAuthority = async (repository: Pick<RepositoryConfig, "owner" | "name">, pullRequestNumber: number, headSha?: string): Promise<ReviewRequestAuthorityDecision> => {
     if (!gateway.listReviewRequestedPullRequests) throw new Error("Authenticated GitHub review-request discovery is unavailable");
     const requestedList = await gateway.listReviewRequestedPullRequests({ owner: repository.owner, repo: repository.name });
-    return await newReviewRequestAt(repository, pullRequestNumber, requestedList, headSha) !== undefined;
+    return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha);
   };
   const sealedDescriptionIdentity = (repositoryId: string, pullRequestNumber: number, headSha: string, baseSha: string | undefined, observedDescriptionDigest: string | undefined, projectionDigest: string | undefined): PublicationDescriptionIdentityInput | undefined => {
     if (baseSha === undefined || observedDescriptionDigest === undefined || projectionDigest === undefined || !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest })) return undefined;
@@ -180,6 +214,21 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const durableRequestEpoch = (repositoryId: string, pullRequestNumber: number, headSha: string): string | undefined => {
     const request = options.repositories.listOpenReviewRequests(repositoryId).find((candidate) => candidate.pullRequestNumber === pullRequestNumber && candidate.headSha.toLowerCase() === headSha.toLowerCase());
     return request?.requestEpoch ?? request?.requestedAt;
+  };
+  const reviewRequestAuthorityIsCurrent = async (
+    repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
+    pullRequestNumber: number,
+    headSha: string,
+    expectedRequestEpoch?: string,
+  ): Promise<boolean> => {
+    const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha);
+    if (live.kind !== "requested") return false;
+    const durableEpoch = durableRequestEpoch(repository.id, pullRequestNumber, headSha);
+    const current = reviewRequestEpochsConverge(live.requestEpoch, durableEpoch, expectedRequestEpoch);
+    // Every gate with a sealed epoch checks the same live + durable invariant
+    // locally; the final publication verifier is defense in depth, not a substitute.
+    if (!current) options.metrics?.reviewRequestAuthority("epoch_mismatch");
+    return current;
   };
   /**
    * Establishes the complete host-owned publication tuple and returns the
@@ -213,8 +262,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     // by the publisher POST.
     const identity = await gateway.verifyUser();
     if (identity.login.length === 0) throw new Error("GitHub USER identity is empty");
-    if (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) throw new Error("Review request is no longer active");
-    if (expectedRequestEpoch !== undefined && durableRequestEpoch(repository.id, pullRequestNumber, headSha) !== expectedRequestEpoch) throw new Error("Review request epoch changed before publication");
+    if (!manualAuthority && !await reviewRequestAuthorityIsCurrent(repository, pullRequestNumber, headSha, expectedRequestEpoch)) throw new Error("Review request is no longer active or its epoch changed");
     await gateway.preflightFormalReview?.(pr);
     if (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) throw new Error("Review configuration changed before publication");
     if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) throw new Error("Controller policy changed before publication");
@@ -462,7 +510,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       return "blocked_stale";
     }
     if (observation.status === "CANCELLED") return "blocked_stale";
-    if (!manualAuthority && !await hasNewReviewRequestFresh(repository, job.pullRequestNumber, job.headSha)) return "blocked_stale";
+    if (!manualAuthority && !await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch)) return "blocked_stale";
     const snapshotId = options.repositories.recordCiSnapshot(repository.id, job.pullRequestNumber, job.headSha, observation.status, observation.sourceUrl, observation.running === true, observation.ciFingerprint);
     return { status: "requeued", snapshotId, baseSha: observation.baseSha };
   };
@@ -474,7 +522,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (storedReviewConfigId(repository) !== candidate.reviewConfigId) return { kind: "terminal", code: "review_config_changed", detail: { phase: "admission", code: "review_config_changed" } };
     if (candidate.policyDigest !== undefined && candidate.policyDigest !== policyDigest) return { kind: "terminal", code: "controller_policy_changed", detail: { phase: "admission", code: "controller_policy_changed" } };
     if (observed.state !== "OPEN" || observed.isDraft) return { kind: "terminal", code: "request_not_active", detail: { phase: "admission", code: "request_not_active" } };
-    if (!await hasNewReviewRequestFresh(repository, candidate.pullRequestNumber, candidate.headSha)) return { kind: "terminal", code: "request_not_active", detail: { phase: "admission", code: "request_not_active" } };
+    if (!await reviewRequestAuthorityIsCurrent(repository, candidate.pullRequestNumber, candidate.headSha, candidate.requestEpoch)) return { kind: "terminal", code: "request_not_active", detail: { phase: "admission", code: "request_not_active" } };
     const observation = await refreshCi(repository, candidate.pullRequestNumber, candidate.headSha);
     if (!observation || observation.headSha.toLowerCase() !== candidate.headSha.toLowerCase() || observation.baseSha === undefined) return { kind: "terminal", code: "head_changed", detail: { phase: "admission", code: "head_changed" } };
     if (observation.baseSha.toLowerCase() !== observed.baseRefOid.toLowerCase()) return { kind: "terminal", code: "base_changed", detail: { phase: "admission", code: "base_changed" } };
@@ -548,7 +596,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         if (typeof before.title !== "string" || typeof before.body !== "string") return false;
         const beforeDescription = createDescriptionObservationV1({ title: before.title, body: before.body });
         if (beforeDescription.observedDescriptionDigest !== observedDescriptionDigest || beforeDescription.projection.projectionDigest !== projectionDigest) return false;
-        if (!await hasNewReviewRequestFresh(repository, observation.pullRequestNumber, observation.headSha) || durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha) !== requestEpoch) return false;
+        if (!await reviewRequestAuthorityIsCurrent(repository, observation.pullRequestNumber, observation.headSha, requestEpoch)) return false;
         const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         const after = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber });
         return after.state === "OPEN" && !after.isDraft && after.headRefOid.toLowerCase() === observation.headSha.toLowerCase()
@@ -569,8 +617,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         // after the tuple is complete and before the POST.
         const identity = await gateway.verifyUser();
         if (identity.login.length === 0) throw new Error("GitHub USER identity is empty");
-        if (!await hasNewReviewRequestFresh(repository, observation.pullRequestNumber, observation.headSha)) throw new Error("Review request is no longer active");
-        if (durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha) !== requestEpoch) throw new Error("Review request epoch changed before publication");
+        if (!await reviewRequestAuthorityIsCurrent(repository, observation.pullRequestNumber, observation.headSha, requestEpoch)) throw new Error("Review request is no longer active or its epoch changed");
         await gateway.preflightFormalReview?.(pr);
         if (options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== observation.reviewConfigId) throw new Error("Review configuration changed before publication");
 
@@ -655,7 +702,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       const detail = { phase: "admission", code: "head_changed", reason: "Pull request is no longer the admitted exact head." } as const;
       return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "stale_head", "head_changed", detail, "none", "admission") };
     }
-    if (job.requestAuthority !== "manual" && !await hasNewReviewRequestFresh(repository, job.pullRequestNumber, job.headSha)) {
+    if (job.requestAuthority !== "manual" && !await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch)) {
       const detail = { phase: "admission", code: "request_not_active", reason: "Review request is no longer active for this exact head." } as const;
       return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "review_request_removed", "request_not_active", detail, "none", "admission") };
     }
@@ -789,9 +836,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           return { verdict: "OWNER_CONFIRMATION_REQUIRED", detail, completion: executionCompletion(job, "publication_reconciliation", "publication_ambiguous", detail, "publication", "reconciliation") };
         }
       }
-      const publication = await publishReview(recoveredVerdict, { repositories: options.repositories, repositoryId: repository.id, gateway: publicationGateway, pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha }, body: recoveredBody, commentOnSelfReview: repository.commentOnSelfReview ?? true, allowDraft: job.requestAuthority === "manual", actionKey: recoveredPublicationIntent.actionKey, evidenceEpoch: recoveredEvidenceEpoch, ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }), ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }), baseSha: job.baseSha, reviewConfigId: job.reviewConfigId, policyDigest, publicationIntentId: recoveredPublicationIntent.id, descriptionIdentity: { snapshotKey: recoveredPublicationIntent.descriptionSnapshotKey!, observedDescriptionDigest: recoveredPublicationIntent.observedDescriptionDigest!, projectionDigest: recoveredPublicationIntent.projectionDigest! }, isCurrent: async () => {
+      const publication = await publishReview(recoveredVerdict, { repositories: options.repositories, repositoryId: repository.id, gateway: publicationGateway, pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha }, body: recoveredBody, commentOnSelfReview: repository.commentOnSelfReview ?? true, allowDraft: job.requestAuthority === "manual", actionKey: recoveredPublicationIntent.actionKey, evidenceEpoch: recoveredEvidenceEpoch, ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }), ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }), baseSha: job.baseSha, reviewConfigId: job.reviewConfigId, policyDigest, publicationIntentId: recoveredPublicationIntent.id, descriptionIdentity: { snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, observedDescriptionDigest: description.observedDescriptionDigest }), observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest }, isCurrent: async () => {
         const current = await observeCoherentPullRequest(repository, job.pullRequestNumber, job.headSha);
-        const requestCurrent = !job.requestAuthority || job.requestAuthority === "manual" || await hasNewReviewRequestFresh(repository, job.pullRequestNumber, job.headSha);
+        const requestCurrent = !job.requestAuthority || job.requestAuthority === "manual" || await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch);
         const checks = { open: current.pullRequest.state === "OPEN", draftAuthorized: !current.pullRequest.isDraft || job.requestAuthority === "manual", baseCurrent: current.pullRequest.baseRefOid.toLowerCase() === job.baseSha.toLowerCase(), descriptionCurrent: current.description.observedDescriptionDigest === description.observedDescriptionDigest, projectionCurrent: current.description.projection.projectionDigest === description.projection.projectionDigest, requestCurrent };
         if (Object.values(checks).some(value => !value)) throw new Error(`Native publication currentness mismatch: ${canonicalizeJson(checks)}`);
         return true;
@@ -862,9 +909,9 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           return gateway.run(args);
         },
       };
-      const publication = await publishReview(verdict, { repositories: options.repositories, repositoryId: repository.id, gateway: publicationGateway, pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha }, body, commentOnSelfReview: repository.commentOnSelfReview ?? true, allowDraft: job.requestAuthority === "manual", actionKey: publicationIntent.actionKey, evidenceEpoch, ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }), ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }), baseSha: job.baseSha, reviewConfigId: job.reviewConfigId, ...(tree.policyDigest === undefined ? {} : { policyDigest: tree.policyDigest }), publicationIntentId: publicationIntent.id, descriptionIdentity: { snapshotKey: publicationIntent.descriptionSnapshotKey!, observedDescriptionDigest: publicationIntent.observedDescriptionDigest!, projectionDigest: publicationIntent.projectionDigest! }, isCurrent: async () => {
+      const publication = await publishReview(verdict, { repositories: options.repositories, repositoryId: repository.id, gateway: publicationGateway, pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha }, body, commentOnSelfReview: repository.commentOnSelfReview ?? true, allowDraft: job.requestAuthority === "manual", actionKey: publicationIntent.actionKey, evidenceEpoch, ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }), ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }), baseSha: job.baseSha, reviewConfigId: job.reviewConfigId, ...(tree.policyDigest === undefined ? {} : { policyDigest: tree.policyDigest }), publicationIntentId: publicationIntent.id, descriptionIdentity: { snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, baseSha: job.baseSha, observedDescriptionDigest: description.observedDescriptionDigest }), observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest }, isCurrent: async () => {
         const current = await observeCoherentPullRequest(repository, job.pullRequestNumber, job.headSha);
-        const requestCurrent = !job.requestAuthority || job.requestAuthority === "manual" || await hasNewReviewRequestFresh(repository, job.pullRequestNumber, job.headSha);
+        const requestCurrent = !job.requestAuthority || job.requestAuthority === "manual" || await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch);
         const checks = { open: current.pullRequest.state === "OPEN", draftAuthorized: !current.pullRequest.isDraft || job.requestAuthority === "manual", baseCurrent: current.pullRequest.baseRefOid.toLowerCase() === job.baseSha.toLowerCase(), descriptionCurrent: current.description.observedDescriptionDigest === description.observedDescriptionDigest, projectionCurrent: current.description.projection.projectionDigest === description.projection.projectionDigest, requestCurrent };
         if (Object.values(checks).some(value => !value)) throw new Error(`Native publication currentness mismatch: ${canonicalizeJson(checks)}`);
         return true;
@@ -949,7 +996,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           const description = typeof current.title === "string" && typeof current.body === "string"
             ? createDescriptionObservationV1({ title: current.title, body: current.body })
             : undefined;
-          requested.push({ pr, requestedAt: exactOpen ? await newReviewRequestAt(repository, pr.number, pullRequests, pr.headSha) : undefined, ...(description === undefined ? {} : { description }) });
+          const decision = exactOpen ? await reviewRequestDecision(repository, pr.number, pullRequests, pr.headSha) : undefined;
+          requested.push({ pr, requestedAt: decision?.kind === "requested" ? decision.requestEpoch : undefined, ...(description === undefined ? {} : { description }) });
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, pullRequests.length) }, () => worker()));
@@ -1135,8 +1183,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       (expectedDescription !== undefined && (observedDescription === undefined || observedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest || observedDescription.projection.projectionDigest !== expectedDescription.projectionDigest)) ||
       (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) ||
       controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return false;
-    if (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha)) return false;
-    if (expectedRequestEpoch !== undefined && durableRequestEpoch(repository.id, pullRequestNumber, headSha) !== expectedRequestEpoch) return false;
+    if (!manualAuthority && !await reviewRequestAuthorityIsCurrent(repository, pullRequestNumber, headSha, expectedRequestEpoch)) return false;
     const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber }, headSha);
     const confirmed = await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     const confirmedDescription = expectedDescription !== undefined && typeof confirmed.title === "string" && typeof confirmed.body === "string"
@@ -1176,8 +1223,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (reviewConfigId !== undefined && options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId) return "review_config_changed";
     if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId) return "controller_policy_changed";
     const manualAuthority = ownerJobId !== undefined && options.repositories.reviewJobRequestAuthority(ownerJobId) === "manual";
-    if (observed.state !== "OPEN" || (observed.isDraft && !manualAuthority) || (!manualAuthority && !await hasNewReviewRequestFresh(repository, pullRequestNumber, headSha))) return "request_not_active";
-    if (expectedRequestEpoch !== undefined && durableRequestEpoch(repository.id, pullRequestNumber, headSha) !== expectedRequestEpoch) return "request_not_active";
+    if (observed.state !== "OPEN" || (observed.isDraft && !manualAuthority) || (!manualAuthority && !await reviewRequestAuthorityIsCurrent(repository, pullRequestNumber, headSha, expectedRequestEpoch))) return "request_not_active";
     const checks = await observeChecks(repository, { owner: repository.owner, repo: repository.name, number: pullRequestNumber });
     if (checks.some((check) => !isNeedsHuman(check) && check.running === true)) return "ci_running";
     if (expectedCiFingerprint !== undefined && normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks) !== expectedCiFingerprint) return "ci_not_authorized";
@@ -1202,7 +1248,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     }
     const confirmed = coherent.pullRequest;
     if (confirmed.state !== "OPEN" || confirmed.isDraft || confirmed.headRefOid.toLowerCase() === staleHeadSha.toLowerCase()) return;
-    if (!await hasNewReviewRequestFresh(repository, pullRequestNumber, confirmed.headRefOid)) return;
+    const authority = await freshReviewRequestAuthority(repository, pullRequestNumber, confirmed.headRefOid);
+    if (authority.kind !== "requested") return;
     options.repositories.insertOrGetReviewDescriptionSnapshot({
       repositoryId,
       pullRequestNumber,
@@ -1212,7 +1259,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       projectionDigest: coherent.description.projection.projectionDigest,
       projection: coherent.description.projection,
     });
-    options.repositories.upsertReviewRequest({ repositoryId, pullRequestNumber, headSha: confirmed.headRefOid, source: "poll" });
+    options.repositories.upsertReviewRequest({ repositoryId, pullRequestNumber, headSha: confirmed.headRefOid, source: "poll", requestedAt: authority.requestEpoch, requestEpoch: authority.requestEpoch });
     const currentRepository = options.repositories.getEnabledRepository(repositoryId);
     if (!currentRepository || currentRepository.provider !== "github" || !currentRepository.reviewConfigId) return;
     const status = ciStatus(currentRepository, coherent.checks);
@@ -1225,6 +1272,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       {
         baseSha: confirmed.baseRefOid,
         reviewConfigId: currentRepository.reviewConfigId,
+        requestEpoch: authority.requestEpoch,
         observedDescriptionDigest: coherent.description.observedDescriptionDigest,
         projectionDigest: coherent.description.projection.projectionDigest,
       },

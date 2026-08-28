@@ -21,6 +21,7 @@ const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
 const REVIEW_REQUEST_PROCESSING_LIMIT = 25;
+const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
 const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
@@ -281,6 +282,7 @@ export async function listReviewRequestedPullRequests(run: Run, repository: Repo
       number: number(pull.number, "number"),
       headSha: string(head.sha, "pull.head.sha"),
       baseSha: string(base.sha, "pull.base.sha"),
+      requestedReviewers: requested.map((entry) => string(object(entry).login, "requested_reviewers.login")),
     };
     if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
     assertHeadSha(current.headSha);
@@ -413,27 +415,26 @@ export async function getPullRequestCommitShas(run: Run, pr: PullRequestRef): Pr
 export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promise<readonly PullRequestReview[]> {
   assertPullRequestRef(pr);
   const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh pull request reviews JSON must be a slurped array");
-  const effective = new Map<string, PullRequestReview & { readonly id: number }>();
-  for (const entry of values) {
+  if (values.length > REVIEW_AUTHORITY_HISTORY_LIMIT) throw new Error("Pull request review history exceeds the supported limit");
+  return values.map((entry) => {
     const review = object(entry);
-    const current = { id: number(review.id, "id"), state: string(review.state, "state"), commitId: string(review.commit_id, "commit_id"), login: string(object(review.user).login, "user.login"), submittedAt: string(review.submitted_at, "submitted_at") };
-    const previous = effective.get(current.login.toLowerCase());
-    if (previous === undefined || current.id > previous.id) effective.set(current.login.toLowerCase(), current);
-  }
-  return [...effective.values()].map(({ id: _id, ...review }) => review);
+    return { id: number(review.id, "id"), state: string(review.state, "state"), commitId: string(review.commit_id, "commit_id"), login: string(object(review.user).login, "user.login"), submittedAt: string(review.submitted_at, "submitted_at") };
+  });
 }
 
 /** Returns durable review-request events, including requests made after a prior review. */
 export async function getPullRequestReviewRequests(run: Run, pr: PullRequestRef): Promise<readonly PullRequestReviewRequest[]> {
   assertPullRequestRef(pr);
   const values = slurpedPaginatedArray((await run(["api", `repos/${repositorySlug(pr)}/issues/${pr.number}/timeline?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout, "gh review-request timeline must be a slurped array");
-  return values.flatMap((entry) => {
+  const requests = values.flatMap((entry) => {
     const event = object(entry);
     if (event.event !== "review_requested") return [];
     const requested = event.requested_reviewer;
     if (requested === null || typeof requested !== "object" || Array.isArray(requested)) return [];
     return [{ login: string((requested as Record<string, unknown>).login, "requested_reviewer.login"), requestedAt: string(event.created_at, "created_at") }];
   });
+  if (requests.length > REVIEW_AUTHORITY_HISTORY_LIMIT) throw new Error("Pull request review-request history exceeds the supported limit");
+  return requests;
 }
 
 /** Explicit opt-in GraphQL exception path. Routine callers must use REST. */

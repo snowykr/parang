@@ -4,6 +4,7 @@ import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
+import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
 
@@ -420,12 +421,62 @@ test("review gateway accepts the REST review shape and rejects incomplete review
     stderr: "",
   }));
   await expect(gateway.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 }))
-    .resolves.toEqual([{ state: "APPROVED", commitId: "b".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:01:00Z" }]);
+    .resolves.toEqual([
+      { id: 1, state: "APPROVED", commitId: "a".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:00:00Z" },
+      { id: 2, state: "APPROVED", commitId: "b".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:01:00Z" },
+    ]);
 
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0, stdout: JSON.stringify([[{ id: 1, state: "APPROVED", user: { login: "reviewer" } }]]), stderr: "",
   }));
   await expect(malformed.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("commit_id");
+});
+
+test("exact-head authority ignores old-head reviews and remains idempotent for the current assignment", () => {
+  const head = "b".repeat(40);
+  const requestEpoch = "2026-08-24T14:50:19Z";
+  expect(resolveReviewRequestAuthority({
+    viewerLogin: "snowykr",
+    pullRequestNumber: 4922,
+    headSha: head,
+    requestedPullRequests: [{ number: 4922, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["snowykr"] }],
+    requests: [{ login: "snowykr", requestedAt: requestEpoch }],
+    reviews: [{ id: 10, state: "CHANGES_REQUESTED", commitId: "d".repeat(40), login: "snowykr", submittedAt: "2026-08-24T22:41:49Z" }],
+  })).toEqual({ kind: "requested", requestEpoch, reason: "no_current_head_review" });
+});
+
+test("exact-head authority suppresses an effective review, reopens after a newer request, and honors latest dismissal", () => {
+  const head = "b".repeat(40);
+  const base = {
+    viewerLogin: "snowykr",
+    pullRequestNumber: 7,
+    headSha: head,
+    requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["SNOWYKR"] }],
+  } as const;
+  const review = { id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" };
+  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }], reviews: [review] }))
+    .toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T23:00:00Z" }], reviews: [review] }))
+    .toEqual({ kind: "requested", requestEpoch: "2026-08-24T23:00:00Z", reason: "requested_after_current_head_review" });
+  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }], reviews: [review, { ...review, id: 11, state: "DISMISSED" }] }))
+    .toEqual({ kind: "requested", requestEpoch: "2026-08-24T21:00:00Z", reason: "current_head_review_dismissed" });
+  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }], reviews: [review, { ...review, id: 11, state: "DISMISSED", submittedAt: "invalid" }] }))
+    .toEqual({ kind: "not_requested", reason: "invalid_timestamp" });
+});
+
+test("exact-head authority requires direct viewer assignment", () => {
+  const head = "b".repeat(40);
+  const input = {
+    viewerLogin: "snowykr",
+    pullRequestNumber: 7,
+    headSha: head,
+    requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
+    reviews: [],
+  } as const;
+  expect(resolveReviewRequestAuthority({ ...input, requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["someone-else"] }] }))
+    .toEqual({ kind: "not_requested", reason: "viewer_not_assigned" });
+  expect(resolveReviewRequestAuthority({ ...input, requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40) }] }))
+    .toEqual({ kind: "not_requested", reason: "viewer_not_assigned" });
 });
 test("pull request commit SHA gateway preserves order and fails closed on malformed or oversized history", async () => {
   const expected = ["a".repeat(40), "b".repeat(40)];
@@ -463,6 +514,25 @@ test("review request timeline preserves reviewer and request timestamp", async (
 
   await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
     .resolves.toEqual([{ login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" }]);
+});
+test("review request history limit counts authority events rather than unrelated timeline activity", async () => {
+  const unrelated = Array.from({ length: 1_001 }, (_, id) => ({ id, event: "commented", created_at: "2026-08-20T00:01:00Z" }));
+  const request = { event: "review_requested", created_at: "2026-08-20T00:02:00Z", requested_reviewer: { login: "reviewer" } };
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify([[...unrelated, request]]),
+    stderr: "",
+  }));
+  await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
+    .resolves.toEqual([{ login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" }]);
+
+  const oversized = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify([Array.from({ length: 1_001 }, () => request)]),
+    stderr: "",
+  }));
+  await expect(oversized.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
+    .rejects.toThrow("review-request history exceeds the supported limit");
 });
 test("preflight accepts ruleset-only required checks when classic protection is absent", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
@@ -506,8 +576,8 @@ test("review-request discovery queries the authenticated user's open requests an
     };
   });
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40) },
-    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40) },
+    { number: 2, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"] },
+    { number: 1, headSha: "c".repeat(40), baseSha: "d".repeat(40), requestedReviewers: ["reviewer"] },
   ]);
   expect(request?.args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]);
   expect(request?.env.GH_TOKEN).toBe("test-token");
@@ -526,7 +596,7 @@ test("review-request discovery paginates past ineligible page-one items before a
   });
 
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([
-    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40) },
+    { number: 101, headSha: "a".repeat(40), baseSha: "b".repeat(40), requestedReviewers: ["reviewer"] },
   ]);
   expect(calls).toEqual([
     "repos/acme/widget/pulls?state=open&per_page=100&page=1",

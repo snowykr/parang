@@ -37,7 +37,7 @@ function pullRequest(number: number, state: string, headRefOid = head(String(num
 }
 
 function review(state: string, commitId: string, submittedAt = reviewAt): PullRequestReview {
-  return { state, commitId, login: "reviewer", submittedAt };
+  return { id: Date.parse(submittedAt), state, commitId, login: "reviewer", submittedAt };
 }
 
 function gatewayFor(

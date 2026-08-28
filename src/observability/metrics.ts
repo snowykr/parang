@@ -117,6 +117,9 @@ export class ControlPlaneMetrics {
   publicationReconciliation(outcome: "confirmed" | "absent" | "ambiguous" | "duplicate" | "deferred"): void {
     this.registry.counter("parang_publication_reconciliation_total", "Formal publication reconciliation outcomes", { outcome });
   }
+  reviewRequestAuthority(outcome: "no_current_head_review" | "current_head_review_dismissed" | "requested_after_current_head_review" | "viewer_not_assigned" | "request_event_missing" | "current_head_review_effective" | "invalid_timestamp" | "epoch_mismatch"): void {
+    this.registry.counter("parang_review_request_authority_total", "Exact-head review request authority outcomes", { outcome });
+  }
   githubRateLimit(kind: "graphql_primary" | "rest_primary" | "secondary"): void { this.registry.counter("parang_github_rate_limits_total", "GitHub rate-limit responses", { kind }); }
   githubBlockedSeconds(value: number): void { this.registry.gauge("parang_github_rate_limit_blocked_seconds", "Seconds remaining in the GitHub rate-limit gate", value); }
   webhookEvent(event: "pull_request" | "pull_request_review" | "check_run" | "check_suite", outcome: "accepted" | "ignored" | "duplicate" | "failure"): void { this.registry.counter("parang_webhook_events_total", "GitHub webhook event outcomes", { event, outcome }); }
