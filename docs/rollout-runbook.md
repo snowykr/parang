@@ -73,3 +73,122 @@ sudo systemctl start parang
 
 Parang never merges pull requests and never posts ordinary PR comments. Its only
 GitHub mutation is the exact-commit formal review through the publisher gate.
+
+## Exact-head review-request authority rollout
+
+Use this sequence when changing how persistent GitHub reviewer assignments are
+bound to PR heads and durable request epochs.
+
+### Phase 0: stopped-service preflight
+
+Stop the daemon before inspecting or replacing the deployed runtime. Record the
+current GitHub head and direct requested reviewers, then compare them with the
+durable request row without changing either system:
+
+```sh
+sudo systemctl stop parang.service
+gh pr view 4922 --repo Yeachan-Heo/gajae-code --json headRefOid,state,isDraft,reviewRequests
+gh pr view 4784 --repo Yeachan-Heo/gajae-code --json headRefOid,state,isDraft,reviewRequests
+sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database("/var/lib/parang/parang.sqlite", { readonly: true }); console.log(db.query("SELECT pull_request_number,head_sha,request_epoch,cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number IN (4922,4784) ORDER BY pull_request_number").all("yeachan-heo-gajae-code")); db.close();'
+```
+
+Do not continue if either PR is closed, draft, no longer directly requests the
+service viewer, or the deployment source fails its verification gates.
+
+### Phase 1: deploy and bounded first poll
+
+Deploy the verified source, start one daemon, and allow one reconciliation
+interval. Publication may occur if every normal exact-head gate is already
+satisfied; there is no mixed mode that admits work while globally withholding
+publication.
+
+```sh
+set -euo pipefail
+cleanup_exact_head_smoke() {
+  sudo systemctl stop parang.service
+  sudo rm -f /run/systemd/system/parang.service.d/exact-head-smoke.conf \
+    /run/parang-exact-head-smoke.env
+  sudo systemctl daemon-reload
+}
+trap cleanup_exact_head_smoke EXIT
+sudo install -d /run/systemd/system/parang.service.d
+printf 'PARANG_POLL_INTERVAL_MS=3600000\n' | sudo tee /run/parang-exact-head-smoke.env >/dev/null
+printf '[Service]\nEnvironmentFile=/run/parang-exact-head-smoke.env\n' | \
+  sudo tee /run/systemd/system/parang.service.d/exact-head-smoke.conf >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl start parang.service
+sudo systemctl is-active parang.service
+sudo systemctl show parang.service -p MainPID -p ExecMainStatus -p NRestarts
+START_PID=$(sudo systemctl show parang.service --value -p MainPID)
+START_RESTARTS=$(sudo systemctl show parang.service --value -p NRestarts)
+sleep 120 # bounded completion window for the one immediate startup poll
+CAPTURE_PATH=${CAPTURE_PATH:-/tmp/parang-exact-head-dashboard.json}
+MAIN_PID=$(sudo systemctl show parang.service --value -p MainPID)
+END_RESTARTS=$(sudo systemctl show parang.service --value -p NRestarts)
+test "$MAIN_PID" = "$START_PID"
+test "$END_RESTARTS" = "$START_RESTARTS"
+sudo /usr/bin/bun -e 'const [pid,out] = Bun.argv.slice(-2); const bytes = new Uint8Array(await Bun.file(`/proc/${pid}/environ`).arrayBuffer()); const env = Object.fromEntries(new TextDecoder().decode(bytes).split("\0").filter(Boolean).map((entry) => { const at = entry.indexOf("="); return [entry.slice(0, at), entry.slice(at + 1)]; })); if (!env.PARANG_DASHBOARD_USER || !env.PARANG_DASHBOARD_PASSWORD) throw new Error("dashboard basic authentication must be enabled"); const response = await fetch(`http://127.0.0.1:${env.PARANG_HTTP_PORT || "8787"}/dashboard/api/status`, { headers: { Authorization: `Basic ${btoa(`${env.PARANG_DASHBOARD_USER}:${env.PARANG_DASHBOARD_PASSWORD}`)}` }, signal: AbortSignal.timeout(10_000) }); if (!response.ok) throw new Error(`dashboard returned ${response.status}`); await Bun.write(out, await response.arrayBuffer());' "$MAIN_PID" "$CAPTURE_PATH"
+cleanup_exact_head_smoke
+trap - EXIT
+```
+
+Stop immediately if the service restarts, either PR disappears despite a live
+direct assignment, the durable head differs from GitHub after a completed poll,
+duplicate same-head jobs appear, or an old sealed epoch advances toward
+publication.
+
+### Phase 2: authority and dashboard proof
+
+With the daemon stopped after that single poll, inspect the exact durable rows:
+
+```sh
+sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database("/var/lib/parang/parang.sqlite", { readonly: true }); const repository = "yeachan-heo-gajae-code"; for (const sql of ["SELECT pull_request_number,head_sha,request_epoch,cleared_at FROM review_requests WHERE repository_id = $repository AND pull_request_number IN (4922,4784) ORDER BY pull_request_number", "SELECT id,pull_request_number,head_sha,request_epoch,state FROM review_jobs WHERE repository_id = $repository AND pull_request_number IN (4922,4784) ORDER BY pull_request_number,requested_at,id", "SELECT pull_request_number,head_sha,request_epoch,COUNT(*) AS duplicates FROM review_jobs WHERE repository_id = $repository AND pull_request_number IN (4922,4784) GROUP BY pull_request_number,head_sha,request_epoch HAVING COUNT(*) > 1", "SELECT id,pull_request_number,head_sha,request_epoch,evidence_epoch,state,action_key FROM review_publication_intents WHERE repository_id = $repository AND pull_request_number IN (4922,4784) ORDER BY pull_request_number,created_at,id"]) console.log(sql, db.query(sql).all({ $repository: repository })); db.close();'
+CAPTURE_PATH=${CAPTURE_PATH:-/tmp/parang-exact-head-dashboard.json}
+/usr/bin/bun -e 'const path = Bun.argv.at(-1); const status = await Bun.file(path).json(); console.log(status.cards.filter((card) => card.pullRequestNumber === 4922 || card.pullRequestNumber === 4784));' "$CAPTURE_PATH"
+```
+
+For PRs #4922 and #4784, verify all rows and the captured dashboard card refer
+to the same GitHub head: `snowykr` is directly requested, the open durable row
+uses that head and authenticated request-event epoch, no `(head, request_epoch)`
+job group has `duplicates` greater than one, no old-epoch publication intent
+advanced, and every card remains bound to that head and epoch. Normal workers
+remain enabled during the smoke window, so a current job may legitimately move
+from queued through execution or publication.
+
+For the idempotency proof, set
+`CAPTURE_PATH=/tmp/parang-exact-head-dashboard-second.json`, repeat the complete
+Phase 1 block, and repeat both Phase 2 commands against the second capture.
+The request epoch must remain unchanged, and job/publication identities must
+remain free of duplicates. Job and current-epoch publication states may advance
+monotonically under normal execution; identities must not be replaced, and an
+old-epoch intent must never advance. The EXIT trap removes the smoke override
+before any failure path or rollback can restart normal polling.
+
+### Phase 3: continue or roll back
+
+Continue only when both smoke targets converge and the service remains healthy.
+After a clean comparison, confirm the smoke override is absent, start normal
+polling, and verify the deployed service:
+
+```sh
+test ! -e /run/systemd/system/parang.service.d/exact-head-smoke.conf
+test ! -e /run/parang-exact-head-smoke.env
+sudo systemctl daemon-reload
+sudo systemctl start parang.service
+sudo systemctl is-active parang.service
+sudo systemctl show parang.service -p MainPID -p ExecMainStatus -p NRestarts
+```
+
+On any stop condition, stop the daemon, deploy the previous tested runtime, keep
+the database and private GJC state intact, restart one daemon, and verify that
+no stale job or publication intent became current during the failed interval:
+
+```sh
+sudo systemctl stop parang.service
+# deploy the previous tested runtime
+sudo systemctl start parang.service
+sudo systemctl is-active parang.service
+```
+
+After rollback, compare GitHub heads and direct assignments with durable request,
+job, and publication-intent rows before permitting another review execution.
