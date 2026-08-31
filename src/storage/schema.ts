@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 67;
+export const SCHEMA_VERSION = 71;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2388,6 +2388,66 @@ WHERE tree.state NOT IN ('COMPLETED','FAILED','CANCELLED')
   AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
   AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner JOIN review_jobs job ON job.id = owner.job_id
     WHERE owner.tree_id = tree.id AND job.state IN ('QUEUED','RUNNING'));
+`,
+  },
+  {
+    version: 68,
+    sql: `
+CREATE TABLE review_tree_state_reclaims_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  reclaimed_at TEXT NOT NULL
+);
+`,
+  },
+  {
+    version: 69,
+    sql: `
+DROP TRIGGER action_reservations_v49_monotonic;
+CREATE TRIGGER action_reservations_v49_monotonic BEFORE UPDATE ON action_reservations
+WHEN NEW.publication_intent_id <> OLD.publication_intent_id OR NEW.identity_digest <> OLD.identity_digest OR NEW.repository_id <> OLD.repository_id OR NEW.pull_request_number <> OLD.pull_request_number OR NEW.head_sha <> OLD.head_sha OR NEW.action_key <> OLD.action_key
+ OR (OLD.state NOT IN ('PENDING','DEFERRED') AND OLD.owner_job_id IS NOT NULL AND (NEW.owner_job_id IS NOT OLD.owner_job_id OR NEW.owner_job_epoch IS NOT OLD.owner_job_epoch OR NEW.owner_claim_token IS NOT OLD.owner_claim_token))
+ OR (OLD.publication_target IS NOT NULL AND NEW.publication_target IS NOT OLD.publication_target)
+ OR (OLD.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') AND NEW.state IN ('PENDING','DEFERRED','RESERVED'))
+ OR (OLD.state IN ('CONFIRMED','ABSENT') AND NEW.state <> OLD.state)
+ OR (OLD.state = 'RELEASED' AND NOT (NEW.state = 'PENDING' AND OLD.publication_target IS NULL AND OLD.post_fenced_at IS NULL AND OLD.confirmed_at IS NULL AND OLD.absent_at IS NULL AND NEW.released_at IS NULL
+   AND EXISTS (SELECT 1 FROM review_publication_intents publication WHERE publication.id = OLD.publication_intent_id AND publication.source_tree_id IS NOT NULL)))
+BEGIN SELECT RAISE(ABORT, 'publication action is monotonic'); END;
+`,
+  },
+  {
+    version: 70,
+    sql: `
+CREATE TABLE review_unfenced_publication_recoveries_v1 (
+  action_id TEXT PRIMARY KEY REFERENCES action_reservations(id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE CASCADE,
+  attempted_at TEXT NOT NULL
+);
+`,
+  },
+  {
+    version: 71,
+    sql: `
+CREATE TABLE review_tree_snapshot_reclaims_v1 (
+  digest TEXT PRIMARY KEY CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  reclaimed_bytes INTEGER NOT NULL CHECK (reclaimed_bytes >= 0),
+  reclaimed_at TEXT NOT NULL
+);
+DROP TRIGGER review_tree_launch_materials_v1_immutable;
+CREATE TRIGGER review_tree_launch_materials_v1_immutable BEFORE UPDATE ON review_tree_launch_materials_v1
+WHEN NOT (OLD.tree_id = NEW.tree_id AND OLD.launch_id = NEW.launch_id AND OLD.snapshot_digest = NEW.snapshot_digest
+  AND OLD.material_digest = NEW.material_digest AND OLD.material_json = NEW.material_json AND OLD.created_at = NEW.created_at
+  AND OLD.snapshot_content_digest IS NOT NULL AND NEW.snapshot_content_digest IS NULL
+  AND (EXISTS (SELECT 1 FROM review_agent_trees_v2 tree JOIN review_tree_state_reclaims_v1 reclaim ON reclaim.tree_id = tree.id
+      WHERE tree.id = OLD.tree_id AND tree.state IN ('COMPLETED','FAILED','CANCELLED'))
+    OR EXISTS (SELECT 1 FROM review_agent_trees_v2 tree JOIN review_tree_adjudication_states_v1 adjudication ON adjudication.tree_id = tree.id
+      WHERE tree.id = OLD.tree_id AND tree.state = 'FINALIZING' AND adjudication.state = 'FINALIZING'
+        AND adjudication.accepted_adjudication_digest IS NOT NULL AND adjudication.final_evidence_digest IS NOT NULL)))
+BEGIN SELECT RAISE(ABORT, 'launch material is immutable'); END;
+DROP TRIGGER review_tree_snapshot_blobs_v1_no_delete;
+CREATE TRIGGER review_tree_snapshot_blobs_v1_no_delete BEFORE DELETE ON review_tree_snapshot_blobs_v1
+WHEN NOT EXISTS (SELECT 1 FROM review_tree_snapshot_reclaims_v1 reclaim WHERE reclaim.digest = OLD.digest)
+  OR EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.snapshot_content_digest = OLD.digest)
+BEGIN SELECT RAISE(ABORT, 'snapshot bytes are immutable'); END;
 `,
   },
 ];

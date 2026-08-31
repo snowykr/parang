@@ -37,6 +37,8 @@ test("periodic cleanup preserves unknown and symlink children", async () => {
     await mkdir(outside);
     await symlink(outside, link);
     await mkdir(join(root, "unknown"));
+    const factsName = `.review-tree-facts-review-tree-${"a".repeat(64)}`;
+    await mkdir(join(root, factsName));
     const old = new Date("2000-01-01T00:00:00.000Z");
     await utimes(link, old, old);
     await utimes(join(root, "unknown"), old, old);
@@ -51,6 +53,8 @@ test("periodic cleanup preserves unknown and symlink children", async () => {
     expect(result.workspacesRemoved).toBe(0);
     expect((await lstat(link)).isSymbolicLink()).toBe(true);
     expect(await lstat(join(root, "unknown"))).toBeDefined();
+    expect(await lstat(join(root, factsName))).toBeDefined();
     expect(diagnostics.some((message) => message.includes("unknown"))).toBe(true);
+    expect(diagnostics.some((message) => message.includes(factsName))).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

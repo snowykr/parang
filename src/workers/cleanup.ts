@@ -42,6 +42,10 @@ async function removeStaleChildren(root: string, cutoff: number, options: Pick<S
   for (const entry of entries) {
     const isControllerName = parseControllerWorktreeName(entry.name) !== undefined;
     const isQuarantineName = isControllerWorktreeQuarantineName(entry.name);
+    const isNativeFactsName = /^\.review-tree-facts-review-tree-[0-9a-f]{64}$/.test(entry.name);
+    // Native facts are reconciled with their durable tree by the custody worker.
+    // Generic age-based cleanup has no tree authority and must leave them alone.
+    if (isNativeFactsName) continue;
     if (!isControllerName && !isQuarantineName) {
       options.diagnose?.(`skipping unknown workspace child ${entry.name}`);
       continue;

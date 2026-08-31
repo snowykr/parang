@@ -12,13 +12,28 @@ import {
 } from "../src/storage/repository-types.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
 
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main",
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "123",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
 };
 const head = "a".repeat(40);
-const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64), observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64),
+const reviewIdentity = {
+  baseSha: "b".repeat(40),
+  reviewConfigId: "c".repeat(64),
+  observedDescriptionDigest: "d".repeat(64),
+  projectionDigest: "e".repeat(64),
 };
 const descriptionIdentity = {
-  snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+  snapshotKey: makeDescriptionSnapshotKey({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha: head,
+    baseSha: reviewIdentity.baseSha,
+    observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
   }),
   observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
   projectionDigest: reviewIdentity.projectionDigest,
@@ -42,9 +57,12 @@ test("startup recovers active leases while periodic recovery only reclaims expir
       reapedLaneAllocations: 0,
       cancelledReviewSessions: 0,
     });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state,
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
+        ?.state,
     ).toBe("QUEUED");
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
     ).toBe("PENDING");
 
     const activeJob = repositories.claimNextReviewJob(1)!;
@@ -83,7 +101,9 @@ test("fresh enabled TOML repositories default to polling without webhook provisi
     const provisioned: string[] = [];
 
     await provisionSeededRepositories(config, repositories, {
-      add: async (candidate) => { provisioned.push(candidate.id); },
+      add: async (candidate) => {
+        provisioned.push(candidate.id);
+      },
       remove: () => false,
       list: () => [],
       status: () => ({}),
@@ -101,13 +121,18 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
     const repositories = new Repositories(database);
     const config = { providers: {}, repositories: [{ ...repository, enabled: true, useWebhook: true }] };
     repositories.seedRepository({ ...repository, useWebhook: true });
-    await expect(provisionSeededRepositories(config, repositories, {
-      add: async () => { throw new Error("GitHub API rate limit exceeded"); },
-      setUseWebhook: async () => { throw new Error("GitHub API rate limit exceeded"); },
-      remove: () => false,
-      list: () => [],
-      status: () => ({}),
-    }),
+    await expect(
+      provisionSeededRepositories(config, repositories, {
+        add: async () => {
+          throw new Error("GitHub API rate limit exceeded");
+        },
+        setUseWebhook: async () => {
+          throw new Error("GitHub API rate limit exceeded");
+        },
+        remove: () => false,
+        list: () => [],
+        status: () => ({}),
+      }),
     ).resolves.toBeUndefined();
   } finally {
     database.close();
@@ -119,10 +144,13 @@ test("startup repository seeding surfaces conflicting local repository identitie
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
 
-    expect(() => seedRepositoryPolicies({
-      providers: {},
-      repositories: [{ ...repository, id: "repo-2", enabled: true }],
-    }, repositories,
+    expect(() =>
+      seedRepositoryPolicies(
+        {
+          providers: {},
+          repositories: [{ ...repository, id: "repo-2", enabled: true }],
+        },
+        repositories,
       ),
     ).toThrow(RepositoryIdentityConflictError);
     expect(repositories.listRepositories()).toMatchObject([repository]);
@@ -139,9 +167,17 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
     repositories.claimNextReviewJob();
     let executeStarted = false;
     let releaseExecution!: () => void;
-    const executionHeld = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const executionHeld = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
     const runtime: DaemonRuntime = {
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "PENDING" }),
+      refreshCi: async () => ({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        status: "PENDING",
+        running: true,
+      }),
       executeReview: async () => {
         executeStarted = true;
         await executionHeld;
@@ -154,7 +190,8 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(executeStarted).toBeFalse();
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("CANCELLED",
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe(
+      "CANCELLED",
     );
     releaseExecution();
     await stop();
@@ -191,7 +228,12 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     if (!pendingRerun?.claimToken) throw new Error("non-publication completion was not requeued");
     repositories.cancelReviewJob(pendingRerun.id, pendingRerun.claimToken, "request_not_active");
     expect(repositories.claimNextReviewJob()).toBeNull();
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      source: "poll",
+      requestedAt: "2999-01-01T00:00:00.000Z",
     });
     repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
     const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
@@ -237,10 +279,14 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
       "inconclusive",
     );
-    database.sqlite.query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(work.actionId);
+    database.sqlite
+      .query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(work.actionId);
     const confirmedAbsence = repositories.claimPublicationReconciliationWork(1)[0];
     if (!confirmedAbsence) throw new Error("expected repeated reconciliation work");
-    expect(repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" })).toBe("absent");
+    expect(
+      repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" }),
+    ).toBe("absent");
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId)).toBeNull();
     expect(reconcileStartup({ repositories, at })).toEqual({
       recoveredReviewJobs: 0,
@@ -252,7 +298,8 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     });
     expect(
       database.sqlite
-        .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+        .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?")
+        .get(action.actionId),
     ).toEqual({ state: "ABSENT" });
   } finally {
     database.close();
@@ -268,7 +315,8 @@ test("completed review detail retains the publication body for reconciliation", 
     if (!job?.claimToken) throw new Error("review job was not claimed");
     repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", { publicationBody: "durable review" });
 
-    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({ publicationBody: "durable review",
+    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({
+      publicationBody: "durable review",
     });
   } finally {
     database.close();
@@ -332,7 +380,8 @@ test("lifecycle routes the exact target-bound v2 work item to its reconciler", a
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
-  const packageManifest = (await Bun.file("package.json").json()) as { readonly dependencies?: Readonly<Record<string, string>>;
+  const packageManifest = (await Bun.file("package.json").json()) as {
+    readonly dependencies?: Readonly<Record<string, string>>;
   };
   expect(environment).toContain("PARANG_DATABASE_PATH=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");

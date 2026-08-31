@@ -8,22 +8,31 @@ import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
 
-function rollupResponse(contexts: readonly Record<string, unknown>[] | null, commitOid = HEAD_SHA, headRefOid = HEAD_SHA): string {
+function rollupResponse(
+  contexts: readonly Record<string, unknown>[] | null,
+  commitOid = HEAD_SHA,
+  headRefOid = HEAD_SHA,
+): string {
   return JSON.stringify({
     data: {
       repository: {
         pullRequest: {
           headRefOid,
           commits: {
-            nodes: [{
-              commit: {
-                id: "commit-id",
-                oid: commitOid,
-                statusCheckRollup: contexts === null ? null : {
-                  contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: contexts },
+            nodes: [
+              {
+                commit: {
+                  id: "commit-id",
+                  oid: commitOid,
+                  statusCheckRollup:
+                    contexts === null
+                      ? null
+                      : {
+                          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: contexts },
+                        },
                 },
               },
-            }],
+            ],
           },
         },
       },
@@ -51,25 +60,85 @@ test("routine pull request checks use bounded REST check-runs pagination", async
   const calls: string[][] = [];
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     calls.push([...input.args]);
-    if (input.args[0] === "pr" && input.args[1] === "view") return {
-      exitCode: 0,
-      stdout: JSON.stringify({ number: 42, author: { login: "author" }, headRefOid: HEAD_SHA, baseRefOid: "b".repeat(40), baseRefName: "main", title: "PR", body: "", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
-      stderr: "",
-    };
-    if (input.args[1]?.includes("check-runs?per_page=100&page=1")) return { exitCode: 0, stdout: JSON.stringify({ total_count: 2, check_runs: [
-      { id: 123, name: "unit", status: "COMPLETED", conclusion: "FAILURE", details_url: "https://ci/unit", html_url: null, app: null, output: { title: null, summary: null, text: null, annotations_count: 1 } },
-    ] }), stderr: "" };
-    if (input.args[1]?.includes("check-runs?per_page=100&page=2")) return { exitCode: 0, stdout: JSON.stringify({ total_count: 2, check_runs: [
-      { name: "lint", status: "IN_PROGRESS", conclusion: null, details_url: null, html_url: "https://ci/lint", app: null },
-    ] }), stderr: "" };
-    if (input.args[1]?.includes("check-runs/123/annotations?per_page=100&page=1")) return { exitCode: 0, stdout: JSON.stringify([
-      { title: "", message: "Verdict needs-human intentionally blocks merge.", raw_details: "" },
-    ]), stderr: "" };
+    if (input.args[0] === "pr" && input.args[1] === "view")
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          number: 42,
+          author: { login: "author" },
+          headRefOid: HEAD_SHA,
+          baseRefOid: "b".repeat(40),
+          baseRefName: "main",
+          title: "PR",
+          body: "",
+          state: "OPEN",
+          isDraft: false,
+          mergeable: "MERGEABLE",
+        }),
+        stderr: "",
+      };
+    if (input.args[1]?.includes("check-runs?per_page=100&page=1"))
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 123,
+              name: "unit",
+              started_at: "2026-08-31T08:00:00Z",
+              status: "COMPLETED",
+              conclusion: "FAILURE",
+              details_url: "https://ci/unit",
+              html_url: null,
+              app: null,
+              output: { title: null, summary: null, text: null, annotations_count: 1 },
+            },
+          ],
+        }),
+        stderr: "",
+      };
+    if (input.args[1]?.includes("check-runs?per_page=100&page=2"))
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 124,
+              name: "lint",
+              started_at: "2026-08-31T08:00:01Z",
+              status: "IN_PROGRESS",
+              conclusion: null,
+              details_url: null,
+              html_url: "https://ci/lint",
+              app: null,
+            },
+          ],
+        }),
+        stderr: "",
+      };
+    if (input.args[1]?.includes("check-runs/123/annotations?per_page=100&page=1"))
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([
+          { title: "", message: "Verdict needs-human intentionally blocks merge.", raw_details: "" },
+        ]),
+        stderr: "",
+      };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
   await expect(gateway.getPullRequestChecks({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
-    { name: "unit", state: "FAILURE", bucket: "fail", link: "https://ci/unit", workflow: null, running: false, needsHuman: true },
     { name: "lint", state: "IN_PROGRESS", bucket: "pending", link: "https://ci/lint", workflow: null, running: true },
+    {
+      name: "unit",
+      state: "FAILURE",
+      bucket: "fail",
+      link: "https://ci/unit",
+      workflow: null,
+      running: false,
+      needsHuman: true,
+    },
   ]);
   expect(calls.some((args) => args.includes("graphql"))).toBeFalse();
 });
@@ -95,7 +164,9 @@ test("coherent PR/CI observation returns canonical description evidence on stabl
   expect(pullReads).toBe(2);
   expect(observerArgs).toEqual({ number: 42, expectedHeadSha: HEAD_SHA });
   expect(observation.pullRequest.headRefOid).toBe(HEAD_SHA);
-  expect(observation.checks).toEqual([{ name: "unit", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false }]);
+  expect(observation.checks).toEqual([
+    { name: "unit", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
+  ]);
   expect(observation.description).toEqual(createDescriptionObservationV1({ title: "PR", body: "body" }));
 });
 
@@ -107,14 +178,16 @@ test("coherent PR/CI observation rejects expected-head mismatch before CI", asyn
     }
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
-  await expect(gateway.getCoherentPullRequestObservation!(
-    { owner: "acme", repo: "widget", number: 42 },
-    "c".repeat(40),
-    async () => {
-      checkObserverCalled = true;
-      return [];
-    },
-  )).rejects.toMatchObject({ name: "CoherentPullRequestObservationError", kind: "expected_head_mismatch" });
+  await expect(
+    gateway.getCoherentPullRequestObservation!(
+      { owner: "acme", repo: "widget", number: 42 },
+      "c".repeat(40),
+      async () => {
+        checkObserverCalled = true;
+        return [];
+      },
+    ),
+  ).rejects.toMatchObject({ name: "CoherentPullRequestObservationError", kind: "expected_head_mismatch" });
   expect(checkObserverCalled).toBeFalse();
 });
 
@@ -137,48 +210,81 @@ test("coherent PR/CI observation rejects head, base, state, draft, and descripti
       }
       throw new Error(`unexpected command: ${input.args.join(" ")}`);
     });
-    await expect(gateway.getCoherentPullRequestObservation!(
-      { owner: "acme", repo: "widget", number: 42 },
-      HEAD_SHA,
-      async () => [],
-    )).rejects.toMatchObject({ name: "CoherentPullRequestObservationError", kind });
+    await expect(
+      gateway.getCoherentPullRequestObservation!(
+        { owner: "acme", repo: "widget", number: 42 },
+        HEAD_SHA,
+        async () => [],
+      ),
+    ).rejects.toMatchObject({ name: "CoherentPullRequestObservationError", kind });
   }
 });
 
 test("webhooks require a valid raw-body HMAC before parsing", () => {
   const body = new TextEncoder().encode('{"action":"opened"}');
   const signature = `sha256=${createHmac("sha256", "test-secret").update(body).digest("hex")}`;
-  expect(verifyGitHubWebhook(body, {
-    "x-github-event": "pull_request", "x-github-delivery": "delivery-1", "x-hub-signature-256": signature,
-  }, "test-secret").payload).toEqual({ action: "opened" });
-  expect(() => verifyGitHubWebhook(body, {
-    "x-github-event": "pull_request", "x-github-delivery": "delivery-1", "x-hub-signature-256": "sha256=bad",
-  }, "test-secret")).toThrow("Invalid GitHub webhook signature");
+  expect(
+    verifyGitHubWebhook(
+      body,
+      {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-1",
+        "x-hub-signature-256": signature,
+      },
+      "test-secret",
+    ).payload,
+  ).toEqual({ action: "opened" });
+  expect(() =>
+    verifyGitHubWebhook(
+      body,
+      {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "delivery-1",
+        "x-hub-signature-256": "sha256=bad",
+      },
+      "test-secret",
+    ),
+  ).toThrow("Invalid GitHub webhook signature");
 });
 
 test("pull request checks are parsed from the GraphQL status-check rollup", async () => {
   let request: CommandRequest | undefined;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     request = input;
-    if (input.args[0] === "api" && input.args[1] === "graphql") return {
-      exitCode: 0,
-      stdout: rollupResponse([{ __typename: "StatusContext", context: "Test", state: "PENDING", targetUrl: null }]),
-      stderr: "",
-    };
+    if (input.args[0] === "api" && input.args[1] === "graphql")
+      return {
+        exitCode: 0,
+        stdout: rollupResponse([{ __typename: "StatusContext", context: "Test", state: "PENDING", targetUrl: null }]),
+        stderr: "",
+      };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
-  await expect(gateway.getPullRequestGraphQlChecks!({
-    owner: "acme",
-    repo: "widget",
-    number: 42,
-  })).resolves.toEqual([{ name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: null, running: false }]);
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({
+      owner: "acme",
+      repo: "widget",
+      number: 42,
+    }),
+  ).resolves.toEqual([
+    { name: "Test", state: "PENDING", bucket: "pending", link: null, workflow: null, running: true },
+  ]);
   expect(request?.args.slice(0, 2)).toEqual(["api", "graphql"]);
 });
 test("pull request author data is required for self-review safety", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: JSON.stringify({ number: 42, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40), baseRefName: "main", title: "PR", body: "", state: "OPEN", isDraft: false, mergeable: "MERGEABLE" }),
+    stdout: JSON.stringify({
+      number: 42,
+      headRefOid: "a".repeat(40),
+      baseRefOid: "b".repeat(40),
+      baseRefName: "main",
+      title: "PR",
+      body: "",
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
+    }),
     stderr: "",
   }));
 
@@ -186,35 +292,81 @@ test("pull request author data is required for self-review safety", async () => 
 });
 test("a rollup with no contexts is treated as an empty check list", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse(null), stderr: "" };
+    if (input.args[0] === "api" && input.args[1] === "graphql")
+      return { exitCode: 0, stdout: rollupResponse(null), stderr: "" };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
-  await expect(gateway.getPullRequestGraphQlChecks!({
-    owner: "acme",
-    repo: "widget",
-    number: 42,
-  })).resolves.toEqual([]);
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({
+      owner: "acme",
+      repo: "widget",
+      number: 42,
+    }),
+  ).resolves.toEqual([]);
 });
-test("in-progress check runs are marked running while queued checks remain reviewable", async () => {
+test("all non-completed GraphQL check runs are marked running", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse([
-      { __typename: "CheckRun", name: "running", status: "IN_PROGRESS", conclusion: null, detailsUrl: null, checkSuite: null },
-      { __typename: "CheckRun", name: "queued", status: "QUEUED", conclusion: null, detailsUrl: null, checkSuite: null },
-    ]), stderr: "" };
+    if (input.args[0] === "api" && input.args[1] === "graphql")
+      return {
+        exitCode: 0,
+        stdout: rollupResponse([
+          {
+            __typename: "CheckRun",
+            name: "running",
+            status: "IN_PROGRESS",
+            conclusion: null,
+            detailsUrl: null,
+            checkSuite: null,
+          },
+          {
+            __typename: "CheckRun",
+            name: "queued",
+            status: "QUEUED",
+            conclusion: null,
+            detailsUrl: null,
+            checkSuite: null,
+          },
+          {
+            __typename: "CheckRun",
+            name: "waiting",
+            status: "WAITING",
+            conclusion: null,
+            detailsUrl: null,
+            checkSuite: null,
+          },
+        ]),
+        stderr: "",
+      };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
 
-  await expect(gateway.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).resolves.toMatchObject([
-    { name: "running", running: true }, { name: "queued", running: false },
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 }),
+  ).resolves.toMatchObject([
+    { name: "running", running: true },
+    { name: "queued", running: true },
+    { name: "waiting", running: true },
   ]);
 });
 
 test("stale check runs in the current rollup do not remain running", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse([
-      { __typename: "CheckRun", name: "stale", status: "COMPLETED", conclusion: "STALE", detailsUrl: null, checkSuite: null },
-    ]), stderr: "" };
+    if (input.args[0] === "api" && input.args[1] === "graphql")
+      return {
+        exitCode: 0,
+        stdout: rollupResponse([
+          {
+            __typename: "CheckRun",
+            name: "stale",
+            status: "COMPLETED",
+            conclusion: "STALE",
+            detailsUrl: null,
+            checkSuite: null,
+          },
+        ]),
+        stderr: "",
+      };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
   await expect(gateway.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
@@ -224,13 +376,32 @@ test("stale check runs in the current rollup do not remain running", async () =>
 
 test("completed rollup failures remain reviewable when passed-CI policy is disabled", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[0] === "api" && input.args[1] === "graphql") return { exitCode: 0, stdout: rollupResponse([
-      { __typename: "CheckRun", name: "failure", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.example/failure", checkSuite: null },
-    ]), stderr: "" };
+    if (input.args[0] === "api" && input.args[1] === "graphql")
+      return {
+        exitCode: 0,
+        stdout: rollupResponse([
+          {
+            __typename: "CheckRun",
+            name: "failure",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            detailsUrl: "https://ci.example/failure",
+            checkSuite: null,
+          },
+        ]),
+        stderr: "",
+      };
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
   await expect(gateway.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
-    { name: "failure", state: "FAILURE", bucket: "fail", link: "https://ci.example/failure", workflow: null, running: false },
+    {
+      name: "failure",
+      state: "FAILURE",
+      bucket: "fail",
+      link: "https://ci.example/failure",
+      workflow: null,
+      running: false,
+    },
   ]);
 });
 
@@ -238,31 +409,64 @@ test("status-check rollup contexts are paginated from the pinned commit", async 
   let calls = 0;
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     calls += 1;
-    if (calls === 1) return {
-      exitCode: 0,
-      stdout: JSON.stringify({ data: { repository: { pullRequest: { headRefOid: HEAD_SHA, commits: { nodes: [{ commit: {
-        id: "commit-id", oid: HEAD_SHA, statusCheckRollup: { contexts: {
-          pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
-          nodes: [{ __typename: "StatusContext", context: "first", state: "SUCCESS", targetUrl: null }],
-        } },
-      } }] } } } } }),
-      stderr: "",
-    };
+    if (calls === 1)
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: HEAD_SHA,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        id: "commit-id",
+                        oid: HEAD_SHA,
+                        statusCheckRollup: {
+                          contexts: {
+                            pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
+                            nodes: [
+                              { __typename: "StatusContext", context: "first", state: "SUCCESS", targetUrl: null },
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+        stderr: "",
+      };
     if (calls === 2) {
       expect(input.args).toContain("-F");
       expect(input.args).toContain("after=cursor-1");
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ data: { node: { oid: HEAD_SHA, statusCheckRollup: { contexts: {
-          pageInfo: { hasNextPage: false, endCursor: null },
-          nodes: [{ __typename: "StatusContext", context: "second", state: "FAILURE", targetUrl: null }],
-        } } } } }),
+        stdout: JSON.stringify({
+          data: {
+            node: {
+              oid: HEAD_SHA,
+              statusCheckRollup: {
+                contexts: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [{ __typename: "StatusContext", context: "second", state: "FAILURE", targetUrl: null }],
+                },
+              },
+            },
+          },
+        }),
         stderr: "",
       };
     }
     throw new Error(`unexpected command: ${input.args.join(" ")}`);
   });
-  await expect(gateway.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).resolves.toMatchObject([
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 }),
+  ).resolves.toMatchObject([
     { name: "first", bucket: "pass", running: false },
     { name: "second", bucket: "fail", running: false },
   ]);
@@ -274,14 +478,18 @@ test("GraphQL rollup errors and head mismatches fail closed", async () => {
     stdout: JSON.stringify({ errors: [{ message: "forbidden" }] }),
     stderr: "",
   }));
-  await expect(graphQlError.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("GraphQL query returned errors");
+  await expect(
+    graphQlError.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 }),
+  ).rejects.toThrow("GraphQL query returned errors");
 
   const mismatch = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: rollupResponse([], "b".repeat(40)),
     stderr: "",
   }));
-  await expect(mismatch.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("does not match");
+  await expect(mismatch.getPullRequestGraphQlChecks!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+    "does not match",
+  );
 });
 
 test("unrelated gh exit code 1 check failures are rejected", async () => {
@@ -291,11 +499,13 @@ test("unrelated gh exit code 1 check failures are rejected", async () => {
     stderr: "HTTP 401: Bad credentials",
   }));
 
-  await expect(gateway.getPullRequestGraphQlChecks!({
-    owner: "acme",
-    repo: "widget",
-    number: 42,
-  })).rejects.toThrow("Bad credentials");
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({
+      owner: "acme",
+      repo: "widget",
+      number: 42,
+    }),
+  ).rejects.toThrow("Bad credentials");
 });
 test("no-required-checks response with stdout is rejected as malformed", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
@@ -304,11 +514,13 @@ test("no-required-checks response with stdout is rejected as malformed", async (
     stderr: "no required checks reported on the 'develop' branch",
   }));
 
-  await expect(gateway.getPullRequestGraphQlChecks!({
-    owner: "acme",
-    repo: "widget",
-    number: 42,
-  })).rejects.toThrow("no required checks");
+  await expect(
+    gateway.getPullRequestGraphQlChecks!({
+      owner: "acme",
+      repo: "widget",
+      number: 42,
+    }),
+  ).rejects.toThrow("no required checks");
 });
 test("webhook creation sends its secret only in the JSON stdin body", async () => {
   const secret = "webhook-secret";
@@ -346,23 +558,46 @@ test("webhook reconciliation updates a pull-request-only hook with both policy e
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     requests.push(input);
     if (input.args[1] === "repos/acme/widget/hooks?per_page=100") {
-      return { exitCode: 0, stdout: JSON.stringify([[{
-        id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request"],
-      }]]), stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([
+          [
+            {
+              id: 7,
+              active: true,
+              config: { url: "https://parang.example/webhook" },
+              events: ["pull_request"],
+            },
+          ],
+        ]),
+        stderr: "",
+      };
     }
     return {
       exitCode: 0,
       stdout: JSON.stringify({
-        id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", "pull_request_review"],
+        id: 7,
+        active: true,
+        config: { url: "https://parang.example/webhook" },
+        events: ["pull_request", "pull_request_review"],
       }),
       stderr: "",
     };
   });
 
-  await gateway.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "rotated-secret");
+  await gateway.createPullRequestWebhook!(
+    { owner: "acme", name: "widget" },
+    "https://parang.example/webhook",
+    "rotated-secret",
+  );
 
   expect(requests[1]?.args).toEqual(["api", "repos/acme/widget/hooks/7", "--method", "PATCH", "--input", "-"]);
-  expect(JSON.parse(requests[1]?.stdin as string).events).toEqual(["pull_request", "pull_request_review", "check_run", "check_suite"]);
+  expect(JSON.parse(requests[1]?.stdin as string).events).toEqual([
+    "pull_request",
+    "pull_request_review",
+    "check_run",
+    "check_suite",
+  ]);
 });
 
 test("webhook reconciliation recognizes policy events in any order", async () => {
@@ -370,20 +605,38 @@ test("webhook reconciliation recognizes policy events in any order", async () =>
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     request = input;
     if (input.args[1] === "repos/acme/widget/hooks?per_page=100") {
-      return { exitCode: 0, stdout: JSON.stringify([[{
-        id: 8, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request_review", "pull_request"],
-      }]]), stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([
+          [
+            {
+              id: 8,
+              active: true,
+              config: { url: "https://parang.example/webhook" },
+              events: ["pull_request_review", "pull_request"],
+            },
+          ],
+        ]),
+        stderr: "",
+      };
     }
     return {
       exitCode: 0,
       stdout: JSON.stringify({
-        id: 8, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", "pull_request_review"],
+        id: 8,
+        active: true,
+        config: { url: "https://parang.example/webhook" },
+        events: ["pull_request", "pull_request_review"],
       }),
       stderr: "",
     };
   });
 
-  await gateway.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret");
+  await gateway.createPullRequestWebhook!(
+    { owner: "acme", name: "widget" },
+    "https://parang.example/webhook",
+    "secret",
+  );
 
   expect(request?.args).toEqual(["api", "repos/acme/widget/hooks/8", "--method", "PATCH", "--input", "-"]);
 });
@@ -391,59 +644,111 @@ test("webhook reconciliation recognizes policy events in any order", async () =>
 test("webhook reconciliation fails closed for duplicate or malformed event subscriptions", async () => {
   const duplicate = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: JSON.stringify([[
-      { id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", "pull_request_review"] },
-      { id: 8, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request_review", "pull_request"] },
-    ]]),
+    stdout: JSON.stringify([
+      [
+        {
+          id: 7,
+          active: true,
+          config: { url: "https://parang.example/webhook" },
+          events: ["pull_request", "pull_request_review"],
+        },
+        {
+          id: 8,
+          active: true,
+          config: { url: "https://parang.example/webhook" },
+          events: ["pull_request_review", "pull_request"],
+        },
+      ],
+    ]),
     stderr: "",
   }));
-  await expect(duplicate.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret"))
-    .rejects.toThrow("Multiple matching pull request webhooks");
+  await expect(
+    duplicate.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret"),
+  ).rejects.toThrow("Multiple matching pull request webhooks");
 
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: JSON.stringify([[{
-      id: 7, active: true, config: { url: "https://parang.example/webhook" }, events: ["pull_request", null],
-    }]]),
+    stdout: JSON.stringify([
+      [
+        {
+          id: 7,
+          active: true,
+          config: { url: "https://parang.example/webhook" },
+          events: ["pull_request", null],
+        },
+      ],
+    ]),
     stderr: "",
   }));
-  await expect(malformed.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret"))
-    .rejects.toThrow("events must be an array of strings");
+  await expect(
+    malformed.createPullRequestWebhook!({ owner: "acme", name: "widget" }, "https://parang.example/webhook", "secret"),
+  ).rejects.toThrow("events must be an array of strings");
 });
 
 test("review gateway accepts the REST review shape and rejects incomplete review records", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: JSON.stringify([
-      [{ id: 1, state: "APPROVED", commit_id: "a".repeat(40), submitted_at: "2026-08-20T00:00:00Z", user: { login: "reviewer" } }],
-      [{ id: 2, state: "APPROVED", commit_id: "b".repeat(40), submitted_at: "2026-08-20T00:01:00Z", user: { login: "reviewer" } }],
+      [
+        {
+          id: 1,
+          state: "APPROVED",
+          commit_id: "a".repeat(40),
+          submitted_at: "2026-08-20T00:00:00Z",
+          user: { login: "reviewer" },
+        },
+      ],
+      [
+        {
+          id: 2,
+          state: "APPROVED",
+          commit_id: "b".repeat(40),
+          submitted_at: "2026-08-20T00:01:00Z",
+          user: { login: "reviewer" },
+        },
+      ],
     ]),
     stderr: "",
   }));
-  await expect(gateway.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 }))
-    .resolves.toEqual([
-      { id: 1, state: "APPROVED", commitId: "a".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:00:00Z" },
-      { id: 2, state: "APPROVED", commitId: "b".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:01:00Z" },
-    ]);
+  await expect(gateway.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
+    { id: 1, state: "APPROVED", commitId: "a".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:00:00Z" },
+    { id: 2, state: "APPROVED", commitId: "b".repeat(40), login: "reviewer", submittedAt: "2026-08-20T00:01:00Z" },
+  ]);
 
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify([[{ id: 1, state: "APPROVED", user: { login: "reviewer" } }]]), stderr: "",
+    exitCode: 0,
+    stdout: JSON.stringify([[{ id: 1, state: "APPROVED", user: { login: "reviewer" } }]]),
+    stderr: "",
   }));
-  await expect(malformed.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("commit_id");
+  await expect(malformed.getPullRequestReviews!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+    "commit_id",
+  );
 });
 
 test("exact-head authority ignores old-head reviews and remains idempotent for the current assignment", () => {
   const head = "b".repeat(40);
   const requestEpoch = "2026-08-24T14:50:19Z";
-  expect(resolveReviewRequestAuthority({
-    repositoryIdentity: "acme/widget",
-    viewerLogin: "snowykr",
-    pullRequestNumber: 4922,
-    headSha: head,
-    requestedPullRequests: [{ number: 4922, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["snowykr"] }],
-    requests: [{ login: "snowykr", requestedAt: requestEpoch }],
-    reviews: [{ id: 10, state: "CHANGES_REQUESTED", commitId: "d".repeat(40), login: "snowykr", submittedAt: "2026-08-24T22:41:49Z" }],
-  })).toEqual({ kind: "requested", requestEpoch, reason: "no_current_head_review" });
+  expect(
+    resolveReviewRequestAuthority({
+      repositoryIdentity: "acme/widget",
+      viewerLogin: "snowykr",
+      pullRequestNumber: 4922,
+      headSha: head,
+      requestedPullRequests: [
+        { number: 4922, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["snowykr"] },
+      ],
+      requests: [{ login: "snowykr", requestedAt: requestEpoch }],
+      reviews: [
+        {
+          id: 10,
+          state: "CHANGES_REQUESTED",
+          commitId: "d".repeat(40),
+          login: "snowykr",
+          submittedAt: "2026-08-24T22:41:49Z",
+        },
+      ],
+    }),
+  ).toEqual({ kind: "requested", requestEpoch, reason: "no_current_head_review" });
 });
 
 test("exact-head authority accepts a direct assignment when GitHub omits its timeline event", () => {
@@ -463,13 +768,24 @@ test("exact-head authority accepts a direct assignment when GitHub omits its tim
     reason: "assigned_without_request_event",
   });
   expect(resolveReviewRequestAuthority({ ...base, reviews: [] })).toEqual(assignedWithoutEvent);
-  expect(resolveReviewRequestAuthority({ ...base, repositoryIdentity: "acme/other", reviews: [] })).not.toEqual(assignedWithoutEvent);
+  expect(resolveReviewRequestAuthority({ ...base, repositoryIdentity: "acme/other", reviews: [] })).not.toEqual(
+    assignedWithoutEvent,
+  );
   const otherHead = "d".repeat(40);
-  expect(resolveReviewRequestAuthority({ ...base, headSha: otherHead, requestedPullRequests: [{ ...base.requestedPullRequests[0], headSha: otherHead }], reviews: [] })).not.toEqual(assignedWithoutEvent);
-  expect(resolveReviewRequestAuthority({
-    ...base,
-    reviews: [{ id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" }],
-  })).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...base,
+      headSha: otherHead,
+      requestedPullRequests: [{ ...base.requestedPullRequests[0], headSha: otherHead }],
+      reviews: [],
+    }),
+  ).not.toEqual(assignedWithoutEvent);
+  expect(
+    resolveReviewRequestAuthority({
+      ...base,
+      reviews: [{ id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" }],
+    }),
+  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
 });
 
 test("exact-head authority suppresses an effective review, reopens after a newer request, and honors latest dismissal", () => {
@@ -482,14 +798,34 @@ test("exact-head authority suppresses an effective review, reopens after a newer
     requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["SNOWYKR"] }],
   } as const;
   const review = { id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" };
-  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }], reviews: [review] }))
-    .toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
-  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T23:00:00Z" }], reviews: [review] }))
-    .toEqual({ kind: "requested", requestEpoch: "2026-08-24T23:00:00Z", reason: "requested_after_current_head_review" });
-  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }], reviews: [review, { ...review, id: 11, state: "DISMISSED" }] }))
-    .toEqual({ kind: "requested", requestEpoch: "2026-08-24T21:00:00Z", reason: "current_head_review_dismissed" });
-  expect(resolveReviewRequestAuthority({ ...base, requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }], reviews: [review, { ...review, id: 11, state: "DISMISSED", submittedAt: "invalid" }] }))
-    .toEqual({ kind: "not_requested", reason: "invalid_timestamp" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...base,
+      requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
+      reviews: [review],
+    }),
+  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...base,
+      requests: [{ login: "snowykr", requestedAt: "2026-08-24T23:00:00Z" }],
+      reviews: [review],
+    }),
+  ).toEqual({ kind: "requested", requestEpoch: "2026-08-24T23:00:00Z", reason: "requested_after_current_head_review" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...base,
+      requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
+      reviews: [review, { ...review, id: 11, state: "DISMISSED" }],
+    }),
+  ).toEqual({ kind: "requested", requestEpoch: "2026-08-24T21:00:00Z", reason: "current_head_review_dismissed" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...base,
+      requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
+      reviews: [review, { ...review, id: 11, state: "DISMISSED", submittedAt: "invalid" }],
+    }),
+  ).toEqual({ kind: "not_requested", reason: "invalid_timestamp" });
 });
 
 test("exact-head authority requires direct viewer assignment", () => {
@@ -502,89 +838,168 @@ test("exact-head authority requires direct viewer assignment", () => {
     requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
     reviews: [],
   } as const;
-  expect(resolveReviewRequestAuthority({ ...input, requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["someone-else"] }] }))
-    .toEqual({ kind: "not_requested", reason: "viewer_not_assigned" });
-  expect(resolveReviewRequestAuthority({ ...input, requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40) }] }))
-    .toEqual({ kind: "not_requested", reason: "viewer_not_assigned" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...input,
+      requestedPullRequests: [
+        { number: 7, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["someone-else"] },
+      ],
+    }),
+  ).toEqual({ kind: "not_requested", reason: "viewer_not_assigned" });
+  expect(
+    resolveReviewRequestAuthority({
+      ...input,
+      requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40) }],
+    }),
+  ).toEqual({ kind: "not_requested", reason: "viewer_not_assigned" });
 });
 test("pull request commit SHA gateway preserves order and fails closed on malformed or oversized history", async () => {
   const expected = ["a".repeat(40), "b".repeat(40)];
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
-    if (input.args[1] === "repos/acme/widget/pulls/42") return { exitCode: 0, stdout: JSON.stringify({ commits: 2 }), stderr: "" };
+    if (input.args[1] === "repos/acme/widget/pulls/42")
+      return { exitCode: 0, stdout: JSON.stringify({ commits: 2 }), stderr: "" };
     return { exitCode: 0, stdout: JSON.stringify([[{ sha: expected[0] }], [{ sha: expected[1] }]]), stderr: "" };
   });
-  await expect(gateway.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual(expected);
+  await expect(gateway.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual(
+    expected,
+  );
 
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => ({
     exitCode: 0,
-    stdout: input.args[1] === "repos/acme/widget/pulls/42" ? JSON.stringify({ commits: 1 }) : JSON.stringify([[{ sha: "not-a-sha" }]]),
+    stdout:
+      input.args[1] === "repos/acme/widget/pulls/42"
+        ? JSON.stringify({ commits: 1 })
+        : JSON.stringify([[{ sha: "not-a-sha" }]]),
     stderr: "",
   }));
-  await expect(malformed.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("Git commit ID");
+  await expect(malformed.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+    "Git commit ID",
+  );
 
   const empty = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => ({
     exitCode: 0,
     stdout: input.args[1] === "repos/acme/widget/pulls/42" ? JSON.stringify({ commits: 0 }) : JSON.stringify([[]]),
     stderr: "",
   }));
-  await expect(empty.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("commit history is empty");
+  await expect(empty.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+    "commit history is empty",
+  );
 
   const oversized = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify({ commits: 251 }), stderr: "",
+    exitCode: 0,
+    stdout: JSON.stringify({ commits: 251 }),
+    stderr: "",
   }));
-  await expect(oversized.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow("250-commit");
+  await expect(oversized.getPullRequestCommitShas!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+    "250-commit",
+  );
 });
 test("review request timeline preserves reviewer and request timestamp", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
-    stdout: JSON.stringify([[{ event: "review_requested", created_at: "2026-08-20T00:02:00Z", requested_reviewer: { login: "reviewer" } }, { event: "commented", created_at: "2026-08-20T00:03:00Z" }]]),
+    stdout: JSON.stringify([
+      [
+        { event: "review_requested", created_at: "2026-08-20T00:02:00Z", requested_reviewer: { login: "reviewer" } },
+        { event: "commented", created_at: "2026-08-20T00:03:00Z" },
+      ],
+    ]),
     stderr: "",
   }));
 
-  await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
-    .resolves.toEqual([{ login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" }]);
+  await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
+    { login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" },
+  ]);
 });
 test("review request history limit counts authority events rather than unrelated timeline activity", async () => {
-  const unrelated = Array.from({ length: 1_001 }, (_, id) => ({ id, event: "commented", created_at: "2026-08-20T00:01:00Z" }));
-  const request = { event: "review_requested", created_at: "2026-08-20T00:02:00Z", requested_reviewer: { login: "reviewer" } };
+  const unrelated = Array.from({ length: 1_001 }, (_, id) => ({
+    id,
+    event: "commented",
+    created_at: "2026-08-20T00:01:00Z",
+  }));
+  const request = {
+    event: "review_requested",
+    created_at: "2026-08-20T00:02:00Z",
+    requested_reviewer: { login: "reviewer" },
+  };
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: JSON.stringify([[...unrelated, request]]),
     stderr: "",
   }));
-  await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
-    .resolves.toEqual([{ login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" }]);
+  await expect(gateway.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 })).resolves.toEqual([
+    { login: "reviewer", requestedAt: "2026-08-20T00:02:00Z" },
+  ]);
 
   const oversized = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
     exitCode: 0,
     stdout: JSON.stringify([Array.from({ length: 1_001 }, () => request)]),
     stderr: "",
   }));
-  await expect(oversized.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 }))
-    .rejects.toThrow("review-request history exceeds the supported limit");
+  await expect(oversized.getPullRequestReviewRequests!({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+    "review-request history exceeds the supported limit",
+  );
 });
 test("preflight accepts ruleset-only required checks when classic protection is absent", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
     if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
-    if (endpoint === "repos/acme/widget") return { exitCode: 0, stdout: JSON.stringify({ default_branch: "main", allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false }), stderr: "" };
-    if (endpoint === "repos/acme/widget/collaborators/owner/permission") return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
-    if (endpoint === "repos/acme/widget/branches/main/protection") return { exitCode: 404, stdout: "", stderr: "HTTP 404 Not Found" };
-    if (endpoint === "repos/acme/widget/rules/branches/main?per_page=100") return { exitCode: 0, stdout: JSON.stringify([[{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }]]), stderr: "" };
+    if (endpoint === "repos/acme/widget")
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          default_branch: "main",
+          allow_squash_merge: true,
+          allow_merge_commit: false,
+          allow_rebase_merge: false,
+        }),
+        stderr: "",
+      };
+    if (endpoint === "repos/acme/widget/collaborators/owner/permission")
+      return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
+    if (endpoint === "repos/acme/widget/branches/main/protection")
+      return { exitCode: 404, stdout: "", stderr: "HTTP 404 Not Found" };
+    if (endpoint === "repos/acme/widget/rules/branches/main?per_page=100")
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([
+          [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }],
+        ]),
+        stderr: "",
+      };
     throw new Error(`Unexpected gh endpoint: ${endpoint}`);
   });
 
-  await expect(gateway.preflightRepository!({ owner: "acme", name: "widget", defaultBranch: "main" }))
-    .resolves.toMatchObject({ requiredChecks: ["Rules CI"] });
+  await expect(
+    gateway.preflightRepository!({ owner: "acme", name: "widget", defaultBranch: "main" }),
+  ).resolves.toMatchObject({ requiredChecks: ["Rules CI"] });
 });
 test("preflight permits no merge method only for review-only repositories", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
     if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
-    if (endpoint === "repos/acme/widget") return { exitCode: 0, stdout: JSON.stringify({ default_branch: "main", allow_squash_merge: false, allow_merge_commit: false, allow_rebase_merge: false }), stderr: "" };
-    if (endpoint === "repos/acme/widget/collaborators/owner/permission") return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
-    if (endpoint === "repos/acme/widget/branches/main/protection") return { exitCode: 404, stdout: "", stderr: "HTTP 404 Not Found" };
-    if (endpoint === "repos/acme/widget/rules/branches/main?per_page=100") return { exitCode: 0, stdout: JSON.stringify([[{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }]]), stderr: "" };
+    if (endpoint === "repos/acme/widget")
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          default_branch: "main",
+          allow_squash_merge: false,
+          allow_merge_commit: false,
+          allow_rebase_merge: false,
+        }),
+        stderr: "",
+      };
+    if (endpoint === "repos/acme/widget/collaborators/owner/permission")
+      return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
+    if (endpoint === "repos/acme/widget/branches/main/protection")
+      return { exitCode: 404, stdout: "", stderr: "HTTP 404 Not Found" };
+    if (endpoint === "repos/acme/widget/rules/branches/main?per_page=100")
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([
+          [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "Rules CI" }] } }],
+        ]),
+        stderr: "",
+      };
     throw new Error(`Unexpected gh endpoint: ${endpoint}`);
   });
   const repository = { owner: "acme", name: "widget", defaultBranch: "main" };
@@ -597,9 +1012,24 @@ test("review-request discovery queries the authenticated user's open requests an
     return {
       exitCode: 0,
       stdout: JSON.stringify([
-        { number: 2, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) }, requested_reviewers: [{ login: "reviewer" }] },
-        { number: 2, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) }, requested_reviewers: [{ login: "reviewer" }] },
-        { number: 1, head: { sha: "c".repeat(40) }, base: { sha: "d".repeat(40) }, requested_reviewers: [{ login: "reviewer" }] },
+        {
+          number: 2,
+          head: { sha: "a".repeat(40) },
+          base: { sha: "b".repeat(40) },
+          requested_reviewers: [{ login: "reviewer" }],
+        },
+        {
+          number: 2,
+          head: { sha: "a".repeat(40) },
+          base: { sha: "b".repeat(40) },
+          requested_reviewers: [{ login: "reviewer" }],
+        },
+        {
+          number: 1,
+          head: { sha: "c".repeat(40) },
+          base: { sha: "d".repeat(40) },
+          requested_reviewers: [{ login: "reviewer" }],
+        },
       ]),
       stderr: "",
     };
@@ -614,8 +1044,19 @@ test("review-request discovery queries the authenticated user's open requests an
 
 test("review-request discovery paginates past ineligible page-one items before applying its processing cap", async () => {
   const calls: string[] = [];
-  const pageOne = Array.from({ length: 100 }, (_, index) => ({ number: index + 1, requested_reviewers: [], requested_teams: [] }));
-  const pageTwo = [{ number: 101, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) }, requested_reviewers: [{ login: "reviewer" }] }];
+  const pageOne = Array.from({ length: 100 }, (_, index) => ({
+    number: index + 1,
+    requested_reviewers: [],
+    requested_teams: [],
+  }));
+  const pageTwo = [
+    {
+      number: 101,
+      head: { sha: "a".repeat(40) },
+      base: { sha: "b".repeat(40) },
+      requested_reviewers: [{ login: "reviewer" }],
+    },
+  ];
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     const endpoint = input.args[1] ?? "";
     calls.push(endpoint);
@@ -634,33 +1075,62 @@ test("review-request discovery paginates past ineligible page-one items before a
 });
 
 test("review-request discovery fails visibly when bounded REST pagination overflows", async () => {
-  const fullPage = Array.from({ length: 100 }, (_, index) => ({ number: index + 1, requested_reviewers: [], requested_teams: [] }));
-  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify(fullPage), stderr: "",
+  const fullPage = Array.from({ length: 100 }, (_, index) => ({
+    number: index + 1,
+    requested_reviewers: [],
+    requested_teams: [],
   }));
-  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("pagination exceeded the supported page limit");
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify(fullPage),
+    stderr: "",
+  }));
+  await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+    "pagination exceeded the supported page limit",
+  );
 
   const oversized = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify([...fullPage, { number: 101, requested_reviewers: [], requested_teams: [] }]), stderr: "",
+    exitCode: 0,
+    stdout: JSON.stringify([...fullPage, { number: 101, requested_reviewers: [], requested_teams: [] }]),
+    stderr: "",
   }));
-  await expect(oversized.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("page exceeds the supported page size");
+  await expect(oversized.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+    "page exceeds the supported page size",
+  );
 });
 
 test("review-request discovery rejects malformed response shapes", async () => {
   const malformed = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify([{ number: 0, head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) }, requested_reviewers: [{ login: "reviewer" }] }]), stderr: "",
+    exitCode: 0,
+    stdout: JSON.stringify([
+      {
+        number: 0,
+        head: { sha: "a".repeat(40) },
+        base: { sha: "b".repeat(40) },
+        requested_reviewers: [{ login: "reviewer" }],
+      },
+    ]),
+    stderr: "",
   }));
-  await expect(malformed.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("positive integer");
+  await expect(malformed.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+    "positive integer",
+  );
 
   const unknown = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: JSON.stringify({ number: 1 }), stderr: "",
+    exitCode: 0,
+    stdout: JSON.stringify({ number: 1 }),
+    stderr: "",
   }));
-  await expect(unknown.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow("REST open pull requests JSON must be an array");
+  await expect(unknown.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).rejects.toThrow(
+    "REST open pull requests JSON must be an array",
+  );
 });
 
 test("review-request discovery returns an empty result", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
-    exitCode: 0, stdout: "[]", stderr: "",
+    exitCode: 0,
+    stdout: "[]",
+    stderr: "",
   }));
   await expect(gateway.listReviewRequestedPullRequests!({ owner: "acme", repo: "widget" })).resolves.toEqual([]);
 });

@@ -4,16 +4,29 @@ import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
   type AcceptedReviewTreePublicationAuthorityV1,
   type ActionReservation,
-  assertPublicationPayloadV2, type LaneAllocation, type LaneAllocationRequest, type LaneResumeOutcome, type LaneResumeRequest, type LaneRetryPermit, type LegacyPublicationStaleCandidate,
+  assertPublicationPayloadV2,
+  type LaneAllocation,
+  type LaneAllocationRequest,
+  type LaneResumeOutcome,
+  type LaneResumeRequest,
+  type LaneRetryPermit,
+  type LegacyPublicationStaleCandidate,
   type LegacyPublicationStaleLocalClassification,
   type LegacyPublicationStaleMigrationOutcome,
   type LegacyPublicationStaleRemoteDecision,
-  type OutboxMessage, type PublicationIntentV2Identity, type PublicationReconciliationObservation, type PublicationReconciliationWorkItem, type PublicationTarget,
+  type OutboxMessage,
+  type PublicationIntentV2Identity,
+  type PublicationReconciliationObservation,
+  type PublicationReconciliationWorkItem,
+  type PublicationTarget,
   PublicationIdentityConflictError,
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationIdentityDigestV2,
-  publicationMarkerV2, type ReviewGeneration, type ReviewLaneState, type StartupReconciliation,
+  publicationMarkerV2,
+  type ReviewGeneration,
+  type ReviewLaneState,
+  type StartupReconciliation,
 } from "./repository-types.js";
 import { RepositoryWork } from "./repository-work.js";
 
@@ -35,7 +48,15 @@ function parseStoredJson(value: string | null): JsonValue | undefined {
   if (value === null) return undefined;
   try {
     const parsed = JSON.parse(value) as unknown;
-    if (parsed === null || typeof parsed === "boolean" || typeof parsed === "number" || typeof parsed === "string" || Array.isArray(parsed) || typeof parsed === "object") return parsed as JsonValue;
+    if (
+      parsed === null ||
+      typeof parsed === "boolean" ||
+      typeof parsed === "number" ||
+      typeof parsed === "string" ||
+      Array.isArray(parsed) ||
+      typeof parsed === "object"
+    )
+      return parsed as JsonValue;
   } catch {
     // A malformed historical terminal payload must not prevent bounded status
     // or retry recovery from proceeding.
@@ -43,20 +64,29 @@ function parseStoredJson(value: string | null): JsonValue | undefined {
   return undefined;
 }
 
-function laneDiagnosticProjection(state: string, terminalJson: string | null, error: string | null,
+function laneDiagnosticProjection(
+  state: string,
+  terminalJson: string | null,
+  error: string | null,
 ): JsonValue | undefined {
   if (state !== "FAILED") return undefined;
   const parsed = parseStoredJson(terminalJson);
-  const source = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>)
+  const source =
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
       : undefined;
   const projection: Record<string, JsonValue> = {};
   for (const key of ["category", "stopReason", "lastEventType", "rootError", "rootCause", "evidence"]) {
     const value = source?.[key];
-    if (typeof value === "string" && value.length > 0) projection[key] = value.slice(0, key === "rootCause" || key === "evidence" ? 768 : key === "rootError" ? 512 : 128,
+    if (typeof value === "string" && value.length > 0)
+      projection[key] = value.slice(
+        0,
+        key === "rootCause" || key === "evidence" ? 768 : key === "rootError" ? 512 : 128,
       );
   }
   if (typeof source?.retryable === "boolean") projection.retryable = source.retryable;
-  if (typeof error === "string" && error.length > 0 && projection.error === undefined) projection.error = boundedLaneError(error);
+  if (typeof error === "string" && error.length > 0 && projection.error === undefined)
+    projection.error = boundedLaneError(error);
   return Object.keys(projection).length === 0 ? undefined : boundedLaneDetail(projection);
 }
 
@@ -65,101 +95,176 @@ export class Repositories extends RepositoryWork {
    * A retry for the same running job reuses its existing non-terminal reservation;
    * it must not allocate another generation or bind a second session to the job.
    */
-  reserveControllerGeneration(identity: Omit<ReviewGeneration, "generation"> & { readonly sessionId: string }): { readonly generation: number; readonly taskId: string; readonly sessionId: string;
+  reserveControllerGeneration(identity: Omit<ReviewGeneration, "generation"> & { readonly sessionId: string }): {
+    readonly generation: number;
+    readonly taskId: string;
+    readonly sessionId: string;
   } {
     if (!identity.sessionId) throw new TypeError("controller session identity is required");
     return this.database.transaction(() => {
       const timestamp = now();
       if (identity.jobId !== undefined) {
-        const job = this.database.sqlite.query<{
-          repository_id: string;
-          pull_request_number: number;
-          head_sha: string;
-          base_sha: string;
-          state: string;
-        }, [string]>("SELECT repository_id, pull_request_number, head_sha, base_sha, state FROM review_jobs WHERE id = ?").get(identity.jobId);
-        if (!job || job.state !== "RUNNING" || job.repository_id !== identity.repositoryId || job.pull_request_number !== identity.pullRequestNumber || job.head_sha !== identity.headSha || job.base_sha !== identity.baseSha) {
+        const job = this.database.sqlite
+          .query<
+            {
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              base_sha: string;
+              state: string;
+            },
+            [string]
+          >("SELECT repository_id, pull_request_number, head_sha, base_sha, state FROM review_jobs WHERE id = ?")
+          .get(identity.jobId);
+        if (
+          !job ||
+          job.state !== "RUNNING" ||
+          job.repository_id !== identity.repositoryId ||
+          job.pull_request_number !== identity.pullRequestNumber ||
+          job.head_sha !== identity.headSha ||
+          job.base_sha !== identity.baseSha
+        ) {
           throw new Error(`Review job ${identity.jobId} is not running for this controller generation`);
         }
         // Terminal rows retain job_id for historical linkage. Release that
         // linkage before reserving a fresh generation; non-terminal rows are
         // authoritative and are returned below for idempotent retry.
-        this.database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE job_id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
-          ).run(identity.jobId);
-        const existing = this.database.sqlite.query<{
-          id: string;
-          generation: number;
-          task_id: string | null;
-          repository_id: string;
-          pull_request_number: number;
-          head_sha: string;
-          base_sha: string;
-          preset_id: string;
-          state: string;
-        }, [string]>(
-          "SELECT id, generation, task_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, state FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
-        ).get(identity.jobId);
+        this.database.sqlite
+          .query(
+            "UPDATE review_sessions SET job_id = NULL WHERE job_id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
+          )
+          .run(identity.jobId);
+        const existing = this.database.sqlite
+          .query<
+            {
+              id: string;
+              generation: number;
+              task_id: string | null;
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              base_sha: string;
+              preset_id: string;
+              state: string;
+            },
+            [string]
+          >(
+            "SELECT id, generation, task_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, state FROM review_sessions WHERE job_id = ? AND state IN ('ADMITTED', 'SYNTHESIZING') ORDER BY generation DESC LIMIT 1",
+          )
+          .get(identity.jobId);
         if (existing) {
-          if (existing.repository_id !== identity.repositoryId || existing.pull_request_number !== identity.pullRequestNumber || existing.head_sha !== identity.headSha || existing.base_sha !== identity.baseSha || existing.preset_id !== identity.presetId) {
+          if (
+            existing.repository_id !== identity.repositoryId ||
+            existing.pull_request_number !== identity.pullRequestNumber ||
+            existing.head_sha !== identity.headSha ||
+            existing.base_sha !== identity.baseSha ||
+            existing.preset_id !== identity.presetId
+          ) {
             throw new Error(`Review job ${identity.jobId} is already bound to another controller generation`);
           }
-          if (existing.task_id === null) throw new Error(`Review job ${identity.jobId} has an admitted controller session without a task binding`);
+          if (existing.task_id === null)
+            throw new Error(`Review job ${identity.jobId} has an admitted controller session without a task binding`);
           return { generation: existing.generation, taskId: existing.task_id, sessionId: existing.id };
         }
       }
-      const row = this.database.sqlite.query<{ generation: number }, [string, number, string, string, string]>(
-        "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
-      ).get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId);
+      const row = this.database.sqlite
+        .query<{ generation: number }, [string, number, string, string, string]>(
+          "SELECT COALESCE(MAX(generation), 0) AS generation FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ?",
+        )
+        .get(identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId);
       const generation = (row?.generation ?? 0) + 1;
       const taskId = `${identity.jobId ?? identity.sessionId}:g${generation}`;
-      this.database.sqlite.query(
-        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
-      ).run(identity.sessionId, identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha, identity.presetId, generation, taskId, identity.jobId ?? null, timestamp, timestamp,
+      this.database.sqlite
+        .query(
+          "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+        )
+        .run(
+          identity.sessionId,
+          identity.repositoryId,
+          identity.pullRequestNumber,
+          identity.headSha,
+          identity.baseSha,
+          identity.presetId,
+          generation,
+          taskId,
+          identity.jobId ?? null,
+          timestamp,
+          timestamp,
         );
       return { generation, taskId, sessionId: identity.sessionId };
     });
   }
 
-
-
-
   /** Durable ownership evidence for safe controller worktree reclaim. */
-  controllerWorktreeEvidence(repositoryId: string, pullRequestNumber: number, generation: number,
+  controllerWorktreeEvidence(
+    repositoryId: string,
+    pullRequestNumber: number,
+    generation: number,
   ): {
-    readonly sessions: readonly { readonly id: string; readonly state: string; readonly jobId: string | null; readonly finishedAt: string | null;
+    readonly sessions: readonly {
+      readonly id: string;
+      readonly state: string;
+      readonly jobId: string | null;
+      readonly finishedAt: string | null;
     }[];
     readonly liveJobIds: readonly string[];
   } {
-    const sessions = this.database.sqlite.query<{
-      id: string;
-      state: string;
-      job_id: string | null;
-      finished_at: string | null;
-    }, [string, number, number]>(
-      "SELECT id, state, job_id, finished_at FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND generation = ? ORDER BY created_at, id",
-    ).all(repositoryId, pullRequestNumber, generation).map((session) => ({ id: session.id, state: session.state, jobId: session.job_id, finishedAt: session.finished_at,
+    const sessions = this.database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          job_id: string | null;
+          finished_at: string | null;
+        },
+        [string, number, number]
+      >(
+        "SELECT id, state, job_id, finished_at FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND generation = ? ORDER BY created_at, id",
+      )
+      .all(repositoryId, pullRequestNumber, generation)
+      .map((session) => ({
+        id: session.id,
+        state: session.state,
+        jobId: session.job_id,
+        finishedAt: session.finished_at,
       }));
-    const liveJobIds = sessions.flatMap((session) => session.jobId === null ? [] : this.database.sqlite.query<{ id: string }, [string, string]>(
-      "SELECT id FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND lease_expires_at > ?",
-    ).get(session.jobId, now())?.id === undefined ? [] : [session.jobId],
+    const liveJobIds = sessions.flatMap((session) =>
+      session.jobId === null
+        ? []
+        : this.database.sqlite
+              .query<{ id: string }, [string, string]>(
+                "SELECT id FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND lease_expires_at > ?",
+              )
+              .get(session.jobId, now())?.id === undefined
+          ? []
+          : [session.jobId],
     );
     return { sessions, liveJobIds };
   }
 
   /** Durably cancels all non-terminal controller sessions for a closed pull request. */
-  cancelControllerSessionsForPullRequest(repositoryId: string, pullRequestNumber: number, reason: string,
+  cancelControllerSessionsForPullRequest(
+    repositoryId: string,
+    pullRequestNumber: number,
+    reason: string,
   ): readonly { readonly id: string; readonly jobId: string | null }[] {
     return this.database.transaction(() => {
-      const sessions = this.database.sqlite.query<{ id: string; generation: number; job_id: string | null }, [string, number]>(
-        "SELECT id, generation, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
-      ).all(repositoryId, pullRequestNumber);
+      const sessions = this.database.sqlite
+        .query<{ id: string; generation: number; job_id: string | null }, [string, number]>(
+          "SELECT id, generation, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+        )
+        .all(repositoryId, pullRequestNumber);
       if (sessions.length === 0) return [];
       const timestamp = now();
       for (const session of sessions) {
-        this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
+        this.database.sqlite
+          .query(
+            "UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
           )
           .run(reason, timestamp, timestamp, session.id, session.generation);
-        this.database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+        this.database.sqlite
+          .query(
+            "UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
           )
           .run(reason, timestamp, timestamp, session.id);
       }
@@ -167,47 +272,93 @@ export class Repositories extends RepositoryWork {
     });
   }
 
-
   /** Persists the SDK-issued controller identity before it can perform work. */
   admitControllerSession(generation: ReviewGeneration, sessionId: string, taskId: string): void {
     if (!sessionId || !taskId) throw new TypeError("controller identity and task are required");
     this.database.transaction(() => {
       const timestamp = now();
       if (generation.jobId !== undefined) {
-        const job = this.database.sqlite.query<{
-          repository_id: string;
-          pull_request_number: number;
-          head_sha: string;
-          base_sha: string;
-          state: string;
-        }, [string]>(
-          "SELECT repository_id, pull_request_number, head_sha, base_sha, state FROM review_jobs WHERE id = ?").get(generation.jobId);
-        if (!job || job.state !== "RUNNING" || job.repository_id !== generation.repositoryId || job.pull_request_number !== generation.pullRequestNumber || job.head_sha !== generation.headSha || job.base_sha !== generation.baseSha) {
+        const job = this.database.sqlite
+          .query<
+            {
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              base_sha: string;
+              state: string;
+            },
+            [string]
+          >("SELECT repository_id, pull_request_number, head_sha, base_sha, state FROM review_jobs WHERE id = ?")
+          .get(generation.jobId);
+        if (
+          !job ||
+          job.state !== "RUNNING" ||
+          job.repository_id !== generation.repositoryId ||
+          job.pull_request_number !== generation.pullRequestNumber ||
+          job.head_sha !== generation.headSha ||
+          job.base_sha !== generation.baseSha
+        ) {
           throw new Error(`Review job ${generation.jobId} is not running for this controller generation`);
         }
-        const linked = this.database.sqlite.query<{ id: string; generation: number; state: string }, [string]>(
-          "SELECT id, generation, state FROM review_sessions WHERE job_id = ?",
-        ).get(generation.jobId);
+        const linked = this.database.sqlite
+          .query<{ id: string; generation: number; state: string }, [string]>(
+            "SELECT id, generation, state FROM review_sessions WHERE job_id = ?",
+          )
+          .get(generation.jobId);
         if (linked && ["SUCCEEDED", "FAILED", "CANCELLED"].includes(linked.state)) {
-          this.database.sqlite.query("UPDATE review_sessions SET job_id = NULL WHERE id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
-            ).run(linked.id);
+          this.database.sqlite
+            .query(
+              "UPDATE review_sessions SET job_id = NULL WHERE id = ? AND state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
+            )
+            .run(linked.id);
         }
-        if (linked && !["SUCCEEDED", "FAILED", "CANCELLED"].includes(linked.state) && (linked.id !== sessionId || linked.generation !== generation.generation)) {
+        if (
+          linked &&
+          !["SUCCEEDED", "FAILED", "CANCELLED"].includes(linked.state) &&
+          (linked.id !== sessionId || linked.generation !== generation.generation)
+        ) {
           throw new Error(`Review job ${generation.jobId} is already bound to another controller session`);
         }
       }
-      const existing = this.database.sqlite.query<{ id: string; task_id: string | null; job_id: string | null }, [string, number, string, string, string, number]>(
-        "SELECT id, task_id, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
-      ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation,
+      const existing = this.database.sqlite
+        .query<
+          { id: string; task_id: string | null; job_id: string | null },
+          [string, number, string, string, string, number]
+        >(
+          "SELECT id, task_id, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+        )
+        .get(
+          generation.repositoryId,
+          generation.pullRequestNumber,
+          generation.headSha,
+          generation.baseSha,
+          generation.presetId,
+          generation.generation,
         );
       // The reservation path has already inserted this exact row. Re-admitting
       // the same session/task is intentionally a no-op, including after a
       // worktree collision retry; only identity mismatches are rejected.
-      if (existing && (existing.id !== sessionId || existing.task_id !== taskId)) throw new Error("review generation is already bound to another controller identity");
-      if (existing && generation.jobId !== undefined && existing.job_id !== generation.jobId) throw new Error("review generation is already bound to another review job");
-      if (!existing) this.database.sqlite.query(
-        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
-      ).run(sessionId, generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation, taskId, generation.jobId ?? null, timestamp, timestamp,
+      if (existing && (existing.id !== sessionId || existing.task_id !== taskId))
+        throw new Error("review generation is already bound to another controller identity");
+      if (existing && generation.jobId !== undefined && existing.job_id !== generation.jobId)
+        throw new Error("review generation is already bound to another review job");
+      if (!existing)
+        this.database.sqlite
+          .query(
+            "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+          )
+          .run(
+            sessionId,
+            generation.repositoryId,
+            generation.pullRequestNumber,
+            generation.headSha,
+            generation.baseSha,
+            generation.presetId,
+            generation.generation,
+            taskId,
+            generation.jobId ?? null,
+            timestamp,
+            timestamp,
           );
     });
   }
@@ -220,97 +371,262 @@ export class Repositories extends RepositoryWork {
   resumeLaneAttempt(request: LaneResumeRequest): LaneResumeOutcome {
     return this.database.transaction(() => {
       if (!REVIEW_LANES.has(request.lane)) return { kind: "invalid", reason: "lane admission is limited to A1-A5" };
-      if (!request.sessionId || !request.taskId || !request.protocolSessionNonce || !request.protocolLaneNonce || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) {
+      if (
+        !request.sessionId ||
+        !request.taskId ||
+        !request.protocolSessionNonce ||
+        !request.protocolLaneNonce ||
+        !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)
+      ) {
         return { kind: "invalid", reason: "lane resume requires complete authority binding" };
       }
       const timestamp = now();
-      let session = this.database.sqlite.query<{
-        id: string; task_id: string | null; state: string; job_id: string | null;
-        repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number;
-      }, [string]>(
-        "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
-      ).get(request.sessionId);
+      let session = this.database.sqlite
+        .query<
+          {
+            id: string;
+            task_id: string | null;
+            state: string;
+            job_id: string | null;
+            repository_id: string;
+            pull_request_number: number;
+            head_sha: string;
+            base_sha: string;
+            preset_id: string;
+            generation: number;
+          },
+          [string]
+        >(
+          "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+        )
+        .get(request.sessionId);
       if (!session) {
-        if (request.attempt !== 1 || request.retryPermit !== undefined) return { kind: "invalid", reason: "retry requires an existing durable session" };
-        const exactSession = this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
-          "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
-        ).get(request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation,
+        if (request.attempt !== 1 || request.retryPermit !== undefined)
+          return { kind: "invalid", reason: "retry requires an existing durable session" };
+        const exactSession = this.database.sqlite
+          .query<{ id: string }, [string, number, string, string, string, number]>(
+            "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+          )
+          .get(
+            request.repositoryId,
+            request.pullRequestNumber,
+            request.headSha,
+            request.baseSha,
+            request.presetId,
+            request.generation,
           );
-        if (exactSession && exactSession.id !== request.sessionId) return { kind: "invalid", reason: "exact-head generation is already bound to another controller session" };
+        if (exactSession && exactSession.id !== request.sessionId)
+          return { kind: "invalid", reason: "exact-head generation is already bound to another controller session" };
         if (request.jobId !== undefined) {
-          const job = this.database.sqlite.query<{ state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; lease_expires_at: string | null;
-              }, [string]>(
-            "SELECT state, repository_id, pull_request_number, head_sha, base_sha, lease_expires_at FROM review_jobs WHERE id = ?",
-          ).get(request.jobId);
-          if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) {
+          const job = this.database.sqlite
+            .query<
+              {
+                state: string;
+                repository_id: string;
+                pull_request_number: number;
+                head_sha: string;
+                base_sha: string;
+                lease_expires_at: string | null;
+              },
+              [string]
+            >(
+              "SELECT state, repository_id, pull_request_number, head_sha, base_sha, lease_expires_at FROM review_jobs WHERE id = ?",
+            )
+            .get(request.jobId);
+          if (
+            !job ||
+            job.state !== "RUNNING" ||
+            !job.lease_expires_at ||
+            job.lease_expires_at <= timestamp ||
+            job.repository_id !== request.repositoryId ||
+            job.pull_request_number !== request.pullRequestNumber ||
+            job.head_sha !== request.headSha ||
+            job.base_sha !== request.baseSha
+          ) {
             return { kind: "invalid", reason: "owning review job is not a live exact-head claim" };
           }
         }
-        this.database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+        this.database.sqlite
+          .query(
+            "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
           )
-          .run(request.sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation, request.taskId, request.jobId ?? null, timestamp, timestamp,
+          .run(
+            request.sessionId,
+            request.repositoryId,
+            request.pullRequestNumber,
+            request.headSha,
+            request.baseSha,
+            request.presetId,
+            request.generation,
+            request.taskId,
+            request.jobId ?? null,
+            timestamp,
+            timestamp,
           );
-        session = this.database.sqlite.query<{
-          id: string; task_id: string | null; state: string; job_id: string | null;
-          repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number;
-        }, [string]>("SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
-          ).get(request.sessionId);
+        session = this.database.sqlite
+          .query<
+            {
+              id: string;
+              task_id: string | null;
+              state: string;
+              job_id: string | null;
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              base_sha: string;
+              preset_id: string;
+              generation: number;
+            },
+            [string]
+          >(
+            "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+          )
+          .get(request.sessionId);
       }
-      if (!session || session.id !== request.sessionId || session.task_id !== request.taskId || session.repository_id !== request.repositoryId ||
-        session.pull_request_number !== request.pullRequestNumber || session.head_sha !== request.headSha || session.base_sha !== request.baseSha ||
-        session.preset_id !== request.presetId || session.generation !== request.generation) {
+      if (
+        !session ||
+        session.id !== request.sessionId ||
+        session.task_id !== request.taskId ||
+        session.repository_id !== request.repositoryId ||
+        session.pull_request_number !== request.pullRequestNumber ||
+        session.head_sha !== request.headSha ||
+        session.base_sha !== request.baseSha ||
+        session.preset_id !== request.presetId ||
+        session.generation !== request.generation
+      ) {
         return { kind: "invalid", reason: "session identity does not match the exact-head policy binding" };
       }
-      if (session.state !== "ADMITTED" && session.state !== "SYNTHESIZING") return { kind: "invalid", reason: "review session is terminal" };
-      if (session.job_id !== null && request.jobId === undefined) return { kind: "invalid", reason: "durable session requires its owning review job identity" };
+      if (session.state !== "ADMITTED" && session.state !== "SYNTHESIZING")
+        return { kind: "invalid", reason: "review session is terminal" };
+      if (session.job_id !== null && request.jobId === undefined)
+        return { kind: "invalid", reason: "durable session requires its owning review job identity" };
       if (request.jobId !== undefined) {
-        if (session.job_id !== request.jobId) return { kind: "invalid", reason: "session is not owned by the requested review job" };
-        const job = this.database.sqlite.query<{ state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; lease_expires_at: string | null;
-            }, [string]>(
-          "SELECT state, repository_id, pull_request_number, head_sha, base_sha, lease_expires_at FROM review_jobs WHERE id = ?",
-        ).get(request.jobId);
-        if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) {
+        if (session.job_id !== request.jobId)
+          return { kind: "invalid", reason: "session is not owned by the requested review job" };
+        const job = this.database.sqlite
+          .query<
+            {
+              state: string;
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              base_sha: string;
+              lease_expires_at: string | null;
+            },
+            [string]
+          >(
+            "SELECT state, repository_id, pull_request_number, head_sha, base_sha, lease_expires_at FROM review_jobs WHERE id = ?",
+          )
+          .get(request.jobId);
+        if (
+          !job ||
+          job.state !== "RUNNING" ||
+          !job.lease_expires_at ||
+          job.lease_expires_at <= timestamp ||
+          job.repository_id !== request.repositoryId ||
+          job.pull_request_number !== request.pullRequestNumber ||
+          job.head_sha !== request.headSha ||
+          job.base_sha !== request.baseSha
+        ) {
           return { kind: "invalid", reason: "owning review job lease is stale or foreign" };
         }
       }
-      const latest = this.database.sqlite.query<{
-        id: string; session_id: string; generation: number; lane: string; attempt: number; max_attempts: number; state: ReviewLaneState;
-        snapshot_digest: string; lease_token: string | null; lease_expires_at: string | null; protocol_session_nonce: string; protocol_lane_nonce: string; terminal_json: string | null;
-      }, [string, number, string]>(
-        "SELECT id, session_id, generation, lane, attempt, max_attempts, state, snapshot_digest, lease_token, lease_expires_at, protocol_session_nonce, protocol_lane_nonce, terminal_json FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? ORDER BY attempt DESC LIMIT 1",
-      ).get(session.id, request.generation, request.lane);
+      const latest = this.database.sqlite
+        .query<
+          {
+            id: string;
+            session_id: string;
+            generation: number;
+            lane: string;
+            attempt: number;
+            max_attempts: number;
+            state: ReviewLaneState;
+            snapshot_digest: string;
+            lease_token: string | null;
+            lease_expires_at: string | null;
+            protocol_session_nonce: string;
+            protocol_lane_nonce: string;
+            terminal_json: string | null;
+          },
+          [string, number, string]
+        >(
+          "SELECT id, session_id, generation, lane, attempt, max_attempts, state, snapshot_digest, lease_token, lease_expires_at, protocol_session_nonce, protocol_lane_nonce, terminal_json FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? ORDER BY attempt DESC LIMIT 1",
+        )
+        .get(session.id, request.generation, request.lane);
       if (!latest) {
-        if (request.attempt !== 1 || request.retryPermit !== undefined) return { kind: "invalid", reason: "first lane admission must use attempt one without a retry permit" };
-        return this.insertResumedAllocation(request, session.id, 1, request.maxAttempts, request.snapshotDigest, undefined, timestamp,
+        if (request.attempt !== 1 || request.retryPermit !== undefined)
+          return { kind: "invalid", reason: "first lane admission must use attempt one without a retry permit" };
+        return this.insertResumedAllocation(
+          request,
+          session.id,
+          1,
+          request.maxAttempts,
+          request.snapshotDigest,
+          undefined,
+          timestamp,
         );
       }
-      if (latest.snapshot_digest !== request.snapshotDigest) return { kind: "invalid", reason: "lane snapshot digest does not match the durable exact-head attempt" };
+      if (latest.snapshot_digest !== request.snapshotDigest)
+        return { kind: "invalid", reason: "lane snapshot digest does not match the durable exact-head attempt" };
       const allocation: LaneAllocation = {
-        id: latest.id, sessionId: latest.session_id, generation: latest.generation, lane: latest.lane,
-        attempt: latest.attempt, maxAttempts: latest.max_attempts, state: latest.state,
-        leaseToken: latest.lease_token ?? "", protocolSessionNonce: latest.protocol_session_nonce,
-        protocolLaneNonce: latest.protocol_lane_nonce, snapshotDigest: latest.snapshot_digest,
+        id: latest.id,
+        sessionId: latest.session_id,
+        generation: latest.generation,
+        lane: latest.lane,
+        attempt: latest.attempt,
+        maxAttempts: latest.max_attempts,
+        state: latest.state,
+        leaseToken: latest.lease_token ?? "",
+        protocolSessionNonce: latest.protocol_session_nonce,
+        protocolLaneNonce: latest.protocol_lane_nonce,
+        snapshotDigest: latest.snapshot_digest,
       };
       if (latest.state === "SUCCEEDED") {
-        if (!latest.terminal_json) return { kind: "invalid", reason: "successful lane has no durable completion artifact" };
+        if (!latest.terminal_json)
+          return { kind: "invalid", reason: "successful lane has no durable completion artifact" };
         try {
           const artifact = JSON.parse(latest.terminal_json) as Record<string, unknown>;
-          if (artifact === null || typeof artifact !== "object" || artifact.schemaVersion !== 1 || artifact.allocationId !== latest.id || artifact.generation !== String(latest.generation) || artifact.lane !== latest.lane || artifact.snapshotDigest !== latest.snapshot_digest || !["COMPLETE", "INCONCLUSIVE"].includes(artifact.status as string)) {
+          if (
+            artifact === null ||
+            typeof artifact !== "object" ||
+            artifact.schemaVersion !== 1 ||
+            artifact.allocationId !== latest.id ||
+            artifact.generation !== String(latest.generation) ||
+            artifact.lane !== latest.lane ||
+            artifact.snapshotDigest !== latest.snapshot_digest ||
+            !["COMPLETE", "INCONCLUSIVE"].includes(artifact.status as string)
+          ) {
             return { kind: "invalid", reason: "successful lane artifact is foreign or malformed" };
           }
-          return { kind: "adopted", allocation, artifact: artifact as unknown as import("../contracts/canonical.js").JsonValue,
+          return {
+            kind: "adopted",
+            allocation,
+            artifact: artifact as unknown as import("../contracts/canonical.js").JsonValue,
           };
         } catch {
           return { kind: "invalid", reason: "successful lane has malformed durable completion artifact" };
         }
       }
       if (latest.state === "ALLOCATED" || latest.state === "RUNNING") {
-        if (latest.lease_expires_at !== null && latest.lease_expires_at > timestamp) return { kind: "owned", allocation };
-        const recovery = { category: "stale_reaped", priorState: latest.state, priorAllocationId: latest.id, observedAt: timestamp,
+        if (latest.lease_expires_at !== null && latest.lease_expires_at > timestamp)
+          return { kind: "owned", allocation };
+        const recovery = {
+          category: "stale_reaped",
+          priorState: latest.state,
+          priorAllocationId: latest.id,
+          observedAt: timestamp,
         } as const;
-        const reaped = this.database.sqlite.query(
-          "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('ALLOCATED', 'RUNNING') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-        ).run(canonicalizeJson(recovery), "Controller lane lease expired during durable resume", timestamp, timestamp, latest.id, timestamp,
+        const reaped = this.database.sqlite
+          .query(
+            "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('ALLOCATED', 'RUNNING') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+          )
+          .run(
+            canonicalizeJson(recovery),
+            "Controller lane lease expired during durable resume",
+            timestamp,
+            timestamp,
+            latest.id,
+            timestamp,
           );
         if (reaped.changes !== 1) return { kind: "owned", allocation };
         this.recordLaneEvent(latest.id, "stale_reaped", recovery);
@@ -319,10 +635,15 @@ export class Repositories extends RepositoryWork {
         latest.lease_expires_at = null;
       }
       if (latest.attempt >= latest.max_attempts) {
-        this.recordLaneEvent(latest.id, "budget_exhausted", { attempt: latest.attempt, maxAttempts: latest.max_attempts,
+        this.recordLaneEvent(latest.id, "budget_exhausted", {
+          attempt: latest.attempt,
+          maxAttempts: latest.max_attempts,
         });
         const detail = parseStoredJson(latest.terminal_json);
-        return { kind: "exhausted", allocation: { ...allocation, state: "FAILED", leaseToken: "" }, ...(detail === undefined ? {} : { detail }),
+        return {
+          kind: "exhausted",
+          allocation: { ...allocation, state: "FAILED", leaseToken: "" },
+          ...(detail === undefined ? {} : { detail }),
         };
       }
       if (request.retryPermit === undefined) {
@@ -331,119 +652,340 @@ export class Repositories extends RepositoryWork {
       }
       if (request.retryPermit !== true) {
         const permit = request.retryPermit as LaneRetryPermit;
-        if (permit.allocationId !== latest.id || permit.sessionId !== latest.session_id || permit.generation !== latest.generation || permit.lane !== latest.lane || permit.attempt !== latest.attempt || permit.snapshotDigest !== latest.snapshot_digest) {
+        if (
+          permit.allocationId !== latest.id ||
+          permit.sessionId !== latest.session_id ||
+          permit.generation !== latest.generation ||
+          permit.lane !== latest.lane ||
+          permit.attempt !== latest.attempt ||
+          permit.snapshotDigest !== latest.snapshot_digest
+        ) {
           this.recordLaneEvent(latest.id, "resume_invalid", { reason: "retry permit identity mismatch" });
           return { kind: "invalid", reason: "retry permit does not bind the current exact-head lane attempt" };
         }
       }
-      return this.insertResumedAllocation(request, session.id, latest.attempt + 1, latest.max_attempts, latest.snapshot_digest, latest.id, timestamp,
+      return this.insertResumedAllocation(
+        request,
+        session.id,
+        latest.attempt + 1,
+        latest.max_attempts,
+        latest.snapshot_digest,
+        latest.id,
+        timestamp,
       );
     });
   }
 
-  private insertResumedAllocation(request: LaneResumeRequest, sessionId: string, attempt: number, maxAttempts: number, snapshotDigest: string, retryOf: string | undefined, timestamp: string,
+  private insertResumedAllocation(
+    request: LaneResumeRequest,
+    sessionId: string,
+    attempt: number,
+    maxAttempts: number,
+    snapshotDigest: string,
+    retryOf: string | undefined,
+    timestamp: string,
   ): LaneResumeOutcome {
     const id = randomUUID();
     const leaseToken = randomUUID();
     const protocolSessionNonce = retryOf === undefined ? request.protocolSessionNonce : randomUUID();
     const protocolLaneNonce = retryOf === undefined ? request.protocolLaneNonce : randomUUID();
-    this.database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)",
+    this.database.sqlite
+      .query(
+        "INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(id, sessionId, request.generation, request.lane, attempt, maxAttempts, protocolSessionNonce, protocolLaneNonce, snapshotDigest, leaseToken, leaseExpiry(request.leaseMs ?? DEFAULT_LEASE_MS), timestamp, timestamp,
+      .run(
+        id,
+        sessionId,
+        request.generation,
+        request.lane,
+        attempt,
+        maxAttempts,
+        protocolSessionNonce,
+        protocolLaneNonce,
+        snapshotDigest,
+        leaseToken,
+        leaseExpiry(request.leaseMs ?? DEFAULT_LEASE_MS),
+        timestamp,
+        timestamp,
       );
-    this.recordLaneEvent(id, "allocated", { attempt, maxAttempts, snapshotDigest, ...(retryOf === undefined ? {} : { retryOf, retryAdopted: true }),
+    this.recordLaneEvent(id, "allocated", {
+      attempt,
+      maxAttempts,
+      snapshotDigest,
+      ...(retryOf === undefined ? {} : { retryOf, retryAdopted: true }),
     });
-    return { kind: "admitted", allocation: { id, sessionId, generation: request.generation, lane: request.lane, attempt, maxAttempts, state: "ALLOCATED", leaseToken, protocolSessionNonce, protocolLaneNonce, snapshotDigest,
+    return {
+      kind: "admitted",
+      allocation: {
+        id,
+        sessionId,
+        generation: request.generation,
+        lane: request.lane,
+        attempt,
+        maxAttempts,
+        state: "ALLOCATED",
+        leaseToken,
+        protocolSessionNonce,
+        protocolLaneNonce,
+        snapshotDigest,
       },
     };
   }
 
   /** Host-side approval for a lane retry discovered during controller reconciliation. */
   createLaneRetryPermit(request: LaneAllocationRequest): LaneRetryPermit | undefined {
-    if (!REVIEW_LANES.has(request.lane) || !request.sessionId || !request.taskId || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) return undefined;
-    const session = this.database.sqlite.query<{ id: string; task_id: string | null; state: string; job_id: string | null; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number;
-        }, [string]>(
-      "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
-    ).get(request.sessionId);
-    if (!session || session.task_id !== request.taskId ||
-      (session.state !== "ADMITTED" && session.state !== "SYNTHESIZING") || session.repository_id !== request.repositoryId || session.pull_request_number !== request.pullRequestNumber || session.head_sha !== request.headSha || session.base_sha !== request.baseSha || session.preset_id !== request.presetId || session.generation !== request.generation) return undefined;
+    if (
+      !REVIEW_LANES.has(request.lane) ||
+      !request.sessionId ||
+      !request.taskId ||
+      !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)
+    )
+      return undefined;
+    const session = this.database.sqlite
+      .query<
+        {
+          id: string;
+          task_id: string | null;
+          state: string;
+          job_id: string | null;
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          base_sha: string;
+          preset_id: string;
+          generation: number;
+        },
+        [string]
+      >(
+        "SELECT id, task_id, state, job_id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation FROM review_sessions WHERE id = ?",
+      )
+      .get(request.sessionId);
+    if (
+      !session ||
+      session.task_id !== request.taskId ||
+      (session.state !== "ADMITTED" && session.state !== "SYNTHESIZING") ||
+      session.repository_id !== request.repositoryId ||
+      session.pull_request_number !== request.pullRequestNumber ||
+      session.head_sha !== request.headSha ||
+      session.base_sha !== request.baseSha ||
+      session.preset_id !== request.presetId ||
+      session.generation !== request.generation
+    )
+      return undefined;
     const timestamp = now();
     if (request.jobId !== undefined) {
       if (session.job_id !== request.jobId) return undefined;
-      const job = this.database.sqlite.query<{ state: string; lease_expires_at: string | null; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string;
-          }, [string]>(
-        "SELECT state, lease_expires_at, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?",
-      ).get(request.jobId);
-      if (!job || job.state !== "RUNNING" || !job.lease_expires_at || job.lease_expires_at <= timestamp || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) return undefined;
+      const job = this.database.sqlite
+        .query<
+          {
+            state: string;
+            lease_expires_at: string | null;
+            repository_id: string;
+            pull_request_number: number;
+            head_sha: string;
+            base_sha: string;
+          },
+          [string]
+        >(
+          "SELECT state, lease_expires_at, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?",
+        )
+        .get(request.jobId);
+      if (
+        !job ||
+        job.state !== "RUNNING" ||
+        !job.lease_expires_at ||
+        job.lease_expires_at <= timestamp ||
+        job.repository_id !== request.repositoryId ||
+        job.pull_request_number !== request.pullRequestNumber ||
+        job.head_sha !== request.headSha ||
+        job.base_sha !== request.baseSha
+      )
+        return undefined;
     } else if (session.job_id !== null) return undefined;
-    const latest = this.database.sqlite.query<{ id: string; session_id: string; generation: number; lane: string; attempt: number; max_attempts: number; state: string; snapshot_digest: string;
-        }, [string, number, string]>(
-      "SELECT id, session_id, generation, lane, attempt, max_attempts, state, snapshot_digest FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? ORDER BY attempt DESC LIMIT 1",
-    ).get(request.sessionId, request.generation, request.lane);
-    if (!latest || (latest.state !== "FAILED" && latest.state !== "CANCELLED") || latest.attempt >= latest.max_attempts || latest.snapshot_digest !== request.snapshotDigest) return undefined;
-    return { allocationId: latest.id, sessionId: latest.session_id, generation: latest.generation, lane: latest.lane, attempt: latest.attempt, snapshotDigest: latest.snapshot_digest,
+    const latest = this.database.sqlite
+      .query<
+        {
+          id: string;
+          session_id: string;
+          generation: number;
+          lane: string;
+          attempt: number;
+          max_attempts: number;
+          state: string;
+          snapshot_digest: string;
+        },
+        [string, number, string]
+      >(
+        "SELECT id, session_id, generation, lane, attempt, max_attempts, state, snapshot_digest FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? ORDER BY attempt DESC LIMIT 1",
+      )
+      .get(request.sessionId, request.generation, request.lane);
+    if (
+      !latest ||
+      (latest.state !== "FAILED" && latest.state !== "CANCELLED") ||
+      latest.attempt >= latest.max_attempts ||
+      latest.snapshot_digest !== request.snapshotDigest
+    )
+      return undefined;
+    return {
+      allocationId: latest.id,
+      sessionId: latest.session_id,
+      generation: latest.generation,
+      lane: latest.lane,
+      attempt: latest.attempt,
+      snapshotDigest: latest.snapshot_digest,
     };
   }
 
   /** Records the SDK-issued controller identity as audit data, never protocol authority. */
   recordControllerSdkInternalSession(sessionId: string, sdkInternalSessionId: string): void {
     if (!sdkInternalSessionId) throw new TypeError("controller SDK internal session identity is required");
-    const result = this.database.sqlite.query(
-      "UPDATE review_sessions SET sdk_internal_session_id = ?, updated_at = ? WHERE id = ? AND state = 'ADMITTED'",
-    ).run(sdkInternalSessionId, now(), sessionId);
-    if (result.changes !== 1) throw new Error(`Controller session ${sessionId} cannot record SDK internal session audit`);
+    const result = this.database.sqlite
+      .query(
+        "UPDATE review_sessions SET sdk_internal_session_id = ?, updated_at = ? WHERE id = ? AND state = 'ADMITTED'",
+      )
+      .run(sdkInternalSessionId, now(), sessionId);
+    if (result.changes !== 1)
+      throw new Error(`Controller session ${sessionId} cannot record SDK internal session audit`);
   }
 
   /** Atomically creates one generation/session task binding and one lane attempt. */
   admitLaneAllocation(request: LaneAllocationRequest): LaneAllocation | null {
     return this.database.transaction(() => {
       if (!REVIEW_LANES.has(request.lane)) throw new TypeError("lane admission is limited to A1-A5");
-      if (!request.protocolSessionNonce || !request.protocolLaneNonce || !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)) {
-        throw new TypeError("lane admission requires reserved protocol authority nonces and an immutable snapshot digest",
+      if (
+        !request.protocolSessionNonce ||
+        !request.protocolLaneNonce ||
+        !/^[a-f0-9]{64}$/i.test(request.snapshotDigest)
+      ) {
+        throw new TypeError(
+          "lane admission requires reserved protocol authority nonces and an immutable snapshot digest",
         );
       }
       const timestamp = now();
-      const existing = this.database.sqlite.query<{ id: string; task_id: string | null; state: string; job_id: string | null }, [string, number, string, string, string, number]>(
-        "SELECT id, task_id, state, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
-      ).get(request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation,
+      const existing = this.database.sqlite
+        .query<
+          { id: string; task_id: string | null; state: string; job_id: string | null },
+          [string, number, string, string, string, number]
+        >(
+          "SELECT id, task_id, state, job_id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
+        )
+        .get(
+          request.repositoryId,
+          request.pullRequestNumber,
+          request.headSha,
+          request.baseSha,
+          request.presetId,
+          request.generation,
         );
       const sessionId = existing?.id ?? request.sessionId;
-      if (existing && existing.task_id !== request.taskId) throw new Error(`Review session ${sessionId} is already bound to another task`);
-      if (existing && request.jobId !== undefined && existing.job_id !== request.jobId) throw new Error(`Review session ${sessionId} is already bound to another review job`);
+      if (existing && existing.task_id !== request.taskId)
+        throw new Error(`Review session ${sessionId} is already bound to another task`);
+      if (existing && request.jobId !== undefined && existing.job_id !== request.jobId)
+        throw new Error(`Review session ${sessionId} is already bound to another review job`);
       if (existing?.state === "CANCELLED") return null;
       if (!existing) {
         if (request.jobId !== undefined) {
-          const job = this.database.sqlite.query<{ state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string }, [string]>(
-            "SELECT state, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?").get(request.jobId);
-          if (!job || job.state !== "RUNNING" || job.repository_id !== request.repositoryId || job.pull_request_number !== request.pullRequestNumber || job.head_sha !== request.headSha || job.base_sha !== request.baseSha) return null;
-        }
-        this.database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+          const job = this.database.sqlite
+            .query<
+              { state: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string },
+              [string]
+            >("SELECT state, repository_id, pull_request_number, head_sha, base_sha FROM review_jobs WHERE id = ?")
+            .get(request.jobId);
+          if (
+            !job ||
+            job.state !== "RUNNING" ||
+            job.repository_id !== request.repositoryId ||
+            job.pull_request_number !== request.pullRequestNumber ||
+            job.head_sha !== request.headSha ||
+            job.base_sha !== request.baseSha
           )
-          .run(sessionId, request.repositoryId, request.pullRequestNumber, request.headSha, request.baseSha, request.presetId, request.generation, request.taskId, request.jobId ?? null, timestamp, timestamp,
+            return null;
+        }
+        this.database.sqlite
+          .query(
+            "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', ?, ?)",
+          )
+          .run(
+            sessionId,
+            request.repositoryId,
+            request.pullRequestNumber,
+            request.headSha,
+            request.baseSha,
+            request.presetId,
+            request.generation,
+            request.taskId,
+            request.jobId ?? null,
+            timestamp,
+            timestamp,
           );
       }
-      const present = this.database.sqlite.query<{ id: string }, [string, number, string, number]>(
-        "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
-      ).get(sessionId, request.generation, request.lane, request.attempt);
+      const present = this.database.sqlite
+        .query<{ id: string }, [string, number, string, number]>(
+          "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
+        )
+        .get(sessionId, request.generation, request.lane, request.attempt);
       if (present) return null;
       const id = randomUUID();
       const leaseToken = randomUUID();
-      this.database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)",
+      this.database.sqlite
+        .query(
+          "INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(id, sessionId, request.generation, request.lane, request.attempt, request.maxAttempts, request.protocolSessionNonce, request.protocolLaneNonce, request.snapshotDigest, leaseToken, leaseExpiry(request.leaseMs ?? DEFAULT_LEASE_MS), timestamp, timestamp,
+        .run(
+          id,
+          sessionId,
+          request.generation,
+          request.lane,
+          request.attempt,
+          request.maxAttempts,
+          request.protocolSessionNonce,
+          request.protocolLaneNonce,
+          request.snapshotDigest,
+          leaseToken,
+          leaseExpiry(request.leaseMs ?? DEFAULT_LEASE_MS),
+          timestamp,
+          timestamp,
         );
-      this.recordLaneEvent(id, "allocated", { attempt: request.attempt, maxAttempts: request.maxAttempts, snapshotDigest: request.snapshotDigest,
+      this.recordLaneEvent(id, "allocated", {
+        attempt: request.attempt,
+        maxAttempts: request.maxAttempts,
+        snapshotDigest: request.snapshotDigest,
       });
-      return { id, sessionId, generation: request.generation, lane: request.lane, attempt: request.attempt, maxAttempts: request.maxAttempts, state: "ALLOCATED", leaseToken, protocolSessionNonce: request.protocolSessionNonce, protocolLaneNonce: request.protocolLaneNonce, snapshotDigest: request.snapshotDigest,
+      return {
+        id,
+        sessionId,
+        generation: request.generation,
+        lane: request.lane,
+        attempt: request.attempt,
+        maxAttempts: request.maxAttempts,
+        state: "ALLOCATED",
+        leaseToken,
+        protocolSessionNonce: request.protocolSessionNonce,
+        protocolLaneNonce: request.protocolLaneNonce,
+        snapshotDigest: request.snapshotDigest,
       };
     });
   }
 
-  bindLaneProtocolNonces(allocationId: string, leaseToken: string, protocolSessionNonce: string, protocolLaneNonce: string,
+  bindLaneProtocolNonces(
+    allocationId: string,
+    leaseToken: string,
+    protocolSessionNonce: string,
+    protocolLaneNonce: string,
   ): void {
-    const result = this.database.sqlite.query("UPDATE review_lane_allocations SET protocol_session_nonce = ?, protocol_lane_nonce = ?, state = 'RUNNING', updated_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ?",
+    const result = this.database.sqlite
+      .query(
+        "UPDATE review_lane_allocations SET protocol_session_nonce = ?, protocol_lane_nonce = ?, state = 'RUNNING', updated_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ?",
       )
-      .run(protocolSessionNonce, protocolLaneNonce, now(), allocationId, leaseToken, now(), protocolSessionNonce, protocolLaneNonce,
+      .run(
+        protocolSessionNonce,
+        protocolLaneNonce,
+        now(),
+        allocationId,
+        leaseToken,
+        now(),
+        protocolSessionNonce,
+        protocolLaneNonce,
       );
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot bind protocol authority nonces`);
     this.recordLaneEvent(allocationId, "protocol_nonces_bound", { protocolSessionNonce, protocolLaneNonce });
@@ -452,29 +994,56 @@ export class Repositories extends RepositoryWork {
   /** The first child identity frame atomically binds the SDK lifecycle pair. */
   bindLaneSdkIdentity(allocationId: string, leaseToken: string, sdkSessionId: string, sdkTaskId: string): void {
     if (!sdkSessionId || !sdkTaskId) throw new TypeError("SDK session and task identities are required");
-    const result = this.database.sqlite.query(
-      "UPDATE review_lane_allocations SET sdk_session_id = ?, sdk_task_id = ?, state = 'RUNNING', updated_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ? AND sdk_session_id IS NULL AND sdk_task_id IS NULL",
-    ).run(sdkSessionId, sdkTaskId, now(), allocationId, leaseToken, now());
+    const result = this.database.sqlite
+      .query(
+        "UPDATE review_lane_allocations SET sdk_session_id = ?, sdk_task_id = ?, state = 'RUNNING', updated_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ? AND sdk_session_id IS NULL AND sdk_task_id IS NULL",
+      )
+      .run(sdkSessionId, sdkTaskId, now(), allocationId, leaseToken, now());
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot bind SDK lifecycle identity`);
     this.recordLaneEvent(allocationId, "sdk_identity_bound", { sdkSessionId, sdkTaskId });
   }
 
   heartbeatLaneAllocation(allocationId: string, leaseToken: string, leaseMs = DEFAULT_LEASE_MS): void {
-    const result = this.database.sqlite.query(
-      "UPDATE review_lane_allocations SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND lease_token = ? AND state IN ('ALLOCATED', 'RUNNING') AND lease_expires_at > ?",
-    ).run(leaseExpiry(leaseMs), now(), allocationId, leaseToken, now());
+    const result = this.database.sqlite
+      .query(
+        "UPDATE review_lane_allocations SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND lease_token = ? AND state IN ('ALLOCATED', 'RUNNING') AND lease_expires_at > ?",
+      )
+      .run(leaseExpiry(leaseMs), now(), allocationId, leaseToken, now());
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} heartbeat failed`);
   }
 
   /** Records a terminal child event; its identity is mandatory and must be the prebound identity. */
-  recordLaneTerminal(allocationId: string, leaseToken: string, state: Extract<ReviewLaneState, "SUCCEEDED" | "FAILED" | "CANCELLED">, detail: JsonValue, error: string | undefined, protocolSessionNonce: string, protocolLaneNonce: string, sdkSessionId: string, sdkTaskId: string,
+  recordLaneTerminal(
+    allocationId: string,
+    leaseToken: string,
+    state: Extract<ReviewLaneState, "SUCCEEDED" | "FAILED" | "CANCELLED">,
+    detail: JsonValue,
+    error: string | undefined,
+    protocolSessionNonce: string,
+    protocolLaneNonce: string,
+    sdkSessionId: string,
+    sdkTaskId: string,
   ): void {
     const timestamp = now();
-    if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId) throw new TypeError("protocol and SDK identities are required for terminal events");
-    const query = this.database.sqlite.query("UPDATE review_lane_allocations SET state = ?, terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?",
+    if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId)
+      throw new TypeError("protocol and SDK identities are required for terminal events");
+    const query = this.database.sqlite.query(
+      "UPDATE review_lane_allocations SET state = ?, terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?",
     );
     const bounded = state === "SUCCEEDED" ? detail : boundedLaneDetail(detail);
-    const result = query.run(state, canonicalizeJson(bounded), error === undefined ? null : boundedLaneError(error), timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId,
+    const result = query.run(
+      state,
+      canonicalizeJson(bounded),
+      error === undefined ? null : boundedLaneError(error),
+      timestamp,
+      timestamp,
+      allocationId,
+      leaseToken,
+      timestamp,
+      protocolSessionNonce,
+      protocolLaneNonce,
+      sdkSessionId,
+      sdkTaskId,
     );
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot transition to ${state}`);
     this.recordLaneEvent(allocationId, state.toLowerCase(), bounded);
@@ -484,23 +1053,54 @@ export class Repositories extends RepositoryWork {
   failLaneLaunch(allocationId: string, leaseToken: string, detail: JsonValue, error: string): void {
     const timestamp = now();
     const bounded = boundedLaneDetail(detail);
-    const result = this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ?",
+    const result = this.database.sqlite
+      .query(
+        "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'ALLOCATED' AND lease_expires_at > ?",
       )
-      .run(canonicalizeJson(bounded), boundedLaneError(error), timestamp, timestamp, allocationId, leaseToken, timestamp,
+      .run(
+        canonicalizeJson(bounded),
+        boundedLaneError(error),
+        timestamp,
+        timestamp,
+        allocationId,
+        leaseToken,
+        timestamp,
       );
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot record launch failure`);
     this.recordLaneEvent(allocationId, "launch_failed", bounded);
   }
 
   /** A bound child failed before it emitted its terminal artifact. */
-  failBoundLane(allocationId: string, leaseToken: string, detail: JsonValue, error: string, protocolSessionNonce: string, protocolLaneNonce: string, sdkSessionId: string, sdkTaskId: string,
+  failBoundLane(
+    allocationId: string,
+    leaseToken: string,
+    detail: JsonValue,
+    error: string,
+    protocolSessionNonce: string,
+    protocolLaneNonce: string,
+    sdkSessionId: string,
+    sdkTaskId: string,
   ): void {
     const timestamp = now();
-    if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId) throw new TypeError("protocol and SDK identities are required for bound failure");
+    if (!protocolSessionNonce || !protocolLaneNonce || !sdkSessionId || !sdkTaskId)
+      throw new TypeError("protocol and SDK identities are required for bound failure");
     const bounded = boundedLaneDetail(detail);
-    const result = this.database.sqlite.query(
-      "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?",
-    ).run(canonicalizeJson(bounded), boundedLaneError(error), timestamp, timestamp, allocationId, leaseToken, timestamp, protocolSessionNonce, protocolLaneNonce, sdkSessionId, sdkTaskId,
+    const result = this.database.sqlite
+      .query(
+        "UPDATE review_lane_allocations SET state = 'FAILED', terminal_json = ?, error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE id = ? AND lease_token = ? AND state = 'RUNNING' AND lease_expires_at > ? AND protocol_session_nonce = ? AND protocol_lane_nonce = ? AND sdk_session_id = ? AND sdk_task_id = ?",
+      )
+      .run(
+        canonicalizeJson(bounded),
+        boundedLaneError(error),
+        timestamp,
+        timestamp,
+        allocationId,
+        leaseToken,
+        timestamp,
+        protocolSessionNonce,
+        protocolLaneNonce,
+        sdkSessionId,
+        sdkTaskId,
       );
     if (result.changes !== 1) throw new Error(`Lane allocation ${allocationId} cannot record bound failure`);
     this.recordLaneEvent(allocationId, "bound_failed", bounded);
@@ -509,39 +1109,81 @@ export class Repositories extends RepositoryWork {
   /** Consumes one failed attempt and allocates its next attempt only while its finite budget remains. */
   consumeLaneRetry(allocationId: string, nextLeaseMs = DEFAULT_LEASE_MS): LaneAllocation | null {
     return this.database.transaction(() => {
-      const prior = this.database.sqlite.query<{ session_id: string; generation: number; lane: string; attempt: number; max_attempts: number; state: string; snapshot_digest: string;
-          }, [string]>(
-        "SELECT session_id, generation, lane, attempt, max_attempts, state, snapshot_digest FROM review_lane_allocations WHERE id = ?",
-      ).get(allocationId);
+      const prior = this.database.sqlite
+        .query<
+          {
+            session_id: string;
+            generation: number;
+            lane: string;
+            attempt: number;
+            max_attempts: number;
+            state: string;
+            snapshot_digest: string;
+          },
+          [string]
+        >(
+          "SELECT session_id, generation, lane, attempt, max_attempts, state, snapshot_digest FROM review_lane_allocations WHERE id = ?",
+        )
+        .get(allocationId);
       if (!prior || prior.state !== "FAILED" || prior.attempt >= prior.max_attempts) return null;
       const nextAttempt = prior.attempt + 1;
-      const existing = this.database.sqlite.query<{ id: string }, [string, number, string, number]>(
-        "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
-      ).get(prior.session_id, prior.generation, prior.lane, nextAttempt);
+      const existing = this.database.sqlite
+        .query<{ id: string }, [string, number, string, number]>(
+          "SELECT id FROM review_lane_allocations WHERE session_id = ? AND generation = ? AND lane = ? AND attempt = ?",
+        )
+        .get(prior.session_id, prior.generation, prior.lane, nextAttempt);
       if (existing) return null;
       const timestamp = now();
       const id = randomUUID();
       const leaseToken = randomUUID();
       const protocolSessionNonce = randomUUID();
       const protocolLaneNonce = randomUUID();
-      this.database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)",
+      this.database.sqlite
+        .query(
+          "INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, protocol_session_nonce, protocol_lane_nonce, snapshot_digest, lease_token, lease_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'ALLOCATED', ?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(id, prior.session_id, prior.generation, prior.lane, nextAttempt, prior.max_attempts, protocolSessionNonce, protocolLaneNonce, prior.snapshot_digest, leaseToken, leaseExpiry(nextLeaseMs), timestamp, timestamp,
+        .run(
+          id,
+          prior.session_id,
+          prior.generation,
+          prior.lane,
+          nextAttempt,
+          prior.max_attempts,
+          protocolSessionNonce,
+          protocolLaneNonce,
+          prior.snapshot_digest,
+          leaseToken,
+          leaseExpiry(nextLeaseMs),
+          timestamp,
+          timestamp,
         );
       this.recordLaneEvent(id, "allocated", { attempt: nextAttempt, retryOf: allocationId });
-      return { id, sessionId: prior.session_id, generation: prior.generation, lane: prior.lane, attempt: nextAttempt, maxAttempts: prior.max_attempts, state: "ALLOCATED", leaseToken, protocolSessionNonce, protocolLaneNonce, snapshotDigest: prior.snapshot_digest,
+      return {
+        id,
+        sessionId: prior.session_id,
+        generation: prior.generation,
+        lane: prior.lane,
+        attempt: nextAttempt,
+        maxAttempts: prior.max_attempts,
+        state: "ALLOCATED",
+        leaseToken,
+        protocolSessionNonce,
+        protocolLaneNonce,
+        snapshotDigest: prior.snapshot_digest,
       };
     });
   }
 
   allCurrentLanesSucceeded(sessionId: string, generation: number): boolean {
-    const result = this.database.sqlite.query<{ lanes: number; incomplete: number }, [string, number]>(
-      `SELECT COUNT(*) AS lanes,
+    const result = this.database.sqlite
+      .query<{ lanes: number; incomplete: number }, [string, number]>(
+        `SELECT COUNT(*) AS lanes,
         SUM(CASE WHEN current.state = 'SUCCEEDED' THEN 0 ELSE 1 END) AS incomplete
        FROM review_lane_allocations AS current
        WHERE current.session_id = ? AND current.generation = ?
          AND current.attempt = (SELECT MAX(newer.attempt) FROM review_lane_allocations AS newer WHERE newer.session_id = current.session_id AND newer.generation = current.generation AND newer.lane = current.lane)`,
-    ).get(sessionId, generation);
+      )
+      .get(sessionId, generation);
     return result?.lanes === 5 && result?.incomplete === 0;
   }
 
@@ -550,32 +1192,49 @@ export class Repositories extends RepositoryWork {
       if (!this.allCurrentLanesSucceeded(sessionId, generation)) return false;
       const timestamp = now();
       return (
-        this.database.sqlite.query("UPDATE review_sessions SET state = 'SUCCEEDED', synthesis_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+        this.database.sqlite
+          .query(
+            "UPDATE review_sessions SET state = 'SUCCEEDED', synthesis_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND generation = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
           )
-        .run(canonicalizeJson(synthesis), timestamp, timestamp, sessionId, generation).changes === 1
+          .run(canonicalizeJson(synthesis), timestamp, timestamp, sessionId, generation).changes === 1
       );
     });
   }
 
   cancelReviewGeneration(generation: ReviewGeneration, reason: string): boolean {
     return this.database.transaction(() => {
-      const session = generation.jobId === undefined
-        ? this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
-          "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
-        ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation,
+      const session =
+        generation.jobId === undefined
+          ? this.database.sqlite
+              .query<{ id: string }, [string, number, string, string, string, number]>(
+                "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
               )
-        : this.database.sqlite.query<{ id: string }, [string, number, string]>(
-          "SELECT id FROM review_sessions WHERE job_id = ? AND generation = ? AND preset_id = ?",
-        ).get(generation.jobId, generation.generation, generation.presetId);
+              .get(
+                generation.repositoryId,
+                generation.pullRequestNumber,
+                generation.headSha,
+                generation.baseSha,
+                generation.presetId,
+                generation.generation,
+              )
+          : this.database.sqlite
+              .query<{ id: string }, [string, number, string]>(
+                "SELECT id FROM review_sessions WHERE job_id = ? AND generation = ? AND preset_id = ?",
+              )
+              .get(generation.jobId, generation.generation, generation.presetId);
       if (!session) return false;
       const timestamp = now();
-      this.database.sqlite.query("UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
+      this.database.sqlite
+        .query(
+          "UPDATE review_lane_allocations SET state = 'CANCELLED', error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ? WHERE session_id = ? AND generation = ? AND state IN ('ALLOCATED', 'RUNNING')",
         )
         .run(reason, timestamp, timestamp, session.id, generation.generation);
       return (
-        this.database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
+        this.database.sqlite
+          .query(
+            "UPDATE review_sessions SET state = 'CANCELLED', cancellation_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
           )
-        .run(reason, timestamp, timestamp, session.id).changes === 1
+          .run(reason, timestamp, timestamp, session.id).changes === 1
       );
     });
   }
@@ -584,20 +1243,35 @@ export class Repositories extends RepositoryWork {
    * bounded, transient-only retry budget; synthesis must not be attempted. */
   failReviewGeneration(generation: ReviewGeneration, reason: string, detail?: JsonValue): boolean {
     return this.database.transaction(() => {
-      const session = generation.jobId === undefined
-        ? this.database.sqlite.query<{ id: string }, [string, number, string, string, string, number]>(
-          "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
-        ).get(generation.repositoryId, generation.pullRequestNumber, generation.headSha, generation.baseSha, generation.presetId, generation.generation,
+      const session =
+        generation.jobId === undefined
+          ? this.database.sqlite
+              .query<{ id: string }, [string, number, string, string, string, number]>(
+                "SELECT id FROM review_sessions WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND preset_id = ? AND generation = ?",
               )
-        : this.database.sqlite.query<{ id: string }, [string, number, string]>(
-          "SELECT id FROM review_sessions WHERE job_id = ? AND generation = ? AND preset_id = ?",
-        ).get(generation.jobId, generation.generation, generation.presetId);
+              .get(
+                generation.repositoryId,
+                generation.pullRequestNumber,
+                generation.headSha,
+                generation.baseSha,
+                generation.presetId,
+                generation.generation,
+              )
+          : this.database.sqlite
+              .query<{ id: string }, [string, number, string]>(
+                "SELECT id FROM review_sessions WHERE job_id = ? AND generation = ? AND preset_id = ?",
+              )
+              .get(generation.jobId, generation.generation, generation.presetId);
       if (!session) return false;
       const timestamp = now();
-      this.database.sqlite.query(
-        "UPDATE review_sessions SET state = 'FAILED', cancellation_reason = COALESCE(cancellation_reason, ?), updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
-      ).run(reason, timestamp, timestamp, session.id);
-      this.appendAudit(generation.repositoryId, "review.generation.failed", session.id, { reason, ...(detail === undefined ? {} : { detail: boundedLaneDetail(detail) }),
+      this.database.sqlite
+        .query(
+          "UPDATE review_sessions SET state = 'FAILED', cancellation_reason = COALESCE(cancellation_reason, ?), updated_at = ?, finished_at = CASE WHEN finished_at IS NULL THEN ? ELSE finished_at END WHERE id = ? AND state IN ('ADMITTED', 'SYNTHESIZING')",
+        )
+        .run(reason, timestamp, timestamp, session.id);
+      this.appendAudit(generation.repositoryId, "review.generation.failed", session.id, {
+        reason,
+        ...(detail === undefined ? {} : { detail: boundedLaneDetail(detail) }),
       });
       return true;
     });
@@ -605,14 +1279,19 @@ export class Repositories extends RepositoryWork {
 
   acceptReviewIngress(source: string, dedupeKey: string, payloadHash: string, sessionId?: string): boolean {
     return this.database.transaction(() => {
-      const existing = this.database.sqlite.query<{ payload_hash: string }, [string, string]>(
-        "SELECT payload_hash FROM review_ingress WHERE source = ? AND dedupe_key = ?",
-      ).get(source, dedupeKey);
+      const existing = this.database.sqlite
+        .query<{ payload_hash: string }, [string, string]>(
+          "SELECT payload_hash FROM review_ingress WHERE source = ? AND dedupe_key = ?",
+        )
+        .get(source, dedupeKey);
       if (existing) {
-        if (existing.payload_hash !== payloadHash) throw new Error(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
+        if (existing.payload_hash !== payloadHash)
+          throw new Error(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
         return false;
       }
-      this.database.sqlite.query("INSERT INTO review_ingress (id, source, dedupe_key, payload_hash, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+      this.database.sqlite
+        .query(
+          "INSERT INTO review_ingress (id, source, dedupe_key, payload_hash, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .run(randomUUID(), source, dedupeKey, payloadHash, sessionId ?? null, now());
       return true;
@@ -620,12 +1299,19 @@ export class Repositories extends RepositoryWork {
   }
 
   /** Atomically deduplicates ingress before admitting its durable controller work. */
-  admitReviewIngress<T>(source: string, dedupeKey: string, payloadHash: string, admit: () => T, reopenTerminalDuplicate?: () => boolean,
+  admitReviewIngress<T>(
+    source: string,
+    dedupeKey: string,
+    payloadHash: string,
+    admit: () => T,
+    reopenTerminalDuplicate?: () => boolean,
   ): T | undefined {
     return this.database.transaction(() => {
       if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) {
         if (source !== "manual" || reopenTerminalDuplicate?.() !== true) return undefined;
-        this.database.sqlite.query("UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",
+        this.database.sqlite
+          .query(
+            "UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",
           )
           .run(payloadHash, now(), source, dedupeKey);
       }
@@ -642,83 +1328,154 @@ export class Repositories extends RepositoryWork {
     readonly presetId: string;
     readonly generation: number;
     readonly state: string;
-    readonly lanes: readonly { readonly lane: "A1" | "A2" | "A3" | "A4" | "A5"; readonly attempt: number; readonly maxAttempts: number; readonly state: string; readonly terminal: boolean; readonly diagnostic?: JsonValue;
+    readonly lanes: readonly {
+      readonly lane: "A1" | "A2" | "A3" | "A4" | "A5";
+      readonly attempt: number;
+      readonly maxAttempts: number;
+      readonly state: string;
+      readonly terminal: boolean;
+      readonly diagnostic?: JsonValue;
     }[];
   }[] {
-    const sessions = this.database.sqlite.query<{
-      id: string; repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number; state: string;
-    }, [string | null, string | null]>(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, state
+    const sessions = this.database.sqlite
+      .query<
+        {
+          id: string;
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          base_sha: string;
+          preset_id: string;
+          generation: number;
+          state: string;
+        },
+        [string | null, string | null]
+      >(`SELECT id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, state
       FROM review_sessions
       WHERE (? IS NULL OR repository_id = ?)
       ORDER BY updated_at DESC, id DESC
-      LIMIT ${DASHBOARD_SESSION_LIMIT}`).all(repositoryId ?? null, repositoryId ?? null);
-    const lanes = this.database.sqlite.query<{ lane: string; attempt: number; max_attempts: number; state: string; terminal_json: string | null; error: string | null;
-      }, [string]>(
+      LIMIT ${DASHBOARD_SESSION_LIMIT}`)
+      .all(repositoryId ?? null, repositoryId ?? null);
+    const lanes = this.database.sqlite.query<
+      {
+        lane: string;
+        attempt: number;
+        max_attempts: number;
+        state: string;
+        terminal_json: string | null;
+        error: string | null;
+      },
+      [string]
+    >(
       "SELECT lane, attempt, max_attempts, state, terminal_json, error FROM review_lane_allocations WHERE session_id = ? ORDER BY lane, attempt",
     );
     return sessions.map((session) => ({
-      sessionId: session.id, repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number,
-      headSha: session.head_sha, baseSha: session.base_sha, presetId: session.preset_id,
-      generation: session.generation, state: session.state,
+      sessionId: session.id,
+      repositoryId: session.repository_id,
+      pullRequestNumber: session.pull_request_number,
+      headSha: session.head_sha,
+      baseSha: session.base_sha,
+      presetId: session.preset_id,
+      generation: session.generation,
+      state: session.state,
       lanes: (["A1", "A2", "A3", "A4", "A5"] as const).map((lane) => {
         const attempts = lanes.all(session.id).filter((candidate) => candidate.lane === lane);
         const current = attempts.at(-1);
         return current === undefined
           ? { lane, attempt: 0, maxAttempts: 0, state: "PENDING", terminal: false }
           : (() => {
-            const diagnostic = laneDiagnosticProjection(current.state, current.terminal_json, current.error);
-            return { lane, attempt: current.attempt, maxAttempts: current.max_attempts, state: current.state, terminal: current.state === "SUCCEEDED" || current.state === "FAILED" || current.state === "CANCELLED", ...(diagnostic === undefined ? {} : { diagnostic }),
+              const diagnostic = laneDiagnosticProjection(current.state, current.terminal_json, current.error);
+              return {
+                lane,
+                attempt: current.attempt,
+                maxAttempts: current.max_attempts,
+                state: current.state,
+                terminal: current.state === "SUCCEEDED" || current.state === "FAILED" || current.state === "CANCELLED",
+                ...(diagnostic === undefined ? {} : { diagnostic }),
               };
-          })();
+            })();
       }),
     }));
   }
 
   cancelReviewSession(sessionId: string, reason: string): boolean {
     return this.database.transaction(() => {
-      const session = this.database.sqlite.query<{ repository_id: string; pull_request_number: number; head_sha: string; base_sha: string; preset_id: string; generation: number; job_id: string | null;
-          }, [string]>(
-        "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, job_id FROM review_sessions WHERE id = ?",
-      ).get(sessionId);
+      const session = this.database.sqlite
+        .query<
+          {
+            repository_id: string;
+            pull_request_number: number;
+            head_sha: string;
+            base_sha: string;
+            preset_id: string;
+            generation: number;
+            job_id: string | null;
+          },
+          [string]
+        >(
+          "SELECT repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, job_id FROM review_sessions WHERE id = ?",
+        )
+        .get(sessionId);
       if (!session) return false;
-      const committed = session.job_id === null
-        ? this.database.sqlite.query<{ id: string }, [string, number, string, string]>(`SELECT actions.id FROM action_reservations AS actions
+      const committed =
+        session.job_id === null
+          ? this.database.sqlite
+              .query<
+                { id: string },
+                [string, number, string, string]
+              >(`SELECT actions.id FROM action_reservations AS actions
             JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
             WHERE actions.repository_id = ? AND actions.pull_request_number = ? AND actions.head_sha = ?
               AND jobs.base_sha = ? AND actions.owner_job_epoch = jobs.evidence_epoch
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`).get(session.repository_id, session.pull_request_number, session.head_sha, session.base_sha)
-        : this.database.sqlite.query<{ id: string }, [string]>(`SELECT actions.id FROM action_reservations AS actions
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`)
+              .get(session.repository_id, session.pull_request_number, session.head_sha, session.base_sha)
+          : this.database.sqlite
+              .query<{ id: string }, [string]>(`SELECT actions.id FROM action_reservations AS actions
             JOIN review_jobs AS jobs ON jobs.id = actions.owner_job_id
             WHERE actions.owner_job_id = ? AND actions.owner_job_epoch = jobs.evidence_epoch
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`).get(session.job_id);
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')`)
+              .get(session.job_id);
       if (committed) return false;
-      const cancelled = this.cancelReviewGeneration({
-        ...(session.job_id === null ? {} : { jobId: session.job_id }),
-        repositoryId: session.repository_id, pullRequestNumber: session.pull_request_number, headSha: session.head_sha,
-        baseSha: session.base_sha, presetId: session.preset_id, generation: session.generation,
-      }, reason,
+      const cancelled = this.cancelReviewGeneration(
+        {
+          ...(session.job_id === null ? {} : { jobId: session.job_id }),
+          repositoryId: session.repository_id,
+          pullRequestNumber: session.pull_request_number,
+          headSha: session.head_sha,
+          baseSha: session.base_sha,
+          presetId: session.preset_id,
+          generation: session.generation,
+        },
+        reason,
       );
       if (!cancelled) return false;
       if (session.job_id !== null) {
-        this.database.sqlite.query(
-          "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id = ?",
-        ).run(now(), reason, session.job_id);
-        this.database.sqlite.query(
-          "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
-        ).run(now(), reason, session.job_id);
+        this.database.sqlite
+          .query(
+            "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = ? WHERE state = 'RUNNING' AND job_id = ?",
+          )
+          .run(now(), reason, session.job_id);
+        this.database.sqlite
+          .query(
+            "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('QUEUED', 'RUNNING')",
+          )
+          .run(now(), reason, session.job_id);
       }
       return cancelled;
     });
   }
 
   private recordLaneEvent(allocationId: string, eventType: string, detail: JsonValue): void {
-    this.database.sqlite.query("INSERT INTO review_lane_events (id, lane_allocation_id, event_type, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
+    this.database.sqlite
+      .query(
+        "INSERT INTO review_lane_events (id, lane_allocation_id, event_type, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
       )
       .run(randomUUID(), allocationId, eventType, canonicalizeJson(detail), now());
   }
 
   listLegacyPublicationStaleCandidates(limit = 25): readonly LegacyPublicationStaleCandidate[] {
-    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("legacy publication migration limit must be a positive safe integer");
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new TypeError("legacy publication migration limit must be a positive safe integer");
     const timestamp = now();
     const rows = this.database.sqlite
       .query<any, [string, number]>(`SELECT id, legacy_job_id, action_snapshot_json, intent_snapshot_json,
@@ -861,9 +1618,8 @@ export class Repositories extends RepositoryWork {
         return released === 1 ? "deferred" : "already_applied";
       }
       const timestamp = now();
-      const classification = decision.kind === "publication_observed"
-        ? "LEGACY_VERIFIED_CONFIRMED"
-        : "LEGACY_PUBLICATION_UNPROVABLE";
+      const classification =
+        decision.kind === "publication_observed" ? "LEGACY_VERIFIED_CONFIRMED" : "LEGACY_PUBLICATION_UNPROVABLE";
       const changed = this.database.sqlite
         .query(`UPDATE legacy_publication_forensics_v49 SET reconciled_at = ?, reconciliation_token = NULL,
           reconciliation_lease_expires_at = NULL, classification = ? WHERE legacy_job_id = ? AND reconciled_at IS NULL
@@ -871,13 +1627,17 @@ export class Repositories extends RepositoryWork {
         .run(timestamp, classification, jobId, reconciliationToken).changes;
       if (changed === 0) return "already_applied";
       if (decision.kind === "publication_observed") {
-        this.database.sqlite.query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL,
-          completion_code = 'publication_reconciled' WHERE id = ? AND state IN ('FAILED','CANCELLED')`).run(timestamp, jobId);
+        this.database.sqlite
+          .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL,
+          completion_code = 'publication_reconciled' WHERE id = ? AND state IN ('FAILED','CANCELLED')`)
+          .run(timestamp, jobId);
         return "resolved";
       }
-      this.database.sqlite.query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?,
+      this.database.sqlite
+        .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?,
         error = 'legacy_publication_unprovable', completion_code = 'legacy_publication_unprovable'
-        WHERE id = ? AND state IN ('FAILED','CANCELLED')`).run(timestamp, jobId);
+        WHERE id = ? AND state IN ('FAILED','CANCELLED')`)
+        .run(timestamp, jobId);
       return "terminal";
     });
   }
@@ -902,7 +1662,10 @@ export class Repositories extends RepositoryWork {
       if (provenanceCount !== 0 && provenanceCount !== provenance.length) {
         throw new TypeError("publication tree provenance must be all present or all absent");
       }
-      if ((input.channel === "review" && provenanceCount !== provenance.length) || (input.channel === "ci_failure" && (provenanceCount !== 0 || input.sourceAuthority !== undefined))) {
+      if (
+        (input.channel === "review" && provenanceCount !== provenance.length) ||
+        (input.channel === "ci_failure" && (provenanceCount !== 0 || input.sourceAuthority !== undefined))
+      ) {
         throw new TypeError("publication channel requires exact native provenance or no native provenance");
       }
       if (provenanceCount === provenance.length) {
@@ -912,32 +1675,40 @@ export class Repositories extends RepositoryWork {
         if (!/^[0-9a-f]{64}$/.test(sourceSnapshotDigest) || !/^[0-9a-f]{64}$/.test(acceptedSynthesisDigest)) {
           throw new TypeError("publication tree provenance digests must be lowercase SHA-256 digests");
         }
-        if (input.sourceAuthority === undefined || input.sourceAuthority.treeId !== sourceTreeId || input.sourceAuthority.acceptedSynthesisDigest !== acceptedSynthesisDigest) {
+        if (
+          input.sourceAuthority === undefined ||
+          input.sourceAuthority.treeId !== sourceTreeId ||
+          input.sourceAuthority.acceptedSynthesisDigest !== acceptedSynthesisDigest
+        ) {
           throw new Error("native publication requires exact accepted adjudication authority");
         }
-        const source = this.database.sqlite.query<{
-          tree_id: string;
-          repository_id: string;
-          pull_request_number: number;
-          head_sha: string;
-          base_sha: string;
-          review_config_id: string;
-          policy_digest: string | null;
-          tree_authority_digest: string;
-          tree_snapshot_digest: string;
-          tree_accepted_synthesis_digest: string | null;
-          tree_publication_intent_id: string | null;
-          tree_state: string;
-          binding_id: string;
-          binding_authority_digest: string;
-          binding_snapshot_digest: string;
-          binding_accepted_synthesis_digest: string;
-          binding_evidence_epoch: string;
-          binding_request_epoch: string | null;
-          binding_ci_fingerprint: string | null;
-          binding_description_identity_json: string | null;
-          binding_state: string;
-        }, [string]>(`SELECT trees.id AS tree_id, trees.repository_id, trees.pull_request_number,
+        const source = this.database.sqlite
+          .query<
+            {
+              tree_id: string;
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              base_sha: string;
+              review_config_id: string;
+              policy_digest: string | null;
+              tree_authority_digest: string;
+              tree_snapshot_digest: string;
+              tree_accepted_synthesis_digest: string | null;
+              tree_publication_intent_id: string | null;
+              tree_state: string;
+              binding_id: string;
+              binding_authority_digest: string;
+              binding_snapshot_digest: string;
+              binding_accepted_synthesis_digest: string;
+              binding_evidence_epoch: string;
+              binding_request_epoch: string | null;
+              binding_ci_fingerprint: string | null;
+              binding_description_identity_json: string | null;
+              binding_state: string;
+            },
+            [string]
+          >(`SELECT trees.id AS tree_id, trees.repository_id, trees.pull_request_number,
           trees.head_sha, trees.base_sha, trees.review_config_id, trees.policy_digest,
           trees.authority_digest AS tree_authority_digest, trees.snapshot_digest AS tree_snapshot_digest,
           trees.accepted_synthesis_digest AS tree_accepted_synthesis_digest,
@@ -951,13 +1722,16 @@ export class Repositories extends RepositoryWork {
           bindings.state AS binding_state
         FROM review_agent_trees_v2 AS trees
         JOIN review_tree_publication_intents_v2 AS bindings ON bindings.tree_id = trees.id
-        WHERE trees.id = ? AND trees.publication_intent_id = bindings.id`).get(sourceTreeId);
+        WHERE trees.id = ? AND trees.publication_intent_id = bindings.id`)
+          .get(sourceTreeId);
         const descriptionIdentityJson = canonicalizeJson({
           observedDescriptionDigest: input.observedDescriptionDigest,
           projectionDigest: input.projectionDigest,
           descriptionSnapshotKey: input.descriptionSnapshotKey,
         });
-        const bindingIsCurrent = source !== null && source !== undefined &&
+        const bindingIsCurrent =
+          source !== null &&
+          source !== undefined &&
           source.binding_evidence_epoch === input.evidenceEpoch &&
           source.binding_request_epoch === (input.requestEpoch ?? null) &&
           source.binding_ci_fingerprint === (input.ciFingerprint ?? null) &&
@@ -967,17 +1741,26 @@ export class Repositories extends RepositoryWork {
         // original publication binding. A materially new request/evidence
         // epoch may reuse that immutable semantic authority without rewriting
         // the historical binding's validation metadata.
-        const immutableReuse = source?.tree_state === "COMPLETED" && source.binding_state === "COMPLETED" ||
-          source?.tree_state === "FINALIZING" && source.binding_state === "PENDING" && !bindingIsCurrent;
-        if (source === null || source === undefined || (!fresh && !immutableReuse) ||
-          source.repository_id !== input.repositoryId || source.pull_request_number !== input.pullRequestNumber ||
-          source.head_sha !== input.headSha || source.base_sha !== input.baseSha ||
-          source.review_config_id !== input.reviewConfigId || source.policy_digest !== input.policyDigest ||
+        const immutableReuse =
+          (source?.tree_state === "COMPLETED" && source.binding_state === "COMPLETED") ||
+          (source?.tree_state === "FINALIZING" && source.binding_state === "PENDING" && !bindingIsCurrent);
+        if (
+          source === null ||
+          source === undefined ||
+          (!fresh && !immutableReuse) ||
+          source.repository_id !== input.repositoryId ||
+          source.pull_request_number !== input.pullRequestNumber ||
+          source.head_sha !== input.headSha ||
+          source.base_sha !== input.baseSha ||
+          source.review_config_id !== input.reviewConfigId ||
+          source.policy_digest !== input.policyDigest ||
           source.tree_authority_digest !== source.binding_authority_digest ||
-          source.tree_snapshot_digest !== sourceSnapshotDigest || source.binding_snapshot_digest !== sourceSnapshotDigest ||
+          source.tree_snapshot_digest !== sourceSnapshotDigest ||
+          source.binding_snapshot_digest !== sourceSnapshotDigest ||
           source.tree_accepted_synthesis_digest !== acceptedSynthesisDigest ||
           source.binding_accepted_synthesis_digest !== acceptedSynthesisDigest ||
-          source.tree_publication_intent_id !== source.binding_id) {
+          source.tree_publication_intent_id !== source.binding_id
+        ) {
           throw new Error("publication tree provenance does not match its native binding");
         }
         const publicationVerdict = this.readAcceptedReviewTreePublicationAuthorityV1(sourceTreeId).verdict;
@@ -985,7 +1768,9 @@ export class Repositories extends RepositoryWork {
           throw new Error("native review tree provenance requires its accepted review verdict");
         }
       }
-      const existing = this.database.sqlite.query<{
+      const existing = this.database.sqlite
+        .query<
+          {
             id: string;
             request_epoch: string | null;
             ci_fingerprint: string | null;
@@ -998,11 +1783,15 @@ export class Repositories extends RepositoryWork {
             source_tree_id: string | null;
             source_snapshot_digest: string | null;
             accepted_synthesis_digest: string | null;
-      }, [string]>(
+          },
+          [string]
+        >(
           "SELECT id, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents WHERE identity_digest = ?",
-        ).get(identityDigest);
+        )
+        .get(identityDigest);
       const intentId = existing?.id ?? randomUUID();
-      if (existing &&
+      if (
+        existing &&
         (existing.request_epoch !== (input.requestEpoch ?? null) ||
           existing.ci_fingerprint !== (input.ciFingerprint ?? null) ||
           existing.review_config_id !== input.reviewConfigId ||
@@ -1014,11 +1803,13 @@ export class Repositories extends RepositoryWork {
           existing.source_tree_id !== (input.sourceTreeId ?? null) ||
           existing.source_snapshot_digest !== (input.sourceSnapshotDigest ?? null) ||
           existing.accepted_synthesis_digest !== (input.acceptedSynthesisDigest ?? null))
-      ) throw new PublicationIdentityConflictError();
-        if (!existing)
-        this.database.sqlite.query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, action_key, marker, body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state, created_at, updated_at)
+      )
+        throw new PublicationIdentityConflictError();
+      if (!existing)
+        this.database.sqlite
+          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, action_key, marker, body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state, created_at, updated_at)
         VALUES (?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
-        .run(
+          .run(
             intentId,
             identityDigest,
             input.channel,
@@ -1045,7 +1836,14 @@ export class Repositories extends RepositoryWork {
             now(),
             now(),
           );
-    const action = this.database.sqlite.query<{ id: string }, [string]>("SELECT id FROM action_reservations WHERE publication_intent_id = ?").get(intentId);
+      const action = this.database.sqlite
+        .query<
+          { id: string; state: string; publication_target: string | null; post_fenced_at: string | null },
+          [string]
+        >(
+          "SELECT id, state, publication_target, post_fenced_at FROM action_reservations WHERE publication_intent_id = ?",
+        )
+        .get(intentId);
       const actionId = action?.id ?? randomUUID();
       if (!action)
         this.database.sqlite
@@ -1062,6 +1860,33 @@ export class Repositories extends RepositoryWork {
             now(),
             now(),
           );
+      if (
+        action?.state === "RELEASED" &&
+        action.publication_target === null &&
+        action.post_fenced_at === null &&
+        input.sourceTreeId !== undefined
+      ) {
+        const exactBinding = this.database.sqlite
+          .query<{ id: string }, [string, string, string]>(`SELECT binding.id FROM review_agent_trees_v2 tree
+          JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id AND binding.tree_id = tree.id
+          WHERE tree.id = ? AND tree.state = 'FINALIZING' AND binding.state = 'PENDING' AND binding.action_key = ?
+            AND binding.evidence_epoch = ?`)
+          .get(input.sourceTreeId, actionKey, input.evidenceEpoch);
+        if (exactBinding == null) throw new PublicationIdentityConflictError();
+        const timestamp = now();
+        const rearmedAction = this.database.sqlite
+          .query(
+            "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' AND publication_target IS NULL AND post_fenced_at IS NULL",
+          )
+          .run(timestamp, action.id);
+        const rearmedIntent = this.database.sqlite
+          .query(
+            "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+          )
+          .run(timestamp, intentId);
+        if (rearmedAction.changes !== 1 || rearmedIntent.changes !== 1)
+          throw new Error("unfenced publication action rearm CAS failed");
+      }
       if (input.sourceAuthority !== undefined) {
         this.insertReviewPublicationSourceProvenanceV1({
           schema: "parang.review-publication-source-provenance.v1",
@@ -1077,44 +1902,139 @@ export class Repositories extends RepositoryWork {
           finalEvidenceDigest: input.sourceAuthority.finalEvidenceDigest,
           acceptedSynthesisDigest: input.sourceAuthority.acceptedSynthesisDigest,
         });
-        const tree = this.database.sqlite.query<{ state: string; authority_digest: string; snapshot_digest: string; accepted_synthesis_digest: string | null; publication_intent_id: string | null; binding_evidence_epoch: string | null; binding_request_epoch: string | null; binding_ci_fingerprint: string | null; binding_description_identity_json: string | null; binding_action_key: string | null; binding_state: string | null }, [string]>(
-          `SELECT tree.state, tree.authority_digest, tree.snapshot_digest, tree.accepted_synthesis_digest, tree.publication_intent_id,
+        const tree = this.database.sqlite
+          .query<
+            {
+              state: string;
+              authority_digest: string;
+              snapshot_digest: string;
+              accepted_synthesis_digest: string | null;
+              publication_intent_id: string | null;
+              binding_evidence_epoch: string | null;
+              binding_request_epoch: string | null;
+              binding_ci_fingerprint: string | null;
+              binding_description_identity_json: string | null;
+              binding_action_key: string | null;
+              binding_state: string | null;
+            },
+            [string]
+          >(
+            `SELECT tree.state, tree.authority_digest, tree.snapshot_digest, tree.accepted_synthesis_digest, tree.publication_intent_id,
             binding.evidence_epoch AS binding_evidence_epoch, binding.request_epoch AS binding_request_epoch,
             binding.ci_fingerprint AS binding_ci_fingerprint, binding.description_identity_json AS binding_description_identity_json,
             binding.action_key AS binding_action_key, binding.state AS binding_state
           FROM review_agent_trees_v2 tree LEFT JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
           WHERE tree.id = ?`,
-        ).get(input.sourceTreeId!);
+          )
+          .get(input.sourceTreeId!);
         const descriptionIdentityJson = canonicalizeJson({
-            observedDescriptionDigest: input.observedDescriptionDigest,
-            projectionDigest: input.projectionDigest,
-            descriptionSnapshotKey: input.descriptionSnapshotKey,
+          observedDescriptionDigest: input.observedDescriptionDigest,
+          projectionDigest: input.projectionDigest,
+          descriptionSnapshotKey: input.descriptionSnapshotKey,
         });
-        const bindingIsCurrent = tree?.binding_evidence_epoch === input.evidenceEpoch && tree.binding_request_epoch === (input.requestEpoch ?? null) && tree.binding_ci_fingerprint === (input.ciFingerprint ?? null) && tree.binding_description_identity_json === descriptionIdentityJson && tree.binding_action_key === actionKey;
-        if ((tree?.state === "FINALIZING" || tree?.state === "COMPLETED") && tree.accepted_synthesis_digest === input.acceptedSynthesisDigest && !bindingIsCurrent) {
-          if (tree.binding_state === "PENDING" && tree.binding_action_key !== null && !tree.binding_action_key.startsWith("tree-seal:v2:")) throw new PublicationIdentityConflictError();
-          const unresolvedBinding = tree.binding_action_key === null ? undefined : this.database.sqlite.query<{ id: string }, [string, string]>(`SELECT action.id FROM action_reservations action
+        const bindingIsCurrent =
+          tree?.binding_evidence_epoch === input.evidenceEpoch &&
+          tree.binding_request_epoch === (input.requestEpoch ?? null) &&
+          tree.binding_ci_fingerprint === (input.ciFingerprint ?? null) &&
+          tree.binding_description_identity_json === descriptionIdentityJson &&
+          tree.binding_action_key === actionKey;
+        if (
+          (tree?.state === "FINALIZING" || tree?.state === "COMPLETED") &&
+          tree.accepted_synthesis_digest === input.acceptedSynthesisDigest &&
+          !bindingIsCurrent
+        ) {
+          if (
+            tree.binding_state === "PENDING" &&
+            tree.binding_action_key !== null &&
+            !tree.binding_action_key.startsWith("tree-seal:v2:")
+          ) {
+            const unfenced = this.database.sqlite
+              .query<
+                { binding_id: string; publication_id: string; action_id: string },
+                [string, string]
+              >(`SELECT binding.id AS binding_id, publication.id AS publication_id, action.id AS action_id
+              FROM review_tree_publication_intents_v2 binding
+              JOIN review_publication_intents publication ON publication.source_tree_id = binding.tree_id AND publication.action_key = binding.action_key
+              JOIN action_reservations action ON action.publication_intent_id = publication.id
+              WHERE binding.id = ? AND binding.tree_id = ? AND binding.state = 'PENDING'
+                AND publication.state IN ('PENDING','DEFERRED')
+                AND action.state IN ('PENDING','DEFERRED') AND action.publication_target IS NULL
+                AND action.post_fenced_at IS NULL AND action.confirmed_at IS NULL AND action.absent_at IS NULL`)
+              .get(tree.publication_intent_id!, input.sourceTreeId!);
+            if (unfenced == null) throw new PublicationIdentityConflictError();
+            const timestamp = now();
+            const releasedBinding = this.database.sqlite
+              .query(
+                "UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'",
+              )
+              .run(timestamp, unfenced.binding_id, input.sourceTreeId!);
+            const releasedAction = this.database.sqlite
+              .query(
+                "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('PENDING','DEFERRED') AND publication_target IS NULL AND post_fenced_at IS NULL",
+              )
+              .run(timestamp, timestamp, unfenced.action_id);
+            const releasedPublication = this.database.sqlite
+              .query(
+                "UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = ? AND state IN ('PENDING','DEFERRED')",
+              )
+              .run(timestamp, timestamp, unfenced.publication_id);
+            if (releasedBinding.changes !== 1 || releasedAction.changes !== 1 || releasedPublication.changes !== 1)
+              throw new Error("unfenced publication binding recovery CAS failed");
+          }
+          const unresolvedBinding =
+            tree.binding_action_key === null
+              ? undefined
+              : this.database.sqlite
+                  .query<{ id: string }, [string, string]>(`SELECT action.id FROM action_reservations action
             JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
             WHERE publication.source_tree_id = ? AND publication.action_key = ?
-              AND action.state NOT IN ('RELEASED','ABSENT') LIMIT 1`).get(input.sourceTreeId!, tree.binding_action_key);
+              AND action.state NOT IN ('RELEASED','ABSENT') LIMIT 1`)
+                  .get(input.sourceTreeId!, tree.binding_action_key);
           if (unresolvedBinding != null) throw new PublicationIdentityConflictError();
           const bindingId = `reuse:${intentId}`;
-          this.database.sqlite.query(`INSERT INTO review_tree_publication_intents_v2
+          this.database.sqlite
+            .query(`INSERT INTO review_tree_publication_intents_v2
             (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
-            ON CONFLICT(id) DO NOTHING`).run(bindingId, input.sourceTreeId!, tree.authority_digest, tree.snapshot_digest, input.acceptedSynthesisDigest!, input.evidenceEpoch, input.requestEpoch ?? null, input.ciFingerprint ?? null, descriptionIdentityJson, actionKey, now(), now());
-          const rebound = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET publication_intent_id = ?, updated_at = ? WHERE id = ? AND state IN ('FINALIZING','COMPLETED') AND publication_intent_id IS ?").run(bindingId, now(), input.sourceTreeId!, tree.publication_intent_id);
-          if (rebound.changes !== 1 && this.database.sqlite.query<{ publication_intent_id: string | null }, [string]>("SELECT publication_intent_id FROM review_agent_trees_v2 WHERE id = ?").get(input.sourceTreeId!)?.publication_intent_id !== bindingId) {
+            ON CONFLICT(id) DO NOTHING`)
+            .run(
+              bindingId,
+              input.sourceTreeId!,
+              tree.authority_digest,
+              tree.snapshot_digest,
+              input.acceptedSynthesisDigest!,
+              input.evidenceEpoch,
+              input.requestEpoch ?? null,
+              input.ciFingerprint ?? null,
+              descriptionIdentityJson,
+              actionKey,
+              now(),
+              now(),
+            );
+          const rebound = this.database.sqlite
+            .query(
+              "UPDATE review_agent_trees_v2 SET publication_intent_id = ?, updated_at = ? WHERE id = ? AND state IN ('FINALIZING','COMPLETED') AND publication_intent_id IS ?",
+            )
+            .run(bindingId, now(), input.sourceTreeId!, tree.publication_intent_id);
+          if (
+            rebound.changes !== 1 &&
+            this.database.sqlite
+              .query<{ publication_intent_id: string | null }, [string]>(
+                "SELECT publication_intent_id FROM review_agent_trees_v2 WHERE id = ?",
+              )
+              .get(input.sourceTreeId!)?.publication_intent_id !== bindingId
+          ) {
             throw new Error("review tree publication reuse binding CAS failed");
           }
         }
       }
       return { intentId, actionId, identityDigest };
-  });
+    });
   }
 
   private publicationSourceProvenanceCurrentV1(intentId: string): boolean {
-    const row = this.database.sqlite.query<{ current: number }, [string]>(`SELECT CASE
+    const row = this.database.sqlite
+      .query<{ current: number }, [string]>(`SELECT CASE
       WHEN intent.source_tree_id IS NULL THEN CASE WHEN intent.channel = 'ci_failure' AND provenance.publication_intent_id IS NULL THEN 1 ELSE 0 END
       WHEN provenance.publication_intent_id IS NOT NULL
         AND provenance.publication_identity_digest = intent.identity_digest
@@ -1149,7 +2069,8 @@ export class Repositories extends RepositoryWork {
       LEFT JOIN review_synthesis_attempts_v2 AS synthesis ON synthesis.tree_id = intent.source_tree_id AND synthesis.state = 'ACCEPTED'
       LEFT JOIN review_agent_trees_v2 AS tree ON tree.id = intent.source_tree_id
       LEFT JOIN review_tree_publication_intents_v2 AS binding ON binding.tree_id = tree.id AND binding.id = tree.publication_intent_id
-      WHERE intent.id = ?`).get(intentId);
+      WHERE intent.id = ?`)
+      .get(intentId);
     return row?.current === 1;
   }
 
@@ -1163,7 +2084,8 @@ export class Repositories extends RepositoryWork {
       if (!this.publicationSourceProvenanceCurrentV1(intentId)) return null;
       const token = randomUUID();
       const timestamp = now();
-      const updated = this.database.sqlite.query(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
+      const updated = this.database.sqlite
+        .query(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
         WHERE id = ? AND publication_intent_id = ? AND publication_target IS NULL AND state IN ('PENDING','DEFERRED')
           AND EXISTS (SELECT 1 FROM review_publication_intents AS intents WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED'))
           AND (? IS NULL OR EXISTS (
@@ -1194,16 +2116,26 @@ export class Repositories extends RepositoryWork {
           timestamp,
         );
       if (updated.changes !== 1) return null;
-      this.database.sqlite.query(
+      this.database.sqlite
+        .query(
           "UPDATE review_publication_intents SET state = 'ACTIVE', updated_at = ? WHERE id = ? AND state IN ('PENDING','DEFERRED')",
-      ).run(timestamp, intentId);
+        )
+        .run(timestamp, intentId);
       return { claimToken: token };
     });
   }
 
   publicationActionIsActiveV2(intentId: string, actionId: string): boolean {
-    const row = this.database.sqlite.query<{ state: string }, [string, string]>("SELECT state FROM action_reservations WHERE id = ? AND publication_intent_id = ?").get(actionId, intentId);
-    return row !== null && row !== undefined && new Set(["RESERVED", "POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED"]).has(row.state);
+    const row = this.database.sqlite
+      .query<{ state: string }, [string, string]>(
+        "SELECT state FROM action_reservations WHERE id = ? AND publication_intent_id = ?",
+      )
+      .get(actionId, intentId);
+    return (
+      row !== null &&
+      row !== undefined &&
+      new Set(["RESERVED", "POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED"]).has(row.state)
+    );
   }
 
   fencePublicationV2(input: {
@@ -1219,8 +2151,8 @@ export class Repositories extends RepositoryWork {
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       return (
-      this.database.sqlite
-        .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
+        this.database.sqlite
+          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
       WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND action_key = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? AND lease_expires_at > ?
         AND EXISTS (
           SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
@@ -1289,23 +2221,23 @@ export class Repositories extends RepositoryWork {
               )
             )
         )`)
-        .run(
-          input.target,
-          timestamp,
-          canonicalizeJson({ event: "post-fenced", actionId: input.actionId, target: input.target }),
-          timestamp,
-          input.actionId,
-          input.intentId,
-          input.identityDigest,
-          input.actionKey,
-          input.claimToken,
-          timestamp,
-          input.intentId,
-          input.identityDigest,
-          input.actionKey,
-          input.bodyDigest,
-          timestamp,
-        ).changes === 1
+          .run(
+            input.target,
+            timestamp,
+            canonicalizeJson({ event: "post-fenced", actionId: input.actionId, target: input.target }),
+            timestamp,
+            input.actionId,
+            input.intentId,
+            input.identityDigest,
+            input.actionKey,
+            input.claimToken,
+            timestamp,
+            input.intentId,
+            input.identityDigest,
+            input.actionKey,
+            input.bodyDigest,
+            timestamp,
+          ).changes === 1
       );
     });
   }
@@ -1319,11 +2251,12 @@ export class Repositories extends RepositoryWork {
   ): boolean {
     const timestamp = now();
     return this.database.transaction(() => {
-      const changed = this.database.sqlite.query(
+      const changed = this.database.sqlite
+        .query(
           "UPDATE action_reservations SET state = 'DEFERRED', claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ?",
         )
-      .run(error, timestamp, actionId, intentId, claimToken).changes;
-    if (changed !== 1) return false;
+        .run(error, timestamp, actionId, intentId, claimToken).changes;
+      if (changed !== 1) return false;
       this.database.sqlite
         .query(
           "UPDATE review_publication_intents SET state = 'DEFERRED', retry_count = retry_count + 1, retry_not_before = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'ACTIVE'",
@@ -1336,7 +2269,8 @@ export class Repositories extends RepositoryWork {
   releasePublicationReservationV2(intentId: string, actionId: string, claimToken: string): boolean {
     const timestamp = now();
     return this.database.transaction(() => {
-    const changed = this.database.sqlite.query(
+      const changed = this.database.sqlite
+        .query(
           "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ?",
         )
         .run(timestamp, timestamp, actionId, intentId, claimToken).changes;
@@ -1377,7 +2311,8 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
-      const changed = this.database.sqlite.query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ?
+      const changed = this.database.sqlite
+        .query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ?
         WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ?`)
         .run(
           timestamp,
@@ -1389,31 +2324,66 @@ export class Repositories extends RepositoryWork {
           input.publicationTarget,
         ).changes;
       if (changed !== 1) return false;
-      const intentChanged = this.database.sqlite.query(
-        "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
-      ).run(timestamp, timestamp, input.intentId, input.identityDigest).changes;
+      const intentChanged = this.database.sqlite
+        .query(
+          "UPDATE review_publication_intents SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
+        )
+        .run(timestamp, timestamp, input.intentId, input.identityDigest).changes;
       if (intentChanged !== 1) return false;
-      const proof = this.database.sqlite.query<{ owner_job_id: string | null; owner_claim_token: string | null; owner_job_epoch: string | null; verdict: "APPROVED" | "CHANGES_REQUESTED"; source_tree_id: string | null }, [string, string]>(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.source_tree_id
+      const proof = this.database.sqlite
+        .query<
+          {
+            owner_job_id: string | null;
+            owner_claim_token: string | null;
+            owner_job_epoch: string | null;
+            verdict: "APPROVED" | "CHANGES_REQUESTED";
+            source_tree_id: string | null;
+          },
+          [string, string]
+        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.source_tree_id
         FROM action_reservations action JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
         WHERE action.id = ? AND publication.id = ? AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
-          AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`).get(input.actionId, input.intentId);
+          AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`)
+        .get(input.actionId, input.intentId);
       if (proof == null) throw new Error("confirmed publication lost its exact owner proof");
       if (proof.source_tree_id !== null) {
         const tree = this.readReviewAgentTreeV2(proof.source_tree_id);
-        if (!tree?.publicationIntentId || !this.completeReviewAgentTreeV2(tree.id, tree.publicationIntentId)) throw new Error("confirmed publication did not complete its exact native binding");
+        if (!tree?.publicationIntentId || !this.completeReviewAgentTreeV2(tree.id, tree.publicationIntentId))
+          throw new Error("confirmed publication did not complete its exact native binding");
       }
       if (proof.owner_job_id === null || proof.owner_job_epoch === null || proof.owner_claim_token === null) {
-        if (proof.owner_job_id !== null || proof.owner_job_epoch !== null || proof.owner_claim_token !== null || proof.source_tree_id !== null) throw new Error("confirmed publication has a partial owner tuple");
+        if (
+          proof.owner_job_id !== null ||
+          proof.owner_job_epoch !== null ||
+          proof.owner_claim_token !== null ||
+          proof.source_tree_id !== null
+        )
+          throw new Error("confirmed publication has a partial owner tuple");
         return true;
       }
-      const detail = canonicalizeJson({ phase: "publication", code: "publication_confirmed", actionId: input.actionId, intentId: input.intentId });
-      const jobCompleted = this.database.sqlite.query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+      const detail = canonicalizeJson({
+        phase: "publication",
+        code: "publication_confirmed",
+        actionId: input.actionId,
+        intentId: input.intentId,
+      });
+      const jobCompleted = this.database.sqlite
+        .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)`)
         .run(timestamp, proof.owner_job_id, proof.owner_job_epoch, proof.owner_claim_token).changes;
       if (jobCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner job");
-      const runCompleted = this.database.sqlite.query(`UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, verdict = ?, detail_json = ?, error = NULL,
+      const runCompleted = this.database.sqlite
+        .query(`UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, verdict = ?, detail_json = ?, error = NULL,
         outcome_kind = 'completed_publication', outcome_code = 'publication_confirmed', phase = 'publication'
-        WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')`).run(timestamp, proof.verdict, detail, proof.owner_claim_token, proof.owner_job_id, proof.owner_job_epoch).changes;
+        WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')`)
+        .run(
+          timestamp,
+          proof.verdict,
+          detail,
+          proof.owner_claim_token,
+          proof.owner_job_id,
+          proof.owner_job_epoch,
+        ).changes;
       if (runCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner run");
       return true;
     });
@@ -1425,13 +2395,16 @@ export class Repositories extends RepositoryWork {
     return this.database.transaction(() =>
       this.database.sqlite
         .query<
-          any, [string, string, number]>(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.owner_job_id, a.owner_job_epoch,
+          any,
+          [string, string, number]
+        >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.owner_job_id, a.owner_job_epoch,
       i.channel, i.repository_id, i.pull_request_number, i.head_sha, i.base_sha, i.verdict, i.action_key, i.marker, i.body, i.body_digest, i.evidence_epoch, i.request_epoch, i.ci_fingerprint, i.review_config_id, i.policy_digest, i.description_snapshot_key, i.observed_description_digest, i.projection_digest, i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
       FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id AND i.identity_digest = a.identity_digest AND i.action_key = a.action_key
       WHERE ((a.state = 'AMBIGUOUS' AND (json_extract(a.detail_json, '$.absenceObservedAt') IS NULL OR a.updated_at <= ?)) OR (a.state = 'RECONCILING' AND a.reconciliation_lease_expires_at <= ?))
-        AND a.publication_target IS NOT NULL ORDER BY a.updated_at, a.id LIMIT ?`).all(reconciliationQuiescentAt, now(), Math.min(limit, 500))
+        AND a.publication_target IS NOT NULL ORDER BY a.updated_at, a.id LIMIT ?`)
+        .all(reconciliationQuiescentAt, now(), Math.min(limit, 500))
         .flatMap((row: any) => {
-      const token = randomUUID();
+          const token = randomUUID();
           const timestamp = now();
           const claimed =
             this.database.sqlite
@@ -1448,7 +2421,7 @@ export class Repositories extends RepositoryWork {
                 row.publication_target,
                 timestamp,
               ).changes === 1;
-      if (!claimed) return [];
+          if (!claimed) return [];
           return [
             {
               reconciliationToken: token,
@@ -1459,11 +2432,11 @@ export class Repositories extends RepositoryWork {
               identityDigest: row.identity_digest,
               channel: row.channel,
               repositoryId: row.repository_id,
-        pullRequestNumber: row.pull_request_number,
-        headSha: row.head_sha,
-        baseSha: row.base_sha,
+              pullRequestNumber: row.pull_request_number,
+              headSha: row.head_sha,
+              baseSha: row.base_sha,
               verdict: row.verdict,
-        actionKey: row.action_key,
+              actionKey: row.action_key,
               marker: row.marker,
               body: row.body,
               bodyDigest: row.body_digest,
@@ -1473,16 +2446,16 @@ export class Repositories extends RepositoryWork {
               descriptionSnapshotKey: row.description_snapshot_key,
               observedDescriptionDigest: row.observed_description_digest,
               projectionDigest: row.projection_digest,
-        ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
-        ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
-        ...(row.owner_job_id === null ? {} : { ownerJobId: row.owner_job_id }),
-        ...(row.owner_job_epoch === null ? {} : { ownerJobEpoch: row.owner_job_epoch }),
-        ...(row.source_tree_id === null ? {} : { sourceTreeId: row.source_tree_id }),
-        ...(row.source_snapshot_digest === null ? {} : { sourceSnapshotDigest: row.source_snapshot_digest }),
+              ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
+              ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
+              ...(row.owner_job_id === null ? {} : { ownerJobId: row.owner_job_id }),
+              ...(row.owner_job_epoch === null ? {} : { ownerJobEpoch: row.owner_job_epoch }),
+              ...(row.source_tree_id === null ? {} : { sourceTreeId: row.source_tree_id }),
+              ...(row.source_snapshot_digest === null ? {} : { sourceSnapshotDigest: row.source_snapshot_digest }),
               ...(row.accepted_synthesis_digest === null
                 ? {}
                 : { acceptedSynthesisDigest: row.accepted_synthesis_digest }),
-      } as PublicationReconciliationWorkItem,
+            } as PublicationReconciliationWorkItem,
           ];
         }),
     );
@@ -1497,12 +2470,37 @@ export class Repositories extends RepositoryWork {
     return this.database.transaction(() => {
       const timestamp = now();
       if (input.observation === "NOT_OBSERVED") {
-        const current = this.database.sqlite.query<{ detail_json: string | null }, [string, string, string]>("SELECT detail_json FROM action_reservations WHERE id = ? AND publication_intent_id = ? AND reconciliation_token = ? AND state = 'RECONCILING'").get(input.actionId, input.intentId, input.reconciliationToken);
+        const current = this.database.sqlite
+          .query<{ detail_json: string | null }, [string, string, string]>(
+            "SELECT detail_json FROM action_reservations WHERE id = ? AND publication_intent_id = ? AND reconciliation_token = ? AND state = 'RECONCILING'",
+          )
+          .get(input.actionId, input.intentId, input.reconciliationToken);
         if (current == null) return "conflict";
         const detail = parseStoredJson(current.detail_json);
-        if (detail === undefined || Array.isArray(detail) || detail === null || typeof detail !== "object" || !("absenceObservedAt" in detail)) {
-          const deferred = this.database.sqlite.query("UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, detail_json = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?")
-            .run(canonicalizeJson({ phase: "reconciliation", code: "publication_absence_unconfirmed", absenceObservedAt: timestamp }), timestamp, input.actionId, input.intentId, input.identityDigest, input.publicationTarget, input.reconciliationToken);
+        if (
+          detail === undefined ||
+          Array.isArray(detail) ||
+          detail === null ||
+          typeof detail !== "object" ||
+          !("absenceObservedAt" in detail)
+        ) {
+          const deferred = this.database.sqlite
+            .query(
+              "UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, detail_json = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?",
+            )
+            .run(
+              canonicalizeJson({
+                phase: "reconciliation",
+                code: "publication_absence_unconfirmed",
+                absenceObservedAt: timestamp,
+              }),
+              timestamp,
+              input.actionId,
+              input.intentId,
+              input.identityDigest,
+              input.publicationTarget,
+              input.reconciliationToken,
+            );
           return deferred.changes === 1 ? "inconclusive" : "conflict";
         }
       }
@@ -1526,7 +2524,19 @@ export class Repositories extends RepositoryWork {
         );
       if (result.changes !== 1) return "conflict";
       if (state === "CONFIRMED" || state === "ABSENT") {
-        const authority = this.database.sqlite.query<{ owner_job_id: string | null; owner_job_epoch: string | null; owner_claim_token: string | null; source_tree_id: string | null; accepted_synthesis_digest: string | null; tree_intent_id: string | null; tree_state: string | null }, [string, string, string, string]>(
+        const authority = this.database.sqlite
+          .query<
+            {
+              owner_job_id: string | null;
+              owner_job_epoch: string | null;
+              owner_claim_token: string | null;
+              source_tree_id: string | null;
+              accepted_synthesis_digest: string | null;
+              tree_intent_id: string | null;
+              tree_state: string | null;
+            },
+            [string, string, string, string]
+          >(
             `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, tree_intents.id AS tree_intent_id, trees.state AS tree_state
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
@@ -1542,9 +2552,16 @@ export class Repositories extends RepositoryWork {
               AND json_extract(tree_intents.description_identity_json, '$.descriptionSnapshotKey') = intents.description_snapshot_key
               AND tree_intents.action_key = intents.action_key
             WHERE actions.id = ? AND actions.publication_intent_id = ? AND actions.identity_digest = ? AND actions.publication_target = ?`,
-          ).get(input.actionId, input.intentId, input.identityDigest, input.publicationTarget);
+          )
+          .get(input.actionId, input.intentId, input.identityDigest, input.publicationTarget);
         if (!authority) throw new Error("publication reconciliation action authority disappeared");
-        if (authority.source_tree_id !== null && (authority.owner_job_id === null || authority.owner_job_epoch === null || authority.owner_claim_token === null)) throw new Error("native publication reconciliation lacks exact owner authority");
+        if (
+          authority.source_tree_id !== null &&
+          (authority.owner_job_id === null ||
+            authority.owner_job_epoch === null ||
+            authority.owner_claim_token === null)
+        )
+          throw new Error("native publication reconciliation lacks exact owner authority");
         const intent = this.database.sqlite
           .query(
             "UPDATE review_publication_intents SET state = ?, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE confirmed_at END, absent_at = CASE WHEN ? = 'ABSENT' THEN ? ELSE absent_at END, updated_at = ? WHERE id = ? AND identity_digest = ? AND state = 'ACTIVE'",
@@ -1552,40 +2569,80 @@ export class Repositories extends RepositoryWork {
           .run(state, state, timestamp, state, timestamp, timestamp, input.intentId, input.identityDigest);
         if (intent.changes !== 1) throw new Error("publication reconciliation intent conflict");
         if (authority.source_tree_id !== null) {
-          if (authority.accepted_synthesis_digest === null || authority.tree_intent_id === null) throw new Error("native publication reconciliation lacks synthesis authority");
+          if (authority.accepted_synthesis_digest === null || authority.tree_intent_id === null)
+            throw new Error("native publication reconciliation lacks synthesis authority");
           const treeState = state === "CONFIRMED" ? "COMPLETED" : "FAILED";
           if (state === "CONFIRMED") {
-            const binding = this.database.sqlite.query("UPDATE review_tree_publication_intents_v2 SET state = 'COMPLETED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'")
+            const binding = this.database.sqlite
+              .query(
+                "UPDATE review_tree_publication_intents_v2 SET state = 'COMPLETED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'",
+              )
               .run(timestamp, authority.tree_intent_id, authority.source_tree_id);
             if (binding.changes !== 1) throw new Error("native publication reconciliation binding conflict");
           } else {
-            const binding = this.database.sqlite.query("UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'")
+            const binding = this.database.sqlite
+              .query(
+                "UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE id = ? AND tree_id = ? AND state = 'PENDING'",
+              )
               .run(timestamp, authority.tree_intent_id, authority.source_tree_id);
             if (binding.changes !== 1) throw new Error("native publication reconciliation release conflict");
           }
           if (authority.tree_state === "FINALIZING") {
-            const tree = this.database.sqlite.query("UPDATE review_agent_trees_v2 SET state = ?, failure_code = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'FINALIZING' AND publication_intent_id = ? AND accepted_synthesis_digest = ?",
-              ).run(treeState, state === "CONFIRMED" ? null : "publication_not_observed", timestamp, authority.source_tree_id, authority.tree_intent_id, authority.accepted_synthesis_digest);
+            const tree = this.database.sqlite
+              .query(
+                "UPDATE review_agent_trees_v2 SET state = ?, failure_code = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'FINALIZING' AND publication_intent_id = ? AND accepted_synthesis_digest = ?",
+              )
+              .run(
+                treeState,
+                state === "CONFIRMED" ? null : "publication_not_observed",
+                timestamp,
+                authority.source_tree_id,
+                authority.tree_intent_id,
+                authority.accepted_synthesis_digest,
+              );
             if (tree.changes !== 1) throw new Error("native publication reconciliation tree conflict");
-            const adjudication = this.database.sqlite.query("UPDATE review_tree_adjudication_states_v1 SET state = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE tree_id = ? AND state = 'FINALIZING' AND accepted_adjudication_digest IS NOT NULL AND final_evidence_digest IS NOT NULL",
-              ).run(treeState, timestamp, authority.source_tree_id);
+            const adjudication = this.database.sqlite
+              .query(
+                "UPDATE review_tree_adjudication_states_v1 SET state = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE tree_id = ? AND state = 'FINALIZING' AND accepted_adjudication_digest IS NOT NULL AND final_evidence_digest IS NOT NULL",
+              )
+              .run(treeState, timestamp, authority.source_tree_id);
             if (adjudication.changes !== 1) throw new Error("native publication reconciliation adjudication conflict");
-          } else if (authority.tree_state !== "COMPLETED") throw new Error("native publication reconciliation tree is not terminal semantic authority");
+          } else if (authority.tree_state !== "COMPLETED")
+            throw new Error("native publication reconciliation tree is not terminal semantic authority");
         }
-        if (authority.source_tree_id !== null && authority.owner_job_id !== null && authority.owner_job_epoch !== null) {
-          if (authority.owner_claim_token === null) throw new Error("native publication reconciliation owner run is absent");
+        if (
+          authority.source_tree_id !== null &&
+          authority.owner_job_id !== null &&
+          authority.owner_job_epoch !== null
+        ) {
+          if (authority.owner_claim_token === null)
+            throw new Error("native publication reconciliation owner run is absent");
           if (state === "CONFIRMED") {
-            const job = this.database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
-              ).run(timestamp, authority.owner_job_id, authority.owner_job_epoch).changes;
-            const run = this.database.sqlite.query("UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
-              ).run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (job !== 1 || run !== 1) throw new Error("publication reconciliation did not complete its exact owner tuple");
+            const job = this.database.sqlite
+              .query(
+                "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+              )
+              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch).changes;
+            const run = this.database.sqlite
+              .query(
+                "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+              )
+              .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
+            if (job !== 1 || run !== 1)
+              throw new Error("publication reconciliation did not complete its exact owner tuple");
           } else {
-            const job = this.database.sqlite.query("UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
-              ).run(timestamp, authority.owner_job_id, authority.owner_job_epoch).changes;
-            const run = this.database.sqlite.query("UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
-              ).run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (job !== 1 || run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
+            const job = this.database.sqlite
+              .query(
+                "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+              )
+              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch).changes;
+            const run = this.database.sqlite
+              .query(
+                "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+              )
+              .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
+            if (job !== 1 || run !== 1)
+              throw new Error("publication absence did not terminalize its exact owner tuple");
           }
         }
       }
@@ -1597,33 +2654,45 @@ export class Repositories extends RepositoryWork {
     });
   }
 
-
   enqueueOutbox(topic: string, payload: JsonValue, availableAt = now()): string {
     const id = randomUUID();
-    this.database.sqlite.query("INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at) VALUES (?, ?, ?, 'PENDING', ?, ?)",
+    this.database.sqlite
+      .query(
+        "INSERT INTO outbox (id, topic, payload_json, state, available_at, created_at) VALUES (?, ?, ?, 'PENDING', ?, ?)",
       )
       .run(id, topic, canonicalizeJson(payload), availableAt, now());
     return id;
   }
   claimNextOutboxMessage(leaseMs = DEFAULT_LEASE_MS): OutboxMessage | null {
     return this.database.transaction(() => {
-      const message = this.database.sqlite.query<{ id: string; topic: string; payload_json: string; attempts: number }, [string]>(
-        "SELECT id, topic, payload_json, attempts FROM outbox WHERE state = 'PENDING' AND available_at <= ? ORDER BY available_at, id LIMIT 1",
-      ).get(now());
+      const message = this.database.sqlite
+        .query<{ id: string; topic: string; payload_json: string; attempts: number }, [string]>(
+          "SELECT id, topic, payload_json, attempts FROM outbox WHERE state = 'PENDING' AND available_at <= ? ORDER BY available_at, id LIMIT 1",
+        )
+        .get(now());
       if (!message) return null;
       const timestamp = now();
       const claimToken = randomUUID();
-      const result = this.database.sqlite.query("UPDATE outbox SET state = 'DISPATCHING', attempts = attempts + 1, heartbeat_at = ?, lease_expires_at = ?, claim_token = ? WHERE id = ? AND state = 'PENDING'",
+      const result = this.database.sqlite
+        .query(
+          "UPDATE outbox SET state = 'DISPATCHING', attempts = attempts + 1, heartbeat_at = ?, lease_expires_at = ?, claim_token = ? WHERE id = ? AND state = 'PENDING'",
         )
         .run(timestamp, leaseExpiry(leaseMs), claimToken, message.id);
       if (result.changes !== 1) return null;
-      return { id: message.id, topic: message.topic, payloadJson: message.payload_json, attempts: message.attempts + 1, claimToken,
+      return {
+        id: message.id,
+        topic: message.topic,
+        payloadJson: message.payload_json,
+        attempts: message.attempts + 1,
+        claimToken,
       };
     });
   }
   heartbeatOutboxMessage(id: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): void {
     const timestamp = now();
-    const result = this.database.sqlite.query("UPDATE outbox SET heartbeat_at = ?, lease_expires_at = ? WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
+    const result = this.database.sqlite
+      .query(
+        "UPDATE outbox SET heartbeat_at = ?, lease_expires_at = ? WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
       )
       .run(timestamp, leaseExpiry(leaseMs), id, claimToken, timestamp);
     if (result.changes !== 1) throw new Error(`Outbox message ${id} cannot be heartbeated`);
@@ -1631,26 +2700,34 @@ export class Repositories extends RepositoryWork {
 
   markOutboxSent(id: string, claimToken: string): void {
     const timestamp = now();
-    const result = this.database.sqlite.query("UPDATE outbox SET state = 'SENT', sent_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
+    const result = this.database.sqlite
+      .query(
+        "UPDATE outbox SET state = 'SENT', sent_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
       )
       .run(timestamp, id, claimToken, timestamp);
     if (result.changes !== 1) throw new Error(`Outbox message ${id} cannot transition to SENT`);
   }
   hasOutboxTransportDelivery(outboxId: string, transportName: string): boolean {
     return (
-      this.database.sqlite.query<{ sent_at: string }, [string, string]>(
-      "SELECT sent_at FROM outbox_deliveries WHERE outbox_id = ? AND transport_name = ?",
-    ).get(outboxId, transportName) != null
+      this.database.sqlite
+        .query<{ sent_at: string }, [string, string]>(
+          "SELECT sent_at FROM outbox_deliveries WHERE outbox_id = ? AND transport_name = ?",
+        )
+        .get(outboxId, transportName) != null
     );
   }
   markOutboxTransportSent(outboxId: string, transportName: string): void {
-    this.database.sqlite.query("INSERT INTO outbox_deliveries (outbox_id, transport_name, sent_at) VALUES (?, ?, ?) ON CONFLICT(outbox_id, transport_name) DO NOTHING",
+    this.database.sqlite
+      .query(
+        "INSERT INTO outbox_deliveries (outbox_id, transport_name, sent_at) VALUES (?, ?, ?) ON CONFLICT(outbox_id, transport_name) DO NOTHING",
       )
       .run(outboxId, transportName, now());
   }
   failOutboxMessage(id: string, claimToken: string, error: string): void {
     const timestamp = now();
-    const result = this.database.sqlite.query("UPDATE outbox SET state = 'FAILED', last_error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
+    const result = this.database.sqlite
+      .query(
+        "UPDATE outbox SET state = 'FAILED', last_error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
       )
       .run(error, id, claimToken, timestamp);
     if (result.changes !== 1) throw new Error(`Outbox message ${id} cannot transition to FAILED`);
@@ -1658,18 +2735,21 @@ export class Repositories extends RepositoryWork {
 
   retryOutboxMessage(id: string, claimToken: string, error: string, availableAt: string): void {
     const timestamp = now();
-    const result = this.database.sqlite.query("UPDATE outbox SET state = 'PENDING', last_error = ?, available_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
+    const result = this.database.sqlite
+      .query(
+        "UPDATE outbox SET state = 'PENDING', last_error = ?, available_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'DISPATCHING' AND claim_token = ? AND lease_expires_at > ?",
       )
       .run(error, availableAt, id, claimToken, timestamp);
     if (result.changes !== 1) throw new Error(`Outbox message ${id} cannot be retried`);
   }
 
   appendAudit(repositoryId: string | null, eventType: string, subject: string, detail: JsonValue): void {
-    this.database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    this.database.sqlite
+      .query(
+        "INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       )
       .run(randomUUID(), repositoryId, eventType, subject, canonicalizeJson(detail), now());
   }
-
 
   /** Reclaims all in-flight work after a process restart, including legacy NULL leases. */
   reconcileStartup(at = now()): StartupReconciliation {
@@ -1687,10 +2767,27 @@ export class Repositories extends RepositoryWork {
       const webhookLeaseCondition = recoverAll ? "1 = 1" : "claim_expires_at IS NULL OR claim_expires_at <= ?";
       const webhookLeaseParameters = recoverAll ? [] : [at];
       const jobError = "Worker lease expired during recovery";
+      this.database.sqlite
+        .query(
+          `UPDATE review_runs SET
+             state = CASE (SELECT job.state FROM review_jobs job WHERE job.id = review_runs.job_id)
+               WHEN 'COMPLETED' THEN 'COMPLETED' WHEN 'CANCELLED' THEN 'CANCELLED' ELSE 'FAILED' END,
+             finished_at = COALESCE(finished_at, (SELECT job.finished_at FROM review_jobs job WHERE job.id = review_runs.job_id), ?),
+             error = COALESCE(error, (SELECT job.error FROM review_jobs job WHERE job.id = review_runs.job_id), 'orphan_run_terminalized'),
+             outcome_kind = COALESCE(outcome_kind, CASE (SELECT job.state FROM review_jobs job WHERE job.id = review_runs.job_id)
+               WHEN 'COMPLETED' THEN 'completed_publication' WHEN 'CANCELLED' THEN 'claim_cancelled' ELSE 'retryable_lane_runtime_failure' END),
+             outcome_code = COALESCE(outcome_code, (SELECT job.completion_code FROM review_jobs job WHERE job.id = review_runs.job_id), 'orphan_run_terminalized'),
+             phase = COALESCE(phase, 'reconciliation')
+           WHERE state = 'RUNNING' AND EXISTS (
+             SELECT 1 FROM review_jobs job WHERE job.id = review_runs.job_id AND job.state IN ('COMPLETED','FAILED','CANCELLED')
+           )`,
+        )
+        .run(at);
       // Reconcile legacy duplicate live rows before the bulk RUNNING -> QUEUED
       // recovery update so the partial PR-liveness index cannot reject the
       // transaction. The newest live row remains the recovery winner.
-      const superseded = this.database.sqlite.query<{ id: string }, [string]>(`SELECT stale.id
+      const superseded = this.database.sqlite
+        .query<{ id: string }, [string]>(`SELECT stale.id
         FROM review_jobs AS stale
         WHERE stale.state = 'RUNNING' AND NOT EXISTS (
           SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = stale.id
@@ -1703,36 +2800,48 @@ export class Repositories extends RepositoryWork {
               AND newer.pull_request_number = stale.pull_request_number
               AND newer.state IN ('QUEUED', 'RUNNING')
               AND newer.rowid > stale.rowid
-          )`).all(...(leaseParameters as [string]));
+          )`)
+        .all(...(leaseParameters as [string]));
       for (const job of superseded) this.cancelLiveReviewJob(job.id, "superseded_live_job", "head_changed");
-      this.database.sqlite.query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND EXISTS (
+      this.database.sqlite
+        .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND EXISTS (
         SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = review_jobs.id
           AND actions.owner_job_epoch = review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
       ) AND (${leaseCondition})`)
         .run(at, "publication_reconciliation", ...leaseParameters);
-      this.database.sqlite.query(
+      this.database.sqlite
+        .query(
           "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, outcome_kind = 'publication_reconciliation', outcome_code = 'publication_reconciliation', phase = 'reconciliation' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'FAILED' AND completion_code = 'publication_reconciliation')",
         )
         .run(at, "publication_reconciliation");
-      this.database.sqlite.query(`UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owners JOIN review_agent_trees_v2 trees ON trees.id = owners.tree_id WHERE owners.job_id = review_jobs.id AND owners.claim_token = review_jobs.claim_token AND trees.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')))` ,
+      this.database.sqlite
+        .query(
+          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owners JOIN review_agent_trees_v2 trees ON trees.id = owners.tree_id WHERE owners.job_id = review_jobs.id AND owners.claim_token = review_jobs.claim_token AND trees.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')))`,
         )
-        .run(at, jobError, canonicalizeJson({ phase: "controller", code: "runtime_recovery", reason: jobError }), ...leaseParameters,
+        .run(
+          at,
+          jobError,
+          canonicalizeJson({ phase: "controller", code: "runtime_recovery", reason: jobError }),
+          ...leaseParameters,
         );
-      const recoveredReviewJobs = this.database.sqlite.query(`UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (
+      const recoveredReviewJobs = this.database.sqlite
+        .query(`UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (
         SELECT 1 FROM review_tree_job_owners_v1 owners JOIN review_agent_trees_v2 trees ON trees.id = owners.tree_id
         WHERE owners.job_id = review_jobs.id AND owners.claim_token = review_jobs.claim_token AND (
           (trees.state NOT IN ('COMPLETED','FAILED','CANCELLED') AND EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = trees.id))
           OR
           (trees.state IN ('RUNNING','ADJUDICATION_READY','ADJUDICATING','ADJUDICATED','SYNTHESIS_READY','SYNTHESIZING') AND trees.lease_expires_at > ?)
           OR trees.state = 'FINALIZING'
-        ))`,
-        )
+        ))`)
         .run(...leaseParameters, at).changes;
       const outboxError = "Dispatcher lease expired during recovery";
-      const recoveredOutboxMessages = this.database.sqlite.query(`UPDATE outbox SET state = 'PENDING', last_error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE state = 'DISPATCHING' AND (${leaseCondition})`,
+      const recoveredOutboxMessages = this.database.sqlite
+        .query(
+          `UPDATE outbox SET state = 'PENDING', last_error = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE state = 'DISPATCHING' AND (${leaseCondition})`,
         )
         .run(outboxError, ...leaseParameters).changes;
-      const recoveredWebhookDeliveries = this.database.sqlite.query(`UPDATE webhook_deliveries
+      const recoveredWebhookDeliveries = this.database.sqlite
+        .query(`UPDATE webhook_deliveries
         SET state = 'RECORDED', claimed_at = NULL, claim_expires_at = NULL, claim_token = NULL
         WHERE state = 'CLAIMED' AND (${webhookLeaseCondition})`)
         .run(...webhookLeaseParameters).changes;
@@ -1742,7 +2851,8 @@ export class Repositories extends RepositoryWork {
           `SELECT publication_intent_id FROM action_reservations WHERE ${reservationCondition}`,
         )
         .all(...(leaseParameters as [string]));
-      const ambiguousActions = this.database.sqlite.query(
+      const ambiguousActions = this.database.sqlite
+        .query(
           `UPDATE action_reservations SET state = 'DEFERRED', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, updated_at = ? WHERE ${reservationCondition}`,
         )
         .run(at, ...leaseParameters).changes;
@@ -1753,7 +2863,9 @@ export class Repositories extends RepositoryWork {
           )
           .run(at, row.publication_intent_id);
       this.database.sqlite
-        .query(`UPDATE action_reservations SET state = 'AMBIGUOUS', updated_at = ? WHERE state = 'POST_FENCED' AND post_fenced_at <= ?`)
+        .query(
+          `UPDATE action_reservations SET state = 'AMBIGUOUS', updated_at = ? WHERE state = 'POST_FENCED' AND post_fenced_at <= ?`,
+        )
         .run(at, postFenceQuiescentAt);
       const reconciliationCondition = recoverAll
         ? "state = 'RECONCILING'"
@@ -1764,25 +2876,34 @@ export class Repositories extends RepositoryWork {
         )
         .run(at, ...leaseParameters);
       const laneCondition = recoverAll ? "1 = 1" : "lease_expires_at IS NULL OR lease_expires_at <= ?";
-      const reapedLaneAllocations = this.database.sqlite.query(`UPDATE review_lane_allocations
+      const reapedLaneAllocations = this.database.sqlite
+        .query(`UPDATE review_lane_allocations
         SET state = 'FAILED', terminal_json = ?, error = 'Controller lane lease expired during recovery',
           lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ?
         WHERE state IN ('ALLOCATED', 'RUNNING') AND (${laneCondition})`)
-        .run(canonicalizeJson({ category: "stale_reaped", source: "startup_recovery", observedAt: at }), at, at, ...leaseParameters,
+        .run(
+          canonicalizeJson({ category: "stale_reaped", source: "startup_recovery", observedAt: at }),
+          at,
+          at,
+          ...leaseParameters,
         ).changes;
-      const sessionCondition = recoverAll ? "1 = 1" : `EXISTS (
+      const sessionCondition = recoverAll
+        ? "1 = 1"
+        : `EXISTS (
         SELECT 1 FROM review_lane_allocations AS allocation
         WHERE allocation.session_id = review_sessions.id
           AND allocation.state = 'FAILED'
           AND allocation.finished_at = ?
           AND allocation.error = 'Controller lane lease expired during recovery'
       )`;
-      const cancelledReviewSessions = this.database.sqlite.query(`UPDATE review_sessions
+      const cancelledReviewSessions = this.database.sqlite
+        .query(`UPDATE review_sessions
         SET state = 'CANCELLED', cancellation_reason = 'Controller session reaped during recovery',
           updated_at = ?, finished_at = ?
         WHERE state IN ('ADMITTED', 'SYNTHESIZING') AND (${sessionCondition})`)
         .run(...(recoverAll ? [at, at] : [at, at, at])).changes;
-      this.database.sqlite.query(`UPDATE review_lane_allocations
+      this.database.sqlite
+        .query(`UPDATE review_lane_allocations
         SET state = 'CANCELLED', error = 'Controller session lost its durable review-job ownership during recovery',
           lease_token = NULL, lease_expires_at = NULL, updated_at = ?, finished_at = ?
         WHERE state IN ('ALLOCATED', 'RUNNING')
@@ -1791,31 +2912,50 @@ export class Repositories extends RepositoryWork {
             WHERE state IN ('ADMITTED', 'SYNTHESIZING')
               AND job_id IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM review_jobs WHERE review_jobs.id = review_sessions.job_id AND review_jobs.state = 'RUNNING')
-          )`).run(at, at);
-      const cancelledUnownedSessions = this.database.sqlite.query(`UPDATE review_sessions
+          )`)
+        .run(at, at);
+      const cancelledUnownedSessions = this.database.sqlite
+        .query(`UPDATE review_sessions
         SET state = 'CANCELLED', cancellation_reason = 'Controller session lost its durable review-job ownership during recovery',
           updated_at = ?, finished_at = ?
         WHERE state IN ('ADMITTED', 'SYNTHESIZING')
           AND job_id IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM review_jobs WHERE review_jobs.id = review_sessions.job_id AND review_jobs.state = 'RUNNING')`)
         .run(at, at).changes;
-      return { recoveredReviewJobs, recoveredOutboxMessages, recoveredWebhookDeliveries, reapedLaneAllocations, cancelledReviewSessions: cancelledReviewSessions + cancelledUnownedSessions, ambiguousActions,
+      return {
+        recoveredReviewJobs,
+        recoveredOutboxMessages,
+        recoveredWebhookDeliveries,
+        reapedLaneAllocations,
+        cancelledReviewSessions: cancelledReviewSessions + cancelledUnownedSessions,
+        ambiguousActions,
       };
     });
   }
 
   /** Bounded custody projection for dashboard and daemon safe-mode decisions. */
-  nativeTreeCustodyStatusV2(): { readonly stranded: number; readonly claimed: number; readonly bound: number; readonly terminal: number } {
+  nativeTreeCustodyStatusV2(): {
+    readonly stranded: number;
+    readonly claimed: number;
+    readonly bound: number;
+    readonly terminal: number;
+  } {
     return this.database.transaction(() => {
-      const stranded = this.database.sqlite.query<{ count: number }, [string]>(`SELECT COUNT(*) AS count FROM review_tree_launch_materials_v1 material
+      const stranded =
+        this.database.sqlite
+          .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count FROM review_tree_launch_materials_v1 material
         LEFT JOIN review_tree_worker_exit_receipts_v1 receipt ON receipt.tree_id = material.tree_id AND receipt.launch_id = material.launch_id
         LEFT JOIN review_agent_trees_v2 tree ON tree.id = material.tree_id
         WHERE receipt.tree_id IS NULL AND (tree.lease_expires_at IS NULL OR tree.lease_expires_at <= ?)`)
-        .get(now())?.count ?? 0;
-      const states = this.database.sqlite.query<{ state: "CLAIMED" | "BOUND" | "TERMINAL"; count: number }, []>("SELECT state, COUNT(*) AS count FROM review_tree_repair_work_v2 GROUP BY state").all();
-      const count = (state: "CLAIMED" | "BOUND" | "TERMINAL"): number => states.find((row) => row.state === state)?.count ?? 0;
+          .get(now())?.count ?? 0;
+      const states = this.database.sqlite
+        .query<{ state: "CLAIMED" | "BOUND" | "TERMINAL"; count: number }, []>(
+          "SELECT state, COUNT(*) AS count FROM review_tree_repair_work_v2 GROUP BY state",
+        )
+        .all();
+      const count = (state: "CLAIMED" | "BOUND" | "TERMINAL"): number =>
+        states.find((row) => row.state === state)?.count ?? 0;
       return { stranded, claimed: count("CLAIMED"), bound: count("BOUND"), terminal: count("TERMINAL") };
     });
   }
-
 }

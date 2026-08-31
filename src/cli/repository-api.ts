@@ -10,6 +10,8 @@ import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { randomUUID } from "node:crypto";
+import { controllerPolicyDigestV1 } from "../../contracts/review-controller-v1/contract.js";
+import { DEFAULT_GJC_PRESET } from "../config/gjc-preset.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -74,6 +76,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const requestReview = async (pullRequestUrl: string): Promise<unknown> => {
     let resolvedCiFingerprint: string | undefined;
     const manualRequestEpoch = new Date().toISOString();
+    const policyDigest = controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET);
     const targets = options.repositories.listRepositories().map((repository) => ({
       id: repository.id, externalId: repository.externalId, reviewConfigId: repository.reviewConfigId ?? "",
       ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
@@ -130,7 +133,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           return { repositoryId: repository.id, pullRequestNumber: request.pullRequestNumber, actor: request.actor, headSha: pullRequest.headRefOid, baseSha: pullRequest.baseRefOid, presetId: repository.reviewConfigId, pullRequestUrl: request.pullRequestUrl, requestAuthority: "manual" as const, requestEpoch: manualRequestEpoch, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projectionDigest, intentProjection: observation.intentProjection };
         },
       },
-      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId, ...(request.requestEpoch === undefined ? {} : { requestEpoch: request.requestEpoch }), observedDescriptionDigest: request.observedDescriptionDigest, projectionDigest: request.projectionDigest, ...(resolvedCiFingerprint === undefined ? {} : { ciFingerprint: resolvedCiFingerprint }) }, undefined, true, 0, "manual"); },
+      queue: (request) => { options.repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId, policyDigest, ...(request.requestEpoch === undefined ? {} : { requestEpoch: request.requestEpoch }), observedDescriptionDigest: request.observedDescriptionDigest, projectionDigest: request.projectionDigest, ...(resolvedCiFingerprint === undefined ? {} : { ciFingerprint: resolvedCiFingerprint }) }, undefined, true, 0, "manual"); },
     });
     return { review: await dispatcher.dispatch(intent) };
   };

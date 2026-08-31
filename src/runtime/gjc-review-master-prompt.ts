@@ -1,5 +1,5 @@
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
-import { REVIEW_TREE_LANES_V2, type ReviewTreeLaneV2 } from "../storage/repository-types.js";
+import { REVIEW_TREE_LANES_V2 } from "../storage/repository-types.js";
 
 /** The only roles that a native review master may create. */
 export const GJC_REVIEW_MASTER_LANES_V2 = REVIEW_TREE_LANES_V2;
@@ -65,12 +65,3 @@ export const GJC_REVIEW_MASTER_PROMPT_BINDING_V2 = Object.freeze({
 export const GJC_REVIEW_MASTER_PROMPT_DIGEST_V2 = sha256Hex(
   canonicalizeJson(GJC_REVIEW_MASTER_PROMPT_BINDING_V2 as unknown as JsonValue),
 );
-
-export function gjcReviewMasterLanePrompt(
-  lane: ReviewTreeLaneV2,
-  descriptor: Readonly<{ readonly attempt: number; readonly attemptId: string; readonly snapshotDigest: string }>,
-): string {
-  if (!REVIEW_TREE_LANES_V2.includes(lane)) throw new Error("review master lane must be A1 through A5");
-  if (!Number.isSafeInteger(descriptor.attempt) || descriptor.attempt < 1 || descriptor.attemptId.length === 0 || descriptor.snapshotDigest.length === 0) throw new Error("review master child descriptor is invalid");
-  return `${GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2} You are launching ${lane}, attempt ${descriptor.attempt}, descriptor ${descriptor.attemptId}, for exact snapshot ${descriptor.snapshotDigest}. Return exactly one closed-schema typed LaneArtifactV2 result with no conversational text; malformed or extra fields are rejected by the host. Pass the closed LaneArtifactV2 schema in the task call and require schemaVersion 2, treeId, lane, attempt, status, snapshotDigest, outputDigest, findings, limitations, coverageProof, coverageProofDigest, ircDigest, terminalSdkSessionId, and terminalTaskId.`;
-}
