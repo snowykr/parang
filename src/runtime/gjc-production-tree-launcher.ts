@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, read, realpathSync, write } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
@@ -15,7 +15,6 @@ import {
   type TreeProtocolLimitsV2,
 } from "../providers/gjc-review-tree-protocol.js";
 import type { Repositories } from "../storage/repositories.js";
-import { acceptFindingAdjudicationsV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
 import {
   type AttemptDescriptorV2,
   type FindingAdjudicationV1,
@@ -32,6 +31,7 @@ import {
   type ReviewTreeSynthesisCandidateV2,
   type TreeRecoverySnapshotV2,
 } from "../storage/repository-types.js";
+import { acceptFindingAdjudicationsV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
 import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import {
   GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2,
@@ -866,6 +866,7 @@ export function sanitizeHostModelEvent(value: unknown, path = "event"): JsonValu
   }
   return output;
 }
+
 import {
   createGjcReviewTreeStateRoot,
   GjcReviewTreeSandboxLifecycleError,
@@ -1063,6 +1064,36 @@ function boundedCandidate(value: unknown): ReviewTreeSynthesisCandidateV2 {
   return candidate as unknown as ReviewTreeSynthesisCandidateV2;
 }
 
+export function boundedUtf8EvidenceChunkV1(
+  bytes: Uint8Array,
+  offset: number,
+  length: number,
+): Readonly<{ bytesRead: number; eof: boolean; text: string }> {
+  if (
+    !Number.isSafeInteger(offset) ||
+    !Number.isSafeInteger(length) ||
+    offset < 0 ||
+    offset > bytes.byteLength ||
+    length < 1
+  )
+    throw new Error("native evidence chunk requires a valid byte range");
+  if (offset === bytes.byteLength) return { bytesRead: 0, eof: true, text: "" };
+  const requestedEnd = Math.min(bytes.byteLength, offset + length);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  for (let end = requestedEnd; end > offset && requestedEnd - end <= 3; end -= 1) {
+    try {
+      return {
+        bytesRead: end - offset,
+        eof: end >= bytes.byteLength,
+        text: decoder.decode(bytes.subarray(offset, end)),
+      };
+    } catch {
+      // A valid UTF-8 scalar may straddle the requested byte boundary by at most three bytes.
+    }
+  }
+  throw new Error("native evidence bytes are not valid boundary-aligned UTF-8");
+}
+
 function snapshotValue(
   snapshot: ReviewFactSnapshotV1,
   lane: ReviewTreeLaneV2,
@@ -1090,15 +1121,13 @@ function snapshotValue(
   const bytes = operation === "read_diff" ? snapshot.diff : snapshot.files.get(path ?? "");
   if (bytes === undefined)
     return { available: false, path: path ?? "", encoding: "utf8", offset: offset!, bytesRead: 0, eof: true, text: "" };
-  const end = Math.min(bytes.byteLength, offset! + length!);
+  const chunk = boundedUtf8EvidenceChunkV1(bytes, offset!, length!);
   return {
     available: true,
     ...(path === undefined ? {} : { path }),
     encoding: "utf8",
     offset: offset!,
-    bytesRead: end - offset!,
-    eof: end >= bytes.byteLength,
-    text: new TextDecoder().decode(bytes.subarray(offset!, end)),
+    ...chunk,
   };
 }
 
@@ -1112,25 +1141,53 @@ type NativeLaneEvidenceCoverageV1 = {
 };
 
 function newNativeLaneEvidenceCoverageV1(): NativeLaneEvidenceCoverageV1 {
-  return { manifestRead: false, metadataRead: false, ciRead: false, intentRead: false, nextDiffOffset: 0, diffComplete: false };
+  return {
+    manifestRead: false,
+    metadataRead: false,
+    ciRead: false,
+    intentRead: false,
+    nextDiffOffset: 0,
+    diffComplete: false,
+  };
 }
 
-function observeNativeLaneEvidenceReadV1(state: NativeLaneEvidenceCoverageV1, operation: string, value: JsonValue): void {
+function observeNativeLaneEvidenceReadV1(
+  state: NativeLaneEvidenceCoverageV1,
+  operation: string,
+  value: JsonValue,
+): void {
   if (operation === "manifest") state.manifestRead = true;
   else if (operation === "pr_metadata") state.metadataRead = true;
   else if (operation === "ci_summary") state.ciRead = true;
   else if (operation === "intent_projection") state.intentRead = true;
   else if (operation === "read_diff" && value !== null && typeof value === "object" && !Array.isArray(value)) {
     const result = value as Record<string, JsonValue>;
-    if (result.available === true && result.offset === state.nextDiffOffset && typeof result.bytesRead === "number" && Number.isSafeInteger(result.bytesRead) && result.bytesRead >= 0) {
+    if (
+      result.available === true &&
+      result.offset === state.nextDiffOffset &&
+      typeof result.bytesRead === "number" &&
+      Number.isSafeInteger(result.bytesRead) &&
+      result.bytesRead >= 0
+    ) {
       state.nextDiffOffset += result.bytesRead;
       if (result.eof === true) state.diffComplete = true;
     }
   }
 }
 
-function nativeLaneEvidenceCoverageCompleteV1(state: NativeLaneEvidenceCoverageV1 | undefined, lane: ReviewTreeLaneV2, snapshot: ReviewFactSnapshotV1): boolean {
-  return state?.manifestRead === true && state.metadataRead && state.ciRead && state.diffComplete && state.nextDiffOffset === snapshot.diff.byteLength && (lane !== "A1" || snapshot.intentProjection === undefined || state.intentRead);
+function nativeLaneEvidenceCoverageCompleteV1(
+  state: NativeLaneEvidenceCoverageV1 | undefined,
+  lane: ReviewTreeLaneV2,
+  snapshot: ReviewFactSnapshotV1,
+): boolean {
+  return (
+    state?.manifestRead === true &&
+    state.metadataRead &&
+    state.ciRead &&
+    state.diffComplete &&
+    state.nextDiffOffset === snapshot.diff.byteLength &&
+    (lane !== "A1" || snapshot.intentProjection === undefined || state.intentRead)
+  );
 }
 
 async function stageReviewTreeFacts(root: string, snapshot: ReviewFactSnapshotV1): Promise<void> {
@@ -1748,7 +1805,11 @@ export async function runGjcProductionTree(
       }
       if (frame.type === "evidence_read") {
         const descriptor = descriptors.get(frame.lane);
-        if (!descriptor || descriptor.attemptId !== frame.attemptId || descriptor.descriptorDigest !== frame.descriptorDigest)
+        if (
+          !descriptor ||
+          descriptor.attemptId !== frame.attemptId ||
+          descriptor.descriptorDigest !== frame.descriptorDigest
+        )
           throw new Error("native evidence read does not match its host descriptor");
         const value = snapshotValue(
           input.snapshot,
@@ -1761,7 +1822,10 @@ export async function runGjcProductionTree(
         const coverage = evidenceCoverageByAttempt.get(frame.attemptId) ?? newNativeLaneEvidenceCoverageV1();
         evidenceCoverageByAttempt.set(frame.attemptId, coverage);
         observeNativeLaneEvidenceReadV1(coverage, frame.operation, value);
-        const ranged = value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, JsonValue> : undefined;
+        const ranged =
+          value !== null && typeof value === "object" && !Array.isArray(value)
+            ? (value as Record<string, JsonValue>)
+            : undefined;
         await send({
           version: 2,
           type: "evidence_result",
@@ -1780,8 +1844,9 @@ export async function runGjcProductionTree(
           operation: frame.operation,
           resultDigest: sha256Hex(canonicalizeJson(value)),
           value,
-          offset: typeof ranged?.offset === "number" ? ranged.offset : frame.offset ?? 0,
-          bytesRead: typeof ranged?.bytesRead === "number" ? ranged.bytesRead : Buffer.byteLength(canonicalizeJson(value)),
+          offset: typeof ranged?.offset === "number" ? ranged.offset : (frame.offset ?? 0),
+          bytesRead:
+            typeof ranged?.bytesRead === "number" ? ranged.bytesRead : Buffer.byteLength(canonicalizeJson(value)),
           eof: ranged?.eof === true,
           ...(frame.path === undefined ? {} : { path: frame.path }),
         });
@@ -1925,7 +1990,13 @@ export async function runGjcProductionTree(
           terminal.semanticDigest !== frame.semanticDigest
         )
           throw new Error("native semantic checkpoint is not bound to a valid terminal observation");
-        if (!nativeLaneEvidenceCoverageCompleteV1(evidenceCoverageByAttempt.get(frame.attemptId), frame.lane, input.snapshot))
+        if (
+          !nativeLaneEvidenceCoverageCompleteV1(
+            evidenceCoverageByAttempt.get(frame.attemptId),
+            frame.lane,
+            input.snapshot,
+          )
+        )
           throw new Error("native semantic checkpoint lacks observed full-diff evidence coverage");
         const expectedCoverage = stagedCoverageAuthority(input.snapshot, frame.lane);
         const receiptLedger = hostReceiptLedger(input.snapshot, frame.lane);

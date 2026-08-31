@@ -1,25 +1,51 @@
 import { expect, test } from "bun:test";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
-import { runGjcProductionTree } from "../src/runtime/gjc-production-tree-launcher.js";
+import { boundedUtf8EvidenceChunkV1, runGjcProductionTree } from "../src/runtime/gjc-production-tree-launcher.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
   publicationActionKeyV2,
-  publicationMarkerV2, reviewTreeAuthorityDigestV2,
+  publicationMarkerV2,
+  reviewTreeAuthorityDigestV2,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
-const repository = { id: "native-tree-repo", provider: "github" as const, externalId: "acme/native-tree", owner: "acme", name: "native-tree", defaultBranch: "main",
+const repository = {
+  id: "native-tree-repo",
+  provider: "github" as const,
+  externalId: "acme/native-tree",
+  owner: "acme",
+  name: "native-tree",
+  defaultBranch: "main",
 };
 const head = "a".repeat(40);
 const base = "b".repeat(40);
 const config = "c".repeat(64);
 const digest = "d".repeat(64);
 
+test("native evidence chunks preserve UTF-8 scalars across the 40,000-byte boundary", () => {
+  const bytes = new TextEncoder().encode(`${"a".repeat(39_999)}💥tail`);
+  const first = boundedUtf8EvidenceChunkV1(bytes, 0, 40_000);
+  expect(first).toEqual({ bytesRead: 39_999, eof: false, text: "a".repeat(39_999) });
+  expect(boundedUtf8EvidenceChunkV1(bytes, first.bytesRead, 40_000)).toEqual({
+    bytesRead: 8,
+    eof: true,
+    text: "💥tail",
+  });
+  expect(() => boundedUtf8EvidenceChunkV1(new Uint8Array([0xff]), 0, 40_000)).toThrow(
+    "not valid boundary-aligned UTF-8",
+  );
+});
+
 function engine(stores: Repositories): string {
   return stores.insertOrGetReviewEngineBindingComponentsV1({
-    lanePromptDigest: "1".repeat(64), masterSystemPromptDigest: "2".repeat(64), masterTaskPromptDigest: "3".repeat(64),
-    masterAdjudicationPromptDigest: "4".repeat(64), workerToolSchemaDigest: "5".repeat(64), brokerFrameSchemaDigest: "6".repeat(64), hostPolicyBundleDigest: "7".repeat(64),
+    lanePromptDigest: "1".repeat(64),
+    masterSystemPromptDigest: "2".repeat(64),
+    masterTaskPromptDigest: "3".repeat(64),
+    masterAdjudicationPromptDigest: "4".repeat(64),
+    workerToolSchemaDigest: "5".repeat(64),
+    brokerFrameSchemaDigest: "6".repeat(64),
+    hostPolicyBundleDigest: "7".repeat(64),
   });
 }
 
@@ -60,9 +86,23 @@ test("native publication identities give each material epoch a distinct action a
 });
 
 test("native tree authority digest is stable across casing and replay", () => {
-  const input = { repositoryId: repository.id, pullRequestNumber: 1, headSha: head, baseSha: base, presetId: "preset", reviewConfigId: config, policyDigest: digest, snapshotDigest: digest,
+  const input = {
+    repositoryId: repository.id,
+    pullRequestNumber: 1,
+    headSha: head,
+    baseSha: base,
+    presetId: "preset",
+    reviewConfigId: config,
+    policyDigest: digest,
+    snapshotDigest: digest,
   };
-  expect(reviewTreeAuthorityDigestV2(input)).toBe(reviewTreeAuthorityDigestV2({ ...input, headSha: head.toUpperCase(), baseSha: base.toUpperCase(), policyDigest: digest.toUpperCase(), snapshotDigest: digest.toUpperCase(),
+  expect(reviewTreeAuthorityDigestV2(input)).toBe(
+    reviewTreeAuthorityDigestV2({
+      ...input,
+      headSha: head.toUpperCase(),
+      baseSha: base.toUpperCase(),
+      policyDigest: digest.toUpperCase(),
+      snapshotDigest: digest.toUpperCase(),
     }),
   );
 });
@@ -73,15 +113,36 @@ test("native publication provenance is rejected atomically when incomplete", () 
     const stores = new Repositories(database);
     stores.upsertRepository(repository);
     const identity = {
-      channel: "review" as const, repositoryId: repository.id, pullRequestNumber: 1, headSha: head, baseSha: base,
-      verdict: "APPROVED" as const, evidenceEpoch: digest, reviewConfigId: config, policyDigest: digest,
-      observedDescriptionDigest: digest, projectionDigest: digest,
+      channel: "review" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: 1,
+      headSha: head,
+      baseSha: base,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: digest,
+      reviewConfigId: config,
+      policyDigest: digest,
+      observedDescriptionDigest: digest,
+      projectionDigest: digest,
       descriptionSnapshotKey: `${repository.id}:1:${head}:${base}:${digest}`,
     };
-    expect(() => stores.materializePublicationIntentV2({ ...identity, body: `review\n${publicationMarkerV2(identity)}` })).toThrow("channel requires exact native provenance");
-    expect(() => stores.materializePublicationIntentV2({ ...identity, body: `review\n${publicationMarkerV2(identity)}`, sourceTreeId: "forged-tree" })).toThrow("all present or all absent");
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get()?.count).toBe(0);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get()?.count).toBe(0);
+    expect(() =>
+      stores.materializePublicationIntentV2({ ...identity, body: `review\n${publicationMarkerV2(identity)}` }),
+    ).toThrow("channel requires exact native provenance");
+    expect(() =>
+      stores.materializePublicationIntentV2({
+        ...identity,
+        body: `review\n${publicationMarkerV2(identity)}`,
+        sourceTreeId: "forged-tree",
+      }),
+    ).toThrow("all present or all absent");
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get()
+        ?.count,
+    ).toBe(0);
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get()?.count,
+    ).toBe(0);
   } finally {
     database.close();
   }
@@ -92,17 +153,31 @@ test("OWNER_CONFIRMATION_REQUIRED never requeues a native tree runtime failure",
   try {
     const stores = new Repositories(database);
     stores.upsertRepository(repository);
-    const job = stores.recordCiAndEnqueue(repository.id, 1, head, "PASSED", undefined, { baseSha: base, reviewConfigId: config, ciFingerprint: digest, observedDescriptionDigest: digest, projectionDigest: digest,
+    const job = stores.recordCiAndEnqueue(repository.id, 1, head, "PASSED", undefined, {
+      baseSha: base,
+      reviewConfigId: config,
+      ciFingerprint: digest,
+      observedDescriptionDigest: digest,
+      projectionDigest: digest,
     });
     if (!job) throw new Error("expected native tree review job");
-    expect(await runOneReview(stores, async () => ({
-      verdict: "OWNER_CONFIRMATION_REQUIRED",
-      detail: { phase: "controller", code: "native_tree_runtime_failure" },
-      completion: { kind: "retryable_lane_runtime_failure", code: "native_tree_runtime_failure", detail: { phase: "controller", code: "native_tree_runtime_failure" }, retry: "controller", phase: "controller",
+    expect(
+      await runOneReview(stores, async () => ({
+        verdict: "OWNER_CONFIRMATION_REQUIRED",
+        detail: { phase: "controller", code: "native_tree_runtime_failure" },
+        completion: {
+          kind: "retryable_lane_runtime_failure",
+          code: "native_tree_runtime_failure",
+          detail: { phase: "controller", code: "native_tree_runtime_failure" },
+          retry: "controller",
+          phase: "controller",
         },
-    })),
+      })),
     ).toBeTrue();
-    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id),
+    expect(
+      database.sqlite
+        .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+        .get(job.id),
     ).toEqual({ state: "FAILED", error: "native_tree_runtime_failure" });
     expect(stores.claimNextReviewJob()).toBeNull();
   } finally {
@@ -115,23 +190,37 @@ test("native launcher fails closed before spawning on exact-head mismatch", asyn
   try {
     const stores = new Repositories(database);
     stores.upsertRepository(repository);
-    const tree = stores.admitReviewAgentTreeV2({ repositoryId: repository.id, pullRequestNumber: 1, headSha: head, baseSha: base, presetId: "preset", reviewConfigId: config, engineDigest: engine(stores), snapshotDigest: digest,
+    const tree = stores.admitReviewAgentTreeV2({
+      repositoryId: repository.id,
+      pullRequestNumber: 1,
+      headSha: head,
+      baseSha: base,
+      presetId: "preset",
+      reviewConfigId: config,
+      engineDigest: engine(stores),
+      snapshotDigest: digest,
     });
     let modelStreams = 0;
-    const modelTransport = { preset: "preset", stream: async function* () { modelStreams += 1; yield null; },
+    const modelTransport = {
+      preset: "preset",
+      stream: async function* () {
+        modelStreams += 1;
+        yield null;
+      },
     };
-    await expect(runGjcProductionTree({
-      repositories: stores,
-      tree,
-      snapshot: snapshot(),
-      worktreePath: "/missing-worktree",
-      factsPath: "/missing-facts",
-      statePath: "/missing-state",
-      workerPath: "/missing-worker",
-      bwrapPath: "/missing-bwrap",
-      modelTransport,
-      evidenceEpoch: digest,
-    }),
+    await expect(
+      runGjcProductionTree({
+        repositories: stores,
+        tree,
+        snapshot: snapshot(),
+        worktreePath: "/missing-worktree",
+        factsPath: "/missing-facts",
+        statePath: "/missing-state",
+        workerPath: "/missing-worker",
+        bwrapPath: "/missing-bwrap",
+        modelTransport,
+        evidenceEpoch: digest,
+      }),
     ).rejects.toThrow(/exact-head identity mismatch/);
     expect(modelStreams).toBe(0);
   } finally {
