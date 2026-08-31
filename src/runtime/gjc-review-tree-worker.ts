@@ -3,51 +3,50 @@ import { closeSync, existsSync, lstatSync, read, readSync, writeSync } from "nod
 import { mkdir, readFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-
-import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import type { Api, Model } from "@gajae-code/ai/core";
-import { z } from "zod";
-import { createAgentSession, Settings } from "@gajae-code/coding-agent/sdk";
-import { AgentRegistry, type AgentRef, type RegisterInput } from "@gajae-code/coding-agent/registry/agent-registry";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { kNoAuth, ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import type { ToolDefinition } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import { type AgentRef, AgentRegistry, type RegisterInput } from "@gajae-code/coding-agent/registry/agent-registry";
+import { createAgentSession, Settings } from "@gajae-code/coding-agent/sdk";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import {
-  TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-  TASK_SUBAGENT_PROGRESS_CHANNEL,
-  type SubagentProgressPayload,
-} from "@gajae-code/coding-agent/task";
-import { discoverAgents } from "@gajae-code/coding-agent/task/discovery";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
-import type { ToolDefinition } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import {
+  type SubagentProgressPayload,
+  TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+  TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@gajae-code/coding-agent/task";
+import { discoverAgents } from "@gajae-code/coding-agent/task/discovery";
 import { setProjectDir } from "@gajae-code/utils/dirs";
+import { z } from "zod";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import { installGjcReviewSeccompFilter } from "../providers/gjc-review-seccomp.js";
 import {
   GjcReviewTreeProtocolV2,
-  ReviewTreeProtocolSequencerV2,
   parseReviewTreeFrameV2,
   type ReviewTreeFrameV2,
   type ReviewTreeLaneV2,
-  type ReviewTreeModelEventFrameV2,
   type ReviewTreeModelEndFrameV2,
+  type ReviewTreeModelEventFrameV2,
+  ReviewTreeProtocolSequencerV2,
   type TreeProtocolLimitsV2,
 } from "../providers/gjc-review-tree-protocol.js";
-import { installGjcReviewSeccompFilter } from "../providers/gjc-review-seccomp.js";
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
 import {
-  REVIEW_TREE_LANES_V2,
   type AttemptDescriptorV2,
   type FindingAdjudicationV1,
   type LaneArtifactV2,
   type RawFindingWireV1,
+  REVIEW_TREE_LANES_V2,
   type ReviewTreeSynthesisCandidateV2,
   type SourceEvidenceV1,
-  type TypedLimitationWireV1,
   type TreeRecoverySnapshotV2,
+  type TypedLimitationWireV1,
 } from "../storage/repository-types.js";
-import { composeGjcNativeLanePromptV2 } from "./gjc-lane-prompt.js";
+import { composeGjcNativeLanePromptV2, GJC_NATIVE_LANE_PROMPT_BINDING_V2 } from "./gjc-lane-prompt.js";
 import {
-  GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2,
   GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2,
+  GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2,
   GJC_REVIEW_MASTER_TASK_PROMPT_V2,
 } from "./gjc-review-master-prompt.js";
 
@@ -382,9 +381,27 @@ export function deterministicMandatoryAdjudicationV1(request: JsonValue): readon
     if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
     const finding = value as Readonly<Record<string, JsonValue>>;
     const eligibility = finding.eligibility;
-    if (typeof finding.findingId !== "string" || eligibility === null || typeof eligibility !== "object" || Array.isArray(eligibility) || (eligibility as Readonly<Record<string, JsonValue>>).hostClass !== "mandatory_blocker") return undefined;
-    const reasonCode = finding.kind === "policy_violation" ? "source_proven_policy_violation" : finding.kind === "claim_implementation_mismatch" ? "source_proven_claim_mismatch" : "source_proven_repository_action";
-    decisions.push({ schemaVersion: 1, findingId: finding.findingId, disposition: "preserve", reasonCode, rationale: "Host eligibility classifies this exact source-proven finding as a mandatory blocker." });
+    if (
+      typeof finding.findingId !== "string" ||
+      eligibility === null ||
+      typeof eligibility !== "object" ||
+      Array.isArray(eligibility) ||
+      (eligibility as Readonly<Record<string, JsonValue>>).hostClass !== "mandatory_blocker"
+    )
+      return undefined;
+    const reasonCode =
+      finding.kind === "policy_violation"
+        ? "source_proven_policy_violation"
+        : finding.kind === "claim_implementation_mismatch"
+          ? "source_proven_claim_mismatch"
+          : "source_proven_repository_action";
+    decisions.push({
+      schemaVersion: 1,
+      findingId: finding.findingId,
+      disposition: "preserve",
+      reasonCode,
+      rationale: "Host eligibility classifies this exact source-proven finding as a mandatory blocker.",
+    });
   }
   return Object.freeze(decisions);
 }
@@ -781,6 +798,30 @@ output: ${JSON.stringify(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2)}
 ---
 You are a service-owned exact-head review lane. Review only immutable exact-head evidence returned by parang_lane_evidence_next, then call yield exactly once. Never use irc, bash, edit, write, read, search, find, task, subagent, web, or any other tool. Return exactly one typed result matching the supplied closed output schema; set terminalSdkSessionId and terminalTaskId to your native child id shown in the SDK identity context.
 `;
+
+const GJC_REVIEW_TREE_LANE_ASSIGNMENT_SUFFIX_V2 =
+  "Repeatedly call the identity-bound parang_lane_evidence_next tool with an empty argument object until it returns phase complete. The host selects every operation, identity, and contiguous diff offset. Do not call any filesystem or other evidence tool. The host rejects completion unless the full diff traversal actually occurred. Then yield one COMPLETE semantic result. Set summary to a concise factual summary of what this PR changes, based on the actual exact-head diff—not a review-process statement or verdict boilerplate. Set coverageSummary to one conclusion-first sentence, no more than 180 characters: state only this lane's result and, if needed, its single most important unresolved risk. Do not list files, evidence, tests, or review steps. Every finding must use one exact SourceEvidenceV1 object from the supplied host receipt ledger, including its exact snapshotDigest, span, receiptSequence, and receiptDigest; never emit an empty or invented evidence object. When exact source proof establishes a defect, report it even when the PR is otherwise beneficial. When no exact eligible source proof exists, return an empty findings array or a typed limitation instead.";
+
+export const GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 = Object.freeze({
+  schemaVersion: 2,
+  agentDefinition: GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
+  nativeLanePrompt: GJC_NATIVE_LANE_PROMPT_BINDING_V2,
+  assignmentEnvelope:
+    "<native-lane-prompt> Exact descriptor authority: <canonical-descriptor>. Immutable receipt and intent authority: <host-evidence-authority>. <assignment-suffix>",
+  assignmentSuffix: GJC_REVIEW_TREE_LANE_ASSIGNMENT_SUFFIX_V2,
+});
+
+export const GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2 = sha256Hex(
+  canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue),
+);
+
+function composeGjcReviewTreeLaneAssignmentV2(
+  lane: ReviewTreeLaneV2,
+  descriptor: AttemptDescriptorV2,
+  evidenceAuthority: string,
+): string {
+  return `${composeGjcNativeLanePromptV2(lane)} Exact descriptor authority: ${canonicalizeJson(descriptor as unknown as JsonValue)}. Immutable receipt and intent authority: ${evidenceAuthority}. ${GJC_REVIEW_TREE_LANE_ASSIGNMENT_SUFFIX_V2}`;
+}
 
 class CredentiallessTreeModelRegistry extends ModelRegistry {
   constructor(
@@ -1507,17 +1548,50 @@ class TreeWorkerBridge {
         frame.type === "owner_confirmation",
     );
   }
-  async readLaneEvidence(input: Readonly<{ lane: ReviewTreeLaneV2; attemptId: string; descriptorDigest: string; operation: "manifest" | "read_diff" | "read_file" | "ci_summary" | "pr_metadata" | "intent_projection"; path?: string; offset?: number; length?: number }>): Promise<ReviewTreeFrameV2> {
+  async readLaneEvidence(
+    input: Readonly<{
+      lane: ReviewTreeLaneV2;
+      attemptId: string;
+      descriptorDigest: string;
+      operation: "manifest" | "read_diff" | "read_file" | "ci_summary" | "pr_metadata" | "intent_projection";
+      path?: string;
+      offset?: number;
+      length?: number;
+    }>,
+  ): Promise<ReviewTreeFrameV2> {
     const lane = input.lane;
     const descriptor = this.descriptors.get(lane);
     const route = [...this.nativeChildRoutes.entries()].find(
       ([, candidate]) => candidate.lane === lane && candidate.attemptId === descriptor?.attemptId,
     );
-    if (descriptor === undefined || route === undefined || descriptor.attemptId !== input.attemptId || descriptor.descriptorDigest !== input.descriptorDigest)
+    if (
+      descriptor === undefined ||
+      route === undefined ||
+      descriptor.attemptId !== input.attemptId ||
+      descriptor.descriptorDigest !== input.descriptorDigest
+    )
       throw new Error(`native lane ${lane} has no bound evidence route`);
     const [childSessionId, childRoute] = route;
     const requestId = randomUUID();
-    return await this.request({ ...this.frameHeader(lane), type: "evidence_read", lane, attemptId: descriptor.attemptId, childSessionId, taskId: childRoute.taskId, descriptorDigest: descriptor.descriptorDigest, requestId, operation: input.operation, ...(input.path === undefined ? {} : { path: input.path }), ...(input.offset === undefined ? {} : { offset: input.offset }), ...(input.length === undefined ? {} : { length: input.length }) }, requestId, "evidence_result", (frame) => frame.type === "evidence_result" && frame.requestId === requestId);
+    return await this.request(
+      {
+        ...this.frameHeader(lane),
+        type: "evidence_read",
+        lane,
+        attemptId: descriptor.attemptId,
+        childSessionId,
+        taskId: childRoute.taskId,
+        descriptorDigest: descriptor.descriptorDigest,
+        requestId,
+        operation: input.operation,
+        ...(input.path === undefined ? {} : { path: input.path }),
+        ...(input.offset === undefined ? {} : { offset: input.offset }),
+        ...(input.length === undefined ? {} : { length: input.length }),
+      },
+      requestId,
+      "evidence_result",
+      (frame) => frame.type === "evidence_result" && frame.requestId === requestId,
+    );
   }
   captureNativeProgress(payloadValue: unknown): void {
     try {
@@ -1537,8 +1611,34 @@ class TreeWorkerBridge {
       let route = this.nativeChildRoutes.get(childId);
       if (route === undefined) {
         for (const event of this.attachChildRoute(lane, childId, childId)) {
-          this.noteLifecycle({ lane, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, event });
-          this.sendFrame(event === "allocated" ? { ...this.frameHeader("master"), type: "child_lifecycle", lane, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, event, launchNonce: descriptor.launchNonce } : { ...this.frameHeader("master"), type: "child_lifecycle", lane, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, event, childSessionId: childId, taskId: childId });
+          this.noteLifecycle({
+            lane,
+            attemptId: descriptor.attemptId,
+            descriptorDigest: descriptor.descriptorDigest,
+            event,
+          });
+          this.sendFrame(
+            event === "allocated"
+              ? {
+                  ...this.frameHeader("master"),
+                  type: "child_lifecycle",
+                  lane,
+                  attemptId: descriptor.attemptId,
+                  descriptorDigest: descriptor.descriptorDigest,
+                  event,
+                  launchNonce: descriptor.launchNonce,
+                }
+              : {
+                  ...this.frameHeader("master"),
+                  type: "child_lifecycle",
+                  lane,
+                  attemptId: descriptor.attemptId,
+                  descriptorDigest: descriptor.descriptorDigest,
+                  event,
+                  childSessionId: childId,
+                  taskId: childId,
+                },
+          );
         }
         this.markChildRouteAttached(lane, childId, childId);
         route = this.nativeChildRoutes.get(childId);
@@ -2654,7 +2754,7 @@ export async function runGjcReviewTreeWorker(options: GjcReviewTreeWorkerOptions
         return {
           id: lane,
           description: `Review lane ${lane}`,
-          assignment: `${composeGjcNativeLanePromptV2(lane)} Exact descriptor authority: ${canonicalizeJson(descriptor as unknown as JsonValue)}. Immutable receipt and intent authority: ${evidenceAuthorityByLane.get(lane)}. Repeatedly call the identity-bound parang_lane_evidence_next tool with an empty argument object until it returns phase complete. The host selects every operation, identity, and contiguous diff offset. Do not call any filesystem or other evidence tool. The host rejects completion unless the full diff traversal actually occurred. Then yield one COMPLETE semantic result. Set summary to a concise factual summary of what this PR changes, based on the actual exact-head diff—not a review-process statement or verdict boilerplate. Set coverageSummary to one conclusion-first sentence, no more than 180 characters: state only this lane's result and, if needed, its single most important unresolved risk. Do not list files, evidence, tests, or review steps. Every finding must use one exact SourceEvidenceV1 object from the supplied host receipt ledger, including its exact snapshotDigest, span, receiptSequence, and receiptDigest; never emit an empty or invented evidence object. When exact source proof establishes a defect, report it even when the PR is otherwise beneficial. When no exact eligible source proof exists, return an empty findings array or a typed limitation instead.`,
+          assignment: composeGjcReviewTreeLaneAssignmentV2(lane, descriptor, evidenceAuthorityByLane.get(lane)!),
         };
       }),
       ...(lanes.length > 4

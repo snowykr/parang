@@ -1,36 +1,41 @@
 import { describe, expect, test } from "bun:test";
-import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
-import { registerCustomApi, unregisterCustomApis, type Api, type Model } from "@gajae-code/ai/core";
-import { createAgentSession, Settings } from "@gajae-code/coding-agent/sdk";
-import { AsyncJobManager } from "@gajae-code/coding-agent/async";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "@gajae-code/coding-agent/task";
-import { AgentRegistry, type AgentRef, type RegisterInput } from "@gajae-code/coding-agent/registry/agent-registry";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
-import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { kNoAuth, ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type Api, type Model, registerCustomApi, unregisterCustomApis } from "@gajae-code/ai/core";
+import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async";
+import { kNoAuth, ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { type AgentRef, AgentRegistry, type RegisterInput } from "@gajae-code/coding-agent/registry/agent-registry";
+import { createAgentSession, Settings } from "@gajae-code/coding-agent/sdk";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "@gajae-code/coding-agent/task";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { buildGjcReviewTreeSandboxArgv, runGjcReviewTreeSandbox } from "../src/providers/gjc-review-tree-sandbox.js";
+import { createReviewFactSnapshotV1, encodeReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 import {
   buildGjcProductionTreeWorkerBundle,
+  type GjcHostModelTransport,
   reclaimGjcProductionTreeWorkerBundles,
   resolveGjcProductionBunPath,
   runGjcProductionTree,
   sanitizeHostModelEvent,
-  type GjcHostModelTransport,
 } from "../src/runtime/gjc-production-tree-launcher.js";
-import { createReviewFactSnapshotV1, encodeReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
-import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories } from "../src/storage/repositories.js";
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../src/contracts/canonical.js";
 import {
   GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
   type LaneSemanticResultV1,
 } from "../src/runtime/gjc-review-tree-worker.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import {
+  makeDescriptionSnapshotKey,
+  publicationActionKeyV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 
 const LANES = ["A1", "A2", "A3", "A4", "A5"] as const;
 type Lane = (typeof LANES)[number];
@@ -1427,6 +1432,26 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     ciSummary: { passed: true },
     prMetadata: { state: "OPEN" },
   });
+  const publicationIdentity = {
+    channel: "review" as const,
+    repositoryId: repo.id,
+    pullRequestNumber: 17,
+    headSha,
+    baseSha,
+    verdict: "APPROVED" as const,
+    evidenceEpoch: snapshot.digest,
+    reviewConfigId: "production-config",
+    policyDigest: "f".repeat(64),
+    observedDescriptionDigest: "d".repeat(64),
+    projectionDigest: "e".repeat(64),
+    descriptionSnapshotKey: makeDescriptionSnapshotKey({
+      repositoryId: repo.id,
+      pullRequestNumber: 17,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: "d".repeat(64),
+    }),
+  };
   const admittedTree = repositories.admitReviewAgentTreeV2({
     repositoryId: repo.id,
     pullRequestNumber: 17,
@@ -1434,6 +1459,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     baseSha,
     presetId: "tree-broker-v2",
     reviewConfigId: "production-config",
+    policyDigest: publicationIdentity.policyDigest,
     engineDigest: engine(repositories),
     snapshotDigest: snapshot.digest,
   });
@@ -1744,7 +1770,11 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
       const evidenceTurns = lane === "A1" ? 5 : 4;
       if (turn <= evidenceTurns) {
         yield* oneResponse(
-          { content: [{ type: "toolCall", id: `evidence-${lane}-${turn}`, name: "parang_lane_evidence_next", arguments: {} }] },
+          {
+            content: [
+              { type: "toolCall", id: `evidence-${lane}-${turn}`, name: "parang_lane_evidence_next", arguments: {} },
+            ],
+          },
           request.context,
           request.signal,
         );
@@ -1997,7 +2027,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
         candidateDigest,
         acceptedSynthesisDigest: candidateDigest,
         evidenceEpoch: snapshot.digest,
-        actionKey: `tree-seal:v2:${admitted.id}:${candidateDigest}`,
+        actionKey: publicationActionKeyV2(publicationIdentity),
         leaseToken: live.leaseToken!,
         leaseEpoch: live.leaseEpoch,
       });
@@ -2035,6 +2065,29 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
       );
     }
     expect(repositories.readReviewAgentTreeV2(admitted.id)?.state).toBe("FINALIZING");
+    const finalizedTree = repositories.readReviewAgentTreeV2(admitted.id)!;
+    const acceptedAuthority = repositories.readAcceptedReviewTreePublicationAuthorityV1(admitted.id);
+    const durableBody = `byte-exact native continuation\n${publicationMarkerV2(publicationIdentity)}\n`;
+    const publication = repositories.materializePublicationIntentV2({
+      ...publicationIdentity,
+      body: durableBody,
+      sourceTreeId: admitted.id,
+      sourceSnapshotDigest: finalizedTree.snapshotDigest,
+      acceptedSynthesisDigest: finalizedTree.acceptedSynthesisDigest!,
+      sourceAuthority: acceptedAuthority,
+    });
+    const reservation = repositories.reservePublicationIntentV2(publication.intentId, publication.actionId);
+    if (!reservation) throw new Error("production integration did not reserve its exact native publication");
+    expect(
+      repositories.deferPublicationReservationV2(
+        publication.intentId,
+        publication.actionId,
+        reservation.claimToken,
+        new Date().toISOString(),
+        "publication_prepost_transient",
+      ),
+    ).toBeTrue();
+    expect(repositories.readReviewTreePendingPublicationBodyV2(admitted.id)).toBe(durableBody);
     expect(denialProfile).toEqual({ fs: true, network: true, exec: true });
     expect(Object.fromEntries(deniedProbes)).toEqual({ A1: "denied", A2: "denied", A3: "denied" });
     expect(await readFile(immutablePath, "utf8")).toBe("exact-head\n");

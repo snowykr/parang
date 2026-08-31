@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, rm } from "node:fs/promises";
 
 import { resolve } from "node:path";
@@ -37,8 +37,8 @@ import type {
   ReviewTreeRepairLaunchV2,
 } from "../storage/repositories.js";
 import {
-  descriptionIdentityIsCurrent,
   type AcceptedReviewTreePublicationAuthorityV1,
+  descriptionIdentityIsCurrent,
   type LegacyPublicationStaleCandidate,
   type LegacyPublicationStaleRemoteDecision,
   makeDescriptionSnapshotKey,
@@ -75,14 +75,16 @@ import {
   runGjcProductionTree,
   verifyGjcProductionTreeWorkerBundle,
 } from "./gjc-production-tree-launcher.js";
-import { GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V1 } from "./gjc-review-tree-worker.js";
-import { GJC_NATIVE_LANE_PROMPT_DIGEST_V2 } from "./gjc-lane-prompt.js";
 import {
   GJC_REVIEW_MASTER_PROMPT_BINDING_V2,
-  GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2,
   GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2,
+  GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2,
   GJC_REVIEW_MASTER_TASK_PROMPT_V2,
 } from "./gjc-review-master-prompt.js";
+import {
+  GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
+  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V1,
+} from "./gjc-review-tree-worker.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -93,6 +95,7 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
+
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
 function executionCompletion(
@@ -170,7 +173,7 @@ function currentEngineBindingDigest(repositories: Repositories, hostPolicyBundle
       insertOrGetReviewEngineBindingComponentsV1(components: Record<string, string>): string;
     }
   ).insertOrGetReviewEngineBindingComponentsV1({
-    lanePromptDigest: GJC_NATIVE_LANE_PROMPT_DIGEST_V2,
+    lanePromptDigest: GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
     masterSystemPromptDigest: digest(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2),
     masterTaskPromptDigest: digest(GJC_REVIEW_MASTER_TASK_PROMPT_V2),
     masterAdjudicationPromptDigest: digest(GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2),

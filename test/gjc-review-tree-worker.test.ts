@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../src/contracts/canonical.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import {
   composeGjcNativeLanePromptV2,
   GJC_NATIVE_LANE_PROMPT_BINDING_V2,
@@ -11,21 +11,23 @@ import {
   GJC_REVIEW_MASTER_TASK_PROMPT_V2,
 } from "../src/runtime/gjc-review-master-prompt.js";
 import {
+  assertGjcReviewTreeCompleteCustodyV2,
+  deterministicMandatoryAdjudicationV1,
+  GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2,
+  GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
   GJC_REVIEW_TREE_LANE_AGENT_NAME_V2,
   GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2,
   GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2,
-  assertGjcReviewTreeCompleteCustodyV2,
-  deterministicMandatoryAdjudicationV1,
   isEmptyHostAdjudicationRequestV1,
+  type LaneSemanticResultV1,
   planGjcReviewTreeChildAttachmentV2,
   runGjcReviewTreeWorker,
   validateGjcReviewTreeNativeProgressYieldV2,
-  type LaneSemanticResultV1,
 } from "../src/runtime/gjc-review-tree-worker.js";
 import {
-  withAttemptDescriptorV2Digest,
   type AttemptDescriptorV2,
   type LaneArtifactV2,
+  withAttemptDescriptorV2Digest,
 } from "../src/storage/repository-types.js";
 
 describe("native review tree worker", () => {
@@ -52,9 +54,27 @@ describe("native review tree worker", () => {
   });
 
   test("auto-preserves only host-classified mandatory blockers", () => {
-    const mandatory = { findingId: "a".repeat(64), kind: "repository_defect", eligibility: { hostClass: "mandatory_blocker", allowed: ["preserve", "owner_confirmation"] } } as unknown as JsonValue;
-    expect(deterministicMandatoryAdjudicationV1({ validatedFindings: [mandatory] })).toEqual([{ schemaVersion: 1, findingId: "a".repeat(64), disposition: "preserve", reasonCode: "source_proven_repository_action", rationale: "Host eligibility classifies this exact source-proven finding as a mandatory blocker." }]);
-    expect(deterministicMandatoryAdjudicationV1({ validatedFindings: [{ ...mandatory as object, eligibility: { hostClass: "bounded_verification_gap" } } as unknown as JsonValue] })).toBeUndefined();
+    const mandatory = {
+      findingId: "a".repeat(64),
+      kind: "repository_defect",
+      eligibility: { hostClass: "mandatory_blocker", allowed: ["preserve", "owner_confirmation"] },
+    } as unknown as JsonValue;
+    expect(deterministicMandatoryAdjudicationV1({ validatedFindings: [mandatory] })).toEqual([
+      {
+        schemaVersion: 1,
+        findingId: "a".repeat(64),
+        disposition: "preserve",
+        reasonCode: "source_proven_repository_action",
+        rationale: "Host eligibility classifies this exact source-proven finding as a mandatory blocker.",
+      },
+    ]);
+    expect(
+      deterministicMandatoryAdjudicationV1({
+        validatedFindings: [
+          { ...(mandatory as object), eligibility: { hostClass: "bounded_verification_gap" } } as unknown as JsonValue,
+        ],
+      }),
+    ).toBeUndefined();
     expect(deterministicMandatoryAdjudicationV1({ validatedFindings: [] })).toBeUndefined();
   });
   const descriptor = (lane: AttemptDescriptorV2["lane"] = "A1"): AttemptDescriptorV2 =>
@@ -354,6 +374,14 @@ describe("native review tree worker", () => {
     expect(GJC_NATIVE_LANE_PROMPT_DIGEST_V2).toBe(
       sha256Hex(canonicalizeJson(GJC_NATIVE_LANE_PROMPT_BINDING_V2 as unknown as JsonValue)),
     );
+    expect(GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2).toBe(
+      sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue)),
+    );
+    const completeChildBinding = canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue);
+    expect(completeChildBinding).toContain("tools: yield,parang_lane_evidence_next");
+    expect(completeChildBinding).toContain("Exact descriptor authority: <canonical-descriptor>");
+    expect(completeChildBinding).not.toContain(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2);
+    expect(completeChildBinding).not.toContain(GJC_REVIEW_MASTER_TASK_PROMPT_V2);
   });
 
   test("requires broker-observed full-diff traversal instead of inline truncation", () => {
