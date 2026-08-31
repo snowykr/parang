@@ -25,6 +25,7 @@ import type {
   LaneArtifactStatusV2,
   LaneArtifactV2,
   LaneAttemptV2,
+  LaneSemanticConclusionV1,
   PendingCiObservation,
   PublicationIntentState,
   RawFindingV1,
@@ -421,6 +422,7 @@ const REVIEW_TREE_ARTIFACT_KEYS_V2 = [
   "attempt",
   "coverageProof",
   "coverageProofDigest",
+  "conclusion",
   "findings",
   "ircDigest",
   "lane",
@@ -909,6 +911,12 @@ function sourcePolicyDigestsV1(evidence: SourceEvidenceV1): readonly string[] {
   if (evidence.type === "intent_plus_implementation" && evidence.implementation.type === "host_policy")
     return [evidence.implementation.policyBundleDigest];
   return [];
+}
+
+function hasRepositoryConclusionEvidenceV1(evidence: SourceEvidenceV1): boolean {
+  if (["exact_text", "diff_hunk", "deleted_preimage"].includes(evidence.type)) return true;
+  if (evidence.type === "repository_plus_policy") return true;
+  return evidence.type === "intent_plus_implementation" && evidence.implementation.type !== "host_policy";
 }
 
 function canonicalWireFindingV1(wire: RawFindingWireV1, lane: SourceRoleV1, snapshotDigest: string): string {
@@ -5892,6 +5900,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (artifact.summary !== undefined) boundedTreeText(artifact.summary, "artifact summary", 4_000);
     if (artifact.coverageSummary !== undefined)
       boundedTreeText(artifact.coverageSummary, "artifact coverageSummary", 180);
+    assertExactObjectKeys(artifact.conclusion, ["verdict", "rationale", "evidence"], "artifact conclusion");
+    boundedTreeText(artifact.conclusion.rationale, "artifact conclusion rationale", 4_000);
+    validateSourceEvidenceV1(artifact.conclusion.evidence, artifact.snapshotDigest);
+    if (
+      artifact.status === "COMPLETE" &&
+      artifact.conclusion.verdict !== (findings.length === 0 ? "NO_DEFECT" : "DEFECTS_FOUND")
+    )
+      throw new TypeError("COMPLETE artifact conclusion does not match its finding set");
+    if (artifact.status !== "COMPLETE" && artifact.conclusion.verdict !== "INCONCLUSIVE")
+      throw new TypeError("non-COMPLETE artifact conclusion must be INCONCLUSIVE");
+    if (artifact.conclusion.verdict === "NO_DEFECT" && !hasRepositoryConclusionEvidenceV1(artifact.conclusion.evidence))
+      throw new TypeError("NO_DEFECT artifact conclusion requires exact repository evidence");
     if (
       artifact.outputDigest !== assertSha256(artifact.outputDigest, "outputDigest") ||
       artifact.snapshotDigest !== assertSha256(artifact.snapshotDigest, "snapshotDigest") ||
@@ -6333,6 +6353,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   bindReviewTreeAttemptV2(input: ReviewTreeAttemptBindV2): LaneAttemptV2 {
     const childSessionId = this.assertChildIdentityV2(input.childSessionId, "childSessionId");
     const taskId = this.assertChildIdentityV2(input.taskId, "taskId");
+    if (childSessionId === taskId) throw new Error("review tree child session and task identities must differ");
     return this.database.transaction(() => {
       const row = this.reviewTreeAttemptRowV2(input.treeId, input.attemptId);
       this.reviewTreeAttemptAuthorityV2(row, input);
@@ -6441,6 +6462,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   transitionReviewTreeAttemptV2(input: ReviewTreeAttemptLifecycleV2): LaneAttemptV2 {
     const childSessionId = this.assertChildIdentityV2(input.childSessionId, "childSessionId");
     const taskId = this.assertChildIdentityV2(input.taskId, "taskId");
+    if (childSessionId === taskId) throw new Error("review tree child session and task identities must differ");
     return this.database.transaction(() => {
       const row = this.reviewTreeAttemptRowV2(input.treeId, input.attemptId);
       this.reviewTreeAttemptAuthorityV2(row, input);
@@ -6613,6 +6635,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         const canonical = normalized.canonical;
         const terminalSessionId = this.assertChildIdentityV2(artifact.terminalSdkSessionId, "terminalSdkSessionId");
         const terminalTaskId = this.assertChildIdentityV2(artifact.terminalTaskId, "terminalTaskId");
+        if (terminalSessionId === terminalTaskId)
+          throw new Error("review tree artifact session and task identities must differ");
         if (
           artifact.treeId !== row.tree_id ||
           artifact.lane !== row.lane ||
@@ -6669,6 +6693,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           receiptLedgerJson = receiptLedger.ledger_json;
           const ledger = JSON.parse(receiptLedgerJson) as JsonValue;
           for (const finding of findings) validateSourceReceiptBindingV1(finding.evidence, ledger);
+          validateSourceReceiptBindingV1(artifact.conclusion.evidence, ledger);
           rawFindings = findings.map((wire, rawIndex) =>
             Object.freeze({
               ...wire,
@@ -6679,7 +6704,11 @@ export class RepositoryWork extends RepositoryLifecycle {
             hostTypedLimitationV1(row.tree_id, row.snapshot_digest, row.lane, wire),
           );
           validatedFindings = normalizeValidatedFindingsV1(row.tree_id, row.snapshot_digest, { [row.lane]: findings });
-          rawEvidenceDigest = sha256Hex(canonicalizeJson(verifiedJsonValue(rawFindings, "raw findings")));
+          rawEvidenceDigest = sha256Hex(
+            canonicalizeJson(
+              verifiedJsonValue({ rawFindings, conclusion: artifact.conclusion }, "raw findings and lane conclusion"),
+            ),
+          );
           validatedFindingsDigest = sha256Hex(
             canonicalizeJson(verifiedJsonValue(validatedFindings, "validated findings")),
           );
@@ -6743,6 +6772,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               limitations.flatMap((limitation) =>
                 limitation.evidence === undefined ? [] : sourcePolicyDigestsV1(limitation.evidence),
               ),
+              sourcePolicyDigestsV1(artifact.conclusion.evidence),
             );
           if (policyDigests.some((digest) => digest !== binding.hostPolicyBundleDigest))
             throw new TypeError("source evidence binds an unauthenticated host policy bundle");
@@ -6804,7 +6834,12 @@ export class RepositoryWork extends RepositoryLifecycle {
               receiptLedgerDigest!,
               validatedFindingsDigest!,
               typedLimitationsDigest!,
-              canonicalizeJson({ rawFindings, typedLimitations, validatedFindings } as unknown as JsonValue),
+              canonicalizeJson({
+                rawFindings,
+                conclusion: artifact.conclusion,
+                typedLimitations,
+                validatedFindings,
+              } as unknown as JsonValue),
               timestamp,
             );
         }
@@ -7850,6 +7885,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       const byFinding = new Map<string, ValidatedFindingV1>();
       const byLimitation = new Map<string, TypedLimitationV1>();
+      const laneConclusions: Array<{ lane: SourceRoleV1; conclusion: LaneSemanticConclusionV1 }> = [];
       for (const row of rows) {
         const receipt = this.database.sqlite
           .query<{ ledger_digest: string; ledger_json: string }, [string, string, number]>(
@@ -7870,10 +7906,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         }
         if (canonicalizeJson(parsedReceipt) !== receipt.ledger_json)
           throw new Error("adjudication request receipt ledger is noncanonical");
-        let stored: { rawFindings?: unknown; typedLimitations?: unknown; validatedFindings?: unknown };
+        let stored: {
+          rawFindings?: unknown;
+          conclusion?: unknown;
+          typedLimitations?: unknown;
+          validatedFindings?: unknown;
+        };
         try {
           stored = JSON.parse(row.validation_json) as {
             rawFindings?: unknown;
+            conclusion?: unknown;
             typedLimitations?: unknown;
             validatedFindings?: unknown;
           };
@@ -7883,6 +7925,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (
           canonicalizeJson(stored as unknown as JsonValue) !== row.validation_json ||
           !Array.isArray(stored.rawFindings) ||
+          stored.conclusion === null ||
+          typeof stored.conclusion !== "object" ||
+          Array.isArray(stored.conclusion) ||
           !Array.isArray(stored.typedLimitations) ||
           !Array.isArray(stored.validatedFindings)
         )
@@ -7894,13 +7939,30 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
           throw new Error("adjudication request validation ledger exceeds its bounded size");
         if (
-          sha256Hex(canonicalizeJson(stored.rawFindings as unknown as JsonValue)) !== row.raw_evidence_digest ||
+          sha256Hex(
+            canonicalizeJson({
+              rawFindings: stored.rawFindings,
+              conclusion: stored.conclusion,
+            } as unknown as JsonValue),
+          ) !== row.raw_evidence_digest ||
           sha256Hex(canonicalizeJson(stored.typedLimitations as unknown as JsonValue)) !==
             row.typed_limitations_digest ||
           sha256Hex(canonicalizeJson(stored.validatedFindings as unknown as JsonValue)) !==
             row.validated_findings_digest
         )
           throw new Error("adjudication request validation ledger digest is mismatched");
+        const conclusion = stored.conclusion as unknown as LaneSemanticConclusionV1;
+        assertExactObjectKeys(conclusion, ["verdict", "rationale", "evidence"], "stored lane conclusion");
+        if (!["DEFECTS_FOUND", "NO_DEFECT", "INCONCLUSIVE"].includes(conclusion.verdict))
+          throw new Error("adjudication request lane conclusion verdict is malformed");
+        boundedTreeText(conclusion.rationale, "stored lane conclusion rationale", 4_000);
+        validateSourceEvidenceV1(conclusion.evidence, tree.snapshot_digest);
+        validateSourceReceiptBindingV1(conclusion.evidence, parsedReceipt);
+        if (
+          sourcePolicyDigestsV1(conclusion.evidence).some((digest) => digest !== parsedBinding.hostPolicyBundleDigest)
+        )
+          throw new Error("adjudication request lane conclusion policy is foreign to its engine binding");
+        laneConclusions.push({ lane: row.lane, conclusion });
         const rawIds = new Set<string>();
         for (const raw of stored.rawFindings as RawFindingV1[]) {
           assertExactObjectKeys(
@@ -8080,6 +8142,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         rawEvidenceDigest: state.raw_evidence_digest,
         receiptLedgerDigest: state.receipt_ledger_digest,
         validatedFindingsDigest: state.validated_findings_digest,
+        laneConclusions: Object.freeze(laneConclusions),
         validatedFindings: Object.freeze(validatedFindings),
         limitations: Object.freeze(limitations),
         excerpts: Object.freeze(validatedFindings.map(hostAdjudicationExcerptV1)),
@@ -10576,11 +10639,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           this.database.sqlite
             .query(
               "UPDATE review_tree_adjudication_states_v1 SET state = 'ADJUDICATION_READY', updated_at = ? WHERE tree_id = ? AND state = 'ADJUDICATING'",
-            )
-            .run(now(), input.treeId);
-          this.database.sqlite
-            .query(
-              "UPDATE review_agent_trees_v2 SET state = 'ADJUDICATION_READY', updated_at = ? WHERE id = ? AND state = 'RUNNING'",
             )
             .run(now(), input.treeId);
         }

@@ -32,11 +32,7 @@ import {
 import { reviewTreeContinuationPublicationBodyV2 } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import {
-  makeDescriptionSnapshotKey,
-  publicationActionKeyV2,
-  publicationMarkerV2,
-} from "../src/storage/repository-types.js";
+import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
 
 const LANES = ["A1", "A2", "A3", "A4", "A5"] as const;
 type Lane = (typeof LANES)[number];
@@ -1359,7 +1355,7 @@ describe("production worker bundle reclamation", () => {
  * source-string smoke check.  It uses the real bwrap launcher and worker,
  * while keeping model authority in a deterministic in-process host broker.
  */
-test("production brokerLifecycle converges after kill-after-three with denial probes", async () => {
+test("production brokerLifecycle preserves five source-proven findings through native master adjudication", async () => {
   const root = await mkdtemp(join(tmpdir(), "gjc-production-tree-"));
   const worktreePath = join(root, "worktree");
   const factsPath = join(root, "facts");
@@ -1420,6 +1416,38 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     throw new Error("production integration could not claim its publication-bound review job");
   const ownerClaimToken = ownerJob.claimToken;
   const ownerEvidenceEpoch = ownerJob.evidenceEpoch;
+  const semanticSeeds: Readonly<Record<Lane, Readonly<{ path: string; text: string; title: string }>>> = {
+    A1: {
+      path: "seeds/A1-contract.ts",
+      text: "export const requestedApproval = false;\nexport const publishApproval = true;\n",
+      title: "Published approval ignores the requested contract outcome",
+    },
+    A2: {
+      path: "seeds/A2-correctness.ts",
+      text: "export function retry() { return attempt + 1 > maxAttempts; }\n",
+      title: "Retry termination accepts the first exhausted attempt",
+    },
+    A3: {
+      path: "seeds/A3-security.ts",
+      text: "export const trustedActor = request.headers.get('x-user');\n",
+      title: "Unverified request header is treated as a trusted actor",
+    },
+    A4: {
+      path: "seeds/A4-verification.ts",
+      text: "export const settlementMs = 2500; export const deliveryMs = 1500; export const flushMs = 5000; export const configuredFlushMs = 3000;\n",
+      title: "Flush window does not cover settlement plus delivery",
+    },
+    A5: {
+      path: "seeds/A5-platform.ts",
+      text: "export const runtimeTarget = process.platform === 'linux' ? 'linux' : 'linux';\n",
+      title: "Platform target is hard-coded to Linux on every runtime",
+    },
+  };
+  const diff = [...LANES]
+    .map(
+      (lane) => `diff --git a/${semanticSeeds[lane].path} b/${semanticSeeds[lane].path}\n+${semanticSeeds[lane].text}`,
+    )
+    .join("\n");
   const snapshot = createReviewFactSnapshotV1({
     repository: { owner: repo.owner, name: repo.name },
     pullRequestNumber: 17,
@@ -1427,9 +1455,16 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     baseSha,
     reviewConfigId: "production-config",
     generation: "production-tree-integration",
-    manifest: [],
-    diff: new Uint8Array(),
-    files: new Map([["HEAD.txt", new TextEncoder().encode("exact-head\n")]]),
+    manifest: LANES.map((lane) => ({
+      status: "M",
+      oldPath: semanticSeeds[lane].path,
+      newPath: semanticSeeds[lane].path,
+    })),
+    diff: new TextEncoder().encode(diff),
+    files: new Map([
+      ["HEAD.txt", new TextEncoder().encode("exact-head\n")],
+      ...LANES.map((lane) => [semanticSeeds[lane].path, new TextEncoder().encode(semanticSeeds[lane].text)] as const),
+    ]),
     ciSummary: { passed: true },
     prMetadata: { state: "OPEN" },
   });
@@ -1439,7 +1474,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     pullRequestNumber: 17,
     headSha,
     baseSha,
-    verdict: "APPROVED" as const,
+    verdict: "CHANGES_REQUESTED" as const,
     evidenceEpoch: snapshot.digest,
     reviewConfigId: "production-config",
     policyDigest: "f".repeat(64),
@@ -1553,12 +1588,86 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
   const crashController = new AbortController();
 
   const laneArtifact = (lane: Lane): LaneSemanticResultV1 => {
+    const seed = semanticSeeds[lane];
+    const bytes = new TextEncoder().encode(seed.text);
+    // These are the exact host receipt fields emitted by the broker for the
+    // sorted immutable file map: HEAD.txt is receipt 5, then A1..A5.
+    const receiptSequence = 6 + LANES.indexOf(lane);
+    const receipt = {
+      sequence: receiptSequence,
+      operation: "read_file",
+      snapshotDigest: snapshot.digest,
+      offset: 0,
+      bytesRead: bytes.byteLength,
+      eof: true,
+      path: seed.path,
+      contentDigest: createHash("sha256").update(bytes).digest("hex"),
+    };
     return {
       schemaVersion: 1,
       status: "COMPLETE",
-      summary: "The pull request changes the exact-head production review runtime.",
-      coverageSummary: `${lane} inspected its assigned exact-head concerns and established no unresolved fixture defect.`,
-      findings: [],
+      summary: `The exact head contains the ${lane} review seed.`,
+      coverageSummary: `${lane} found one source-proven defect in its assigned exact-head concern.`,
+      conclusion: {
+        verdict: "DEFECTS_FOUND",
+        rationale: `${lane} found a concrete source-proven defect and separately identified one non-defect control.`,
+        evidence: {
+          type: "exact_text",
+          snapshotDigest: snapshot.digest,
+          path: seed.path,
+          startByte: 0,
+          endByte: bytes.byteLength,
+          startLine: 1,
+          endLine: 1,
+          receiptSequence,
+          receiptDigest: sha256Hex(canonicalizeJson(receipt)),
+        },
+      },
+      findings: [
+        {
+          schemaVersion: 1,
+          targetId: seed.path,
+          action: "correct the source behavior",
+          severity: "P1",
+          title: seed.title,
+          explanation: `${seed.text.trim()} is the observable defect for ${lane}.`,
+          evidence: {
+            type: "exact_text",
+            snapshotDigest: snapshot.digest,
+            path: seed.path,
+            startByte: 0,
+            endByte: bytes.byteLength,
+            startLine: 1,
+            endLine: 1,
+            receiptSequence,
+            receiptDigest: sha256Hex(canonicalizeJson(receipt)),
+          },
+          sourceRole: lane,
+        },
+        {
+          schemaVersion: 1,
+          targetId: `${seed.path}#observation`,
+          action: "record the observed source fact",
+          severity: "P3",
+          title: `${lane} observable fact without a demonstrated defect`,
+          explanation:
+            lane === "A4"
+              ? "The source states a 2.5s settlement and 1.5s delivery followed by a 5s flush; that observation alone establishes no defect."
+              : `The source text is observable for ${lane}, but this candidate does not connect it to a failing outcome.`,
+          evidence: {
+            type: "exact_text",
+            snapshotDigest: snapshot.digest,
+            path: seed.path,
+            startByte: 0,
+            endByte: bytes.byteLength,
+            startLine: 1,
+            endLine: 1,
+            receiptSequence,
+            receiptDigest: sha256Hex(canonicalizeJson(receipt)),
+          },
+          sourceRole: lane,
+        },
+      ],
       limitations: [],
     };
   };
@@ -1591,7 +1700,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
           );
           return;
         }
-        if (!launchedRuns.has(runNumber)) {
+        if (!launchedRuns.has(runNumber) && recovery.acceptedArtifacts.length < LANES.length) {
           launchedRuns.add(runNumber);
           yield* oneResponse(
             { content: [{ type: "toolCall", id: "launch-lanes", name: "parang_tree_launch_missing", arguments: {} }] },
@@ -1603,53 +1712,45 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
         const currentTree = repositories.readReviewAgentTreeV2(admitted.id);
         if (recovery.acceptedArtifacts.length === LANES.length && !currentTree?.acceptedSynthesisDigest) {
           if (!recovery.acceptedAdjudicationDigest) {
-            const allocation = repositories.allocateReviewTreeAdjudicationV1({
-              treeId: admitted.id,
-              leaseToken: currentTree!.leaseToken!,
-              leaseEpoch: currentTree!.leaseEpoch,
-              engineBindingDigest: recovery.engineBindingDigest!,
-              rawEvidenceDigest: recovery.rawEvidenceDigest!,
-              receiptLedgerDigest: recovery.receiptLedgerDigest!,
-              validatedFindingsDigest: recovery.validatedFindingsDigest!,
-            });
-            const adjudications: [] = [];
-            const candidateDigest = sha256Hex(canonicalizeJson(adjudications));
-            const finalFindings: [] = [];
-            const finalEvidenceDigest = sha256Hex(
-              canonicalizeJson({
-                schemaVersion: 2,
-                treeId: admitted.id,
-                engineBindingDigest: allocation.engineBindingDigest,
-                finalFindings,
-              }),
+            if (recovery.adjudication === null || recovery.adjudication === undefined) {
+              throw new Error("native master was prompted before deterministic host adjudication allocation");
+            }
+            const hostRequest = repositories.readReviewTreeAdjudicationRequestV1(admitted.id, recovery.adjudication.id);
+            const adjudications = hostRequest.validatedFindings.map((finding) => ({
+              schemaVersion: 1,
+              findingId: finding.findingId,
+              disposition: finding.title.includes("observable fact without a demonstrated defect")
+                ? "reject"
+                : "preserve",
+              reasonCode: finding.title.includes("observable fact without a demonstrated defect")
+                ? "evidence_does_not_establish_defect"
+                : "source_proven_repository_action",
+              rationale: finding.title.includes("observable fact without a demonstrated defect")
+                ? "The cited source is real but does not establish a defect."
+                : `Preserve the source-proven ${finding.sourceRoles.join("/")} defect.`,
+            }));
+            yield* oneResponse(
+              {
+                content: [
+                  {
+                    type: "toolCall",
+                    id: "submit-adjudication",
+                    name: "parang_tree_adjudication",
+                    arguments: {
+                      adjudicationAttemptId: hostRequest.adjudicationAttemptId,
+                      engineBindingDigest: hostRequest.engineBindingDigest,
+                      rawEvidenceDigest: hostRequest.rawEvidenceDigest,
+                      receiptLedgerDigest: hostRequest.receiptLedgerDigest,
+                      validatedFindingsDigest: hostRequest.validatedFindingsDigest,
+                      adjudications,
+                    },
+                  },
+                ],
+              },
+              request.context,
+              request.signal,
             );
-            const acceptedAdjudicationDigest = sha256Hex(
-              canonicalizeJson({
-                schemaVersion: 1,
-                treeId: admitted.id,
-                engineBindingDigest: allocation.engineBindingDigest,
-                rawEvidenceDigest: allocation.rawEvidenceDigest,
-                receiptLedgerDigest: allocation.receiptLedgerDigest,
-                validatedFindingsDigest: allocation.validatedFindingsDigest,
-                candidateDigest,
-                adjudications,
-              }),
-            );
-            repositories.acceptReviewTreeAdjudicationV1({
-              treeId: admitted.id,
-              leaseToken: currentTree!.leaseToken!,
-              leaseEpoch: currentTree!.leaseEpoch,
-              engineBindingDigest: allocation.engineBindingDigest,
-              rawEvidenceDigest: allocation.rawEvidenceDigest,
-              receiptLedgerDigest: allocation.receiptLedgerDigest,
-              validatedFindingsDigest: allocation.validatedFindingsDigest,
-              adjudicationAttemptId: allocation.id,
-              adjudications,
-              candidateDigest,
-              acceptedAdjudicationDigest,
-              finalEvidenceDigest,
-              finalFindings,
-            });
+            return;
           }
           const candidate = repositories.reviewTreeSynthesisCandidateV2(admitted.id);
           yield* oneResponse(
@@ -1799,9 +1900,21 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
         const contextText = JSON.stringify(request.context).toLowerCase();
         deniedProbes.set(lane, /not found|unknown|unavailable|denied|error/.test(contextText) ? "denied" : "blocked");
       }
-      if (semanticTurn > 1 && !(runNumber === 1 && denialCall !== undefined && semanticTurn === 2)) {
+      const needsSourceReceipt =
+        (denialCall === undefined && semanticTurn === 1) || (denialCall !== undefined && semanticTurn === 2);
+      if (needsSourceReceipt) {
+        const seed = semanticSeeds[lane];
         yield* oneResponse(
-          { content: [{ type: "text", text: `Lane ${lane} submitted its typed terminal artifact.` }] },
+          {
+            content: [
+              {
+                type: "toolCall",
+                id: `source-${lane}-${current.descriptor.attempt}`,
+                name: "parang_lane_fact_read",
+                arguments: { path: seed.path, offset: 0, length: Buffer.byteLength(seed.text) },
+              },
+            ],
+          },
           request.context,
           request.signal,
         );
@@ -1960,79 +2073,66 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     }
     expect(completedRecovery.acceptedArtifacts.map((artifact) => artifact.lane)).toEqual([...LANES]);
     expect(repositories.readReviewTreeRecoverySnapshotV2(admitted.id).currentAttempts).toHaveLength(0);
-    if (repositories.readReviewAgentTreeV2(admitted.id)?.publicationIntentId === undefined) {
-      const recovery = repositories.readReviewTreeRecoverySnapshotV2(admitted.id);
-      const live = repositories.readReviewAgentTreeV2(admitted.id)!;
-      const allocation = repositories.allocateReviewTreeAdjudicationV1({
-        treeId: admitted.id,
-        leaseToken: live.leaseToken!,
-        leaseEpoch: live.leaseEpoch,
-        engineBindingDigest: recovery.engineBindingDigest!,
-        rawEvidenceDigest: recovery.rawEvidenceDigest!,
-        receiptLedgerDigest: recovery.receiptLedgerDigest!,
-        validatedFindingsDigest: recovery.validatedFindingsDigest!,
-      });
-      const adjudications: [] = [];
-      const adjudicationCandidateDigest = sha256Hex(canonicalizeJson(adjudications));
-      const finalFindings: [] = [];
-      const finalEvidenceDigest = sha256Hex(
-        canonicalizeJson({
-          schemaVersion: 2,
-          treeId: admitted.id,
-          engineBindingDigest: allocation.engineBindingDigest,
-          finalFindings,
-        }),
+    const adjudicationFinal = database.sqlite
+      .query<
+        {
+          final_findings_json: string;
+          overall_verdict: string;
+          axis_verdicts_json: string;
+          accepted_adjudication_digest: string;
+        },
+        [string]
+      >(
+        "SELECT final_findings_json, overall_verdict, axis_verdicts_json, accepted_adjudication_digest FROM review_adjudication_final_v1 WHERE tree_id = ?",
+      )
+      .get(admitted.id);
+    if (!adjudicationFinal) {
+      throw new Error(
+        `native master adjudication did not persist: ${JSON.stringify({
+          adjudication: repositories.readReviewTreeRecoverySnapshotV2(admitted.id).adjudication,
+          ownerConfirmation: repositories.readReviewTreeRecoverySnapshotV2(admitted.id).ownerConfirmation,
+          treeState: repositories.readReviewAgentTreeV2(admitted.id)?.state,
+          attempts: database.sqlite
+            .query("SELECT attempt, state, rejection_code FROM review_adjudication_attempts_v1 WHERE tree_id = ?")
+            .all(admitted.id),
+          masterTurn,
+          masterRequests: brokerRequests.filter((request) => request.allocationId === admitted.id),
+        })}`,
       );
-      const acceptedAdjudicationDigest = sha256Hex(
-        canonicalizeJson({
-          schemaVersion: 1,
-          treeId: admitted.id,
-          engineBindingDigest: allocation.engineBindingDigest,
-          rawEvidenceDigest: allocation.rawEvidenceDigest,
-          receiptLedgerDigest: allocation.receiptLedgerDigest,
-          validatedFindingsDigest: allocation.validatedFindingsDigest,
-          candidateDigest: adjudicationCandidateDigest,
-          adjudications,
-        }),
-      );
-      repositories.acceptReviewTreeAdjudicationV1({
-        treeId: admitted.id,
-        leaseToken: live.leaseToken!,
-        leaseEpoch: live.leaseEpoch,
-        engineBindingDigest: allocation.engineBindingDigest,
-        rawEvidenceDigest: allocation.rawEvidenceDigest,
-        receiptLedgerDigest: allocation.receiptLedgerDigest,
-        validatedFindingsDigest: allocation.validatedFindingsDigest,
-        adjudicationAttemptId: allocation.id,
-        adjudications,
-        candidateDigest: adjudicationCandidateDigest,
-        acceptedAdjudicationDigest,
-        finalEvidenceDigest,
-        finalFindings,
-      });
-      const synthesis = repositories.allocateReviewTreeSynthesisV2(admitted.id, live.leaseToken!, live.leaseEpoch);
-      const candidate = repositories.reviewTreeSynthesisCandidateV2(admitted.id);
-      const candidateDigest = sha256Hex(canonicalizeJson(candidate as never));
-      repositories.submitReviewTreeSynthesisV2({
-        treeId: admitted.id,
-        synthesisAttemptId: synthesis.id,
-        candidate,
-        candidateDigest,
-        leaseToken: live.leaseToken!,
-        leaseEpoch: live.leaseEpoch,
-      });
-      repositories.acceptReviewTreeSynthesisV2({
-        treeId: admitted.id,
-        synthesisAttemptId: synthesis.id,
-        candidate,
-        candidateDigest,
-        acceptedSynthesisDigest: candidateDigest,
-        evidenceEpoch: snapshot.digest,
-        actionKey: publicationActionKeyV2(publicationIdentity),
-        leaseToken: live.leaseToken!,
-        leaseEpoch: live.leaseEpoch,
-      });
     }
+    expect(JSON.parse(adjudicationFinal!.final_findings_json)).toHaveLength(5);
+    expect(adjudicationFinal!.overall_verdict).toBe("CHANGES_REQUESTED");
+    expect(JSON.parse(adjudicationFinal!.axis_verdicts_json)).toEqual({
+      A1: "CHANGES_REQUESTED",
+      A2: "CHANGES_REQUESTED",
+      A3: "CHANGES_REQUESTED",
+      A4: "CHANGES_REQUESTED",
+      A5: "CHANGES_REQUESTED",
+    });
+    expect(adjudicationFinal!.accepted_adjudication_digest).toMatch(/^[0-9a-f]{64}$/);
+    const adjudicationCandidate = database.sqlite
+      .query<{ candidate_json: string }, [string]>(
+        "SELECT candidate_json FROM review_adjudication_attempts_v1 WHERE tree_id = ? AND state = 'ACCEPTED'",
+      )
+      .get(admitted.id);
+    const adjudications = JSON.parse(adjudicationCandidate!.candidate_json) as Array<{
+      disposition: string;
+      reasonCode: string;
+    }>;
+    expect(adjudications).toHaveLength(10);
+    expect(
+      adjudications.filter(
+        (decision) => decision.disposition === "reject" && decision.reasonCode === "evidence_does_not_establish_defect",
+      ),
+    ).toHaveLength(5);
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM review_owner_confirmations_v1 WHERE tree_id = ?",
+        )
+        .get(admitted.id)?.count,
+    ).toBe(0);
+    expect(repositories.readReviewAgentTreeV2(admitted.id)?.publicationIntentId).toBeDefined();
     const coverageRows = database.sqlite
       .query<{ lane: Lane; coverage_proof_json: string; coverage_proof_digest: string }, [string]>(
         "SELECT lane, coverage_proof_json, coverage_proof_digest FROM review_lane_artifacts_v2 WHERE tree_id = ? ORDER BY lane",
@@ -2050,6 +2150,22 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
       expect(proof.receiptsDigest).not.toBe(sha256Hex(""));
       expect(row.coverage_proof_digest).toBe(sha256Hex(canonicalizeJson(proof as unknown as JsonValue)));
     }
+    const nativeIdentities = database.sqlite
+      .query<{ lane: Lane; terminal_sdk_session_id: string; terminal_task_id: string }, [string]>(
+        "SELECT lane, terminal_sdk_session_id, terminal_task_id FROM review_lane_artifacts_v2 WHERE tree_id = ? ORDER BY lane",
+      )
+      .all(admitted.id);
+    expect(nativeIdentities.map((row) => row.lane)).toEqual([...LANES]);
+    expect(new Set(nativeIdentities.map((row) => row.terminal_task_id)).size).toBe(5);
+    expect(new Set(nativeIdentities.map((row) => row.terminal_sdk_session_id)).size).toBe(5);
+    expect(
+      nativeIdentities.every(
+        (row) =>
+          row.terminal_task_id.length > 0 &&
+          row.terminal_sdk_session_id.length > 0 &&
+          row.terminal_task_id !== row.terminal_sdk_session_id,
+      ),
+    ).toBeTrue();
     if (repositories.readReviewAgentTreeV2(admitted.id)?.publicationIntentId === undefined) {
       const synthesisRows = database.sqlite
         .query(

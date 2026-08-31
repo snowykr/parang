@@ -84,6 +84,13 @@ function artifact(
     outputDigest: digest(`${lane}:${attempt}`),
     summary: "Review completed against the supplied snapshot.",
     coverageSummary: `${lane} completed its assigned review surface with source-bound evidence.`,
+    conclusion: {
+      verdict: withFinding ? "DEFECTS_FOUND" : "NO_DEFECT",
+      rationale: withFinding
+        ? `${lane} found a concrete authorization defect in the exact source.`
+        : `${lane} completed its assigned review without finding a concrete defect.`,
+      evidence: finding(lane, snapshotDigest).evidence,
+    },
     findings: withFinding ? [finding(lane, snapshotDigest)] : [],
     limitations: [
       {

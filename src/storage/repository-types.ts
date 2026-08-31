@@ -74,15 +74,57 @@ export interface NativeReviewTreeExecution {
 
 /** Rejects contradictory typed outcomes before they can become durable state. */
 export function assertReviewCompletion(outcome: ReviewCompletion): void {
-  const staleCodes = new Set(["head_changed", "base_changed", "description_changed", "request_not_active", "review_config_changed", "controller_policy_changed", "ci_not_authorized", "publication_marker_absent", "publication_authority_mismatch", "self_review_unpublishable",
+  const staleCodes = new Set([
+    "head_changed",
+    "base_changed",
+    "description_changed",
+    "request_not_active",
+    "review_config_changed",
+    "controller_policy_changed",
+    "ci_not_authorized",
+    "publication_marker_absent",
+    "publication_authority_mismatch",
+    "self_review_unpublishable",
   ]);
-  if (outcome.kind === "completed_publication" && (outcome.retry !== "none" || !new Set(["publication_confirmed", "publication_reconciled"]).has(outcome.code))) throw new TypeError("completed publication has an invalid code or retry direction");
-  if ((outcome.kind === "stale_head" || outcome.kind === "stale_base" || outcome.kind === "stale_request" || outcome.kind === "stale_policy" || outcome.kind === "review_request_removed") && (!staleCodes.has(outcome.code) || outcome.retry !== "none")) throw new TypeError("stale review outcome has an invalid code or retry direction");
-  if (outcome.kind === "ci_running" && (outcome.code !== "ci_running" || outcome.retry !== "defer")) throw new TypeError("CI-running outcome must defer with ci_running code");
-  if (outcome.kind === "publication_reconciliation" && outcome.code !== "publication_ambiguous") throw new TypeError("publication reconciliation requires publication_ambiguous code");
-  if (outcome.kind === "publication_duplicate" && outcome.code !== "publication_duplicate_active") throw new TypeError("publication duplicate requires publication_duplicate_active code");
-  if ((outcome.kind === "publication_reconciliation" || outcome.kind === "publication_duplicate") && outcome.retry !== "publication") throw new TypeError("publication reconciliation outcome must remain publication-only");
-  if (outcome.kind === "lane_exhausted" && (outcome.code !== "controller_lanes_exhausted" || outcome.retry !== "none" || outcome.phase !== "controller" || outcome.detail === null || Array.isArray(outcome.detail) || typeof outcome.detail !== "object" || ((outcome.detail as { readonly phase?: unknown }).phase !== undefined && (outcome.detail as { readonly phase?: unknown }).phase !== "controller") || ((outcome.detail as { readonly code?: unknown }).code !== undefined && (outcome.detail as { readonly code?: unknown }).code !== "controller_lanes_exhausted"))) throw new TypeError("lane exhaustion must be a closed controller disposition");
+  if (
+    outcome.kind === "completed_publication" &&
+    (outcome.retry !== "none" || !new Set(["publication_confirmed", "publication_reconciled"]).has(outcome.code))
+  )
+    throw new TypeError("completed publication has an invalid code or retry direction");
+  if (
+    (outcome.kind === "stale_head" ||
+      outcome.kind === "stale_base" ||
+      outcome.kind === "stale_request" ||
+      outcome.kind === "stale_policy" ||
+      outcome.kind === "review_request_removed") &&
+    (!staleCodes.has(outcome.code) || outcome.retry !== "none")
+  )
+    throw new TypeError("stale review outcome has an invalid code or retry direction");
+  if (outcome.kind === "ci_running" && (outcome.code !== "ci_running" || outcome.retry !== "defer"))
+    throw new TypeError("CI-running outcome must defer with ci_running code");
+  if (outcome.kind === "publication_reconciliation" && outcome.code !== "publication_ambiguous")
+    throw new TypeError("publication reconciliation requires publication_ambiguous code");
+  if (outcome.kind === "publication_duplicate" && outcome.code !== "publication_duplicate_active")
+    throw new TypeError("publication duplicate requires publication_duplicate_active code");
+  if (
+    (outcome.kind === "publication_reconciliation" || outcome.kind === "publication_duplicate") &&
+    outcome.retry !== "publication"
+  )
+    throw new TypeError("publication reconciliation outcome must remain publication-only");
+  if (
+    outcome.kind === "lane_exhausted" &&
+    (outcome.code !== "controller_lanes_exhausted" ||
+      outcome.retry !== "none" ||
+      outcome.phase !== "controller" ||
+      outcome.detail === null ||
+      Array.isArray(outcome.detail) ||
+      typeof outcome.detail !== "object" ||
+      ((outcome.detail as { readonly phase?: unknown }).phase !== undefined &&
+        (outcome.detail as { readonly phase?: unknown }).phase !== "controller") ||
+      ((outcome.detail as { readonly code?: unknown }).code !== undefined &&
+        (outcome.detail as { readonly code?: unknown }).code !== "controller_lanes_exhausted"))
+  )
+    throw new TypeError("lane exhaustion must be a closed controller disposition");
 
   if (outcome.kind === "operator_stopped" || outcome.kind === "claim_cancelled") {
     if (outcome.retry !== "none") throw new TypeError("operator/claim cancellation cannot retry");
@@ -130,13 +172,15 @@ export class PublicationIdentityConflictError extends Error {
 
 /** Minimal durable storage boundary required by the v2 publication worker. */
 export interface PublicationStoreV2 {
-  materializePublicationIntentV2(input: PublicationIntentV2Identity & {
-    readonly body: string;
-    readonly sourceTreeId?: string;
-    readonly sourceSnapshotDigest?: string;
-    readonly acceptedSynthesisDigest?: string;
-    readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
-  }): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
+  materializePublicationIntentV2(
+    input: PublicationIntentV2Identity & {
+      readonly body: string;
+      readonly sourceTreeId?: string;
+      readonly sourceSnapshotDigest?: string;
+      readonly acceptedSynthesisDigest?: string;
+      readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
+    },
+  ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
   reservePublicationIntentV2(
     intentId: string,
     actionId: string,
@@ -352,7 +396,14 @@ export interface LegacyPublicationStaleCandidate {
 }
 
 export type LegacyPublicationStaleLocalClassification =
-  | { readonly kind: "reconciling"; readonly actionKey: string; readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">; readonly body: string; readonly evidenceEpoch: string; readonly publicationTarget: PublicationTarget; readonly detail: JsonValue;
+  | {
+      readonly kind: "reconciling";
+      readonly actionKey: string;
+      readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
+      readonly body: string;
+      readonly evidenceEpoch: string;
+      readonly publicationTarget: PublicationTarget;
+      readonly detail: JsonValue;
     }
   | { readonly kind: "unprovable"; readonly code: "legacy_publication_unprovable"; readonly detail: JsonValue };
 
@@ -529,15 +580,35 @@ export interface DashboardCiBlockedCard extends DashboardCardBase {
 }
 
 export type DashboardQueuedGate =
-  | { readonly kind: "NONE"; readonly tag: "QUEUED"; readonly copy: "Queued for review."; readonly retryNotBefore?: never;
+  | {
+      readonly kind: "NONE";
+      readonly tag: "QUEUED";
+      readonly copy: "Queued for review.";
+      readonly retryNotBefore?: never;
     }
-  | { readonly kind: "CI_RUNNING"; readonly tag: "CI RUNNING"; readonly copy: "Waiting for CI checks to finish."; readonly retryNotBefore?: string;
+  | {
+      readonly kind: "CI_RUNNING";
+      readonly tag: "CI RUNNING";
+      readonly copy: "Waiting for CI checks to finish.";
+      readonly retryNotBefore?: string;
     }
-  | { readonly kind: "RATE_LIMITED"; readonly tag: "RATE LIMITED"; readonly copy: "Retry deferred by the controller."; readonly retryNotBefore: string;
+  | {
+      readonly kind: "RATE_LIMITED";
+      readonly tag: "RATE LIMITED";
+      readonly copy: "Retry deferred by the controller.";
+      readonly retryNotBefore: string;
     }
-  | { readonly kind: "PUBLICATION_RETRY"; readonly tag: "PUBLICATION RETRY"; readonly copy: "Publication retry is deferred."; readonly retryNotBefore?: string;
+  | {
+      readonly kind: "PUBLICATION_RETRY";
+      readonly tag: "PUBLICATION RETRY";
+      readonly copy: "Publication retry is deferred.";
+      readonly retryNotBefore?: string;
     }
-  | { readonly kind: "PUBLICATION_RECONCILIATION"; readonly tag: "PUBLICATION RECONCILIATION"; readonly copy: "Publication requires reconciliation."; readonly retryNotBefore?: never;
+  | {
+      readonly kind: "PUBLICATION_RECONCILIATION";
+      readonly tag: "PUBLICATION RECONCILIATION";
+      readonly copy: "Publication requires reconciliation.";
+      readonly retryNotBefore?: never;
     };
 
 export interface DashboardQueuedCard extends DashboardCardBase {
@@ -679,11 +750,30 @@ export interface RetryableFailedJob {
 }
 
 const NON_RETRYABLE_COMPLETION_CODES = new Set([
-  "request_not_active", "review_request_removed", "head_changed", "base_changed", "description_changed", "review_config_changed",
-  "controller_policy_changed", "ci_running", "ci_not_authorized", "controller_lanes_exhausted", "snapshot_capacity_exceeded",
-  "native_tree_runtime_failure", "native_tree_incomplete", "completed_tree_synthesis_unavailable",
-  "publication_ambiguous", "publication_duplicate_active", "publication_reconciliation", "publication_retry_exhausted", "legacy_publication_unprovable",
-  "self_review_unpublishable", "claim_cancelled", "operator_stopped", "cancelled_by_dashboard", "cancelled_by_chat",
+  "request_not_active",
+  "review_request_removed",
+  "head_changed",
+  "base_changed",
+  "description_changed",
+  "review_config_changed",
+  "controller_policy_changed",
+  "ci_running",
+  "ci_not_authorized",
+  "controller_lanes_exhausted",
+  "snapshot_capacity_exceeded",
+  "native_tree_runtime_failure",
+  "native_tree_incomplete",
+  "completed_tree_synthesis_unavailable",
+  "publication_ambiguous",
+  "publication_duplicate_active",
+  "publication_reconciliation",
+  "publication_retry_exhausted",
+  "legacy_publication_unprovable",
+  "self_review_unpublishable",
+  "claim_cancelled",
+  "operator_stopped",
+  "cancelled_by_dashboard",
+  "cancelled_by_chat",
   "review_owner_confirmation_required",
 ]);
 
@@ -694,13 +784,26 @@ export function isRetryableReviewFailure(error: string | undefined, completionCo
   if (error === "owner_confirmation_required" || error === "review_owner_confirmation_required") return false;
   if (completionCode !== undefined && NON_RETRYABLE_COMPLETION_CODES.has(completionCode)) return false;
   if (error === undefined || error.length === 0) return false;
-  if (/(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(error,
-    )) return false;
-  if (/(?:all (?:review )?lanes exhausted|transient retry budgets|controller[_ -]+lanes[_ -]+exhausted|lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))|(?:native|completed)[_ -]tree)/i.test(error,
-    )) return false;
-  if (/(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(error,
-    )) return false;
-  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(error,
+  if (
+    /(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(
+      error,
+    )
+  )
+    return false;
+  if (
+    /(?:all (?:review )?lanes exhausted|transient retry budgets|controller[_ -]+lanes[_ -]+exhausted|lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))|(?:native|completed)[_ -]tree)/i.test(
+      error,
+    )
+  )
+    return false;
+  if (
+    /(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(
+      error,
+    )
+  )
+    return false;
+  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(
+    error,
   );
 }
 export interface CompletedReviewSnapshot {
@@ -798,10 +901,10 @@ export function descriptionIdentityIsCurrent(identity: {
   readonly projectionDigest: string;
 } {
   return (
-    typeof identity.observedDescriptionDigest === "string"
-    && typeof identity.projectionDigest === "string"
-    && /^[0-9a-f]{64}$/.test(identity.observedDescriptionDigest)
-    && /^[0-9a-f]{64}$/.test(identity.projectionDigest)
+    typeof identity.observedDescriptionDigest === "string" &&
+    typeof identity.projectionDigest === "string" &&
+    /^[0-9a-f]{64}$/.test(identity.observedDescriptionDigest) &&
+    /^[0-9a-f]{64}$/.test(identity.projectionDigest)
   );
 }
 
@@ -826,12 +929,13 @@ function snapshotDecimal(value: string): boolean {
 
 function snapshotKeyParts(value: string):
   | {
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly observedDescriptionDigest: string;
-} | undefined {
+      readonly repositoryId: string;
+      readonly pullRequestNumber: number;
+      readonly headSha: string;
+      readonly baseSha: string;
+      readonly observedDescriptionDigest: string;
+    }
+  | undefined {
   const digestSeparator = value.lastIndexOf(":");
   if (digestSeparator <= 0) return undefined;
   const observedDescriptionDigest = value.slice(digestSeparator + 1);
@@ -850,7 +954,14 @@ function snapshotKeyParts(value: string):
   const pullRequestText = beforeHead.slice(pullRequestSeparator + 1);
   if (repositoryId.length === 0 || !snapshotDecimal(pullRequestText)) return undefined;
   const pullRequestNumber = Number(pullRequestText);
-  if (!Number.isSafeInteger(pullRequestNumber) || !snapshotSha(headSha) || !snapshotSha(baseSha) || observedDescriptionDigest.length !== 64 || !snapshotSha(observedDescriptionDigest)) return undefined;
+  if (
+    !Number.isSafeInteger(pullRequestNumber) ||
+    !snapshotSha(headSha) ||
+    !snapshotSha(baseSha) ||
+    observedDescriptionDigest.length !== 64 ||
+    !snapshotSha(observedDescriptionDigest)
+  )
+    return undefined;
   return { repositoryId, pullRequestNumber, headSha, baseSha, observedDescriptionDigest };
 }
 
@@ -872,18 +983,36 @@ export function publicationDescriptionIdentityIsCurrent(identity: {
   const observedDescriptionDigest = identity.observedDescriptionDigest;
   const projectionDigest = identity.projectionDigest;
   const descriptionSnapshotKey = identity.descriptionSnapshotKey;
-  if (typeof observedDescriptionDigest !== "string" || typeof projectionDigest !== "string" || !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest }) || typeof descriptionSnapshotKey !== "string") return false;
+  if (
+    typeof observedDescriptionDigest !== "string" ||
+    typeof projectionDigest !== "string" ||
+    !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest }) ||
+    typeof descriptionSnapshotKey !== "string"
+  )
+    return false;
   const context = [identity.repositoryId, identity.pullRequestNumber, identity.headSha, identity.baseSha];
   if (context.some((component) => component !== undefined)) {
-    if (typeof identity.repositoryId !== "string" || identity.repositoryId.length === 0 || typeof identity.pullRequestNumber !== "number" || !Number.isSafeInteger(identity.pullRequestNumber) || identity.pullRequestNumber < 1 || typeof identity.headSha !== "string" || typeof identity.baseSha !== "string" || !snapshotSha(identity.headSha.toLowerCase()) || !snapshotSha(identity.baseSha.toLowerCase())) return false;
+    if (
+      typeof identity.repositoryId !== "string" ||
+      identity.repositoryId.length === 0 ||
+      typeof identity.pullRequestNumber !== "number" ||
+      !Number.isSafeInteger(identity.pullRequestNumber) ||
+      identity.pullRequestNumber < 1 ||
+      typeof identity.headSha !== "string" ||
+      typeof identity.baseSha !== "string" ||
+      !snapshotSha(identity.headSha.toLowerCase()) ||
+      !snapshotSha(identity.baseSha.toLowerCase())
+    )
+      return false;
     return (
-      descriptionSnapshotKey === makeDescriptionSnapshotKey({
-      repositoryId: identity.repositoryId,
-      pullRequestNumber: identity.pullRequestNumber,
-      headSha: identity.headSha,
-      baseSha: identity.baseSha,
-      observedDescriptionDigest,
-    })
+      descriptionSnapshotKey ===
+      makeDescriptionSnapshotKey({
+        repositoryId: identity.repositoryId,
+        pullRequestNumber: identity.pullRequestNumber,
+        headSha: identity.headSha,
+        baseSha: identity.baseSha,
+        observedDescriptionDigest,
+      })
     );
   }
   const parts = snapshotKeyParts(descriptionSnapshotKey);
@@ -947,7 +1076,8 @@ export interface ReviewDescriptionSnapshot extends ReviewDescriptionSnapshotIden
 /** Raised when one exact-head identity is presented with different evidence. */
 export class ReviewDescriptionSnapshotConflictError extends Error {
   constructor(identity: ReviewDescriptionSnapshotIdentity) {
-    super(`Review description snapshot conflicts for ${identity.repositoryId}:${identity.pullRequestNumber}:${identity.headSha}:${identity.baseSha}`,
+    super(
+      `Review description snapshot conflicts for ${identity.repositoryId}:${identity.pullRequestNumber}:${identity.headSha}:${identity.baseSha}`,
     );
     this.name = "ReviewDescriptionSnapshotConflictError";
   }
@@ -1019,17 +1149,36 @@ export const REVIEW_TREE_LANES_V2 = ["A1", "A2", "A3", "A4", "A5"] as const;
 export type ReviewTreeLaneV2 = (typeof REVIEW_TREE_LANES_V2)[number];
 
 export type ReviewAgentTreeStateV2 =
-  | "ADMITTED" | "RUNNING" | "ADJUDICATION_READY" | "ADJUDICATING" | "ADJUDICATED"
-  | "SYNTHESIS_READY" | "SYNTHESIZING" | "FINALIZING" | "COMPLETED"
-  | "OWNER_CONFIRMATION" | "FAILED" | "CANCELLED";
+  | "ADMITTED"
+  | "RUNNING"
+  | "ADJUDICATION_READY"
+  | "ADJUDICATING"
+  | "ADJUDICATED"
+  | "SYNTHESIS_READY"
+  | "SYNTHESIZING"
+  | "FINALIZING"
+  | "COMPLETED"
+  | "OWNER_CONFIRMATION"
+  | "FAILED"
+  | "CANCELLED";
 export type LaneAttemptStateV2 =
-  | "ALLOCATED" | "BOUND" | "RUNNING" | "TERMINAL" | "CHECKPOINTED"
-  | "RETRYABLE" | "EXHAUSTED" | "CANCELLED";
+  | "ALLOCATED"
+  | "BOUND"
+  | "RUNNING"
+  | "TERMINAL"
+  | "CHECKPOINTED"
+  | "RETRYABLE"
+  | "EXHAUSTED"
+  | "CANCELLED";
 export type LaneArtifactStatusV2 = "COMPLETE" | "INCONCLUSIVE" | "FAILED" | "CANCELLED";
 export type SynthesisAttemptStateV2 = "ALLOCATED" | "SUBMITTED" | "ACCEPTED" | "REJECTED" | "EXHAUSTED";
 export type SynthesisRejectionCodeV2 =
-  | "schema_invalid" | "evidence_digest_mismatch" | "axis_verdict_mismatch"
-  | "summary_binding_mismatch" | "stale_authority" | "sdk_protocol_failure";
+  | "schema_invalid"
+  | "evidence_digest_mismatch"
+  | "axis_verdict_mismatch"
+  | "summary_binding_mismatch"
+  | "stale_authority"
+  | "sdk_protocol_failure";
 
 export const MAX_REVIEW_TREE_FINDINGS_V2 = 25;
 export const MAX_REVIEW_TREE_LIMITATIONS_V2 = 25;
@@ -1118,8 +1267,12 @@ export interface IntentPlusImplementationEvidenceV1 {
   readonly implementation: RepositoryEvidenceV1 | HostPolicyEvidenceV1;
 }
 /** Closed, nonrecursive source proof used byte-for-byte by every finding stage. */
-export type SourceEvidenceV1 = RepositoryEvidenceV1 | BinaryUnsupportedEvidenceV1 | HostPolicyEvidenceV1
-  | RepositoryPlusPolicyEvidenceV1 | IntentPlusImplementationEvidenceV1;
+export type SourceEvidenceV1 =
+  | RepositoryEvidenceV1
+  | BinaryUnsupportedEvidenceV1
+  | HostPolicyEvidenceV1
+  | RepositoryPlusPolicyEvidenceV1
+  | IntentPlusImplementationEvidenceV1;
 
 /** Lane wire shape. rawFindingId is host-derived and is never accepted from a model. */
 export interface RawFindingWireV1 {
@@ -1132,10 +1285,17 @@ export interface RawFindingWireV1 {
   readonly evidence: SourceEvidenceV1;
   readonly sourceRole: SourceRoleV1;
 }
-export interface RawFindingV1 extends RawFindingWireV1 { readonly rawFindingId: string; }
+export interface RawFindingV1 extends RawFindingWireV1 {
+  readonly rawFindingId: string;
+}
 
-export type LimitationCategoryV1 = "environment_unavailable" | "evidence_unavailable" | "verification_not_run"
-  | "ci_unavailable" | "platform_unknown" | "binary_unsupported";
+export type LimitationCategoryV1 =
+  | "environment_unavailable"
+  | "evidence_unavailable"
+  | "verification_not_run"
+  | "ci_unavailable"
+  | "platform_unknown"
+  | "binary_unsupported";
 export interface TypedLimitationWireV1 {
   readonly schemaVersion: 1;
   readonly category: LimitationCategoryV1;
@@ -1145,7 +1305,9 @@ export interface TypedLimitationWireV1 {
   readonly relatedRawFindingIndex?: number;
   readonly sourceRole: SourceRoleV1;
 }
-export interface TypedLimitationV1 extends TypedLimitationWireV1 { readonly limitationId: string; }
+export interface TypedLimitationV1 extends TypedLimitationWireV1 {
+  readonly limitationId: string;
+}
 
 export type DispositionV1 = "preserve" | "demote" | "reject" | "owner_confirmation";
 export interface DispositionEligibilityV1 {
@@ -1153,7 +1315,11 @@ export interface DispositionEligibilityV1 {
   readonly hostClass: "mandatory_blocker" | "bounded_verification_gap" | "forced_non_actionable" | "duplicate_origin";
   readonly hostReasonCode: string;
 }
-export type ValidatedFindingKindV1 = "repository_defect" | "policy_violation" | "claim_implementation_mismatch" | "verification_gap";
+export type ValidatedFindingKindV1 =
+  | "repository_defect"
+  | "policy_violation"
+  | "claim_implementation_mismatch"
+  | "verification_gap";
 export interface ValidatedFindingV1 {
   readonly schemaVersion: 1;
   readonly findingId: string;
@@ -1231,14 +1397,25 @@ export interface EngineBindingComponentsV1 {
 }
 export function makeEngineBindingV1(components: EngineBindingComponentsV1): EngineBindingV1 {
   return Object.freeze({
-    schema: "parang.review-engine-binding.v1", protocolVersion: 3,
+    schema: "parang.review-engine-binding.v1",
+    protocolVersion: 3,
     sdkPin: "@gajae-code/coding-agent@0.14.0",
     ...components,
-    rawFindingSchemaVersion: 1, sourceProofSchemaVersion: 1, typedLimitationSchemaVersion: 1,
-    validatedFindingSchemaVersion: 1, adjudicationSchemaVersion: 1, finalFindingSchemaVersion: 1,
-    receiptLedgerVersion: 1, sourceValidatorVersion: 1, eligibilityTableVersion: 1,
-    limitationTaxonomyVersion: 1, normalizationVersion: 1, dedupVersion: 1,
-    verdictAlgorithmVersion: 1, rendererContractVersion: 1, publicationProvenanceVersion: 1,
+    rawFindingSchemaVersion: 1,
+    sourceProofSchemaVersion: 1,
+    typedLimitationSchemaVersion: 1,
+    validatedFindingSchemaVersion: 1,
+    adjudicationSchemaVersion: 1,
+    finalFindingSchemaVersion: 1,
+    receiptLedgerVersion: 1,
+    sourceValidatorVersion: 1,
+    eligibilityTableVersion: 1,
+    limitationTaxonomyVersion: 1,
+    normalizationVersion: 1,
+    dedupVersion: 1,
+    verdictAlgorithmVersion: 1,
+    rendererContractVersion: 1,
+    publicationProvenanceVersion: 1,
   });
 }
 export function engineBindingV1Digest(binding: EngineBindingV1): string {
@@ -1265,17 +1442,45 @@ export interface ReviewTreeRetryGenerationV1 {
 }
 export type ReviewTreeGenerationV1 = ReviewTreeRootGenerationV1 | ReviewTreeRetryGenerationV1;
 export function assertReviewTreeGenerationV1(generation: ReviewTreeGenerationV1, treeId: string): void {
-  if (!generation.baseAuthorityDigest.match(/^[0-9a-f]{64}$/) || !generation.createdAt || generation.rootTreeId.length > 256) throw new TypeError("review tree generation has invalid base authority metadata");
+  if (
+    !generation.baseAuthorityDigest.match(/^[0-9a-f]{64}$/) ||
+    !generation.createdAt ||
+    generation.rootTreeId.length > 256
+  )
+    throw new TypeError("review tree generation has invalid base authority metadata");
   if (generation.kind === "root") {
-    if (generation.retryGeneration !== 0 || generation.rootTreeId !== treeId || treeId !== `review-tree-${generation.baseAuthorityDigest}`) throw new TypeError("root generation does not preserve canonical generation-zero identity");
+    if (
+      generation.retryGeneration !== 0 ||
+      generation.rootTreeId !== treeId ||
+      treeId !== `review-tree-${generation.baseAuthorityDigest}`
+    )
+      throw new TypeError("root generation does not preserve canonical generation-zero identity");
     return;
   }
-  if (!Number.isSafeInteger(generation.retryGeneration) || generation.retryGeneration < 1 || !/^[0-9a-f]{32}$/.test(generation.retryNonce) || !generation.previousTreeId || !generation.authorizationId || !generation.operatorRequestId || generation.previousTreeId === treeId) throw new TypeError("retry generation is incomplete or invalid");
+  if (
+    !Number.isSafeInteger(generation.retryGeneration) ||
+    generation.retryGeneration < 1 ||
+    !/^[0-9a-f]{32}$/.test(generation.retryNonce) ||
+    !generation.previousTreeId ||
+    !generation.authorizationId ||
+    !generation.operatorRequestId ||
+    generation.previousTreeId === treeId
+  )
+    throw new TypeError("retry generation is incomplete or invalid");
 }
 export function reviewTreeRetryAuthorityDigestV1(generation: ReviewTreeRetryGenerationV1): string {
-  return sha256Hex(canonicalizeJson({ authorityVersion: 3, kind: "retry", baseAuthorityDigest: generation.baseAuthorityDigest,
-    retryGeneration: generation.retryGeneration, retryNonce: generation.retryNonce, previousTreeId: generation.previousTreeId,
-    rootTreeId: generation.rootTreeId, authorizationId: generation.authorizationId }));
+  return sha256Hex(
+    canonicalizeJson({
+      authorityVersion: 3,
+      kind: "retry",
+      baseAuthorityDigest: generation.baseAuthorityDigest,
+      retryGeneration: generation.retryGeneration,
+      retryNonce: generation.retryNonce,
+      previousTreeId: generation.previousTreeId,
+      rootTreeId: generation.rootTreeId,
+      authorizationId: generation.authorizationId,
+    }),
+  );
 }
 
 export type AdjudicationAttemptStateV1 = "ALLOCATED" | "SUBMITTED" | "ACCEPTED" | "REJECTED" | "EXHAUSTED";
@@ -1307,6 +1512,10 @@ export interface ReviewTreeAdjudicationRequestV1 {
   readonly rawEvidenceDigest: string;
   readonly receiptLedgerDigest: string;
   readonly validatedFindingsDigest: string;
+  readonly laneConclusions: readonly {
+    readonly lane: SourceRoleV1;
+    readonly conclusion: LaneSemanticConclusionV1;
+  }[];
   readonly validatedFindings: readonly ValidatedFindingV1[];
   readonly limitations: readonly TypedLimitationV1[];
   readonly excerpts: readonly AdjudicationHostExcerptV1[];
@@ -1389,21 +1598,34 @@ export interface ReviewAgentTreeAdmissionV2 {
 }
 
 /** Canonical identity used by admission and the single-live-tree constraint. */
-export function reviewTreeAuthorityDigestV2(input: Pick<ReviewAgentTreeAdmissionV2,
-    | "repositoryId" | "pullRequestNumber" | "headSha" | "baseSha" | "presetId" | "reviewConfigId" | "policyDigest" | "engineDigest" | "snapshotDigest" | "generationEpoch">,
+export function reviewTreeAuthorityDigestV2(
+  input: Pick<
+    ReviewAgentTreeAdmissionV2,
+    | "repositoryId"
+    | "pullRequestNumber"
+    | "headSha"
+    | "baseSha"
+    | "presetId"
+    | "reviewConfigId"
+    | "policyDigest"
+    | "engineDigest"
+    | "snapshotDigest"
+    | "generationEpoch"
+  >,
 ): string {
-  return sha256Hex(canonicalizeJson({
-    repositoryId: input.repositoryId,
-    pullRequestNumber: input.pullRequestNumber,
-    headSha: input.headSha.toLowerCase(),
-    baseSha: input.baseSha.toLowerCase(),
-    presetId: input.presetId,
-    reviewConfigId: input.reviewConfigId,
-    policyDigest: input.policyDigest === undefined ? null : input.policyDigest.toLowerCase(),
-    ...(input.engineDigest === undefined ? {} : { engineDigest: input.engineDigest.toLowerCase() }),
-    snapshotDigest: input.snapshotDigest.toLowerCase(),
-    ...(input.generationEpoch === undefined ? {} : { generationEpoch: input.generationEpoch.toLowerCase() }),
-  } as unknown as JsonValue),
+  return sha256Hex(
+    canonicalizeJson({
+      repositoryId: input.repositoryId,
+      pullRequestNumber: input.pullRequestNumber,
+      headSha: input.headSha.toLowerCase(),
+      baseSha: input.baseSha.toLowerCase(),
+      presetId: input.presetId,
+      reviewConfigId: input.reviewConfigId,
+      policyDigest: input.policyDigest === undefined ? null : input.policyDigest.toLowerCase(),
+      ...(input.engineDigest === undefined ? {} : { engineDigest: input.engineDigest.toLowerCase() }),
+      snapshotDigest: input.snapshotDigest.toLowerCase(),
+      ...(input.generationEpoch === undefined ? {} : { generationEpoch: input.generationEpoch.toLowerCase() }),
+    } as unknown as JsonValue),
   );
 }
 
@@ -1429,7 +1651,8 @@ export function canonicalAttemptDescriptorV2(descriptor: Omit<AttemptDescriptorV
 export function attemptDescriptorV2Digest(descriptor: Omit<AttemptDescriptorV2, "descriptorDigest">): string {
   return sha256Hex(canonicalAttemptDescriptorV2(descriptor));
 }
-export function withAttemptDescriptorV2Digest(descriptor: Omit<AttemptDescriptorV2, "descriptorDigest">,
+export function withAttemptDescriptorV2Digest(
+  descriptor: Omit<AttemptDescriptorV2, "descriptorDigest">,
 ): AttemptDescriptorV2 {
   return { ...descriptor, descriptorDigest: attemptDescriptorV2Digest(descriptor) };
 }
@@ -1438,6 +1661,11 @@ export interface LaneCoverageProofV2 {
   readonly complete: boolean;
   readonly missingCoverage: readonly string[];
   readonly receiptsDigest?: string;
+}
+export interface LaneSemanticConclusionV1 {
+  readonly verdict: "DEFECTS_FOUND" | "NO_DEFECT" | "INCONCLUSIVE";
+  readonly rationale: string;
+  readonly evidence: SourceEvidenceV1;
 }
 export interface LaneArtifactV2 {
   readonly schemaVersion: 2;
@@ -1452,6 +1680,7 @@ export interface LaneArtifactV2 {
   readonly summary?: string;
   /** Human-readable axis-specific review conclusion for the public coverage table. */
   readonly coverageSummary?: string;
+  readonly conclusion: LaneSemanticConclusionV1;
   readonly findings: readonly RawFindingWireV1[];
   readonly limitations: readonly TypedLimitationWireV1[];
   readonly coverageProof: LaneCoverageProofV2;
@@ -1543,7 +1772,11 @@ export interface TreeRecoverySnapshotV2 {
   readonly adjudication?: AdjudicationAttemptV1 | null;
   readonly acceptedAdjudicationDigest?: string;
   readonly finalEvidenceDigest?: string;
-  readonly ownerConfirmation?: { readonly reasonCode: string; readonly findingCount: number; readonly createdAt: string } | null;
+  readonly ownerConfirmation?: {
+    readonly reasonCode: string;
+    readonly findingCount: number;
+    readonly createdAt: string;
+  } | null;
 }
 
 export interface ReviewTreeRetryPermitV2 {
@@ -1702,9 +1935,27 @@ export interface ReviewTreeExecutableLaunchMaterialV2 {
   readonly authorityDigest: string;
   readonly snapshotDigest: string;
   readonly engineDigest: string;
-  readonly owner: Readonly<{ readonly jobId: string; readonly claimToken: string; readonly claimEpoch: string; readonly evidenceEpoch: string }>;
-  readonly request: Readonly<{ readonly requestEpoch: string | null; readonly ciFingerprint: string | null; readonly observedDescriptionDigest: string; readonly projectionDigest: string }>;
-  readonly checkout: Readonly<{ readonly schemaVersion: 1; readonly workspaceRoot: string; readonly checkoutName: string; readonly headSha: string; readonly baseSha: string; readonly mergeBase: string; readonly snapshotDigest: string }>;
+  readonly owner: Readonly<{
+    readonly jobId: string;
+    readonly claimToken: string;
+    readonly claimEpoch: string;
+    readonly evidenceEpoch: string;
+  }>;
+  readonly request: Readonly<{
+    readonly requestEpoch: string | null;
+    readonly ciFingerprint: string | null;
+    readonly observedDescriptionDigest: string;
+    readonly projectionDigest: string;
+  }>;
+  readonly checkout: Readonly<{
+    readonly schemaVersion: 1;
+    readonly workspaceRoot: string;
+    readonly checkoutName: string;
+    readonly headSha: string;
+    readonly baseSha: string;
+    readonly mergeBase: string;
+    readonly snapshotDigest: string;
+  }>;
   readonly presetId: string;
   readonly protocolVersion: string;
   readonly protocolDigest: string;
@@ -1742,13 +1993,26 @@ export interface ReviewTreeStateCustodyReceiptRegistrationV1 {
   readonly receiptDigest: string;
 }
 export interface ReviewTreeLaunchMaterialRegistrationV1 {
-  readonly treeId: string; readonly launchId: string; readonly snapshotDigest: string; readonly materialDigest: string; readonly material: ReviewTreeExecutableLaunchMaterialV2;
-  readonly masterSessionId: string; readonly leaseToken: string; readonly leaseEpoch: number;
-  readonly ownerJobId: string; readonly ownerClaimToken: string; readonly ownerClaimEpoch: string; readonly evidenceEpoch: string;
+  readonly treeId: string;
+  readonly launchId: string;
+  readonly snapshotDigest: string;
+  readonly materialDigest: string;
+  readonly material: ReviewTreeExecutableLaunchMaterialV2;
+  readonly masterSessionId: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly ownerJobId: string;
+  readonly ownerClaimToken: string;
+  readonly ownerClaimEpoch: string;
+  readonly evidenceEpoch: string;
   /** Canonical authenticated ReviewFactSnapshotV1 bytes, never a checkout path. */
   readonly snapshotBytes?: Uint8Array;
 }
-export interface ReviewTreeSnapshotBytesV1 { readonly digest: string; readonly bytes: Uint8Array; readonly createdAt: string; }
+export interface ReviewTreeSnapshotBytesV1 {
+  readonly digest: string;
+  readonly bytes: Uint8Array;
+  readonly createdAt: string;
+}
 export interface ReviewTreeChildTerminalOutcomeV2 {
   readonly schemaVersion: 2;
   readonly treeId: string;
@@ -1778,23 +2042,64 @@ export interface ReviewTreeDurableWatermarkV2 {
   readonly eventDigest: string;
 }
 export interface ReviewTreeWorkerExitReconciliationV2 {
-  readonly kind: "terminal_completed" | "publication_fenced" | "continuation_assigned" | "owner_confirmation" | "failed" | "stale_exit";
+  readonly kind:
+    | "terminal_completed"
+    | "publication_fenced"
+    | "continuation_assigned"
+    | "owner_confirmation"
+    | "failed"
+    | "stale_exit";
   readonly treeId: string;
   readonly launchId: string;
   readonly repairWorkId?: string;
 }
 export interface ReviewTreeWorkerExitReconciliationInputV2 {
-  readonly treeId: string; readonly launchId: string; readonly masterSessionId: string;
-  readonly ownerJobId: string; readonly ownerClaimToken: string; readonly ownerClaimEpoch: string;
-  readonly evidenceEpoch: string; readonly leaseToken: string; readonly leaseEpoch: number;
+  readonly treeId: string;
+  readonly launchId: string;
+  readonly masterSessionId: string;
+  readonly ownerJobId: string;
+  readonly ownerClaimToken: string;
+  readonly ownerClaimEpoch: string;
+  readonly evidenceEpoch: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
   readonly outcome: "completed" | "publication_fenced" | "owner_confirmation" | "failed" | "aborted";
-  readonly exitCode: number; readonly detailDigest: string; readonly idempotencyKey: string;
+  readonly exitCode: number;
+  readonly detailDigest: string;
+  readonly idempotencyKey: string;
 }
-export interface ReviewTreeRepairCandidateV2 { readonly treeId: string; readonly launchId: string; readonly reason: "worker_exit_missing" | "lease_expired" | "material_missing"; }
-export interface ReviewTreeRepairWorkV2 { readonly id: string; readonly treeId: string; readonly launchId: string; readonly resumeLaunchId: string; readonly claimToken: string; readonly claimEpoch: number; readonly state: "CLAIMED" | "BOUND" | "TERMINAL"; }
-export interface ReviewTreeRepairLaunchV2 extends ReviewTreeRepairWorkV2 { readonly masterSessionId: string; readonly leaseToken: string; readonly leaseEpoch: number; }
-export interface ReviewTreeRepairClaimInputV2 { readonly treeId: string; readonly launchId: string; readonly workerId: string; readonly leaseMs?: number; }
-export interface ReviewTreeRepairBindInputV2 { readonly repairWorkId: string; readonly claimToken: string; readonly masterSessionId: string; readonly leaseToken: string; readonly leaseEpoch: number; }
+export interface ReviewTreeRepairCandidateV2 {
+  readonly treeId: string;
+  readonly launchId: string;
+  readonly reason: "worker_exit_missing" | "lease_expired" | "material_missing";
+}
+export interface ReviewTreeRepairWorkV2 {
+  readonly id: string;
+  readonly treeId: string;
+  readonly launchId: string;
+  readonly resumeLaunchId: string;
+  readonly claimToken: string;
+  readonly claimEpoch: number;
+  readonly state: "CLAIMED" | "BOUND" | "TERMINAL";
+}
+export interface ReviewTreeRepairLaunchV2 extends ReviewTreeRepairWorkV2 {
+  readonly masterSessionId: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+}
+export interface ReviewTreeRepairClaimInputV2 {
+  readonly treeId: string;
+  readonly launchId: string;
+  readonly workerId: string;
+  readonly leaseMs?: number;
+}
+export interface ReviewTreeRepairBindInputV2 {
+  readonly repairWorkId: string;
+  readonly claimToken: string;
+  readonly masterSessionId: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+}
 export interface ReviewTreeOwnerContinuationAuthorityV1 {
   readonly treeId: string;
   readonly jobId: string;
@@ -1802,7 +2107,6 @@ export interface ReviewTreeOwnerContinuationAuthorityV1 {
   readonly claimEpoch: string;
   readonly evidenceEpoch: string;
 }
-
 
 export class DeliverySecurityError extends Error {
   constructor(deliveryId: string) {

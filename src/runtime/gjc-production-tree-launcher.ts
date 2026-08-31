@@ -27,8 +27,10 @@ import {
   type PublicationDescriptionIdentityInput,
   REVIEW_TREE_LANES_V2,
   type ReviewAgentTreeV2,
+  type ReviewTreeAdjudicationRequestV1,
   type ReviewTreeLaneV2,
   type ReviewTreeSynthesisCandidateV2,
+  type SourceEvidenceV1,
   type TreeRecoverySnapshotV2,
 } from "../storage/repository-types.js";
 import { acceptFindingAdjudicationsV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
@@ -36,6 +38,7 @@ import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import {
   GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2,
   GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
+  type LaneSemanticResultV1,
 } from "./gjc-review-tree-worker.js";
 
 const PERMITTED_BUN_ROOTS = ["/usr/", "/bin/", "/lib/", "/lib64/", "/opt/", "/run/user/"] as const;
@@ -1138,6 +1141,7 @@ type NativeLaneEvidenceCoverageV1 = {
   intentRead: boolean;
   nextDiffOffset: number;
   diffComplete: boolean;
+  fileReads: Array<{ path: string; offset: number; end: number }>;
 };
 
 function newNativeLaneEvidenceCoverageV1(): NativeLaneEvidenceCoverageV1 {
@@ -1148,6 +1152,7 @@ function newNativeLaneEvidenceCoverageV1(): NativeLaneEvidenceCoverageV1 {
     intentRead: false,
     nextDiffOffset: 0,
     diffComplete: false,
+    fileReads: [],
   };
 }
 
@@ -1172,7 +1177,58 @@ function observeNativeLaneEvidenceReadV1(
       state.nextDiffOffset += result.bytesRead;
       if (result.eof === true) state.diffComplete = true;
     }
+  } else if (operation === "read_file" && value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const result = value as Record<string, JsonValue>;
+    if (
+      result.available === true &&
+      typeof result.path === "string" &&
+      typeof result.offset === "number" &&
+      Number.isSafeInteger(result.offset) &&
+      result.offset >= 0 &&
+      typeof result.bytesRead === "number" &&
+      Number.isSafeInteger(result.bytesRead) &&
+      result.bytesRead > 0
+    )
+      state.fileReads.push({
+        path: result.path,
+        offset: result.offset,
+        end: result.offset + result.bytesRead,
+      });
   }
+}
+
+export function exactTextEvidenceObservedInFileReadsV1(
+  fileReads: readonly { readonly path: string; readonly offset: number; readonly end: number }[],
+  evidence: Readonly<{ readonly path: string; readonly startByte: number; readonly endByte: number }>,
+): boolean {
+  return fileReads.some(
+    (read) =>
+      read.path === evidence.path &&
+      read.offset <= evidence.startByte &&
+      read.end >= evidence.endByte &&
+      evidence.endByte > evidence.startByte,
+  );
+}
+
+function nativeLaneFindingFileReadsObservedV1(
+  state: NativeLaneEvidenceCoverageV1 | undefined,
+  semantic: LaneSemanticResultV1,
+): boolean {
+  const exactTextEvidence = (
+    evidence: SourceEvidenceV1,
+  ): readonly Extract<SourceEvidenceV1, { type: "exact_text" }>[] => {
+    if (evidence.type === "exact_text") return [evidence];
+    if (evidence.type === "repository_plus_policy") return exactTextEvidence(evidence.repository);
+    if (evidence.type === "intent_plus_implementation" && evidence.implementation.type !== "host_policy")
+      return exactTextEvidence(evidence.implementation);
+    return [];
+  };
+  return [...semantic.findings.map((finding) => finding.evidence), semantic.conclusion.evidence]
+    .flatMap(exactTextEvidence)
+    .every((evidence) => {
+      if (evidence.type !== "exact_text") return true;
+      return state !== undefined && exactTextEvidenceObservedInFileReadsV1(state.fileReads, evidence);
+    });
 }
 
 function nativeLaneEvidenceCoverageCompleteV1(
@@ -1307,6 +1363,15 @@ function adjudicationsJson(adjudications: readonly FindingAdjudicationV1[]): Jso
   }));
 }
 
+export function projectHostAdjudicationRequestV1(request: ReviewTreeAdjudicationRequestV1): JsonValue {
+  return {
+    laneConclusions: request.laneConclusions,
+    validatedFindings: request.validatedFindings,
+    limitations: request.limitations,
+    excerpts: request.excerpts,
+  } as unknown as JsonValue;
+}
+
 /**
  * Launches one PR-scoped native master tree. All allocation, recovery,
  * checkpoint, synthesis and publication-intent authority remains in the host
@@ -1410,18 +1475,24 @@ export async function runGjcProductionTree(
       receiptDigest,
     });
     const tree = input.repositories.readReviewAgentTreeV2(input.tree.id);
+    const recovery = input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
+    const interruptedFinalAdjudication =
+      recovery.adjudication?.state === "ALLOCATED" && recovery.adjudication.attempt >= 2;
     const outcome =
       tree?.state === "COMPLETED"
         ? "completed"
         : tree?.state === "FINALIZING"
           ? "publication_fenced"
-          : tree?.state === "CANCELLED"
+          : (recovery.ownerConfirmation !== null && recovery.ownerConfirmation !== undefined) ||
+              interruptedFinalAdjudication
             ? "owner_confirmation"
-            : exitCode === 0
-              ? "failed"
-              : input.signal?.aborted === true
-                ? "aborted"
-                : "failed";
+            : tree?.state === "CANCELLED"
+              ? "owner_confirmation"
+              : exitCode === 0
+                ? "failed"
+                : input.signal?.aborted === true
+                  ? "aborted"
+                  : "failed";
     reconciliation = input.repositories.reconcileReviewTreeWorkerExitV2({
       treeId: input.tree.id,
       launchId: input.custody.launchId,
@@ -1574,7 +1645,10 @@ export async function runGjcProductionTree(
       const bytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
       if (!bytes) return;
       const incoming = parseReviewTreeFrameV2(bytes);
-      if (incoming.type === "model_request" && incoming.role !== "master") {
+      if (
+        (incoming.type === "model_request" && incoming.role !== "master") ||
+        (incoming.type === "child_lifecycle" && incoming.event !== "allocated")
+      ) {
         if (
           incoming.lane === undefined ||
           incoming.attemptId === undefined ||
@@ -1582,14 +1656,14 @@ export async function runGjcProductionTree(
           incoming.taskId === undefined ||
           incoming.descriptorDigest === undefined
         )
-          throw new Error("native child model request is missing its route identity");
+          throw new Error("native child frame is missing its route identity");
         const descriptor = descriptors.get(incoming.lane);
         if (
           !descriptor ||
           descriptor.attemptId !== incoming.attemptId ||
           descriptor.descriptorDigest !== incoming.descriptorDigest
         )
-          throw new Error("native child model request does not match its host descriptor");
+          throw new Error("native child frame does not match its host descriptor");
         const route = {
           lane: incoming.lane,
           attemptId: incoming.attemptId,
@@ -1998,6 +2072,10 @@ export async function runGjcProductionTree(
           )
         )
           throw new Error("native semantic checkpoint lacks observed full-diff evidence coverage");
+        if (!nativeLaneFindingFileReadsObservedV1(evidenceCoverageByAttempt.get(frame.attemptId), frame.semantic))
+          throw new Error(
+            "native semantic checkpoint cites file evidence that was not observed on its exact child route",
+          );
         const expectedCoverage = stagedCoverageAuthority(input.snapshot, frame.lane);
         const receiptLedger = hostReceiptLedger(input.snapshot, frame.lane);
         input.repositories.recordReviewTreeReceiptLedgerV1({
@@ -2039,6 +2117,17 @@ export async function runGjcProductionTree(
           leaseToken,
           leaseEpoch,
         });
+        const checkpointRecovery = input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
+        const aggregateDigests =
+          checkpointRecovery.rawEvidenceDigest !== undefined &&
+          checkpointRecovery.receiptLedgerDigest !== undefined &&
+          checkpointRecovery.validatedFindingsDigest !== undefined
+            ? {
+                rawEvidenceDigest: checkpointRecovery.rawEvidenceDigest,
+                receiptLedgerDigest: checkpointRecovery.receiptLedgerDigest,
+                validatedFindingsDigest: checkpointRecovery.validatedFindingsDigest,
+              }
+            : {};
         await send({
           version: 2,
           type: "artifact_ack",
@@ -2052,6 +2141,7 @@ export async function runGjcProductionTree(
           attemptId: frame.attemptId,
           checkpointKey: frame.checkpointKey,
           artifactDigest,
+          ...aggregateDigests,
         });
         continue;
       }
@@ -2136,11 +2226,7 @@ export async function runGjcProductionTree(
           rawEvidenceDigest: attempt.rawEvidenceDigest,
           receiptLedgerDigest: attempt.receiptLedgerDigest,
           validatedFindingsDigest: attempt.validatedFindingsDigest,
-          request: {
-            validatedFindings: request.validatedFindings,
-            limitations: request.limitations,
-            excerpts: request.excerpts,
-          },
+          request: projectHostAdjudicationRequestV1(request),
         });
         continue;
       }
@@ -2586,9 +2672,21 @@ export async function runGjcProductionTree(
       observedExit: result.observedExit,
     });
   } catch (error) {
-    await reconcileExit(error instanceof GjcReviewTreeSandboxLifecycleError ? error.exitCode : -1, {
+    const exitCode = error instanceof GjcReviewTreeSandboxLifecycleError ? error.exitCode : -1;
+    await reconcileExit(exitCode, {
       error: error instanceof Error ? error.message : String(error),
     });
+    if (reconciliation?.kind === "owner_confirmation") {
+      const finalTree = input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree;
+      return {
+        tree: finalTree,
+        recovery: input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id),
+        ...(masterSessionId === undefined ? {} : { masterSessionId }),
+        masterSessionFile,
+        ...(reconciliation === undefined ? {} : { reconciliation }),
+        exitCode,
+      };
+    }
     throw error;
   } finally {
     observed("control", 1, "worker_exit", {
@@ -2597,12 +2695,14 @@ export async function runGjcProductionTree(
     });
     if (workerPid !== undefined) input.onWorkerExited?.(workerPid);
   }
-  if (result.exitCode !== 0)
+  if (result.exitCode !== 0 && reconciliation?.kind !== "owner_confirmation")
     throw new Error(`native review tree worker exited with code ${result.exitCode}: ${result.stderr}`);
   if (
     input.custody !== undefined &&
     (reconciliation === undefined ||
-      !["terminal_completed", "publication_fenced", "continuation_assigned"].includes(reconciliation.kind))
+      !["terminal_completed", "publication_fenced", "continuation_assigned", "owner_confirmation"].includes(
+        reconciliation.kind,
+      ))
   )
     throw new Error(
       `native review tree worker exited without a durable terminal reconciliation: ${reconciliation?.kind ?? "missing"}`,

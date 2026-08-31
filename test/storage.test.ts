@@ -12,6 +12,7 @@ import { RepositoryIdentityConflictError } from "../src/storage/repository-lifec
 import {
   descriptionIdentityIsCurrent,
   isRetryableReviewFailure,
+  type LaneArtifactV2,
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
   publicationActionKeyV2,
@@ -19,7 +20,6 @@ import {
   publicationDescriptionIdentityIsCurrent,
   publicationMarkerV2,
   type ReviewTreeExecutableLaunchMaterialV2,
-  type LaneArtifactV2,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { dispatchNativeTreeRepairs } from "../src/workers/reconciler.js";
@@ -456,7 +456,7 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
       attemptId: artifactMissingSuccessor.id,
       descriptorDigest: artifactMissingSuccessor.descriptor_digest,
       launchNonce: artifactMissingSuccessor.launch_nonce,
-      childSessionId: "repair-A1",
+      childSessionId: "sdk:repair-A1",
       taskId: "repair-A1",
       leaseToken: "repair-lease",
       leaseEpoch: rebound.leaseEpoch,
@@ -813,6 +813,21 @@ test("attempt-batch replay omits checkpointed and terminal COMPLETE lanes withou
         status: "COMPLETE",
         snapshotDigest: tree.snapshotDigest,
         outputDigest: sha256Hex(`${descriptor.lane}:output`),
+        conclusion: {
+          verdict: "NO_DEFECT",
+          rationale: `${descriptor.lane} completed its exact source review without finding a concrete defect.`,
+          evidence: {
+            type: "exact_text",
+            snapshotDigest: tree.snapshotDigest,
+            path: "src/widget.ts",
+            startByte: 0,
+            endByte: 80,
+            startLine: 1,
+            endLine: 1,
+            receiptSequence: 1,
+            receiptDigest: sha256Hex("receipt"),
+          },
+        },
         findings: [],
         limitations: [],
         coverageProof: { complete: true, missingCoverage: [], receiptsDigest },

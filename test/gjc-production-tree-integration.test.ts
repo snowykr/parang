@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
-import { boundedUtf8EvidenceChunkV1, runGjcProductionTree } from "../src/runtime/gjc-production-tree-launcher.js";
+import {
+  boundedUtf8EvidenceChunkV1,
+  exactTextEvidenceObservedInFileReadsV1,
+  projectHostAdjudicationRequestV1,
+  runGjcProductionTree,
+} from "../src/runtime/gjc-production-tree-launcher.js";
+import { reviewTreeTerminalCompletionV2 } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -35,6 +41,30 @@ test("native evidence chunks preserve UTF-8 scalars across the 40,000-byte bound
   expect(() => boundedUtf8EvidenceChunkV1(new Uint8Array([0xff]), 0, 40_000)).toThrow(
     "not valid boundary-aligned UTF-8",
   );
+});
+
+test("exact-text finding authority requires a same-path observed child file range", () => {
+  const evidence = { path: "src/auth.ts", startByte: 12, endByte: 28 };
+  expect(exactTextEvidenceObservedInFileReadsV1([], evidence)).toBeFalse();
+  expect(exactTextEvidenceObservedInFileReadsV1([{ path: "src/other.ts", offset: 0, end: 100 }], evidence)).toBeFalse();
+  expect(exactTextEvidenceObservedInFileReadsV1([{ path: "src/auth.ts", offset: 13, end: 40 }], evidence)).toBeFalse();
+  expect(exactTextEvidenceObservedInFileReadsV1([{ path: "src/auth.ts", offset: 0, end: 27 }], evidence)).toBeFalse();
+  expect(exactTextEvidenceObservedInFileReadsV1([{ path: "src/auth.ts", offset: 0, end: 28 }], evidence)).toBeTrue();
+});
+
+test("host adjudication projection retains ordered lane conclusions", () => {
+  const laneConclusions = ["A1", "A2", "A3", "A4", "A5"].map((lane) => ({
+    lane,
+    conclusion: { verdict: "NO_DEFECT", rationale: `${lane} found no defect.`, evidence: {} },
+  }));
+  expect(
+    projectHostAdjudicationRequestV1({
+      laneConclusions,
+      validatedFindings: [],
+      limitations: [],
+      excerpts: [],
+    } as never),
+  ).toMatchObject({ laneConclusions });
 });
 
 function engine(stores: Repositories): string {
@@ -105,6 +135,39 @@ test("native tree authority digest is stable across casing and replay", () => {
       snapshotDigest: digest.toUpperCase(),
     }),
   );
+});
+
+test("native terminal mapping does not invent lost-process exhaustion before launch material exists", () => {
+  expect(reviewTreeTerminalCompletionV2(undefined, undefined)).toEqual({
+    code: "native_tree_terminal",
+    kind: "retryable_lane_runtime_failure",
+  });
+  expect(reviewTreeTerminalCompletionV2("native_tree_prelaunch_failure", undefined)).toEqual({
+    code: "native_tree_prelaunch_failure",
+    kind: "retryable_lane_runtime_failure",
+  });
+});
+
+test("native terminal mapping preserves durable adjudication exhaustion", () => {
+  expect(reviewTreeTerminalCompletionV2("process_lost_exhausted", "adjudication_exhausted")).toEqual({
+    code: "adjudication_exhausted",
+    kind: "retryable_lane_runtime_failure",
+  });
+  expect(reviewTreeTerminalCompletionV2("process_lost_exhausted", "adjudication_timeout")).toEqual({
+    code: "adjudication_timeout",
+    kind: "retryable_lane_runtime_failure",
+  });
+});
+
+test("native terminal mapping recognizes only durable lane exhaustion", () => {
+  expect(reviewTreeTerminalCompletionV2("lane_exhausted", undefined)).toEqual({
+    code: "controller_lanes_exhausted",
+    kind: "lane_exhausted",
+  });
+  expect(reviewTreeTerminalCompletionV2("process_lost_exhausted", undefined)).toEqual({
+    code: "process_lost_exhausted",
+    kind: "retryable_lane_runtime_failure",
+  });
 });
 
 test("native publication provenance is rejected atomically when incomplete", () => {

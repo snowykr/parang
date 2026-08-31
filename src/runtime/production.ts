@@ -25,7 +25,7 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { StructuredLogger } from "../observability/logger.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import { preflightGjcReviewSeccompInstallation } from "../providers/gjc-review-seccomp.js";
-import { GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2 } from "../providers/gjc-review-tree-protocol.js";
+import { GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 } from "../providers/gjc-review-tree-protocol.js";
 import { renderCiFailureReview, renderFormalReview } from "../review/renderer.js";
 
 import type {
@@ -83,7 +83,7 @@ import {
 } from "./gjc-review-master-prompt.js";
 import {
   GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
-  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
+  GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
 } from "./gjc-review-tree-worker.js";
 import {
   bunCommandRunner,
@@ -138,6 +138,16 @@ function executionCompletion(
   };
 }
 
+export function reviewTreeTerminalCompletionV2(
+  treeFailureCode: string | undefined,
+  ownerConfirmationReason: string | undefined,
+): { readonly code: string; readonly kind: ReviewCompletion["kind"] } {
+  if (ownerConfirmationReason !== undefined)
+    return { code: ownerConfirmationReason, kind: "retryable_lane_runtime_failure" };
+  if (treeFailureCode === "lane_exhausted") return { code: "controller_lanes_exhausted", kind: "lane_exhausted" };
+  return { code: treeFailureCode ?? "native_tree_terminal", kind: "retryable_lane_runtime_failure" };
+}
+
 const GJC_NATIVE_TREE_MAX_REVIEWABLE_DIFF_BYTES = 200_000;
 
 export interface ProductionRuntimeOptions {
@@ -185,8 +195,8 @@ function currentEngineBindingDigest(repositories: Repositories, hostPolicyBundle
     masterSystemPromptDigest: digest(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2),
     masterTaskPromptDigest: digest(GJC_REVIEW_MASTER_TASK_PROMPT_V2),
     masterAdjudicationPromptDigest: digest(GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2),
-    workerToolSchemaDigest: GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
-    brokerFrameSchemaDigest: digest(GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2 as unknown as JsonValue),
+    workerToolSchemaDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
+    brokerFrameSchemaDigest: digest(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue),
     hostPolicyBundleDigest,
   });
 }
@@ -1832,26 +1842,22 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     if (existing?.state === "FAILED" || existing?.state === "CANCELLED") {
       await preparedWorktree.cleanup();
       const treeFailureCode = existing.failureCode ?? "native_tree_terminal";
-      const laneExhausted = treeFailureCode === "lane_exhausted";
-      const completionCode = laneExhausted ? "controller_lanes_exhausted" : treeFailureCode;
+      const recovery = options.repositories.readReviewTreeRecoverySnapshotV2(treeId);
+      const terminal = reviewTreeTerminalCompletionV2(treeFailureCode, recovery.ownerConfirmation?.reasonCode);
       const detail = {
         phase: "controller",
-        code: completionCode,
+        code: terminal.code,
         treeFailureCode,
         treeId,
+        ...(recovery.ownerConfirmation === null || recovery.ownerConfirmation === undefined
+          ? {}
+          : { ownerConfirmationReason: recovery.ownerConfirmation.reasonCode }),
         preservedTerminalHistory: true,
       } as const;
       return {
         verdict: "OWNER_CONFIRMATION_REQUIRED",
         detail,
-        completion: executionCompletion(
-          job,
-          laneExhausted ? "lane_exhausted" : "retryable_lane_runtime_failure",
-          completionCode,
-          detail,
-          "none",
-          "controller",
-        ),
+        completion: executionCompletion(job, terminal.kind, terminal.code, detail, "none", "controller"),
       };
     }
     const evidenceEpoch =
@@ -2157,12 +2163,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       checkout: checkoutDescriptor,
       presetId: tree.presetId,
       engineDigest: tree.engineDigest,
-      protocolVersion: "review-tree-protocol-v2",
-      protocolDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2 as unknown as JsonValue)),
+      protocolVersion: "review-tree-protocol-v2.1",
+      protocolDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue)),
       semanticSchemaVersion: "review-master-binding-v2",
       semanticSchemaDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_MASTER_PROMPT_BINDING_V2 as unknown as JsonValue)),
-      toolSchemaVersion: "review-tree-worker-tools-v2",
-      toolSchemaDigest: GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
+      toolSchemaVersion: "review-tree-worker-tools-v3",
+      toolSchemaDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
       engineVersion: "review-engine-v1",
       workerBundle: { rootPath: workerBundle.rootPath, digest: workerBundle.digest },
       stateCustody: { mode: "preserved_session", version: 1, statePath, masterSessionId: tree.masterSessionId },
@@ -2258,22 +2264,22 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       }
       const candidate = launched.candidate;
       if (!candidate || !launched.acceptedSynthesisDigest || launched.reconciliation?.kind !== "publication_fenced") {
+        const terminal = reviewTreeTerminalCompletionV2(
+          launched.tree.failureCode,
+          launched.recovery.ownerConfirmation?.reasonCode,
+        );
         const detail = {
           phase: "controller",
-          code: launched.reconciliation?.kind ?? "native_tree_exit_unreconciled",
+          code:
+            launched.recovery.ownerConfirmation?.reasonCode ??
+            (launched.tree.failureCode === undefined ? launched.reconciliation?.kind : terminal.code) ??
+            terminal.code,
           treeId,
         } as const;
         return {
           verdict: "OWNER_CONFIRMATION_REQUIRED",
           detail,
-          completion: executionCompletion(
-            job,
-            "retryable_lane_runtime_failure",
-            detail.code,
-            detail,
-            "none",
-            "controller",
-          ),
+          completion: executionCompletion(job, terminal.kind, detail.code, detail, "none", "controller"),
         };
       }
       const authority = acceptedPublicationAuthority(options.repositories, treeId);
@@ -2540,8 +2546,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         material.engineDigest !== tree.engineDigest ||
         material.presetId !== tree.presetId ||
         statePath !== expectedStatePath ||
+        material.protocolVersion !== "review-tree-protocol-v2.1" ||
         material.protocolDigest !==
-          sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2 as unknown as JsonValue)) ||
+          sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue)) ||
+        material.toolSchemaVersion !== "review-tree-worker-tools-v3" ||
+        material.toolSchemaDigest !== GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3 ||
+        material.semanticSchemaVersion !== "review-master-binding-v2" ||
         material.semanticSchemaDigest !==
           sha256Hex(canonicalizeJson(GJC_REVIEW_MASTER_PROMPT_BINDING_V2 as unknown as JsonValue))
       ) {

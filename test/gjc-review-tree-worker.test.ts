@@ -11,16 +11,18 @@ import {
   GJC_REVIEW_MASTER_TASK_PROMPT_V2,
 } from "../src/runtime/gjc-review-master-prompt.js";
 import {
+  assertGjcReviewTreeChildIdentitySeparationV2,
   assertGjcReviewTreeCompleteCustodyV2,
   GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2,
   GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
   GJC_REVIEW_TREE_LANE_AGENT_NAME_V2,
   GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2,
   GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2,
-  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
-  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2,
+  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V3,
+  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3,
   isEmptyHostAdjudicationRequestV1,
   type LaneSemanticResultV1,
+  parseLaneSemanticResultV1,
   planGjcReviewTreeChildAttachmentV2,
   runGjcReviewTreeWorker,
   validateGjcReviewTreeNativeProgressYieldV2,
@@ -44,10 +46,21 @@ describe("native review tree worker", () => {
           .oneOf,
       ),
     ).toBe(true);
+    expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.required).toContain("conclusion");
+    expect(
+      Array.isArray(
+        (GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties.conclusion.properties.evidence as { oneOf?: unknown }).oneOf,
+      ),
+    ).toBe(true);
   });
 
   test("auto-accepts only a host-authored empty validated finding set", () => {
-    expect(isEmptyHostAdjudicationRequestV1({ validatedFindings: [], limitations: [] })).toBe(true);
+    const laneConclusions = ["A1", "A2", "A3", "A4", "A5"].map((lane) => ({
+      lane,
+      conclusion: { verdict: "NO_DEFECT" },
+    }));
+    expect(isEmptyHostAdjudicationRequestV1({ validatedFindings: [], laneConclusions, limitations: [] })).toBe(true);
+    expect(isEmptyHostAdjudicationRequestV1({ validatedFindings: [], limitations: [] })).toBe(false);
     expect(isEmptyHostAdjudicationRequestV1({ validatedFindings: [{ findingId: "host" }], limitations: [] })).toBe(
       false,
     );
@@ -73,6 +86,23 @@ describe("native review tree worker", () => {
     status: "COMPLETE",
     summary: "Adds exact-head review orchestration.",
     coverageSummary: "A1 reviewed the exact-head contract.",
+    conclusion: {
+      verdict: "NO_DEFECT",
+      rationale: "A1 completed its exact-head contract review without finding a concrete defect.",
+      evidence: {
+        type: "diff_hunk",
+        snapshotDigest: "a".repeat(64),
+        oldPath: "src/a.ts",
+        newPath: "src/a.ts",
+        side: "postimage",
+        diffStartByte: 0,
+        diffEndByte: 1,
+        startLine: 1,
+        endLine: 1,
+        receiptSequence: 1,
+        receiptDigest: "c".repeat(64),
+      },
+    },
     findings: [],
     limitations: [],
     ...overrides,
@@ -88,9 +118,30 @@ describe("native review tree worker", () => {
     coverageProof: { complete: true, missingCoverage: [] },
     coverageProofDigest: "c".repeat(64),
     ircDigest: "d".repeat(64),
-    terminalSdkSessionId: "1-A1",
+    terminalSdkSessionId: "sdk-A1",
     terminalTaskId: "1-A1",
     ...overrides,
+  });
+
+  test("rejects a NO_DEFECT conclusion without exact repository evidence", () => {
+    expect(() =>
+      parseLaneSemanticResultV1(
+        semantic({
+          conclusion: {
+            verdict: "NO_DEFECT",
+            rationale: "Host policy alone cannot prove that this repository axis has no defect.",
+            evidence: {
+              type: "host_policy",
+              policyBundleDigest: "b".repeat(64),
+              ruleId: "review-policy",
+              ruleVersion: 1,
+              ruleDigest: "c".repeat(64),
+            },
+          },
+        }),
+        descriptor(),
+      ),
+    ).toThrow(/requires exact repository evidence/);
   });
 
   test("accepts exactly one identity-bound successful structured progress yield", () => {
@@ -206,7 +257,7 @@ describe("native review tree worker", () => {
       lane: "A1" as const,
       attemptId: "A1-attempt",
       descriptorDigest: descriptor().descriptorDigest,
-      childSessionId: "1-A1",
+      childSessionId: "sdk-A1",
       taskId: "1-A1",
       artifactDigest: "d".repeat(64),
       artifact: artifact(),
@@ -220,9 +271,9 @@ describe("native review tree worker", () => {
           ...current,
           lane,
           attemptId: `${lane}-attempt`,
-          childSessionId: `1-${lane}`,
+          childSessionId: `sdk-${lane}`,
           taskId: `1-${lane}`,
-          artifact: artifact({ lane, terminalSdkSessionId: `1-${lane}`, terminalTaskId: `1-${lane}` }),
+          artifact: artifact({ lane, terminalSdkSessionId: `sdk-${lane}`, terminalTaskId: `1-${lane}` }),
           checkpointed: true,
         })),
       ]),
@@ -235,7 +286,7 @@ describe("native review tree worker", () => {
       lane: current.lane,
       attemptId: current.attemptId,
       descriptorDigest: current.descriptorDigest,
-      childSessionId: "1-A1",
+      childSessionId: "sdk-A1",
       taskId: "1-A1",
     } as const;
     expect(
@@ -258,13 +309,20 @@ describe("native review tree worker", () => {
     ).toEqual([]);
   });
 
+  test("requires separate concrete SDK session and TaskTool allocation identities", () => {
+    expect(() => assertGjcReviewTreeChildIdentitySeparationV2("", "task-A1")).toThrow(/both required/);
+    expect(() => assertGjcReviewTreeChildIdentitySeparationV2("sdk-A1", "")).toThrow(/both required/);
+    expect(() => assertGjcReviewTreeChildIdentitySeparationV2("same-A1", "same-A1")).toThrow(/must differ/);
+    expect(() => assertGjcReviewTreeChildIdentitySeparationV2("sdk-A1", "task-A1")).not.toThrow();
+  });
+
   test("accepts an exact SDK alias attach and rejects a foreign live-lane route", () => {
     const current = descriptor();
     const route = {
       lane: current.lane,
       attemptId: current.attemptId,
       descriptorDigest: current.descriptorDigest,
-      childSessionId: "1-A1",
+      childSessionId: "sdk-A1",
       taskId: "1-A1",
     } as const;
     expect(
@@ -280,7 +338,7 @@ describe("native review tree worker", () => {
       planGjcReviewTreeChildAttachmentV2({
         descriptor: current,
         state: "BOUND",
-        requestedRoute: { ...route, childSessionId: "alias-A1", taskId: "alias-A1" },
+        requestedRoute: { ...route, childSessionId: "sdk-alias-A1", taskId: "alias-A1" },
         registeredRoute: route,
         alreadyAttached: false,
       }),
@@ -293,7 +351,7 @@ describe("native review tree worker", () => {
       lane: current.lane,
       attemptId: current.attemptId,
       descriptorDigest: current.descriptorDigest,
-      childSessionId: "1-A1",
+      childSessionId: "sdk-A1",
       taskId: "1-A1",
     } as const;
     expect(
@@ -332,7 +390,8 @@ describe("native review tree worker", () => {
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("sole native master");
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("never retry the whole tree");
     expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("native child");
-    expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("parang_tree_adjudication_allocate");
+    expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("host allocates adjudication");
+    expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).not.toContain("parang_tree_adjudication_allocate");
     expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("exactly one disposition per finding");
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("typed host decisions");
     expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("TreeRecoverySnapshotV2");
@@ -366,7 +425,9 @@ describe("native review tree worker", () => {
       sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue)),
     );
     const completeChildBinding = canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue);
-    expect(completeChildBinding).toContain("tools: yield,parang_lane_evidence_next");
+    expect(completeChildBinding).toContain("tools: yield,parang_lane_evidence_next,parang_lane_fact_read");
+    expect(completeChildBinding).toContain("at least one resulting read_file receipt when available");
+    expect(completeChildBinding).not.toContain("set terminalSdkSessionId");
     expect(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentDescriptorPrefix).toBe(" Exact descriptor authority: ");
     expect(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentEvidencePrefix).toBe(
       ". Immutable receipt and intent authority: ",
@@ -377,9 +438,24 @@ describe("native review tree worker", () => {
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain(
       "A scope or intent mismatch backed only by diff_hunk evidence must be rejected",
     );
-    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2.adjudication.dispositionPolicy).toBe("semantic_evidence_v2");
-    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2).toBe(
-      sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2 as unknown as JsonValue)),
+    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3.adjudication.dispositionPolicy).toBe("semantic_evidence_v2");
+    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3.masterTools.adjudicationSubmission.emptyArgumentsAllowed).toBeFalse();
+    expect(
+      (
+        GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3.masterTools.adjudicationSubmission.inputSchema as {
+          required?: string[];
+        }
+      ).required,
+    ).toEqual([
+      "adjudicationAttemptId",
+      "engineBindingDigest",
+      "rawEvidenceDigest",
+      "receiptLedgerDigest",
+      "validatedFindingsDigest",
+      "adjudications",
+    ]);
+    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V3).toBe(
+      sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3 as unknown as JsonValue)),
     );
   });
 
@@ -387,6 +463,7 @@ describe("native review tree worker", () => {
     const prompt = composeGjcNativeLanePromptV2("A4");
     expect(prompt).toContain("parang_lane_evidence_next");
     expect(prompt).toContain("complete PR diff in contiguous bounded chunks");
+    expect(prompt).toContain("parang_lane_fact_read read_file operation");
     expect(GJC_NATIVE_LANE_PROMPT_BINDING_V2.evidenceContract).toBe("brokered-full-diff-exact-head-v1");
   });
 
@@ -399,6 +476,7 @@ describe("native review tree worker", () => {
       "status",
       "summary",
       "coverageSummary",
+      "conclusion",
       "findings",
       "limitations",
     ]);
