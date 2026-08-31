@@ -118,7 +118,7 @@ import {
 
 export const REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 = Object.freeze({
   schemaVersion: 1,
-  completeLaneLimitations: "prohibited_at_parse_checkpoint_and_adjudication",
+  completeLaneLimitations: "prohibited_at_all_parse_and_durable_boundaries",
 });
 export const REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1 = sha256Hex(
   canonicalizeJson(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 as unknown as JsonValue),
@@ -7106,12 +7106,36 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  private assertLimitationFreeCompleteAuthorityV1(treeId: string, boundary: string): void {
+    const rows = this.database.sqlite
+      .query<{ typed_limitations_digest: string; validation_json: string }, [string]>(
+        "SELECT typed_limitations_digest, validation_json FROM review_tree_validations_v1 WHERE tree_id = ?",
+      )
+      .all(treeId);
+    for (const row of rows) {
+      let typedLimitations: unknown;
+      try {
+        typedLimitations = (JSON.parse(row.validation_json) as { typedLimitations?: unknown }).typedLimitations;
+      } catch {
+        throw new Error(`${boundary} limitation ledger is malformed`);
+      }
+      if (
+        !Array.isArray(typedLimitations) ||
+        sha256Hex(canonicalizeJson(verifiedJsonValue(typedLimitations, "typed limitations"))) !==
+          assertSha256(row.typed_limitations_digest, "typed limitations digest")
+      )
+        throw new Error(`${boundary} limitation ledger is mismatched`);
+      if (typedLimitations.length > 0) throw new Error(`${boundary} COMPLETE lane cannot carry limitations`);
+    }
+  }
+
   readReviewTreeRecoverySnapshotV2(treeId: string): TreeRecoverySnapshotV2 {
     return this.database.transaction(() => {
       const treeRow = this.database.sqlite
         .query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?")
         .get(treeId);
       if (treeRow === null || treeRow === undefined) throw new Error("review tree does not exist");
+      this.assertLimitationFreeCompleteAuthorityV1(treeId, "review tree recovery");
       const tree = mapReviewTreeV2(treeRow);
       const acceptedRows = this.database.sqlite
         .query<
@@ -7328,6 +7352,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const receipts = assertSha256(input.receiptLedgerDigest, "receipt ledger digest");
     const validated = assertSha256(input.validatedFindingsDigest, "validated findings digest");
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(input.treeId, "adjudication allocation");
       const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
       const state = this.database.sqlite
         .query<
@@ -7416,6 +7441,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   submitReviewTreeAdjudicationV1(input: ReviewTreeAdjudicationSubmitV1): AdjudicationAttemptV1 {
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(input.treeId, "adjudication submission");
       const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
       const candidateJson = canonicalizeJson(input.adjudications as unknown as JsonValue);
       const candidateDigest = assertSha256(input.candidateDigest, "adjudication candidate digest");
@@ -7478,6 +7504,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
     | { readonly ownerConfirmation: true } {
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(input.treeId, "adjudication acceptance");
       this.submitReviewTreeAdjudicationV1(input);
       const validations = this.database.sqlite
         .query<{ validation_json: string }, [string]>(
@@ -8175,6 +8202,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   readAcceptedReviewTreePublicationAuthorityV1(treeId: string): AcceptedReviewTreePublicationAuthorityV1 {
     boundedTreeText(treeId, "review tree id", 256);
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(treeId, "publication authority");
       const row = this.database.sqlite
         .query<
           {
@@ -8727,6 +8755,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   allocateReviewTreeSynthesisV2(treeId: string, leaseToken: string, leaseEpoch: number): SynthesisAttemptV2 {
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(treeId, "synthesis allocation");
       const tree = this.reviewTreeLeaseV2(treeId, leaseToken, leaseEpoch);
       if (tree.state !== "SYNTHESIS_READY") throw new Error("review tree is not synthesis-ready");
       const complete =
@@ -8809,6 +8838,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   submitReviewTreeSynthesisV2(input: ReviewTreeSynthesisSubmitV2): SynthesisAttemptV2 {
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(input.treeId, "synthesis submission");
       const tree = this.reviewTreeLeaseV2(input.treeId, input.leaseToken, input.leaseEpoch);
       if (tree.state !== "SYNTHESIZING") throw new Error("review tree is not synthesizing");
       const row = this.database.sqlite
@@ -8880,6 +8910,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       Readonly<{ readonly publicationBody?: string; readonly publicationJobId?: string }>,
   ): ReviewAgentTreeV2 {
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(input.treeId, "synthesis acceptance");
       const committedTree = this.database.sqlite
         .query<ReviewTreeRowV2, [string]>("SELECT * FROM review_agent_trees_v2 WHERE id = ?")
         .get(input.treeId);

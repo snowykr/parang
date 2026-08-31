@@ -197,6 +197,33 @@ function completeAll(fixture: ReturnType<typeof setup>, findingLane?: (typeof RE
   }
 }
 
+function injectHistoricalCompleteLimitation(fixture: ReturnType<typeof setup>, lane = "A1") {
+  const row = fixture.database.sqlite
+    .query<{ validation_json: string }, [string, string]>(
+      "SELECT validation_json FROM review_tree_validations_v1 WHERE tree_id = ? AND lane = ?",
+    )
+    .get(fixture.tree.id, lane);
+  if (!row) throw new Error("validation fixture is missing");
+  const validation = JSON.parse(row.validation_json) as Record<string, unknown>;
+  validation.typedLimitations = [
+    {
+      schemaVersion: 1,
+      limitationId: digest("historical-limitation"),
+      sourceRole: lane,
+      category: "evidence_unavailable",
+      fact: "The file-read tool exposed no usable argument contract.",
+      preventedClaim: "No file-level defect exists.",
+    },
+  ];
+  const typedLimitationsDigest = sha256Hex(canonicalizeJson(validation.typedLimitations as never));
+  fixture.database.sqlite.exec("DROP TRIGGER review_tree_validations_v1_no_update");
+  fixture.database.sqlite
+    .query(
+      "UPDATE review_tree_validations_v1 SET validation_json = ?, typed_limitations_digest = ? WHERE tree_id = ? AND lane = ?",
+    )
+    .run(canonicalizeJson(validation as never), typedLimitationsDigest, fixture.tree.id, lane);
+}
+
 function allocation(fixture: ReturnType<typeof setup>) {
   const recovery = fixture.stores.readReviewTreeRecoverySnapshotV2(fixture.tree.id);
   return fixture.stores.allocateReviewTreeAdjudicationV1({
@@ -209,6 +236,52 @@ function allocation(fixture: ReturnType<typeof setup>) {
     validatedFindingsDigest: recovery.validatedFindingsDigest!,
   });
 }
+
+test("historical limitation-bearing COMPLETE authority fails closed at every durable re-entry boundary", () => {
+  const fixture = setup();
+  try {
+    completeAll(fixture);
+    const recovery = fixture.stores.readReviewTreeRecoverySnapshotV2(fixture.tree.id);
+    injectHistoricalCompleteLimitation(fixture);
+    expect(() => fixture.stores.readReviewTreeRecoverySnapshotV2(fixture.tree.id)).toThrow(
+      /review tree recovery COMPLETE lane cannot carry limitations/,
+    );
+    expect(() =>
+      fixture.stores.allocateReviewTreeAdjudicationV1({
+        treeId: fixture.tree.id,
+        leaseToken: fixture.bound.leaseToken!,
+        leaseEpoch: fixture.bound.leaseEpoch,
+        engineBindingDigest: fixture.engineDigest,
+        rawEvidenceDigest: recovery.rawEvidenceDigest!,
+        receiptLedgerDigest: recovery.receiptLedgerDigest!,
+        validatedFindingsDigest: recovery.validatedFindingsDigest!,
+      }),
+    ).toThrow(/adjudication allocation COMPLETE lane cannot carry limitations/);
+    expect(() =>
+      fixture.stores.acceptReviewTreeAdjudicationV1({
+        treeId: fixture.tree.id,
+      } as never),
+    ).toThrow(/adjudication acceptance COMPLETE lane cannot carry limitations/);
+    expect(() =>
+      fixture.stores.allocateReviewTreeSynthesisV2(
+        fixture.tree.id,
+        fixture.bound.leaseToken!,
+        fixture.bound.leaseEpoch,
+      ),
+    ).toThrow(/synthesis allocation COMPLETE lane cannot carry limitations/);
+    expect(() => fixture.stores.submitReviewTreeSynthesisV2({ treeId: fixture.tree.id } as never)).toThrow(
+      /synthesis submission COMPLETE lane cannot carry limitations/,
+    );
+    expect(() => fixture.stores.acceptReviewTreeSynthesisV2({ treeId: fixture.tree.id } as never)).toThrow(
+      /synthesis acceptance COMPLETE lane cannot carry limitations/,
+    );
+    expect(() => fixture.stores.readAcceptedReviewTreePublicationAuthorityV1(fixture.tree.id)).toThrow(
+      /publication authority COMPLETE lane cannot carry limitations/,
+    );
+  } finally {
+    fixture.database.close();
+  }
+});
 
 test("source-free P1 checkpoint is rejected and no raw finding becomes a verdict", () => {
   const fixture = setup();
