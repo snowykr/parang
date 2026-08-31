@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 import {
   boundedUtf8EvidenceChunkV1,
@@ -6,9 +7,17 @@ import {
   projectHostAdjudicationRequestV1,
   runGjcProductionTree,
 } from "../src/runtime/gjc-production-tree-launcher.js";
-import { reviewTreeTerminalCompletionV2 } from "../src/runtime/production.js";
+import {
+  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V4,
+  reviewTreeTerminalCompletionV2,
+} from "../src/runtime/production.js";
+import { GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3 } from "../src/runtime/gjc-review-tree-worker.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import {
+  REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
+  REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1,
+} from "../src/storage/repository-work.js";
 import {
   publicationActionKeyV2,
   publicationMarkerV2,
@@ -28,6 +37,20 @@ const head = "a".repeat(40);
 const base = "b".repeat(40);
 const config = "c".repeat(64);
 const digest = "d".repeat(64);
+
+test("engine execution authority binds worker and durable semantic enforcement", () => {
+  expect(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1).toBe(
+    sha256Hex(canonicalizeJson(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 as never)),
+  );
+  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V4).toBe(
+    sha256Hex(
+      canonicalizeJson({
+        workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
+        durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
+      }),
+    ),
+  );
+});
 
 test("native evidence chunks preserve UTF-8 scalars across the 40,000-byte boundary", () => {
   const bytes = new TextEncoder().encode(`${"a".repeat(39_999)}💥tail`);

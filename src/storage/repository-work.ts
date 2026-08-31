@@ -116,6 +116,14 @@ import {
   withAttemptDescriptorV2Digest,
 } from "./repository-types.js";
 
+export const REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 = Object.freeze({
+  schemaVersion: 1,
+  completeLaneLimitations: "prohibited_at_parse_checkpoint_and_adjudication",
+});
+export const REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1 = sha256Hex(
+  canonicalizeJson(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 as unknown as JsonValue),
+);
+
 type JobRow = {
   id: string;
   repository_id: string;
