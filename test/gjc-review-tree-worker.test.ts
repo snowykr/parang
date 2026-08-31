@@ -144,7 +144,7 @@ describe("native review tree worker", () => {
     ).toThrow(/requires exact repository evidence/);
   });
 
-  test("rejects an unproved limitation on a COMPLETE lane", () => {
+  test("rejects every limitation on a COMPLETE lane", () => {
     expect(() =>
       parseLaneSemanticResultV1(
         semantic({
@@ -160,9 +160,9 @@ describe("native review tree worker", () => {
         }),
         descriptor(),
       ),
-    ).toThrow(/COMPLETE lane limitations require receipt-bound evidence/);
+    ).toThrow(/COMPLETE lane cannot carry limitations/);
 
-    expect(
+    expect(() =>
       parseLaneSemanticResultV1(
         semantic({
           limitations: [
@@ -183,8 +183,39 @@ describe("native review tree worker", () => {
           ],
         }),
         descriptor(),
-      ).limitations,
-    ).toHaveLength(1);
+      ),
+    ).toThrow(/COMPLETE lane cannot carry limitations/);
+
+    expect(
+      parseLaneSemanticResultV1(
+        semantic({
+          status: "INCONCLUSIVE",
+          failureClass: "evidence_unavailable",
+          conclusion: {
+            ...semantic().conclusion,
+            verdict: "INCONCLUSIVE",
+            rationale: "The authenticated platform limitation prevents a complete axis conclusion.",
+          },
+          limitations: [
+            {
+              schemaVersion: 1,
+              category: "platform_unknown",
+              fact: "The authenticated host policy does not cover the target platform.",
+              preventedClaim: "The change is compatible with that target platform.",
+              evidence: {
+                type: "host_policy",
+                policyBundleDigest: "b".repeat(64),
+                ruleId: "supported-platforms",
+                ruleVersion: 1,
+                ruleDigest: "c".repeat(64),
+              },
+              sourceRole: "A1",
+            },
+          ],
+        }),
+        descriptor(),
+      ).status,
+    ).toBe("INCONCLUSIVE");
   });
 
   test("accepts exactly one identity-bound successful structured progress yield", () => {
