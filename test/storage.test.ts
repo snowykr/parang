@@ -751,6 +751,7 @@ test("attempt-batch replay omits checkpointed and terminal COMPLETE lanes withou
       idempotencyKey: "batch-1",
     };
     const descriptors = repositories.allocateReviewTreeAttemptBatchV2(request);
+    let checkpointCompleteWithLimitation: (() => unknown) | undefined;
     for (const descriptor of descriptors.filter(({ lane }) => lane === "A2" || lane === "A5")) {
       const childSessionId = `${descriptor.lane}-session`;
       const taskId = `${descriptor.lane}-task`;
@@ -836,6 +837,38 @@ test("attempt-batch replay omits checkpointed and terminal COMPLETE lanes withou
         terminalSdkSessionId: childSessionId,
         terminalTaskId: taskId,
       };
+      if (descriptor.lane === "A2") {
+        const invalidArtifact: LaneArtifactV2 = {
+          ...artifact,
+          limitations: [
+            {
+              schemaVersion: 1,
+              category: "platform_unknown",
+              fact: "The authenticated host policy does not cover the target platform.",
+              preventedClaim: "The change is compatible with that target platform.",
+              evidence: {
+                type: "host_policy",
+                policyBundleDigest: "7".repeat(64),
+                ruleId: "supported-platforms",
+                ruleVersion: 1,
+                ruleDigest: "9".repeat(64),
+              },
+              sourceRole: "A2",
+            },
+          ],
+        };
+        checkpointCompleteWithLimitation = () =>
+          repositories.checkpointReviewTreeArtifactV2({
+            treeId: tree.id,
+            attemptId: descriptor.attemptId,
+            descriptorDigest: descriptor.descriptorDigest,
+            checkpointKey: descriptor.checkpointKey,
+            artifactDigest: sha256Hex(canonicalizeJson(invalidArtifact as never)),
+            artifact: invalidArtifact,
+            leaseToken: bound.leaseToken!,
+            leaseEpoch: bound.leaseEpoch,
+          });
+      }
       repositories.checkpointReviewTreeArtifactV2({
         treeId: tree.id,
         attemptId: descriptor.attemptId,
@@ -862,6 +895,9 @@ test("attempt-batch replay omits checkpointed and terminal COMPLETE lanes withou
       { lane: "A4", state: "ALLOCATED" },
       { lane: "A5", state: "TERMINAL" },
     ]);
+    expect(checkpointCompleteWithLimitation).toBeDefined();
+    expect(() => checkpointCompleteWithLimitation!()).toThrow(/COMPLETE artifact cannot carry limitations/);
+    expect(repositories.readReviewAgentTreeV2(tree.id)).toMatchObject({ state: "RUNNING" });
   } finally {
     database.close();
   }

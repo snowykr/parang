@@ -5883,6 +5883,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       hostTypedLimitationV1(artifact.treeId, artifact.snapshotDigest, artifact.lane, limitation);
       return limitation;
     });
+    if (artifact.status === "COMPLETE" && limitations.length > 0)
+      throw new TypeError("COMPLETE artifact cannot carry limitations");
     if (
       Buffer.byteLength(canonicalizeJson(findings as unknown as JsonValue), "utf8") >
         MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2 * 4 ||
@@ -7938,6 +7940,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           stored.validatedFindings.length > MAX_REVIEW_TREE_FINDINGS_V2
         )
           throw new Error("adjudication request validation ledger exceeds its bounded size");
+        if (stored.typedLimitations.length > 0)
+          throw new Error("adjudication request COMPLETE lane cannot carry limitations");
         if (
           sha256Hex(
             canonicalizeJson({
