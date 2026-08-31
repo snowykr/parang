@@ -1,7 +1,14 @@
 import { expect, test } from "bun:test";
-import { createDashboardControls, createProductionPassedReviewDispatcher, createReviewIngress } from "../src/cli/daemon/run.js";
 import {
-  dispatchDaemonWebhook, interpretGitHubPullRequestEvent, seedRepositoryPolicies, startDaemonLifecycle,
+  createDashboardControls,
+  createProductionPassedReviewDispatcher,
+  createReviewIngress,
+} from "../src/cli/daemon/run.js";
+import {
+  dispatchDaemonWebhook,
+  interpretGitHubPullRequestEvent,
+  seedRepositoryPolicies,
+  startDaemonLifecycle,
 } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
@@ -14,44 +21,68 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
 import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
 
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "123",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  reviewConfigId: "c".repeat(64),
 };
 const headSha = "a".repeat(40);
 const reviewDescription = createDescriptionObservationV1({ title: "Fixture review", body: "Fixture review body" });
-const reviewDescriptionIdentity = { observedDescriptionDigest: reviewDescription.observedDescriptionDigest, projectionDigest: reviewDescription.projection.projectionDigest,
+const reviewDescriptionIdentity = {
+  observedDescriptionDigest: reviewDescription.observedDescriptionDigest,
+  projectionDigest: reviewDescription.projection.projectionDigest,
 } as const;
-const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({ baseSha, reviewConfigId, ...reviewDescriptionIdentity,
+const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
+  baseSha,
+  reviewConfigId,
+  ...reviewDescriptionIdentity,
 });
-const reviewObservationIdentity = (repositoryId: string, pullRequestNumber: number, headSha: string, baseSha: string, reviewConfigId: string,
+const reviewObservationIdentity = (
+  repositoryId: string,
+  pullRequestNumber: number,
+  headSha: string,
+  baseSha: string,
+  reviewConfigId: string,
 ) => ({
   baseSha,
   reviewConfigId,
-  snapshotKey: makeDescriptionSnapshotKey({ repositoryId, pullRequestNumber, headSha, baseSha, observedDescriptionDigest: reviewDescriptionIdentity.observedDescriptionDigest,
+  snapshotKey: makeDescriptionSnapshotKey({
+    repositoryId,
+    pullRequestNumber,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: reviewDescriptionIdentity.observedDescriptionDigest,
   }),
   ...reviewDescriptionIdentity,
   intentProjection: reviewDescription.projection,
   ciFingerprint: "f".repeat(64),
 });
 
-
 test("daemon configuration rejects removed Pi selectors", () => {
-  expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" }))
-    .toThrow("config.pi_harness_profile: is not supported",
+  expect(() => parseConfig({ providers: {}, repositories: [], pi_harness_profile: "pi-v1" })).toThrow(
+    "config.pi_harness_profile: is not supported",
   );
-  expect(() => parseConfig({
-    providers: { github: {} },
-    repositories: [{
-      id: repository.id,
-      provider: repository.provider,
-      externalId: repository.externalId,
-      owner: repository.owner,
-      name: repository.name,
-      defaultBranch: repository.defaultBranch,
-      enabled: repository.enabled,
-      piHarnessEnabled: false,
-    },
+  expect(() =>
+    parseConfig({
+      providers: { github: {} },
+      repositories: [
+        {
+          id: repository.id,
+          provider: repository.provider,
+          externalId: repository.externalId,
+          owner: repository.owner,
+          name: repository.name,
+          defaultBranch: repository.defaultBranch,
+          enabled: repository.enabled,
+          piHarnessEnabled: false,
+        },
       ],
-  }),
+    }),
   ).toThrow("repositories[0].piHarnessEnabled: is not supported");
 });
 
@@ -68,7 +99,9 @@ test("daemon policy identity binds the controller execution contract", () => {
       defaultBranch: repository.defaultBranch,
       enabled: repository.enabled,
     } as const;
-    const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured],
+    const config: ParangConfig = {
+      providers: { github: { apiUrl: "https://api.github.com" } },
+      repositories: [configured],
     };
     seedRepositoryPolicies(config, repositories);
     expect(repositories.listRepositories()[0]?.reviewConfigId).toBe(policyReviewConfigId(configured, config.providers));
@@ -92,9 +125,15 @@ test("daemon startup reconciles a stale repository policy identity without chang
       enabled: true,
       commentOnSelfReview: false,
     };
-    const config: ParangConfig = { providers: { github: { apiUrl: "https://api.github.com" } }, repositories: [configured],
+    const config: ParangConfig = {
+      providers: { github: { apiUrl: "https://api.github.com" } },
+      repositories: [configured],
     };
-    repositories.upsertRepository({ ...configured, reviewConfigId: "0".repeat(64), webhookUrl: "https://parang.example/hook", webhookId: 42,
+    repositories.upsertRepository({
+      ...configured,
+      reviewConfigId: "0".repeat(64),
+      webhookUrl: "https://parang.example/hook",
+      webhookId: 42,
     });
 
     seedRepositoryPolicies(config, repositories);
@@ -114,7 +153,15 @@ test("daemon ingress target provider follows repository add, remove, and disable
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const targetRepository = { ...repository, id: "target-repo", externalId: "acme/widget", owner: "acme", name: "widget", reviewConfigId: "c".repeat(64), enabled: true, useWebhook: true,
+    const targetRepository = {
+      ...repository,
+      id: "target-repo",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      reviewConfigId: "c".repeat(64),
+      enabled: true,
+      useWebhook: true,
     };
     const targets = durableGitHubTargets(repositories);
     const pullRequestUrl = "https://github.com/acme/widget/pull/7";
@@ -134,9 +181,13 @@ test("daemon ingress target provider follows repository add, remove, and disable
     expect(githubWebhookReviewIntent(webhook, targets)).toBeUndefined();
 
     repositories.upsertRepository(targetRepository);
-    expect(manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toMatchObject({ repositoryId: targetRepository.id, presetId: targetRepository.reviewConfigId,
+    expect(manualGitHubReviewIntent(pullRequestUrl, "daemon", targets)).toMatchObject({
+      repositoryId: targetRepository.id,
+      presetId: targetRepository.reviewConfigId,
     });
-    expect(githubWebhookReviewIntent(webhook, targets)).toMatchObject({ repositoryId: targetRepository.id, pullRequestNumber: 7,
+    expect(githubWebhookReviewIntent(webhook, targets)).toMatchObject({
+      repositoryId: targetRepository.id,
+      pullRequestNumber: 7,
     });
 
     expect(repositories.removeRepository(targetRepository.id)).toBeTrue();
@@ -155,20 +206,54 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64), requirePassedCi: false,
+    const configured = {
+      ...repository,
+      externalId: "acme/widget",
+      reviewConfigId: "c".repeat(64),
+      requirePassedCi: false,
     };
     repositories.upsertRepository(configured);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, requestedAt: "2026-08-23T00:00:00Z", requestEpoch: "2026-08-23T00:00:00Z", source: "poll",
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 4669,
+      headSha,
+      requestedAt: "2026-08-23T00:00:00Z",
+      requestEpoch: "2026-08-23T00:00:00Z",
+      source: "poll",
     });
     repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
     let resolved = 0;
     let discovered = 0;
     const manualDescription = createDescriptionObservationV1({ title: "Draft review", body: "Manual review body" });
     const ingress = createReviewIngress(repositories, {
-      resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => { resolved += 1; return pullRequestNumber === 4669 ? { headSha, baseSha: "b".repeat(40), observedDescriptionDigest: manualDescription.observedDescriptionDigest, projectionDigest: manualDescription.projection.projectionDigest, intentProjection: manualDescription.projection,
-            } : undefined; },
-      discoverOpenPullRequests: async () => { discovered += 1; return []; },
-      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, baseSha: "b".repeat(40), reviewConfigId: configured.reviewConfigId, status: "FAILED", running: true, ciFingerprint: "f".repeat(64), observedDescriptionDigest: manualDescription.observedDescriptionDigest, projectionDigest: manualDescription.projection.projectionDigest, intentProjection: manualDescription.projection,
+      resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => {
+        resolved += 1;
+        return pullRequestNumber === 4669
+          ? {
+              headSha,
+              baseSha: "b".repeat(40),
+              observedDescriptionDigest: manualDescription.observedDescriptionDigest,
+              projectionDigest: manualDescription.projection.projectionDigest,
+              intentProjection: manualDescription.projection,
+            }
+          : undefined;
+      },
+      discoverOpenPullRequests: async () => {
+        discovered += 1;
+        return [];
+      },
+      refreshCi: async () => ({
+        repositoryId: configured.id,
+        pullRequestNumber: 4669,
+        headSha,
+        baseSha: "b".repeat(40),
+        reviewConfigId: configured.reviewConfigId,
+        status: "FAILED",
+        running: true,
+        ciFingerprint: "f".repeat(64),
+        observedDescriptionDigest: manualDescription.observedDescriptionDigest,
+        projectionDigest: manualDescription.projection.projectionDigest,
+        intentProjection: manualDescription.projection,
       }),
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
     } as never);
@@ -176,25 +261,53 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
     expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
     expect(resolved).toBe(1);
     expect(discovered).toBe(0);
-    expect(database.sqlite.query<{ state: string; head_sha: string; request_authority: string }, []>("SELECT state, head_sha, request_authority FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
-        ).get(),
+    expect(
+      database.sqlite
+        .query<{ state: string; head_sha: string; request_authority: string }, []>(
+          "SELECT state, head_sha, request_authority FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
+        )
+        .get(),
     ).toEqual({ state: "QUEUED", head_sha: headSha, request_authority: "manual" });
-    expect(database.sqlite.query<{ observed_description_digest: string; projection_digest: string }, []>("SELECT observed_description_digest, projection_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
-        ).get(),
-    ).toEqual({ observed_description_digest: manualDescription.observedDescriptionDigest, projection_digest: manualDescription.projection.projectionDigest,
+    expect(
+      database.sqlite
+        .query<{ observed_description_digest: string; projection_digest: string }, []>(
+          "SELECT observed_description_digest, projection_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({
+      observed_description_digest: manualDescription.observedDescriptionDigest,
+      projection_digest: manualDescription.projection.projectionDigest,
     });
-    expect(database.sqlite.query<{ count: number }, [string, number, string, string]>("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?",
-        ).get(configured.id, 4669, headSha, "b".repeat(40)),
+    expect(
+      database.sqlite
+        .query<{ count: number }, [string, number, string, string]>(
+          "SELECT COUNT(*) AS count FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?",
+        )
+        .get(configured.id, 4669, headSha, "b".repeat(40)),
     ).toEqual({ count: 1 });
-    expect(database.sqlite.query<{ status: string; running: number }, []>("SELECT status, running FROM ci_snapshots ORDER BY observed_at DESC LIMIT 1",
-        ).get(),
+    expect(
+      database.sqlite
+        .query<{ status: string; running: number }, []>(
+          "SELECT status, running FROM ci_snapshots ORDER BY observed_at DESC LIMIT 1",
+        )
+        .get(),
     ).toEqual({ status: "FAILED", running: 1 });
-    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "CI_RUNNING" } },
+    expect(repositories.dashboardStatus().cards).toMatchObject([
+      { kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "CI_RUNNING" } },
     ]);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, requestedAt: "2026-08-24T00:00:00Z", requestEpoch: "2026-08-24T00:00:00Z", source: "poll",
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 4669,
+      headSha,
+      requestedAt: "2026-08-24T00:00:00Z",
+      requestEpoch: "2026-08-24T00:00:00Z",
+      source: "poll",
     });
     repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1").get(),
+    expect(
+      database.sqlite
+        .query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1")
+        .get(),
     ).toEqual({ state: "QUEUED" });
   } finally {
     database.close();
@@ -205,18 +318,29 @@ test("manual admission rejects a head/base-only resolution", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64), requirePassedCi: false,
+    const configured = {
+      ...repository,
+      externalId: "acme/widget",
+      reviewConfigId: "c".repeat(64),
+      requirePassedCi: false,
     };
     repositories.upsertRepository(configured);
     const ingress = createReviewIngress(repositories, {
       resolvePullRequest: async () => ({ headSha, baseSha: "b".repeat(40) }),
-      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 4669, headSha, baseSha: "b".repeat(40), reviewConfigId: configured.reviewConfigId, status: "PASSED",
+      refreshCi: async () => ({
+        repositoryId: configured.id,
+        pullRequestNumber: 4669,
+        headSha,
+        baseSha: "b".repeat(40),
+        reviewConfigId: configured.reviewConfigId,
+        status: "PASSED",
       }),
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" }),
     } as never);
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/4669", "dashboard", ingress.targets);
     expect(await ingress.reviews.dispatch(intent)).toBe("stale");
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 0,
     });
   } finally {
     database.close();
@@ -230,15 +354,21 @@ test("composed dashboard session cancellation commits before exactly one runtime
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64) });
-    repositories.admitControllerSession({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "c".repeat(64), generation: 1 }, "dashboard-session", "dashboard-task",
+    repositories.admitControllerSession(
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "c".repeat(64), generation: 1 },
+      "dashboard-session",
+      "dashboard-task",
     );
     const aborts: Array<{ readonly sessionId: string; readonly reason: string }> = [];
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       abortReviewSession(sessionId: string, reason: string): void {
-        const durable = database.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
-          ).get(sessionId);
+        const durable = database.sqlite
+          .query<{ state: string; cancellation_reason: string | null }, [string]>(
+            "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
+          )
+          .get(sessionId);
         expect(durable).toEqual({ state: "CANCELLED", cancellation_reason: reason });
         aborts.push({ sessionId, reason });
       },
@@ -246,7 +376,10 @@ test("composed dashboard session cancellation commits before exactly one runtime
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
-      reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {},
+      reviews: new ReviewIngressDispatcher({
+        repositories,
+        resolver: { resolve: async () => undefined },
+        queue: () => {},
       }),
     };
     const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
@@ -255,10 +388,60 @@ test("composed dashboard session cancellation commits before exactly one runtime
 
     expect(await sessions.cancel("dashboard-session")).toBe("cancelled");
     expect(aborts).toEqual([{ sessionId: "dashboard-session", reason: "cancelled_by_dashboard" }]);
-    expect(database.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
-        ).get("dashboard-session"),
-    )
-      .toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
+    expect(
+      database.sqlite
+        .query<{ state: string; cancellation_reason: string | null }, [string]>(
+          "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
+        )
+        .get("dashboard-session"),
+    ).toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
+  } finally {
+    database.close();
+  }
+});
+
+test("composed dashboard job cancellation preserves the repository store receiver", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId!),
+    );
+    if (!job) throw new Error("expected dashboard cancellation job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected claimed dashboard cancellation job");
+    const aborts: string[] = [];
+    const controls = createDashboardControls(
+      repositories,
+      {
+        refreshCi: async () => undefined,
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+        abortReviewJob(jobId: string): void {
+          expect(
+            database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(jobId),
+          ).toEqual({ state: "CANCELLED" });
+          aborts.push(jobId);
+        },
+      },
+      3,
+      { list: () => [], status: () => [], add: () => {}, remove: () => true },
+      {
+        targets: durableGitHubTargets(repositories),
+        reviews: new ReviewIngressDispatcher({
+          repositories,
+          resolver: { resolve: async () => undefined },
+          queue: () => {},
+        }),
+      },
+    );
+    expect(await controls.cancel(claimed.id)).toBe("cancelled");
+    expect(aborts).toEqual([claimed.id]);
   } finally {
     database.close();
   }
@@ -269,27 +452,46 @@ test("dashboard retry maps runtime validation errors to a precise blocked outcom
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 4720, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId!),
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      4720,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId!),
     );
     if (!queued) throw new Error("expected retry fixture job");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected retry fixture claim");
-    repositories.failReviewJob(claimed.id, claimed.claimToken, "controller synthesis failed: transient provider response",
+    repositories.failReviewJob(
+      claimed.id,
+      claimed.claimToken,
+      "controller synthesis failed: transient provider response",
     );
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      retryReviewJobRequest: async () => { throw new TypeError("exact-head review-request evidence is unavailable"); },
+      retryReviewJobRequest: async () => {
+        throw new TypeError("exact-head review-request evidence is unavailable");
+      },
     };
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
-    const ingress = { targets: durableGitHubTargets(repositories), reviews: new ReviewIngressDispatcher({ repositories, resolver: { resolve: async () => undefined }, queue: () => {},
+    const ingress = {
+      targets: durableGitHubTargets(repositories),
+      reviews: new ReviewIngressDispatcher({
+        repositories,
+        resolver: { resolve: async () => undefined },
+        queue: () => {},
       }),
     };
     const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
     expect(await controls.retry?.(claimed.id)).toBe("blocked_stale");
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
     ).toEqual({ state: "FAILED" });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("daemon runs at most three reviews concurrently and starts queued work as a worker frees", async () => {
@@ -298,7 +500,13 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     for (const pullRequestNumber of [7, 8, 9, 10]) {
-      repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId),
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        pullRequestNumber,
+        `${pullRequestNumber}`.repeat(40),
+        "PASSED",
+        undefined,
+        reviewJobIdentity(baseSha, repository.reviewConfigId),
       );
     }
     const started: number[] = [];
@@ -326,21 +534,36 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
     expect(new Set(started).size).toBe(4);
     for (const release of releases.values()) release();
     await stop();
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 const reviewIdentity = reviewJobIdentity(baseSha, repository.reviewConfigId);
-const dispatchPassedReview = (repositories: Repositories) => createProductionPassedReviewDispatcher(repositories, "p".repeat(64));
+const dispatchPassedReview = (repositories: Repositories) =>
+  createProductionPassedReviewDispatcher(repositories, "p".repeat(64));
 test("webhook events are ignored for the default polling-only repository", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     let refreshes = 0;
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [repository] }, {
-      refreshCi: async () => { refreshes += 1; return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const }; },
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-    }, { deliveryId: "polling-only", event: "pull_request", payload: { repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [repository] },
+      {
+        refreshCi: async () => {
+          refreshes += 1;
+          return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const };
+        },
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      },
+      {
+        deliveryId: "polling-only",
+        event: "pull_request",
+        payload: {
+          repository: { full_name: repository.externalId },
+          pull_request: { number: 7, head: { sha: headSha } },
         },
       },
     );
@@ -356,17 +579,29 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const refreshCalls: unknown[] = [];
-    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, reviewConfigId: "d".repeat(64), useWebhook: true }],
+    const config: ParangConfig = {
+      providers: {},
+      repositories: [{ ...repository, reviewConfigId: "d".repeat(64), useWebhook: true }],
     };
     const runtime = {
       refreshCi: async (...args: unknown[]) => {
         refreshCalls.push(args);
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, ...reviewIdentity,
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PASSED" as const,
+          ...reviewIdentity,
         };
       },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
-    const webhook = { deliveryId: "delivery-1", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+    const webhook = {
+      deliveryId: "delivery-1",
+      event: "pull_request",
+      payload: {
+        repository: { id: repository.externalId, full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
       },
     };
 
@@ -374,7 +609,10 @@ test("verified pull-request webhook refreshes CI and creates one durable review 
     await dispatchDaemonWebhook(repositories, config, runtime, webhook, dispatchPassedReview(repositories));
 
     expect(refreshCalls).toHaveLength(1);
-    expect(refreshCalls[0]).toMatchObject([{ id: repository.id, reviewConfigId: repository.reviewConfigId }, 7, headSha,
+    expect(refreshCalls[0]).toMatchObject([
+      { id: repository.id, reviewConfigId: repository.reviewConfigId },
+      7,
+      headSha,
     ]);
     const job = repositories.claimNextReviewJob();
     expect(job).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" });
@@ -391,7 +629,12 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const observation = createDescriptionObservationV1({ title: "Title", body: "Body" });
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-25T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: "2026-08-25T00:00:00.000Z",
     });
     const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
       baseSha,
@@ -407,27 +650,56 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
         action: "edited",
         number: 7,
         repository: { full_name: configured.externalId, html_url: "https://github.com/acme/widget" },
-        pull_request: { number: 7, html_url: "https://github.com/acme/widget/pull/7", head: { sha: headSha }, base: { sha: baseSha }, title: "webhook title must not be used", body: "webhook body must not be used",
+        pull_request: {
+          number: 7,
+          html_url: "https://github.com/acme/widget/pull/7",
+          head: { sha: headSha },
+          base: { sha: baseSha },
+          title: "webhook title must not be used",
+          body: "webhook body must not be used",
         },
         sender: { login: "owner" },
       },
     };
     expect(githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories))).toBeUndefined();
     let refreshes = 0;
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, {
-      isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
-      refreshCi: async () => { refreshes += 1; return { repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, intentProjection: observation.projection,
-          }; },
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-    }, webhook,
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      {
+        isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
+        refreshCi: async () => {
+          refreshes += 1;
+          return {
+            repositoryId: configured.id,
+            pullRequestNumber: 7,
+            headSha,
+            baseSha,
+            reviewConfigId: configured.reviewConfigId,
+            status: "PASSED" as const,
+            observedDescriptionDigest: observation.observedDescriptionDigest,
+            projectionDigest: observation.projection.projectionDigest,
+            intentProjection: observation.projection,
+          };
+        },
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      },
+      webhook,
     );
     expect(refreshes).toBe(1);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 1,
     });
-    expect(database.sqlite.query<{ state: string; observed_description_digest: string | null }, [string]>("SELECT state, observed_description_digest FROM review_jobs WHERE id = ?",
-        ).get(initial.id),
+    expect(
+      database.sqlite
+        .query<{ state: string; observed_description_digest: string | null }, [string]>(
+          "SELECT state, observed_description_digest FROM review_jobs WHERE id = ?",
+        )
+        .get(initial.id),
     ).toEqual({ state: "QUEUED", observed_description_digest: observation.observedDescriptionDigest });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("edited lifecycle supersedes changed automatic identity once and leaves manual work untouched", async () => {
@@ -438,36 +710,87 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
     repositories.upsertRepository(configured);
     const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
     const secondObservation = createDescriptionObservationV1({ title: "Title", body: "Second" });
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-25T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: "2026-08-25T00:00:00.000Z",
     });
-    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId!, observedDescriptionDigest: firstObservation.observedDescriptionDigest, projectionDigest: firstObservation.projection.projectionDigest,
+    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
+      observedDescriptionDigest: firstObservation.observedDescriptionDigest,
+      projectionDigest: firstObservation.projection.projectionDigest,
     });
     if (!initial) throw new Error("expected initial automatic job");
-    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" }, sender: { login: "owner" },
+    const webhook = (deliveryId: string) => ({
+      deliveryId,
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: configured.externalId },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
+        sender: { login: "owner" },
       },
     });
     const runtime = {
       isReviewRequested: async () => ({ requested: true, requestEpoch: "2026-08-25T00:00:00.000Z" }),
-      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: secondObservation.observedDescriptionDigest, projectionDigest: secondObservation.projection.projectionDigest, intentProjection: secondObservation.projection,
+      refreshCi: async () => ({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        reviewConfigId: configured.reviewConfigId,
+        status: "PASSED" as const,
+        observedDescriptionDigest: secondObservation.observedDescriptionDigest,
+        projectionDigest: secondObservation.projection.projectionDigest,
+        intentProjection: secondObservation.projection,
       }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     expect(githubWebhookReviewIntent(webhook("edited-changed"), durableGitHubTargets(repositories))).toBeUndefined();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-changed"),
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      runtime,
+      webhook("edited-changed"),
     );
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-duplicate"),
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      runtime,
+      webhook("edited-duplicate"),
     );
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 1,
     });
-    expect(database.sqlite.query<{ state: string; request_authority: string; observed_description_digest: string | null }, [string]>("SELECT state, request_authority, observed_description_digest FROM review_jobs WHERE id = ?",
-        ).get(initial.id),
-    ).toEqual({ state: "QUEUED", request_authority: "assignment", observed_description_digest: secondObservation.observedDescriptionDigest,
+    expect(
+      database.sqlite
+        .query<{ state: string; request_authority: string; observed_description_digest: string | null }, [string]>(
+          "SELECT state, request_authority, observed_description_digest FROM review_jobs WHERE id = ?",
+        )
+        .get(initial.id),
+    ).toEqual({
+      state: "QUEUED",
+      request_authority: "assignment",
+      observed_description_digest: secondObservation.observedDescriptionDigest,
     });
-    expect(database.sqlite.query<{ state: string; request_authority: string; observed_description_digest: string | null }, []>("SELECT state, request_authority, observed_description_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
-        ).get(),
-    ).toEqual({ state: "QUEUED", request_authority: "assignment", observed_description_digest: secondObservation.observedDescriptionDigest,
+    expect(
+      database.sqlite
+        .query<{ state: string; request_authority: string; observed_description_digest: string | null }, []>(
+          "SELECT state, request_authority, observed_description_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({
+      state: "QUEUED",
+      request_authority: "assignment",
+      observed_description_digest: secondObservation.observedDescriptionDigest,
     });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("edited lifecycle rejects assignment removal observed after the initial check", async () => {
@@ -479,32 +802,69 @@ test("edited lifecycle rejects assignment removal observed after the initial che
     const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
     const secondObservation = createDescriptionObservationV1({ title: "Title", body: "Second" });
     const requestEpoch = "2026-08-25T00:00:00.000Z";
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch,
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
     });
-    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId!, observedDescriptionDigest: firstObservation.observedDescriptionDigest, projectionDigest: firstObservation.projection.projectionDigest,
+    const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
+      observedDescriptionDigest: firstObservation.observedDescriptionDigest,
+      projectionDigest: firstObservation.projection.projectionDigest,
     });
     if (!initial) throw new Error("expected initial automatic job");
     let assignmentChecks = 0;
-    const webhook = { deliveryId: "edited-assignment-removed", event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" }, sender: { login: "owner" },
+    const webhook = {
+      deliveryId: "edited-assignment-removed",
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: configured.externalId },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
+        sender: { login: "owner" },
       },
     };
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, {
-      isReviewRequested: async () => {
-        assignmentChecks += 1;
-        return assignmentChecks === 1 ? { requested: true, requestEpoch } : { requested: false, requestEpoch };
-      },
-      refreshCi: async () => ({ repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: configured.reviewConfigId, status: "PASSED" as const, observedDescriptionDigest: secondObservation.observedDescriptionDigest, projectionDigest: secondObservation.projection.projectionDigest, intentProjection: secondObservation.projection,
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      {
+        isReviewRequested: async () => {
+          assignmentChecks += 1;
+          return assignmentChecks === 1 ? { requested: true, requestEpoch } : { requested: false, requestEpoch };
+        },
+        refreshCi: async () => ({
+          repositoryId: configured.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          reviewConfigId: configured.reviewConfigId,
+          status: "PASSED" as const,
+          observedDescriptionDigest: secondObservation.observedDescriptionDigest,
+          projectionDigest: secondObservation.projection.projectionDigest,
+          intentProjection: secondObservation.projection,
         }),
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-    }, webhook,
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      },
+      webhook,
     );
     expect(assignmentChecks).toBe(2);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 1,
     });
-    expect(database.sqlite.query<{ state: string; observed_description_digest: string | null }, [string]>("SELECT state, observed_description_digest FROM review_jobs WHERE id = ?",
-        ).get(initial.id),
+    expect(
+      database.sqlite
+        .query<{ state: string; observed_description_digest: string | null }, [string]>(
+          "SELECT state, observed_description_digest FROM review_jobs WHERE id = ?",
+        )
+        .get(initial.id),
     ).toEqual({ state: "QUEUED", observed_description_digest: firstObservation.observedDescriptionDigest });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("edited lifecycle does not queue an automatic draft when the authoritative refresh is absent", async () => {
@@ -514,16 +874,34 @@ test("edited lifecycle does not queue an automatic draft when the authoritative 
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll" });
-    const webhook = { deliveryId: "edited-draft", event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha } }, sender: { login: "owner" },
+    const webhook = {
+      deliveryId: "edited-draft",
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: configured.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
+        sender: { login: "owner" },
       },
     };
     expect(githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories))).toBeUndefined();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, { isReviewRequested: async () => true, refreshCi: async () => undefined, executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      }, webhook,
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      {
+        isReviewRequested: async () => true,
+        refreshCi: async () => undefined,
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      },
+      webhook,
     );
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 0,
     });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("edited lifecycle remains ignored and idempotent when assignment is absent", async () => {
@@ -533,44 +911,75 @@ test("edited lifecycle remains ignored and idempotent when assignment is absent"
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     let refreshes = 0;
-    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request" as const, payload: { action: "edited", number: 7, repository: { full_name: configured.externalId }, pull_request: { number: 7, head: { sha: headSha } }, sender: { login: "owner" },
+    const webhook = (deliveryId: string) => ({
+      deliveryId,
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: configured.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
+        sender: { login: "owner" },
       },
     });
-    const runtime = { isReviewRequested: async () => false, refreshCi: async () => { refreshes += 1; return undefined; }, executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    const runtime = {
+      isReviewRequested: async () => false,
+      refreshCi: async () => {
+        refreshes += 1;
+        return undefined;
+      },
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
-    expect(githubWebhookReviewIntent(webhook("edited-no-assignment"), durableGitHubTargets(repositories)),
+    expect(
+      githubWebhookReviewIntent(webhook("edited-no-assignment"), durableGitHubTargets(repositories)),
     ).toBeUndefined();
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-no-assignment"),
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      runtime,
+      webhook("edited-no-assignment"),
     );
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [configured] }, runtime, webhook("edited-no-assignment"),
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [configured] },
+      runtime,
+      webhook("edited-no-assignment"),
     );
     expect(refreshes).toBe(0);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 0,
     });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 test("review-requested webhook persists a fallback card before CI evidence exists", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, {
-      githubLogin: "reviewer",
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-    }, {
-      deliveryId: "review-requested-fallback",
-      event: "pull_request",
-      payload: {
-        action: "review_requested",
-        repository: { full_name: repository.externalId },
-        requested_reviewer: { login: "reviewer" },
-        review_request: { created_at: "2026-08-21T00:00:00.000Z" },
-        pull_request: { number: 7, head: { sha: headSha } },
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
+      {
+        githubLogin: "reviewer",
+        refreshCi: async () => undefined,
+        executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
-    },
+      {
+        deliveryId: "review-requested-fallback",
+        event: "pull_request",
+        payload: {
+          action: "review_requested",
+          repository: { full_name: repository.externalId },
+          requested_reviewer: { login: "reviewer" },
+          review_request: { created_at: "2026-08-21T00:00:00.000Z" },
+          pull_request: { number: 7, head: { sha: headSha } },
+        },
+      },
     );
-    expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, headSha, requestedAt: "2026-08-21T00:00:00.000Z" },
+    expect(repositories.dashboardStatus().requested).toMatchObject([
+      { pullRequestNumber: 7, headSha, requestedAt: "2026-08-21T00:00:00.000Z" },
     ]);
     expect(repositories.dashboardStatus().jobs).toEqual([]);
   } finally {
@@ -582,30 +991,46 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-21T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: "2026-08-21T00:00:00.000Z",
     });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:01:00.000Z",
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-21T00:01:00.000Z",
     });
     repositories.clearReviewRequest(repository.id, 7, "request consumed", headSha);
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, {
-      githubLogin: "reviewer",
-      isReviewRequested: async () => false,
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-    }, {
-      deliveryId: "review-requested-delayed",
-      event: "pull_request",
-      payload: {
-        action: "review_requested",
-        repository: { full_name: repository.externalId },
-        requested_reviewer: { login: "reviewer" },
-        review_request: { created_at: "2026-08-21T00:00:00.000Z" },
-        pull_request: { number: 7, head: { sha: headSha } },
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
+      {
+        githubLogin: "reviewer",
+        isReviewRequested: async () => false,
+        refreshCi: async () => undefined,
+        executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
-    },
+      {
+        deliveryId: "review-requested-delayed",
+        event: "pull_request",
+        payload: {
+          action: "review_requested",
+          repository: { full_name: repository.externalId },
+          requested_reviewer: { login: "reviewer" },
+          review_request: { created_at: "2026-08-21T00:00:00.000Z" },
+          pull_request: { number: 7, head: { sha: headSha } },
+        },
+      },
     );
     expect(repositories.listOpenReviewRequests()).toEqual([]);
-    expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" },
+    expect(repositories.dashboardStatus().cards).toMatchObject([
+      { pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" },
     ]);
   } finally {
     database.close();
@@ -616,7 +1041,12 @@ test("startup preserves completed-first ordering and periodic discovery publishe
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-21T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: "2026-08-21T00:00:00.000Z",
     });
     const order: string[] = [];
     const stop = startDaemonLifecycle(repositories, {
@@ -624,7 +1054,14 @@ test("startup preserves completed-first ordering and periodic discovery publishe
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       discoverCompletedReviews: async () => {
         order.push("completed");
-        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "RESOLVED" as const, reviewState: "APPROVED" as const, submittedAt: "2026-08-21T00:01:00.000Z",
+        return [
+          {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            status: "RESOLVED" as const,
+            reviewState: "APPROVED" as const,
+            submittedAt: "2026-08-21T00:01:00.000Z",
           },
         ];
       },
@@ -637,7 +1074,8 @@ test("startup preserves completed-first ordering and periodic discovery publishe
     });
     await stop.startupReady;
     expect(order.slice(0, 2)).toEqual(["completed", "open"]);
-    expect(repositories.dashboardStatus().cards).toMatchObject([{ pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" },
+    expect(repositories.dashboardStatus().cards).toMatchObject([
+      { pullRequestNumber: 7, kind: "COMPLETED", tag: "APPROVED" },
     ]);
     for (let attempt = 0; attempt < 40 && !order.slice(2).includes("completed"); attempt += 1) await Bun.sleep(5);
     expect(order[2]).toBe("open");
@@ -661,19 +1099,44 @@ test("periodic new-head discovery survives a stale old-head closure observation"
       discoverOpenPullRequests: async () => {
         openCalls += 1;
         const head = openCalls === 1 ? oldHead : newHead;
-        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha, reviewConfigId: repository.reviewConfigId, status: "PENDING" as const, reviewRequestAt: `2026-08-24T00:00:0${openCalls}Z`,
+        return [
+          {
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: head,
+            baseSha,
+            reviewConfigId: repository.reviewConfigId,
+            status: "PENDING" as const,
+            reviewRequestAt: `2026-08-24T00:00:0${openCalls}Z`,
           },
         ];
       },
       discoverCompletedReviews: async () => {
         completedCalls += 1;
-        return completedCalls === 1 ? [] : [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: oldHead, status: "STALE" as const, staleReason: "closed" as const,
+        return completedCalls === 1
+          ? []
+          : [
+              {
+                repositoryId: repository.id,
+                pullRequestNumber: 7,
+                headSha: oldHead,
+                status: "STALE" as const,
+                staleReason: "closed" as const,
               },
             ];
       },
-      refreshCi: async (_configured, _pullRequestNumber, headSha) => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, reviewConfigId: repository.reviewConfigId, status: "PENDING" as const, running: true,
+      refreshCi: async (_configured, _pullRequestNumber, headSha) => ({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        status: "PENDING" as const,
+        running: true,
       }),
-      reconcileClosedPullRequest: async (_configured, _pullRequestNumber, _status, headSha) => { reconciledHeads.push(headSha); },
+      reconcileClosedPullRequest: async (_configured, _pullRequestNumber, _status, headSha) => {
+        reconciledHeads.push(headSha);
+      },
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
       reconciliationIntervalMs: 10,
       reviewPollIntervalMs: 60_000,
@@ -694,16 +1157,35 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
     repositories.upsertRepository(repository);
     let releaseExecution: (() => void) | undefined;
     let executionStarted!: () => void;
-    const started = new Promise<void>((resolve) => { executionStarted = resolve; });
+    const started = new Promise<void>((resolve) => {
+      executionStarted = resolve;
+    });
     const runtime = {
-      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2026-08-21T00:00:00.000Z", baseSha, reviewConfigId: repository.reviewConfigId,
+      discoverOpenPullRequests: async () => [
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PENDING" as const,
+          reviewRequestAt: "2026-08-21T00:00:00.000Z",
+          baseSha,
+          reviewConfigId: repository.reviewConfigId,
         },
       ],
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId, ...reviewDescriptionIdentity,
+      refreshCi: async () => ({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "PASSED" as const,
+        baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        ...reviewDescriptionIdentity,
       }),
       executeReview: async () => {
         executionStarted();
-        await new Promise<void>((resolve) => { releaseExecution = resolve; });
+        await new Promise<void>((resolve) => {
+          releaseExecution = resolve;
+        });
         return { verdict: "APPROVED" as const, detail: {} };
       },
       reconciliationIntervalMs: 60_000,
@@ -712,10 +1194,15 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
     const stop = startDaemonLifecycle(repositories, runtime, dispatchPassedReview(repositories));
     await stop.startupReady;
     await started;
-    expect(repositories.dashboardStatus().jobs).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" },
+    expect(repositories.dashboardStatus().jobs).toMatchObject([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha, state: "RUNNING" },
     ]);
-    expect(database.sqlite.query<{ last_success_at: string | null }, [string, string]>("SELECT last_success_at FROM discovery_health WHERE repository_id = ? AND component = ?",
-        ).get(repository.id, "ci"),
+    expect(
+      database.sqlite
+        .query<{ last_success_at: string | null }, [string, string]>(
+          "SELECT last_success_at FROM discovery_health WHERE repository_id = ? AND component = ?",
+        )
+        .get(repository.id, "ci"),
     ).toMatchObject({ last_success_at: expect.any(String) });
     releaseExecution?.();
     await stop();
@@ -729,24 +1216,48 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: "2999-01-01T00:00:00.000Z",
     });
     let refreshes = 0;
     let releaseExecution: (() => void) | undefined;
     let executionStarted!: () => void;
-    const started = new Promise<void>((resolve) => { executionStarted = resolve; });
+    const started = new Promise<void>((resolve) => {
+      executionStarted = resolve;
+    });
     const runtime = {
-      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2999-01-01T00:00:00.000Z", baseSha, reviewConfigId: repository.reviewConfigId,
+      discoverOpenPullRequests: async () => [
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PENDING" as const,
+          reviewRequestAt: "2999-01-01T00:00:00.000Z",
+          baseSha,
+          reviewConfigId: repository.reviewConfigId,
         },
       ],
       refreshCi: async () => {
         refreshes += 1;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, baseSha, reviewConfigId: repository.reviewConfigId, ...reviewDescriptionIdentity,
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PASSED" as const,
+          baseSha,
+          reviewConfigId: repository.reviewConfigId,
+          ...reviewDescriptionIdentity,
         };
       },
       executeReview: async () => {
         executionStarted();
-        await new Promise<void>((resolve) => { releaseExecution = resolve; });
+        await new Promise<void>((resolve) => {
+          releaseExecution = resolve;
+        });
         return { verdict: "APPROVED" as const, detail: {} };
       },
       reconciliationIntervalMs: 60_000,
@@ -775,24 +1286,46 @@ test("current review request admits a failed CI observation when passed CI is di
     if (!claimed?.claimToken) throw new Error("expected prior job claim");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "prior failed attempt");
     repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED");
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: "2999-01-01T00:00:00.000Z",
     });
     let releaseExecution: (() => void) | undefined;
     let executionStarted!: () => void;
-    const started = new Promise<void>((resolve) => { executionStarted = resolve; });
+    const started = new Promise<void>((resolve) => {
+      executionStarted = resolve;
+    });
     let refreshes = 0;
     const runtime = {
-      discoverOpenPullRequests: async () => [{ repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "PENDING" as const, reviewRequestAt: "2999-01-01T00:00:00.000Z", baseSha, reviewConfigId: configured.reviewConfigId,
+      discoverOpenPullRequests: async () => [
+        {
+          repositoryId: configured.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PENDING" as const,
+          reviewRequestAt: "2999-01-01T00:00:00.000Z",
+          baseSha,
+          reviewConfigId: configured.reviewConfigId,
         },
       ],
       refreshCi: async () => {
         refreshes += 1;
-        return { repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "FAILED" as const, ...reviewObservationIdentity(configured.id, 7, headSha, baseSha, configured.reviewConfigId!),
+        return {
+          repositoryId: configured.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "FAILED" as const,
+          ...reviewObservationIdentity(configured.id, 7, headSha, baseSha, configured.reviewConfigId!),
         };
       },
       executeReview: async () => {
         executionStarted();
-        await new Promise<void>((resolve) => { releaseExecution = resolve; });
+        await new Promise<void>((resolve) => {
+          releaseExecution = resolve;
+        });
         return { verdict: "APPROVED" as const, detail: {} };
       },
       reconciliationIntervalMs: 60_000,
@@ -825,32 +1358,42 @@ test("stale pull request webhooks preserve the current head's pending CI observa
       },
     };
 
-    await dispatchDaemonWebhook(repositories, { providers: {}, repositories: [{ ...repository, useWebhook: true }] }, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-    }, webhook,
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [{ ...repository, useWebhook: true }] },
+      {
+        refreshCi: async () => undefined,
+        executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+      },
+      webhook,
     );
 
-    expect(repositories.listPendingCiObservations()).toEqual([{
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha: currentHead,
-    },
+    expect(repositories.listPendingCiObservations()).toEqual([
+      {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: currentHead,
+      },
     ]);
   } finally {
     database.close();
   }
 });
 test("pull-request webhook identifies an opted-in repository by GitHub full_name", () => {
-  const config: ParangConfig = { providers: {}, repositories: [{ ...repository, externalId: "acme/widget", useWebhook: true }],
+  const config: ParangConfig = {
+    providers: {},
+    repositories: [{ ...repository, externalId: "acme/widget", useWebhook: true }],
   };
 
-  expect(interpretGitHubPullRequestEvent(config.repositories, {
-    deliveryId: "delivery-full-name",
-    event: "pull_request",
-    payload: { repository: { id: 987, full_name: "acme/widget" }, pull_request: { number: 7, head: { sha: headSha } },
+  expect(
+    interpretGitHubPullRequestEvent(config.repositories, {
+      deliveryId: "delivery-full-name",
+      event: "pull_request",
+      payload: {
+        repository: { id: 987, full_name: "acme/widget" },
+        pull_request: { number: 7, head: { sha: headSha } },
       },
-  }),
+    }),
   ).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha });
 });
 test("webhook dispatch honors production repository add and removal lifecycle", async () => {
@@ -863,17 +1406,29 @@ test("webhook dispatch honors production repository add and removal lifecycle", 
     const runtime = {
       refreshCi: async () => {
         calls.push("refresh");
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" as const, ...reviewIdentity,
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PASSED" as const,
+          ...reviewIdentity,
         };
       },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
-    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+    const webhook = (deliveryId: string) => ({
+      deliveryId,
+      event: "pull_request",
+      payload: {
+        repository: { id: repository.externalId, full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
       },
     });
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("added"));
-    expect(database.sqlite.query<{ status: string }, [string]>(
-      "SELECT status FROM ci_snapshots WHERE repository_id = ?").get(repository.id),
+    expect(
+      database.sqlite
+        .query<{ status: string }, [string]>("SELECT status FROM ci_snapshots WHERE repository_id = ?")
+        .get(repository.id),
     ).toEqual({ status: "PASSED" });
     expect(repositories.removeRepository(repository.id)).toBeTrue();
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("removed"));
@@ -901,11 +1456,17 @@ test("a failed webhook delivery remains eligible for an identical retry", async 
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       diagnose: () => {},
     };
-    const webhook = { deliveryId: "delivery-retry", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+    const webhook = {
+      deliveryId: "delivery-retry",
+      event: "pull_request",
+      payload: {
+        repository: { id: repository.externalId, full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
       },
     };
 
-    await expect(dispatchDaemonWebhook(repositories, config, runtime, webhook)).rejects.toThrow("transient review failure",
+    await expect(dispatchDaemonWebhook(repositories, config, runtime, webhook)).rejects.toThrow(
+      "transient review failure",
     );
     await dispatchDaemonWebhook(repositories, config, runtime, webhook);
 
@@ -920,24 +1481,48 @@ test("PENDING webhook observation schedules no review until a PASSED observation
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-25T00:00:00.000Z", requestEpoch: "2026-08-25T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "webhook",
+      requestedAt: "2026-08-25T00:00:00.000Z",
+      requestEpoch: "2026-08-25T00:00:00.000Z",
     });
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
     const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
     const runtime = {
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: statuses.shift() ?? "PASSED", ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!),
+      refreshCi: async () => ({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: statuses.shift() ?? "PASSED",
+        ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!),
       }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
-    const webhook = (deliveryId: string) => ({ deliveryId, event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+    const webhook = (deliveryId: string) => ({
+      deliveryId,
+      event: "pull_request",
+      payload: {
+        repository: { id: repository.externalId, full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
       },
     });
 
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-pending"));
     expect(repositories.claimNextReviewJob()).toBeNull();
-    await dispatchDaemonWebhook(repositories, config, runtime, webhook("delivery-passed"), dispatchPassedReview(repositories),
+    await dispatchDaemonWebhook(
+      repositories,
+      config,
+      runtime,
+      webhook("delivery-passed"),
+      dispatchPassedReview(repositories),
     );
-    expect(repositories.claimNextReviewJob()).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 7, headSha,
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
     });
   } finally {
     database.close();
@@ -949,20 +1534,57 @@ test("production PASSED callback binds a PENDING-to-PASSED admission to its fres
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch, requestEpoch,
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
     });
     repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING");
     const ciFingerprint = "1".repeat(64);
-    await createProductionPassedReviewDispatcher(repositories, "2".repeat(64))({
+    await createProductionPassedReviewDispatcher(
+      repositories,
+      "2".repeat(64),
+    )({
       ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!),
-      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED", sourceUrl: "https://ci.example/passed", reviewRequestAt: requestEpoch, ciFingerprint,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED",
+      sourceUrl: "https://ci.example/passed",
+      reviewRequestAt: requestEpoch,
+      ciFingerprint,
     });
 
-    const snapshot = database.sqlite.query<{ id: string; status: string; authorization_fingerprint: string | null }, []>("SELECT id, status, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get();
-    const job = database.sqlite.query<{ ciSnapshotId: string; ciFingerprint: string | null; policyDigest: string | null; requestEpoch: string | null; requestAuthority: string }, []>("SELECT ci_snapshot_id AS ciSnapshotId, ci_fingerprint AS ciFingerprint, policy_digest AS policyDigest, request_epoch AS requestEpoch, request_authority AS requestAuthority FROM review_jobs").get();
+    const snapshot = database.sqlite
+      .query<{ id: string; status: string; authorization_fingerprint: string | null }, []>(
+        "SELECT id, status, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+    const job = database.sqlite
+      .query<
+        {
+          ciSnapshotId: string;
+          ciFingerprint: string | null;
+          policyDigest: string | null;
+          requestEpoch: string | null;
+          requestAuthority: string;
+        },
+        []
+      >(
+        "SELECT ci_snapshot_id AS ciSnapshotId, ci_fingerprint AS ciFingerprint, policy_digest AS policyDigest, request_epoch AS requestEpoch, request_authority AS requestAuthority FROM review_jobs",
+      )
+      .get();
     if (!job) throw new Error("fresh PASSED snapshot did not enqueue a job");
     expect(snapshot).toEqual({ id: job?.ciSnapshotId, status: "PASSED", authorization_fingerprint: ciFingerprint });
-    expect(job).toMatchObject({ ciFingerprint: expect.any(String), policyDigest: "2".repeat(64), requestEpoch, requestAuthority: "assignment" });
+    expect(job).toMatchObject({
+      ciFingerprint: expect.any(String),
+      policyDigest: "2".repeat(64),
+      requestEpoch,
+      requestAuthority: "assignment",
+    });
     expect(job?.ciFingerprint).not.toBe(ciFingerprint);
   } finally {
     database.close();
@@ -974,26 +1596,90 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: requestEpoch, requestEpoch,
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
     });
     const dispatcher = createProductionPassedReviewDispatcher(repositories, "3".repeat(64));
     const first = createDescriptionObservationV1({ title: "First title", body: "First body" });
     const second = createDescriptionObservationV1({ title: "Second title", body: "Second body" });
     await dispatcher({
-      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED", reviewRequestAt: requestEpoch, ciFingerprint: "4".repeat(64), baseSha, reviewConfigId: repository.reviewConfigId,
-      snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, observedDescriptionDigest: first.observedDescriptionDigest }), observedDescriptionDigest: first.observedDescriptionDigest, projectionDigest: first.projection.projectionDigest, intentProjection: first.projection,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED",
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "4".repeat(64),
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: first.observedDescriptionDigest,
+      }),
+      observedDescriptionDigest: first.observedDescriptionDigest,
+      projectionDigest: first.projection.projectionDigest,
+      intentProjection: first.projection,
     });
     await dispatcher({
-      repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED", reviewRequestAt: requestEpoch, ciFingerprint: "5".repeat(64), baseSha, reviewConfigId: repository.reviewConfigId,
-      snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, observedDescriptionDigest: second.observedDescriptionDigest }), observedDescriptionDigest: second.observedDescriptionDigest, projectionDigest: second.projection.projectionDigest, intentProjection: second.projection,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED",
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "5".repeat(64),
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: second.observedDescriptionDigest,
+      }),
+      observedDescriptionDigest: second.observedDescriptionDigest,
+      projectionDigest: second.projection.projectionDigest,
+      intentProjection: second.projection,
     });
 
-    const snapshot = database.sqlite.query<{ id: string; authorization_fingerprint: string | null }, []>("SELECT id, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get();
-    const job = database.sqlite.query<{ ciSnapshotId: string; ciFingerprint: string | null; policyDigest: string | null; observedDescriptionDigest: string | null; projectionDigest: string | null; requestAuthority: string }, []>("SELECT ci_snapshot_id AS ciSnapshotId, ci_fingerprint AS ciFingerprint, policy_digest AS policyDigest, observed_description_digest AS observedDescriptionDigest, projection_digest AS projectionDigest, request_authority AS requestAuthority FROM review_jobs").get();
+    const snapshot = database.sqlite
+      .query<{ id: string; authorization_fingerprint: string | null }, []>(
+        "SELECT id, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+    const job = database.sqlite
+      .query<
+        {
+          ciSnapshotId: string;
+          ciFingerprint: string | null;
+          policyDigest: string | null;
+          observedDescriptionDigest: string | null;
+          projectionDigest: string | null;
+          requestAuthority: string;
+        },
+        []
+      >(
+        "SELECT ci_snapshot_id AS ciSnapshotId, ci_fingerprint AS ciFingerprint, policy_digest AS policyDigest, observed_description_digest AS observedDescriptionDigest, projection_digest AS projectionDigest, request_authority AS requestAuthority FROM review_jobs",
+      )
+      .get();
     if (!job) throw new Error("changed PASSED snapshot did not enqueue a job");
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 1,
+    });
     expect(snapshot).toEqual({ id: job?.ciSnapshotId, authorization_fingerprint: "5".repeat(64) });
-    expect(job).toMatchObject({ ciFingerprint: "5".repeat(64), policyDigest: "3".repeat(64), observedDescriptionDigest: second.observedDescriptionDigest, projectionDigest: second.projection.projectionDigest, requestAuthority: "assignment" });
+    expect(job).toMatchObject({
+      ciFingerprint: "5".repeat(64),
+      policyDigest: "3".repeat(64),
+      observedDescriptionDigest: second.observedDescriptionDigest,
+      projectionDigest: second.projection.projectionDigest,
+      requestAuthority: "assignment",
+    });
   } finally {
     database.close();
   }
@@ -1007,20 +1693,25 @@ test("daemon periodically refreshes a PASSED exact head while its review remains
     let executions = 0;
     repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     let releaseExecution!: () => void;
-    const executionHeld = new Promise<void>((resolve) => { releaseExecution = resolve; });
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => {
-        refreshes += 1;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity };
+    const executionHeld = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
+    const stop = startDaemonLifecycle(
+      repositories,
+      {
+        refreshCi: async () => {
+          refreshes += 1;
+          return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED", ...reviewIdentity };
+        },
+        executeReview: async () => {
+          executions += 1;
+          await executionHeld;
+          return { verdict: "APPROVED", detail: {} };
+        },
+        reconciliationIntervalMs: 5,
+        reviewPollIntervalMs: 1_000,
       },
-      executeReview: async () => {
-        executions += 1;
-        await executionHeld;
-        return { verdict: "APPROVED", detail: {} };
-      },
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 1_000,
-    }, dispatchPassedReview(repositories),
+      dispatchPassedReview(repositories),
     );
 
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1063,7 +1754,8 @@ test("daemon startup refreshes discovered pull requests on every startup", async
 
     expect(discoveries).toBe(2);
     expect(refreshes).toBe(2);
-    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 7, headSha, reviewRequestAt: expect.any(String) },
+    expect(repositories.listPendingCiObservations()).toEqual([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha, reviewRequestAt: expect.any(String) },
     ]);
   } finally {
     database.close();
@@ -1087,9 +1779,11 @@ test("successful request discovery durably cancels an explicitly unrequested que
     await stop.startupReady;
     await stop();
 
-    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id),
-    )
-      .toEqual({ state: "CANCELLED", error: "request_not_active" });
+    expect(
+      database.sqlite
+        .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    ).toEqual({ state: "CANCELLED", error: "request_not_active" });
     expect(repositories.dashboardStatus().jobs).toEqual([]);
   } finally {
     database.close();
@@ -1101,13 +1795,24 @@ test("successful request discovery does not cancel an explicitly manual job", as
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const snapshotId = repositories.recordCiSnapshot(repository.id, 4713, headSha, "PASSED");
-    const job = repositories.enqueueReviewForPassedHead(repository.id, 4713, headSha, reviewIdentity, snapshotId, true, 0, "manual",
+    const job = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      4713,
+      headSha,
+      reviewIdentity,
+      snapshotId,
+      true,
+      0,
+      "manual",
     );
     if (!job) throw new Error("expected a manual review job");
     let assignmentChecks = 0;
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => [],
-      isReviewRequested: async () => { assignmentChecks += 1; return false; },
+      isReviewRequested: async () => {
+        assignmentChecks += 1;
+        return false;
+      },
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -1116,7 +1821,9 @@ test("successful request discovery does not cancel an explicitly manual job", as
     await stop.startupReady;
     await stop();
     expect(assignmentChecks).toBe(0);
-    const stored = database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id);
+    const stored = database.sqlite
+      .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+      .get(job.id);
     expect(stored?.error).not.toBe("request_not_active");
   } finally {
     database.close();
@@ -1128,14 +1835,24 @@ test("successful request discovery preserves a job with positive exact-head requ
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.setDashboardConcurrencyTarget(1);
-    const blocker = repositories.recordCiAndEnqueue(repository.id, 999, "9".repeat(40), "PASSED", undefined, reviewIdentity,
+    const blocker = repositories.recordCiAndEnqueue(
+      repository.id,
+      999,
+      "9".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
     );
     const job = repositories.recordCiAndEnqueue(repository.id, 4712, headSha, "PASSED", undefined, reviewIdentity);
     if (!blocker || !job) throw new Error("expected queued review jobs");
     let entered!: () => void;
     let release!: () => void;
-    const enteredDiscovery = new Promise<void>((resolve) => { entered = resolve; });
-    const releaseDiscovery = new Promise<void>((resolve) => { release = resolve; });
+    const enteredDiscovery = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const releaseDiscovery = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => {
         entered();
@@ -1154,9 +1871,11 @@ test("successful request discovery preserves a job with positive exact-head requ
     await stop.startupReady;
     await stop();
 
-    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id),
-    )
-      .toEqual({ state: "QUEUED", error: null });
+    expect(
+      database.sqlite
+        .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    ).toEqual({ state: "QUEUED", error: null });
   } finally {
     database.close();
   }
@@ -1167,18 +1886,34 @@ test("request-evidence errors, including rate limits, preserve active jobs", asy
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.setDashboardConcurrencyTarget(1);
-    const blocker = repositories.recordCiAndEnqueue(repository.id, 999, "9".repeat(40), "PASSED", undefined, reviewIdentity,
+    const blocker = repositories.recordCiAndEnqueue(
+      repository.id,
+      999,
+      "9".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
     );
     const errorHead = "e".repeat(40);
     const rateHead = "f".repeat(40);
-    const errorJob = repositories.recordCiAndEnqueue(repository.id, 4712, errorHead, "PASSED", undefined, reviewIdentity,
+    const errorJob = repositories.recordCiAndEnqueue(
+      repository.id,
+      4712,
+      errorHead,
+      "PASSED",
+      undefined,
+      reviewIdentity,
     );
     const rateJob = repositories.recordCiAndEnqueue(repository.id, 4713, rateHead, "PASSED", undefined, reviewIdentity);
     if (!blocker || !errorJob || !rateJob) throw new Error("expected queued review jobs");
     let entered!: () => void;
     let release!: () => void;
-    const enteredDiscovery = new Promise<void>((resolve) => { entered = resolve; });
-    const releaseDiscovery = new Promise<void>((resolve) => { release = resolve; });
+    const enteredDiscovery = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const releaseDiscovery = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => {
         entered();
@@ -1201,9 +1936,11 @@ test("request-evidence errors, including rate limits, preserve active jobs", asy
     await stop.startupReady;
     await stop();
 
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(errorJob.id),
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(errorJob.id),
     ).toEqual({ state: "QUEUED" });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(rateJob.id),
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(rateJob.id),
     ).toEqual({ state: "QUEUED" });
   } finally {
     database.close();
@@ -1219,9 +1956,11 @@ test("request cleanup cancels only the stale exact head when a pull request is r
     const stale = repositories.recordCiAndEnqueue(repository.id, 4712, staleHead, "PASSED", undefined, reviewIdentity);
     if (!stale) throw new Error("expected a queued stale review job");
     const stop = startDaemonLifecycle(repositories, {
-      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 4712, headSha: currentHead, status: "PENDING" as const },
+      discoverOpenPullRequests: async () => [
+        { repositoryId: repository.id, pullRequestNumber: 4712, headSha: currentHead, status: "PENDING" as const },
       ],
-      isReviewRequested: async (_configured, _pullRequestNumber, observedHeadSha) => observedHeadSha.toLowerCase() === currentHead,
+      isReviewRequested: async (_configured, _pullRequestNumber, observedHeadSha) =>
+        observedHeadSha.toLowerCase() === currentHead,
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconciliationIntervalMs: 60_000,
@@ -1230,9 +1969,11 @@ test("request cleanup cancels only the stale exact head when a pull request is r
     await stop.startupReady;
     await stop();
 
-    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(stale.id),
-    )
-      .toEqual({ state: "CANCELLED", error: "request_not_active" });
+    expect(
+      database.sqlite
+        .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+        .get(stale.id),
+    ).toEqual({ state: "CANCELLED", error: "request_not_active" });
   } finally {
     database.close();
   }
@@ -1246,8 +1987,12 @@ test("request cleanup durably cancels and aborts a stale running job", async () 
     if (!job) throw new Error("expected a queued review job");
     let entered!: () => void;
     let release!: () => void;
-    const enteredDiscovery = new Promise<void>((resolve) => { entered = resolve; });
-    const releaseDiscovery = new Promise<void>((resolve) => { release = resolve; });
+    const enteredDiscovery = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const releaseDiscovery = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const aborts: string[] = [];
     const stop = startDaemonLifecycle(repositories, {
       discoverOpenPullRequests: async () => {
@@ -1259,10 +2004,13 @@ test("request cleanup durably cancels and aborts a stale running job", async () 
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       abortReviewJob: (jobId, reason) => {
-        expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?",
-            ).get(jobId),
-        )
-          .toEqual({ state: "CANCELLED", error: "request_not_active" });
+        expect(
+          database.sqlite
+            .query<{ state: string; error: string | null }, [string]>(
+              "SELECT state, error FROM review_jobs WHERE id = ?",
+            )
+            .get(jobId),
+        ).toEqual({ state: "CANCELLED", error: "request_not_active" });
         void reason;
         aborts.push(jobId);
       },
@@ -1276,9 +2024,11 @@ test("request cleanup durably cancels and aborts a stale running job", async () 
     await stop();
 
     expect(aborts).toEqual([job.id]);
-    expect(database.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id),
-    )
-      .toEqual({ state: "CANCELLED", error: "request_not_active" });
+    expect(
+      database.sqlite
+        .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    ).toEqual({ state: "CANCELLED", error: "request_not_active" });
   } finally {
     database.close();
   }
@@ -1289,37 +2039,54 @@ test("daemon periodically discovers newly enabled repositories without duplicati
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const addedRepository = { ...repository, id: "repo-2", externalId: "456", name: "new-widget" };
-    const disabledRepository = { ...repository, id: "repo-3", externalId: "789", name: "disabled-widget", enabled: false,
+    const disabledRepository = {
+      ...repository,
+      id: "repo-3",
+      externalId: "789",
+      name: "disabled-widget",
+      enabled: false,
     };
     let startupDiscovered!: () => void;
     let addedRefreshed!: () => void;
-    const startupDiscovery = new Promise<void>((resolve) => { startupDiscovered = resolve; });
-    const addedRefresh = new Promise<void>((resolve) => { addedRefreshed = resolve; });
+    const startupDiscovery = new Promise<void>((resolve) => {
+      startupDiscovered = resolve;
+    });
+    const addedRefresh = new Promise<void>((resolve) => {
+      addedRefreshed = resolve;
+    });
     const discoveredRepositoryIds: string[] = [];
     let addedRefreshes = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      discoverOpenPullRequests: async (configured) => {
-        discoveredRepositoryIds.push(configured.id);
-        if (configured.id === repository.id) {
-          startupDiscovered();
-          return [];
-        }
-        return configured.id === addedRepository.id
-          ? [{ repositoryId: configured.id, pullRequestNumber: 8, headSha, status: "PENDING" as const }]
-          : [];
-      },
-      refreshCi: async (configured, pullRequestNumber, observedHeadSha) => {
-        if (configured.id !== addedRepository.id) return undefined;
-        addedRefreshes += 1;
-        if (addedRefreshes > 1) return undefined;
-        addedRefreshed();
-        return { repositoryId: configured.id, pullRequestNumber, headSha: observedHeadSha, status: "PASSED" as const, ...reviewIdentity,
+    const stop = startDaemonLifecycle(
+      repositories,
+      {
+        discoverOpenPullRequests: async (configured) => {
+          discoveredRepositoryIds.push(configured.id);
+          if (configured.id === repository.id) {
+            startupDiscovered();
+            return [];
+          }
+          return configured.id === addedRepository.id
+            ? [{ repositoryId: configured.id, pullRequestNumber: 8, headSha, status: "PENDING" as const }]
+            : [];
+        },
+        refreshCi: async (configured, pullRequestNumber, observedHeadSha) => {
+          if (configured.id !== addedRepository.id) return undefined;
+          addedRefreshes += 1;
+          if (addedRefreshes > 1) return undefined;
+          addedRefreshed();
+          return {
+            repositoryId: configured.id,
+            pullRequestNumber,
+            headSha: observedHeadSha,
+            status: "PASSED" as const,
+            ...reviewIdentity,
           };
+        },
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+        reconciliationIntervalMs: 5,
+        reviewPollIntervalMs: 60_000,
       },
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 60_000,
-    }, dispatchPassedReview(repositories),
+      dispatchPassedReview(repositories),
     );
     await startupDiscovery;
     repositories.upsertRepository(addedRepository);
@@ -1329,9 +2096,11 @@ test("daemon periodically discovers newly enabled repositories without duplicati
 
     expect(discoveredRepositoryIds).toContain(addedRepository.id);
     expect(discoveredRepositoryIds).not.toContain(disabledRepository.id);
-    expect(repositories.listPendingCiObservations()).toEqual([{ repositoryId: addedRepository.id, pullRequestNumber: 8, headSha, reviewRequestAt: expect.any(String) },
+    expect(repositories.listPendingCiObservations()).toEqual([
+      { repositoryId: addedRepository.id, pullRequestNumber: 8, headSha, reviewRequestAt: expect.any(String) },
     ]);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1,
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({
+      count: 1,
     });
 
     await stop();
@@ -1365,7 +2134,8 @@ test("tracked closed exact head is cancelled before checks and removed from poll
 
     expect(refreshes).toBe(1);
     expect(repositories.listPendingCiObservations()).toEqual([]);
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id),
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id),
     ).toEqual({ state: "CANCELLED" });
   } finally {
     database.close();
@@ -1378,9 +2148,12 @@ test("malformed startup discovery fails closed", async () => {
     repositories.upsertRepository(repository);
     const diagnostics: unknown[] = [];
     const stop = startDaemonLifecycle(repositories, {
-      discoverOpenPullRequests: async () => [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: "not-a-sha", status: "PENDING" as const },
+      discoverOpenPullRequests: async () => [
+        { repositoryId: repository.id, pullRequestNumber: 7, headSha: "not-a-sha", status: "PENDING" as const },
       ],
-      refreshCi: async () => { throw new Error("malformed discovery must not refresh"); },
+      refreshCi: async () => {
+        throw new Error("malformed discovery must not refresh");
+      },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
       reconciliationIntervalMs: 60_000,
@@ -1422,13 +2195,27 @@ test("production refresh persists a closed exact head without querying checks", 
         }
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ number: 7, headRefOid: headSha, baseRefOid: baseSha, baseRefName: "main", title: "", body: "", author: { login: "contributor" }, state: "CLOSED", isDraft: false, mergeable: "MERGEABLE",
+          stdout: JSON.stringify({
+            number: 7,
+            headRefOid: headSha,
+            baseRefOid: baseSha,
+            baseRefName: "main",
+            title: "",
+            body: "",
+            author: { login: "contributor" },
+            state: "CLOSED",
+            isDraft: false,
+            mergeable: "MERGEABLE",
           }),
           stderr: "",
         };
       },
     });
-    expect(await runtime.refreshCi(repository, 7, headSha)).toEqual({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "CANCELLED",
+    expect(await runtime.refreshCi(repository, 7, headSha)).toEqual({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "CANCELLED",
     });
     expect(checkQueries).toBe(0);
   } finally {
@@ -1444,13 +2231,22 @@ test("a fresh daemon instance does not resurrect a repository removed from SQLit
 
     const freshDaemon = new Repositories(database);
     let refreshes = 0;
-    await dispatchDaemonWebhook(freshDaemon, { providers: {}, repositories: [repository] }, {
-      refreshCi: async () => {
-        refreshes += 1;
-        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
+    await dispatchDaemonWebhook(
+      freshDaemon,
+      { providers: {}, repositories: [repository] },
+      {
+        refreshCi: async () => {
+          refreshes += 1;
+          return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PASSED" };
+        },
+        executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
       },
-      executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-    }, { deliveryId: "stale-toml", event: "pull_request", payload: { repository: { id: repository.externalId, full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+      {
+        deliveryId: "stale-toml",
+        event: "pull_request",
+        payload: {
+          repository: { id: repository.externalId, full_name: repository.externalId },
+          pull_request: { number: 7, head: { sha: headSha } },
         },
       },
     );
@@ -1476,9 +2272,13 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
       return heartbeatReviewJob(jobId, claimToken, leaseMs);
     };
     let beginExecution!: () => void;
-    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    const executionStarted = new Promise<void>((resolve) => {
+      beginExecution = resolve;
+    });
     let releaseExecution!: () => void;
-    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const execution = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
     const diagnostics: unknown[] = [];
     const aborts: Array<{ jobId: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
@@ -1508,9 +2308,12 @@ test("daemon heartbeat stops benignly when CI revokes a held review claim", asyn
     releaseExecution();
     await stop();
 
-    expect(database.sqlite.query<{ state: string; finished_at: string | null }, [string]>(
-      "SELECT state, finished_at FROM review_jobs WHERE id = ?",
-    ).get(queued!.id),
+    expect(
+      database.sqlite
+        .query<{ state: string; finished_at: string | null }, [string]>(
+          "SELECT state, finished_at FROM review_jobs WHERE id = ?",
+        )
+        .get(queued!.id),
     ).toMatchObject({ state: "CANCELLED" });
   } finally {
     database.close();
@@ -1526,20 +2329,32 @@ test("daemon heartbeat aborts held execution when the requested head supersedes 
     const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
     expect(queued).not.toBeNull();
     let beginExecution!: () => void;
-    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    const executionStarted = new Promise<void>((resolve) => {
+      beginExecution = resolve;
+    });
     let releaseExecution!: () => void;
-    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const execution = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
     const aborts: Array<{ jobId: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
-      executeReview: async () => { beginExecution(); await execution; return { verdict: "APPROVED", detail: {} }; },
+      executeReview: async () => {
+        beginExecution();
+        await execution;
+        return { verdict: "APPROVED", detail: {} };
+      },
       abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
       reviewHeartbeatIntervalMs: 1,
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
     });
     await executionStarted;
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: "d".repeat(40), source: "poll",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "d".repeat(40),
+      source: "poll",
     });
     for (let attempt = 0; attempt < 20 && aborts.length === 0; attempt += 1) await Bun.sleep(2);
     expect(aborts).toEqual([{ jobId: queued!.id, reason: "review claim revoked" }]);
@@ -1559,13 +2374,21 @@ test("daemon heartbeat aborts held execution when its review request is cleared"
     const queued = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewIdentity);
     expect(queued).not.toBeNull();
     let beginExecution!: () => void;
-    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    const executionStarted = new Promise<void>((resolve) => {
+      beginExecution = resolve;
+    });
     let releaseExecution!: () => void;
-    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const execution = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
     const aborts: Array<{ jobId: string; reason: string }> = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
-      executeReview: async () => { beginExecution(); await execution; return { verdict: "APPROVED", detail: {} }; },
+      executeReview: async () => {
+        beginExecution();
+        await execution;
+        return { verdict: "APPROVED", detail: {} };
+      },
       abortReviewJob: (jobId, reason) => aborts.push({ jobId, reason }),
       reviewHeartbeatIntervalMs: 1,
       reconciliationIntervalMs: 60_000,
@@ -1590,9 +2413,13 @@ test("daemon diagnoses an expired heartbeat lease without leaking from its timer
     expect(queued).not.toBeNull();
 
     let beginExecution!: () => void;
-    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    const executionStarted = new Promise<void>((resolve) => {
+      beginExecution = resolve;
+    });
     let releaseExecution!: () => void;
-    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const execution = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
     const diagnostics: unknown[] = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
@@ -1608,11 +2435,15 @@ test("daemon diagnoses an expired heartbeat lease without leaking from its timer
     });
 
     await executionStarted;
-    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", queued!.id);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", queued!.id);
     for (let attempt = 0; attempt < 20 && diagnostics.length === 0; attempt += 1) await Bun.sleep(2);
 
     expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]).toMatchObject({ component: "review-worker", error: expect.objectContaining({ message: `Review job ${queued!.id} lease expired` }),
+    expect(diagnostics[0]).toMatchObject({
+      component: "review-worker",
+      error: expect.objectContaining({ message: `Review job ${queued!.id} lease expired` }),
     });
     releaseExecution();
     await stop();
@@ -1636,9 +2467,13 @@ test("daemon diagnoses a live-claim heartbeat failure without throwing from its 
       return heartbeatReviewJob(jobId, claimToken, leaseMs);
     };
     let beginExecution!: () => void;
-    const executionStarted = new Promise<void>((resolve) => { beginExecution = resolve; });
+    const executionStarted = new Promise<void>((resolve) => {
+      beginExecution = resolve;
+    });
     let releaseExecution!: () => void;
-    const execution = new Promise<void>((resolve) => { releaseExecution = resolve; });
+    const execution = new Promise<void>((resolve) => {
+      releaseExecution = resolve;
+    });
     const diagnostics: unknown[] = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
@@ -1657,7 +2492,9 @@ test("daemon diagnoses a live-claim heartbeat failure without throwing from its 
     for (let attempt = 0; attempt < 20 && diagnostics.length === 0; attempt += 1) await Bun.sleep(2);
 
     expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]).toMatchObject({ component: "review-worker", error: expect.objectContaining({ message: "heartbeat storage failure" }),
+    expect(diagnostics[0]).toMatchObject({
+      component: "review-worker",
+      error: expect.objectContaining({ message: "heartbeat storage failure" }),
     });
     releaseExecution();
     await stop();
@@ -1676,10 +2513,18 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
       if (!claimed?.claimToken) throw new Error("expected claimed review");
       repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
     };
-    const runtime = { refreshCi: async () => undefined, executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    const runtime = {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const review = (deliveryId: string, action: string, state: string, commit = headSha) => ({
-      deliveryId, event: "pull_request_review", payload: { action, repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } }, review: { state, commit_id: commit },
+      deliveryId,
+      event: "pull_request_review",
+      payload: {
+        action,
+        repository: { full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
+        review: { state, commit_id: commit },
       },
     });
     complete();
@@ -1694,7 +2539,8 @@ test("lifecycle does not bypass normalized ingress for pull-request review reque
       review("irrelevant-action", "edited", "approved"),
       review("irrelevant-state", "submitted", "commented"),
       { deliveryId: "malformed", event: "pull_request_review", payload: { action: "submitted" } },
-    ]) await dispatchDaemonWebhook(repositories, config, runtime, event);
+    ])
+      await dispatchDaemonWebhook(repositories, config, runtime, event);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -1707,17 +2553,31 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     let beginRefresh!: () => void;
-    const refreshStarted = new Promise<void>((resolve) => { beginRefresh = resolve; });
+    const refreshStarted = new Promise<void>((resolve) => {
+      beginRefresh = resolve;
+    });
     let releaseRefresh!: () => void;
-    const refreshHeld = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+    const refreshHeld = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
     let refreshes = 0;
     const runtime = {
-      refreshCi: async () => { refreshes += 1; beginRefresh(); await refreshHeld; return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const }; },
+      refreshCi: async () => {
+        refreshes += 1;
+        beginRefresh();
+        await refreshHeld;
+        return { repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "PENDING" as const };
+      },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       webhookClaimLeaseMs: 8,
       webhookHeartbeatIntervalMs: 1,
     };
-    const webhook = { deliveryId: "heartbeated", event: "pull_request", payload: { repository: { full_name: repository.externalId }, pull_request: { number: 7, head: { sha: headSha } },
+    const webhook = {
+      deliveryId: "heartbeated",
+      event: "pull_request",
+      payload: {
+        repository: { full_name: repository.externalId },
+        pull_request: { number: 7, head: { sha: headSha } },
       },
     };
     const config: ParangConfig = { providers: {}, repositories: [{ ...repository, useWebhook: true }] };
@@ -1737,8 +2597,18 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
       heartbeat(deliveryId, claimToken, leaseMs);
     };
     const lost = { ...webhook, deliveryId: "lost-heartbeat" };
-    await expect(dispatchDaemonWebhook(repositories, config, { ...runtime, refreshCi: async () => { await Bun.sleep(10); return undefined; },
-        }, lost,
+    await expect(
+      dispatchDaemonWebhook(
+        repositories,
+        config,
+        {
+          ...runtime,
+          refreshCi: async () => {
+            await Bun.sleep(10);
+            return undefined;
+          },
+        },
+        lost,
       ),
     ).rejects.toThrow("claim is no longer current");
     repositories.heartbeatWebhookDeliveryClaim = heartbeat;
@@ -1749,48 +2619,77 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
   }
 });
 
-
 test("startup ignores synthetic legacy-stale rows created after v49 and proceeds to discovery", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     const configured = { ...repository, id: "legacy-order", reviewConfigId: "c".repeat(64), requirePassedCi: false };
     repositories.upsertRepository(configured);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId!,
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
     });
     if (!queued) throw new Error("expected legacy job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?",
-      ).run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?",
+      )
+      .run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
     const order: string[] = [];
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
-      migrateLegacyPublicationStale: async () => { order.push("migration"); return { kind: "defer" as const }; },
-      discoverOpenPullRequests: async () => { order.push("discovery"); return []; },
+      migrateLegacyPublicationStale: async () => {
+        order.push("migration");
+        return { kind: "defer" as const };
+      },
+      discoverOpenPullRequests: async () => {
+        order.push("discovery");
+        return [];
+      },
     };
     const stop = startDaemonLifecycle(repositories, runtime);
     await stop.startupReady;
     expect(order.slice(0, 1)).toEqual(["discovery"]);
     expect(order).not.toContain("migration");
     expect(
-      database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+      database.sqlite
+        .query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
+        .get(queued.id),
     ).toEqual({ completion_code: null });
     await stop();
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("legacy read-only reconciliation is delegated to runtime before its exact observation is applied", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-read-only", externalId: "legacy-read-only", reviewConfigId: "c".repeat(64) };
+    const configured = {
+      ...repository,
+      id: "legacy-read-only",
+      externalId: "legacy-read-only",
+      reviewConfigId: "c".repeat(64),
+    };
     repositories.upsertRepository(configured);
     const detail = { reconciliationToken: "legacy-token", publicationTarget: "formal_review" };
     const candidate = {
-      jobId: "legacy-job", repositoryId: configured.id, pullRequestNumber: 7, headSha, baseSha,
-      reviewConfigId: configured.reviewConfigId!, priority: 0, requestedAt: "2026-08-29T00:00:00.000Z",
-      error: LEGACY_PUBLICATION_STALE_ERROR, evidenceEpoch: "e".repeat(64), publicationTarget: "formal_review" as const,
-      historicalDetail: detail, actions: [], intents: [],
+      jobId: "legacy-job",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
+      priority: 0,
+      requestedAt: "2026-08-29T00:00:00.000Z",
+      error: LEGACY_PUBLICATION_STALE_ERROR,
+      evidenceEpoch: "e".repeat(64),
+      publicationTarget: "formal_review" as const,
+      historicalDetail: detail,
+      actions: [],
+      intents: [],
     };
     let listed = false;
     repositories.listLegacyPublicationStaleCandidates = () => {
@@ -1799,8 +2698,13 @@ test("legacy read-only reconciliation is delegated to runtime before its exact o
       return [candidate];
     };
     repositories.classifyLegacyPublicationStaleCandidate = () => ({
-      kind: "reconciling", actionKey: "legacy-action", verdict: "APPROVED", body: "legacy body",
-      evidenceEpoch: "e".repeat(64), publicationTarget: "formal_review", detail,
+      kind: "reconciling",
+      actionKey: "legacy-action",
+      verdict: "APPROVED",
+      body: "legacy body",
+      evidenceEpoch: "e".repeat(64),
+      publicationTarget: "formal_review",
+      detail,
     });
     let applied: string | undefined;
     repositories.applyLegacyPublicationStaleDecision = (_jobId, decision) => {
@@ -1829,31 +2733,45 @@ test("post-v49 synthetic legacy-stale rows never invoke remote migration", async
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-transient", reviewConfigId: "c".repeat(64), requirePassedCi: false,
+    const configured = {
+      ...repository,
+      id: "legacy-transient",
+      reviewConfigId: "c".repeat(64),
+      requirePassedCi: false,
     };
     repositories.upsertRepository(configured);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, { baseSha, reviewConfigId: configured.reviewConfigId!,
+    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId!,
     });
     if (!queued) throw new Error("expected legacy job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?",
-      ).run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?",
+      )
+      .run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
     let migrationCalls = 0;
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
       migrateLegacyPublicationStale: async () => {
         migrationCalls += 1;
-        throw new Error("temporary GitHub transport failure"); },
+        throw new Error("temporary GitHub transport failure");
+      },
     };
     const stop = startDaemonLifecycle(repositories, runtime);
     await stop.startupReady;
     expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(0);
     expect(migrationCalls).toBe(0);
     expect(
-      database.sqlite.query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+      database.sqlite
+        .query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
+        .get(queued.id),
     ).toEqual({ completion_code: null });
     await stop();
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("periodic GitHub observation failures leave native claims enabled", async () => {
@@ -1881,7 +2799,12 @@ test("periodic GitHub observation failures leave native claims enabled", async (
 
     expect(refreshCalls).toBeGreaterThan(1);
     expect(nativeClaims).toEqual([false, true]);
-    expect(diagnostics).toContainEqual(expect.objectContaining({ component: "reconciliation", error: expect.objectContaining({ message: "GitHub check-runs pagination failed" }) }));
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        component: "reconciliation",
+        error: expect.objectContaining({ message: "GitHub check-runs pagination failed" }),
+      }),
+    );
     await stop();
   } finally {
     database.close();
