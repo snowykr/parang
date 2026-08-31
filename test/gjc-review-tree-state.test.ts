@@ -263,6 +263,14 @@ test("historical limitation-bearing COMPLETE authority fails closed at every dur
       } as never),
     ).toThrow(/adjudication acceptance COMPLETE lane cannot carry limitations/);
     expect(() =>
+      fixture.stores.submitReviewTreeAdjudicationV1({
+        treeId: fixture.tree.id,
+      } as never),
+    ).toThrow(/adjudication submission COMPLETE lane cannot carry limitations/);
+    expect(() => fixture.stores.recoverReviewTreeAdjudicationV1(fixture.tree.id)).toThrow(
+      /adjudication recovery COMPLETE lane cannot carry limitations/,
+    );
+    expect(() =>
       fixture.stores.allocateReviewTreeSynthesisV2(
         fixture.tree.id,
         fixture.bound.leaseToken!,

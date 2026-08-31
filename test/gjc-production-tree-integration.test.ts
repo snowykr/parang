@@ -17,6 +17,7 @@ import { Repositories } from "../src/storage/repositories.js";
 import {
   REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
   REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1,
+  REVIEW_TREE_DURABLE_SEMANTIC_IMPLEMENTATION_DIGEST_V1,
 } from "../src/storage/repository-work.js";
 import {
   publicationActionKeyV2,
@@ -40,7 +41,12 @@ const digest = "d".repeat(64);
 
 test("engine execution authority binds worker and durable semantic enforcement", () => {
   expect(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1).toBe(
-    sha256Hex(canonicalizeJson(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 as never)),
+    sha256Hex(
+      canonicalizeJson({
+        binding: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1,
+        implementationDigest: REVIEW_TREE_DURABLE_SEMANTIC_IMPLEMENTATION_DIGEST_V1,
+      }),
+    ),
   );
   expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V4).toBe(
     sha256Hex(

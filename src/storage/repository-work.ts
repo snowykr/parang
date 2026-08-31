@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
@@ -120,8 +122,14 @@ export const REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 = Object.freeze({
   schemaVersion: 1,
   completeLaneLimitations: "prohibited_at_all_parse_and_durable_boundaries",
 });
+export const REVIEW_TREE_DURABLE_SEMANTIC_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
+  readFileSync(fileURLToPath(import.meta.url), "utf8"),
+);
 export const REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1 = sha256Hex(
-  canonicalizeJson(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1 as unknown as JsonValue),
+  canonicalizeJson({
+    binding: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_V1,
+    implementationDigest: REVIEW_TREE_DURABLE_SEMANTIC_IMPLEMENTATION_DIGEST_V1,
+  } as unknown as JsonValue),
 );
 
 type JobRow = {
@@ -7746,6 +7754,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   /** Deterministic post-process-loss adjudication recovery; submitted bytes resume, accepted bytes only advance. */
   recoverReviewTreeAdjudicationV1(treeId: string): AdjudicationAttemptV1 | undefined {
     return this.database.transaction(() => {
+      this.assertLimitationFreeCompleteAuthorityV1(treeId, "adjudication recovery");
       const state = this.database.sqlite
         .query<
           {
