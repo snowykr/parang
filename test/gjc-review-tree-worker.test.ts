@@ -18,6 +18,7 @@ import {
   GJC_REVIEW_TREE_LANE_AGENT_NAME_V2,
   GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2,
   GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2,
+  GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2,
   GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V3,
   GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3,
   isEmptyHostAdjudicationRequestV1,
@@ -539,6 +540,7 @@ describe("native review tree worker", () => {
     expect(prompt).toContain("complete PR diff in contiguous bounded chunks");
     expect(prompt).toContain("parang_lane_fact_read read_file operation");
     expect(GJC_NATIVE_LANE_PROMPT_BINDING_V2.evidenceContract).toBe("brokered-full-diff-exact-head-v1");
+    expect(GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2).toBe(1_800_000);
   });
 
   test("publishes closed master and lane output schemas", () => {

@@ -894,6 +894,7 @@ export const GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 = Object.freeze({
 export const GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2 = sha256Hex(
   canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue),
 );
+export const GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2 = 1_800_000;
 
 function composeGjcReviewTreeLaneAssignmentV2(
   lane: ReviewTreeLaneV2,
@@ -1454,7 +1455,7 @@ class TreeWorkerBridge {
     return response;
   }
   async waitForCompleteCheckpoints(lanes: readonly ReviewTreeLaneV2[]): Promise<void> {
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2;
     while (Date.now() < deadline) {
       const failure = this.nativeYieldFailure();
       if (failure !== undefined) throw new Error(`native tree typed output custody failed: ${failure}`);
@@ -2885,7 +2886,7 @@ export async function runGjcReviewTreeWorker(options: GjcReviewTreeWorkerOptions
     const terminal = await subagentTool.execute("review-tree-await", {
       action: "await",
       condition: "all_terminal",
-      timeout_ms: 1_800_000,
+      timeout_ms: GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2,
       heartbeat_ms: 1_000,
       verbosity: "receipt",
     });
