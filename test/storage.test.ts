@@ -1,16 +1,30 @@
-import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
-import { migrations } from "../src/storage/schema.js";
-import { descriptionIdentityIsCurrent, isRetryableReviewFailure, LEGACY_PUBLICATION_STALE_ERROR, makeDescriptionSnapshotKey, publicationDescriptionIdentityIsCurrent } from "../src/storage/repository-types.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  descriptionIdentityIsCurrent, isRetryableReviewFailure,
+  makeDescriptionSnapshotKey,
+  type PublicationIntentV2Identity,
+  publicationActionKeyV2,
+  publicationBodyDigestV2,
+  publicationDescriptionIdentityIsCurrent,
+  publicationMarkerV2,
+  type ReviewTreeExecutableLaunchMaterialV2,
+  type LaneArtifactV2,
+} from "../src/storage/repository-types.js";
+import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { dispatchNativeTreeRepairs } from "../src/workers/reconciler.js";
 
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
+const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main",
+};
 const reviewIdentity = {
   baseSha: "b".repeat(40),
   reviewConfigId: "c".repeat(64),
@@ -19,6 +33,185 @@ const reviewIdentity = {
 };
 const legacyReviewIdentity = { baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId };
 const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_field_v1";
+
+function executableMaterial(tree: { id: string; authorityDigest: string; snapshotDigest: string }, launchId: string, engineDigest: string, masterSessionId: string, source: "initial_launch" | "repair_resume" = "initial_launch"): ReviewTreeExecutableLaunchMaterialV2 {
+  const statePath = "/state/master";
+  return { schemaVersion: 3, registrationSource: source, treeId: tree.id, launchId, authorityDigest: tree.authorityDigest, snapshotDigest: tree.snapshotDigest, engineDigest,
+    owner: { jobId: "owner", claimToken: "claim", claimEpoch: "epoch", evidenceEpoch: "evidence" }, request: { requestEpoch: null, ciFingerprint: null, observedDescriptionDigest: "b".repeat(64), projectionDigest: "c".repeat(64) },
+    checkout: { schemaVersion: 1, workspaceRoot: "/workspace", checkoutName: "checkout", headSha: "a".repeat(40), baseSha: "b".repeat(40), mergeBase: "c".repeat(40), snapshotDigest: tree.snapshotDigest }, presetId: "preset",
+    protocolVersion: "review-tree-protocol-v2", protocolDigest: "d".repeat(64), semanticSchemaVersion: "review-semantics-v1", semanticSchemaDigest: "e".repeat(64), toolSchemaVersion: "worker-tools-v1", toolSchemaDigest: "f".repeat(64), engineVersion: "engine-v1",
+    workerBundle: { rootPath: "/bundle", digest: "9".repeat(64) },
+    stateCustody: { mode: "preserved_session", version: 1, statePath, masterSessionId },
+  };
+}
+
+test("native-tree launch custody is exact-owner bound, immutable, and reconciles one terminal exit", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "native-custody-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 31, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("native custody job was not queued");
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.evidenceEpoch) throw new Error("native custody job was not claimed");
+    const engineDigest = repositories.insertOrGetReviewEngineBindingComponentsV1({ lanePromptDigest: "1".repeat(64), masterSystemPromptDigest: "2".repeat(64), masterTaskPromptDigest: "3".repeat(64), masterAdjudicationPromptDigest: "4".repeat(64), workerToolSchemaDigest: "5".repeat(64), brokerFrameSchemaDigest: "6".repeat(64), hostPolicyBundleDigest: "7".repeat(64) });
+    const tree = repositories.admitReviewAgentTreeV2({ repositoryId: configured.id, pullRequestNumber: 31, headSha: "a".repeat(40), baseSha: reviewIdentity.baseSha, presetId: "preset", reviewConfigId: reviewIdentity.reviewConfigId, engineDigest, snapshotDigest: "8".repeat(64) });
+    const bound = repositories.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/master", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
+    const material = { ...executableMaterial(tree, "launch-1", engineDigest, "master"), owner: { jobId: job.id, claimToken: job.claimToken, claimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch } };
+    const snapshotBytes = new TextEncoder().encode(canonicalizeJson({ schemaVersion: 1, treeId: tree.id, facts: "canonical" }));
+    const registration = { treeId: tree.id, launchId: "launch-1", snapshotDigest: tree.snapshotDigest, materialDigest: sha256Hex(canonicalizeJson(material)), material, snapshotBytes, masterSessionId: "master", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch, ownerJobId: job.id, ownerClaimToken: job.claimToken, ownerClaimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch };
+    expect(repositories.registerReviewTreeLaunchMaterialV1(registration).material).toEqual(material);
+    const stateDigest = "a".repeat(64); const receiptDigest = sha256Hex(canonicalizeJson({ schemaVersion: 1, treeId: tree.id, launchId: "launch-1", statePath: material.stateCustody.statePath, masterSessionId: "master", custodyVersion: material.stateCustody.version, stateDigest }));
+    expect(repositories.recordReviewTreeStateCustodyReceiptV1({ treeId: tree.id, launchId: "launch-1", statePath: material.stateCustody.statePath, masterSessionId: "master", custodyVersion: material.stateCustody.version, stateDigest, receiptDigest })).toMatchObject({ treeId: tree.id, launchId: "launch-1" });
+    const launch = repositories.readReviewTreeLaunchMaterialV1(tree.id);
+    expect(launch).toMatchObject({ launchId: "launch-1", materialDigest: registration.materialDigest, material });
+    expect(repositories.readReviewTreeOwnerContinuationAuthorityV1(tree.id)).toMatchObject({ treeId: tree.id, jobId: job.id, claimToken: job.claimToken });
+    expect(repositories.readReviewTreeSnapshotBytesV1(launch!.snapshotContentDigest!)).toMatchObject({ digest: launch!.snapshotContentDigest, bytes: snapshotBytes });
+    expect(() => repositories.registerReviewTreeLaunchMaterialV1({ ...registration, material: { ...material, launchId: "forged" }, materialDigest: sha256Hex(canonicalizeJson({ ...material, launchId: "forged" })) })).toThrow();
+    expect(() => repositories.registerReviewTreeLaunchMaterialV1({ ...registration, launchId: "invalid-material", material: { ...material, launchId: "invalid-material", workerBundle: { ...material.workerBundle, digest: "not-a-digest" } }, materialDigest: sha256Hex(canonicalizeJson({ ...material, launchId: "invalid-material", workerBundle: { ...material.workerBundle, digest: "not-a-digest" } })) })).toThrow(/worker bundle digest/);
+    const exit = { treeId: tree.id, launchId: "launch-1", masterSessionId: "master", ownerJobId: job.id, ownerClaimToken: job.claimToken, ownerClaimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch, outcome: "failed" as const, exitCode: 0, detailDigest: sha256Hex(canonicalizeJson({ reason: "missing durable completion" })), idempotencyKey: "exit-1" };
+    expect(repositories.reconcileReviewTreeWorkerExitV2(exit)).toMatchObject({ kind: "continuation_assigned", treeId: tree.id, launchId: "launch-1" });
+    expect(repositories.reconcileReviewTreeWorkerExitV2(exit)).toMatchObject({ kind: "continuation_assigned", treeId: tree.id, launchId: "launch-1" });
+    expect(repositories.reconcileReviewTreeWorkerExitV2({ ...exit, ownerClaimToken: "forged" })).toMatchObject({ kind: "stale_exit" });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_tree_worker_exit_receipts_v1 WHERE tree_id = ?").get(tree.id)).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ state: string; resume_launch_id: string | null }, [string]>("SELECT state, resume_launch_id FROM review_tree_repair_work_v2 WHERE tree_id = ?").get(tree.id)).toMatchObject({ state: "PENDING" });
+  } finally { database.close(); }
+});
+
+test("native-tree repair reclaims lease loss during immutable preflight and terminalizes authenticated material failure", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "native-repair-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 32, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!queued || !job?.claimToken || !job.evidenceEpoch) throw new Error("native repair job was not claimed");
+    const engineDigest = repositories.insertOrGetReviewEngineBindingComponentsV1({ lanePromptDigest: "1".repeat(64), masterSystemPromptDigest: "2".repeat(64), masterTaskPromptDigest: "3".repeat(64), masterAdjudicationPromptDigest: "4".repeat(64), workerToolSchemaDigest: "5".repeat(64), brokerFrameSchemaDigest: "6".repeat(64), hostPolicyBundleDigest: "7".repeat(64) });
+    const tree = repositories.admitReviewAgentTreeV2({ repositoryId: configured.id, pullRequestNumber: 32, headSha: "a".repeat(40), baseSha: reviewIdentity.baseSha, presetId: "preset", reviewConfigId: reviewIdentity.reviewConfigId, engineDigest, snapshotDigest: "8".repeat(64) });
+    const bound = repositories.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/master", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
+    const material = { ...executableMaterial(tree, "launch-1", engineDigest, "master"), owner: { jobId: job.id, claimToken: job.claimToken, claimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch } };
+    const registered = repositories.registerReviewTreeLaunchMaterialV1({ treeId: tree.id, launchId: "launch-1", snapshotDigest: tree.snapshotDigest, materialDigest: sha256Hex(canonicalizeJson(material)), material, masterSessionId: "master", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch, ownerJobId: job.id, ownerClaimToken: job.claimToken, ownerClaimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch });
+    const stateDigest = "a".repeat(64); const receiptDigest = sha256Hex(canonicalizeJson({ schemaVersion: 1, treeId: tree.id, launchId: "launch-1", statePath: material.stateCustody.statePath, masterSessionId: "master", custodyVersion: material.stateCustody.version, stateDigest }));
+    repositories.recordReviewTreeStateCustodyReceiptV1({ treeId: tree.id, launchId: "launch-1", statePath: material.stateCustody.statePath, masterSessionId: "master", custodyVersion: material.stateCustody.version, stateDigest, receiptDigest });
+    repositories.allocateReviewTreeAttemptBatchV2({ treeId: tree.id, snapshotDigest: tree.snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+    database.sqlite.query("UPDATE review_lane_attempts_v2 SET state = 'TERMINAL', terminal_status = 'COMPLETE', child_session_id = 'lost-A1', task_id = 'lost-A1', lease_expires_at = NULL WHERE tree_id = ? AND lane = 'A1'").run(tree.id);
+    const exit = { treeId: tree.id, launchId: "launch-1", masterSessionId: "master", ownerJobId: job.id, ownerClaimToken: job.claimToken, ownerClaimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch, outcome: "failed" as const, exitCode: 0, detailDigest: sha256Hex(canonicalizeJson({ reason: "lost" })), idempotencyKey: "exit-1" };
+    expect(repositories.reconcileReviewTreeWorkerExitV2(exit)).toMatchObject({ kind: "continuation_assigned" });
+    let repair = repositories.claimReviewTreeRepairWorkV2({ treeId: tree.id, launchId: "launch-1", workerId: "repair-worker" });
+    expect(repair).toMatchObject({ state: "CLAIMED", treeId: tree.id, launchId: "launch-1" });
+    expect(repositories.claimReviewTreeRepairWorkV2({ treeId: tree.id, launchId: "launch-1", workerId: "other-worker" })).toBeUndefined();
+    const outcomes: string[] = [];
+    await dispatchNativeTreeRepairs({
+      repositories,
+      workerId: "repair-worker",
+      preflight: async () => {
+        database.sqlite.query("UPDATE review_tree_repair_work_v2 SET lease_expires_at = '1970-01-01T00:00:00.000Z' WHERE id = ?").run(repair!.id);
+        return { kind: "ready" };
+      },
+      bind: async () => { throw new Error("expired preflight claim must not bind"); },
+      launch: async () => {},
+      onOutcome: (outcome) => outcomes.push(outcome),
+    });
+    expect(outcomes).toEqual(["claim_lost"]);
+    expect(repositories.readReviewAgentTreeV2(tree.id)).toMatchObject({ state: "RUNNING" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_tree_repair_work_v2 WHERE id = ?").get(repair!.id)).toEqual({ state: "CLAIMED" });
+    repair = repositories.claimReviewTreeRepairWorkV2({ treeId: tree.id, launchId: "launch-1", workerId: "repair-worker" });
+    expect(repair).toMatchObject({ state: "CLAIMED", treeId: tree.id, launchId: "launch-1" });
+    expect(() => repositories.bindReviewTreeRepairLaunchV2({ repairWorkId: repair!.id, claimToken: repair!.claimToken, masterSessionId: "rotated-master", leaseToken: "forged-lease", leaseEpoch: bound.leaseEpoch + 1 })).toThrow(/cannot replace authenticated SDK session/);
+    const rebound = repositories.bindReviewTreeRepairLaunchV2({ repairWorkId: repair!.id, claimToken: repair!.claimToken, masterSessionId: "master", leaseToken: "repair-lease", leaseEpoch: bound.leaseEpoch + 1 });
+    expect(rebound).toMatchObject({ state: "BOUND", resumeLaunchId: repair!.resumeLaunchId, leaseEpoch: bound.leaseEpoch + 1 });
+    const artifactMissingSuccessor = database.sqlite.query<{ id: string; descriptor_digest: string; launch_nonce: string }, [string, number]>("SELECT id, descriptor_digest, launch_nonce FROM review_lane_attempts_v2 WHERE tree_id = ? AND lane = 'A1' AND lease_epoch = ?").get(tree.id, rebound.leaseEpoch);
+    if (artifactMissingSuccessor === null) throw new Error("artifact-missing successor was not allocated");
+    const artifactMissingBind = { treeId: tree.id, attemptId: artifactMissingSuccessor.id, descriptorDigest: artifactMissingSuccessor.descriptor_digest, launchNonce: artifactMissingSuccessor.launch_nonce, childSessionId: "repair-A1", taskId: "repair-A1", leaseToken: "repair-lease", leaseEpoch: rebound.leaseEpoch };
+    expect(repositories.bindReviewTreeAttemptV2(artifactMissingBind)).toMatchObject({ lane: "A1", state: "BOUND" });
+    expect(repositories.bindReviewTreeAttemptV2(artifactMissingBind)).toMatchObject({ lane: "A1", state: "BOUND" });
+    expect(repositories.readReviewAgentTreeV2(tree.id)).toMatchObject({ masterSessionId: "master", leaseToken: "repair-lease", leaseEpoch: bound.leaseEpoch + 1 });
+    const resumeMaterial = { ...material, registrationSource: "repair_resume" as const, launchId: rebound.resumeLaunchId };
+    repositories.registerReviewTreeLaunchMaterialV1({ treeId: tree.id, launchId: rebound.resumeLaunchId, snapshotDigest: tree.snapshotDigest, materialDigest: sha256Hex(canonicalizeJson(resumeMaterial)), material: resumeMaterial, masterSessionId: "master", leaseToken: "repair-lease", leaseEpoch: rebound.leaseEpoch, ownerJobId: job.id, ownerClaimToken: job.claimToken, ownerClaimEpoch: job.evidenceEpoch, evidenceEpoch: job.evidenceEpoch });
+    database.sqlite.query("UPDATE review_tree_repair_work_v2 SET state = 'PENDING', claim_token = NULL, worker_id = NULL, lease_expires_at = NULL, master_session_id = NULL, lease_token = NULL, lease_epoch = NULL WHERE id = ?").run(rebound.id);
+    expect(repositories.reconcileReviewTreeWorkerExitV2({ ...exit, launchId: rebound.resumeLaunchId, masterSessionId: "master", leaseToken: "repair-lease", leaseEpoch: rebound.leaseEpoch, outcome: "publication_fenced", idempotencyKey: "replayed-repair-terminal-exit" })).toMatchObject({ kind: "publication_fenced" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_tree_repair_work_v2 WHERE id = ?").get(rebound.id)).toEqual({ state: "TERMINAL" });
+    database.sqlite.query("UPDATE review_tree_repair_work_v2 SET state = 'BOUND', claim_token = ?, worker_id = 'repair-worker', lease_expires_at = '2999-01-01T00:00:00.000Z', master_session_id = 'master', lease_token = 'repair-lease', lease_epoch = ? WHERE id = ?").run(repair!.claimToken, rebound.leaseEpoch, rebound.id);
+    database.sqlite.query("UPDATE review_tree_repair_work_v2 SET lease_expires_at = '1970-01-01T00:00:00.000Z' WHERE id = ?").run(rebound.id);
+    database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_expires_at = '1970-01-01T00:00:00.000Z' WHERE id = ?").run(tree.id);
+    const reclaimed = repositories.claimReviewTreeRepairWorkV2({ treeId: tree.id, launchId: "launch-1", workerId: "after-crash" });
+    expect(reclaimed).toMatchObject({ id: rebound.id, state: "CLAIMED" });
+    expect(reclaimed!.resumeLaunchId).not.toBe(rebound.resumeLaunchId);
+    expect(database.sqlite.query<{ repair_work_id: string }, [string, string]>("SELECT repair_work_id FROM review_tree_superseded_launches_v1 WHERE tree_id = ? AND launch_id = ?").get(tree.id, rebound.resumeLaunchId)).toEqual({ repair_work_id: rebound.id });
+    expect(repositories.claimReviewTreeRepairWorkV2({ treeId: tree.id, launchId: rebound.resumeLaunchId, workerId: "buffered-stale-candidate" })).toBeUndefined();
+    expect(repositories.reconcileReviewTreeWorkerExitV2({ ...exit, launchId: rebound.resumeLaunchId, masterSessionId: "master", leaseToken: "repair-lease", leaseEpoch: rebound.leaseEpoch, idempotencyKey: "stale-resume-exit" })).toMatchObject({ kind: "stale_exit" });
+    expect(repositories.readReviewAgentTreeV2(tree.id)?.leaseToken).toBeUndefined();
+    const reboundAgain = repositories.bindReviewTreeRepairLaunchV2({ repairWorkId: reclaimed!.id, claimToken: reclaimed!.claimToken, masterSessionId: "master", leaseToken: "repair-lease-2", leaseEpoch: bound.leaseEpoch + 2 });
+    expect(reboundAgain).toMatchObject({ state: "BOUND", leaseEpoch: bound.leaseEpoch + 2 });
+    expect(database.sqlite.query<{ count: number }, [string, number]>("SELECT COUNT(*) AS count FROM review_lane_attempts_v2 WHERE tree_id = ? AND lease_epoch = ? AND state = 'ALLOCATED'").get(tree.id, bound.leaseEpoch + 2)).toEqual({ count: 5 });
+    database.sqlite.query("UPDATE review_tree_repair_work_v2 SET state = 'CLAIMED', claim_token = ?, lease_expires_at = '2999-01-01T00:00:00.000Z' WHERE id = ?").run(reclaimed!.claimToken, reclaimed!.id);
+    expect(registered.snapshotContentDigest).toBeUndefined();
+    expect(repositories.terminalizeReviewTreeRepairMaterialFailureV2({ repairWorkId: reclaimed!.id, claimToken: reclaimed!.claimToken, detailDigest: sha256Hex(canonicalizeJson({ reason: "snapshot digest mismatch" })) })).toMatchObject({ kind: "owner_confirmation", treeId: tree.id });
+    expect(database.sqlite.query<{ state: string; failure_code: string | null; lease_token: string | null }, [string]>("SELECT state, failure_code, lease_token FROM review_agent_trees_v2 WHERE id = ?").get(tree.id)).toEqual({ state: "FAILED", failure_code: "review_owner_confirmation_required", lease_token: null });
+    expect(repositories.scanStrandedReviewTreesV2(10)).toEqual([]);
+  } finally { database.close(); }
+});
+
+test("schema migration v59 fail-closes admitted trees without custody", () => {
+  expect(SCHEMA_VERSION).toBe(67);
+  expect(migrations.at(-1)?.version).toBe(67);
+  expect(migrations.find(migration => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
+  expect(migrations.find(migration => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
+  expect(migrations.find(migration => migration.version === 55)?.sql).toContain("snapshot custody quota exceeded");
+  expect(migrations.find(migration => migration.version === 59)?.sql).toContain("admitted_launch_material_absent");
+  expect(migrations.find(migration => migration.version === 56)?.sql).toContain("review_tree_state_custody_receipts_v1");
+  expect(migrations.find(migration => migration.version === 57)?.sql).toContain("review_tree_superseded_launches_v1");
+  expect(migrations.find(migration => migration.version === 58)?.sql).toContain("final_evidence_digest v2");
+});
+
+test("attempt-batch replay omits checkpointed and terminal COMPLETE lanes without expiring live siblings", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "attempt-batch-replay-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const engineDigest = repositories.insertOrGetReviewEngineBindingComponentsV1({ lanePromptDigest: "1".repeat(64), masterSystemPromptDigest: "2".repeat(64), masterTaskPromptDigest: "3".repeat(64), masterAdjudicationPromptDigest: "4".repeat(64), workerToolSchemaDigest: "5".repeat(64), brokerFrameSchemaDigest: "6".repeat(64), hostPolicyBundleDigest: "7".repeat(64) });
+    const tree = repositories.admitReviewAgentTreeV2({ repositoryId: configured.id, pullRequestNumber: 73, headSha: "a".repeat(40), baseSha: reviewIdentity.baseSha, presetId: "preset", reviewConfigId: reviewIdentity.reviewConfigId, engineDigest, snapshotDigest: "8".repeat(64) });
+    const bound = repositories.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/master", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
+    const request = { treeId: tree.id, snapshotDigest: tree.snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch, idempotencyKey: "batch-1" };
+    const descriptors = repositories.allocateReviewTreeAttemptBatchV2(request);
+    for (const descriptor of descriptors.filter(({ lane }) => lane === "A2" || lane === "A5")) {
+      const childSessionId = `${descriptor.lane}-session`; const taskId = `${descriptor.lane}-task`;
+      repositories.bindReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, launchNonce: descriptor.launchNonce, childSessionId, taskId, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+      repositories.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId, taskId, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+      repositories.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId, taskId, status: "COMPLETE", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+      if (descriptor.lane === "A5") continue;
+      const ledger = { receipts: [{ sequence: 1, receiptDigest: sha256Hex("receipt"), operation: "read_file", snapshotDigest: tree.snapshotDigest, path: "src/widget.ts", offset: 0, bytesRead: 80 }] };
+      const receiptsDigest = sha256Hex(canonicalizeJson(ledger));
+      repositories.recordReviewTreeReceiptLedgerV1({ treeId: tree.id, lane: descriptor.lane, attempt: descriptor.attempt, ledger, ledgerDigest: receiptsDigest });
+      const artifact: LaneArtifactV2 = { schemaVersion: 2, treeId: tree.id, lane: descriptor.lane, attempt: descriptor.attempt, status: "COMPLETE", snapshotDigest: tree.snapshotDigest, outputDigest: sha256Hex(`${descriptor.lane}:output`), findings: [], limitations: [], coverageProof: { complete: true, missingCoverage: [], receiptsDigest }, coverageProofDigest: sha256Hex(`${descriptor.lane}:coverage`), ircDigest: sha256Hex(`${descriptor.lane}:irc`), terminalSdkSessionId: childSessionId, terminalTaskId: taskId };
+      repositories.checkpointReviewTreeArtifactV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, checkpointKey: descriptor.checkpointKey, artifactDigest: sha256Hex(canonicalizeJson(artifact as never)), artifact, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+    }
+    expect(repositories.allocateReviewTreeAttemptBatchV2(request).map(({ lane }) => lane)).toEqual(["A1", "A3", "A4"]);
+    expect(repositories.readReviewAgentTreeV2(tree.id)).toMatchObject({ state: "RUNNING" });
+    expect(database.sqlite.query<{ lane: string; state: string }, [string]>("SELECT lane, state FROM review_lane_attempts_v2 WHERE tree_id = ? ORDER BY lane").all(tree.id)).toEqual([{ lane: "A1", state: "ALLOCATED" }, { lane: "A2", state: "CHECKPOINTED" }, { lane: "A3", state: "ALLOCATED" }, { lane: "A4", state: "ALLOCATED" }, { lane: "A5", state: "TERMINAL" }]);
+  } finally { database.close(); }
+});
+
+test("attempt-batch replay fails closed for an actually expired live lane", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, id: "attempt-batch-expiry-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    repositories.upsertRepository(configured);
+    const engineDigest = repositories.insertOrGetReviewEngineBindingComponentsV1({ lanePromptDigest: "1".repeat(64), masterSystemPromptDigest: "2".repeat(64), masterTaskPromptDigest: "3".repeat(64), masterAdjudicationPromptDigest: "4".repeat(64), workerToolSchemaDigest: "5".repeat(64), brokerFrameSchemaDigest: "6".repeat(64), hostPolicyBundleDigest: "7".repeat(64) });
+    const tree = repositories.admitReviewAgentTreeV2({ repositoryId: configured.id, pullRequestNumber: 74, headSha: "a".repeat(40), baseSha: reviewIdentity.baseSha, presetId: "preset", reviewConfigId: reviewIdentity.reviewConfigId, engineDigest, snapshotDigest: "8".repeat(64) });
+    const bound = repositories.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/master", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
+    const request = { treeId: tree.id, snapshotDigest: tree.snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch, idempotencyKey: "batch-1" };
+    repositories.allocateReviewTreeAttemptBatchV2(request);
+    database.sqlite.query("UPDATE review_lane_attempts_v2 SET lease_expires_at = '1970-01-01T00:00:00.000Z' WHERE tree_id = ? AND lane = 'A1'").run(tree.id);
+    expect(() => repositories.allocateReviewTreeAttemptBatchV2(request)).toThrow("review tree attempt batch receipt is stale or expired");
+    expect(repositories.readReviewAgentTreeV2(tree.id)).toMatchObject({ state: "FAILED", failureCode: "lease_expired" });
+    expect(database.sqlite.query<{ state: string; failure_class: string | null }, [string]>("SELECT state, failure_class FROM review_lane_attempts_v2 WHERE tree_id = ? AND lane = 'A2'").get(tree.id)).toEqual({ state: "CANCELLED", failure_class: "lease_expired" });
+  } finally { database.close(); }
+});
 
 test("controller generation reservation and ownership evidence are durable and auditable", () => {
   const database = new ParangDatabase(":memory:");
@@ -44,8 +237,10 @@ test("controller generation reservation and ownership evidence are durable and a
       sessions: [{ id: sessionId, state: "ADMITTED", jobId: job.id, finishedAt: null }],
       liveJobIds: [job.id],
     });
-    repositories.appendAudit(repository.id, "controller.worktree.reclaim", "acme-widget-pr7-g1", { classification: "active", outcome: "kept" });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("controller.worktree.reclaim")).toEqual({ count: 1 });
+    repositories.appendAudit(repository.id, "controller.worktree.reclaim", "acme-widget-pr7-g1", { classification: "active", outcome: "kept",
+    });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("controller.worktree.reclaim"),
+    ).toEqual({ count: 1 });
   } finally { database.close(); }
 });
 
@@ -53,7 +248,8 @@ test("failed dashboard projection is scoped by resolved and newer evidence and e
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, id: "retry-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    const configured = { ...repository, id: "retry-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true,
+    };
     repositories.upsertRepository(configured);
     const headSha = "a".repeat(40);
     const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, reviewIdentity);
@@ -62,7 +258,8 @@ test("failed dashboard projection is scoped by resolved and newer evidence and e
     if (!claimed?.claimToken) throw new Error("review job was not claimed");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "transient lane failure");
     expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id, retryable: true }]);
-    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z",
+    });
     expect(repositories.dashboardStatus().jobs.some((job) => job.id === claimed.id)).toBeFalse();
     const secondHead = "b".repeat(40);
     repositories.recordCiAndEnqueue(configured.id, 7, secondHead, "PASSED", undefined, reviewIdentity);
@@ -70,24 +267,278 @@ test("failed dashboard projection is scoped by resolved and newer evidence and e
   } finally { database.close(); }
 });
 
-test("failed-job retry and publication reconciliation are guarded and idempotent", () => {
+test("#5050 fenced owner epoch A is terminal while owner epoch B remains independently admissible", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, id: "reconcile-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    const configured = { ...repository, id: "reconcile-repo", reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: "9".repeat(64),
+      enabled: true,
+    };
     repositories.upsertRepository(configured);
     const headSha = "c".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 8, headSha, "PASSED", undefined, reviewIdentity);
+    const requestA = "2026-08-29T08:00:00.000Z";
+    const observationA = createDescriptionObservationV1({ title: "Epoch A", body: "first authority" });
+    const descriptionA = makeDescriptionSnapshotKey({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      observedDescriptionDigest: observationA.observedDescriptionDigest,
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      observedDescriptionDigest: observationA.observedDescriptionDigest,
+      projectionDigest: observationA.projection.projectionDigest,
+      projection: observationA.projection,
+    });
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      source: "poll",
+      requestedAt: requestA,
+    });
+    const queued = repositories.recordCiAndEnqueue(configured.id, 8, headSha, "PASSED", undefined, {
+      ...reviewIdentity,
+      policyDigest: configured.policyDigest,
+      observedDescriptionDigest: observationA.observedDescriptionDigest,
+      projectionDigest: observationA.projection.projectionDigest,
+    });
     if (!queued) throw new Error("review job was not queued");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("review job was not claimed");
-    expect(repositories.commitDashboardPublication(claimed.id, claimed.claimToken)).toBeTrue();
-    repositories.failReviewJob(claimed.id, claimed.claimToken, "publication uncertain");
-    expect(repositories.retryFailedReviewJob(claimed.id, repositories.recordCiSnapshot(configured.id, 8, headSha, "PASSED"), 0)).toBe("blocked_publication_committed");
-    expect(repositories.resolvePublicationReconciledJob(claimed.id)).toBe("resolved");
-    expect(repositories.resolvePublicationReconciledJob(claimed.id)).toBe("not_found");
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE reconciliation_key = ?").get(`resolve:${claimed.id}:${headSha}`)).toEqual({ count: 1 });
-  } finally { database.close(); }
+    const identity = (
+      evidenceEpoch: string,
+      requestEpoch: string,
+      observedDescriptionDigest: string,
+      projectionDigest: string,
+      descriptionSnapshotKey: string,
+    ): PublicationIntentV2Identity => ({
+      channel: "ci_failure",
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch,
+      requestEpoch,
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: configured.policyDigest,
+      observedDescriptionDigest,
+      projectionDigest,
+      descriptionSnapshotKey,
+    });
+    const epochA = identity(
+      claimed.evidenceEpoch!,
+      requestA,
+      observationA.observedDescriptionDigest,
+      observationA.projection.projectionDigest,
+      descriptionA,
+    );
+    const bodyA = `epoch A\n${publicationMarkerV2(epochA)}`;
+    const actionA = repositories.materializePublicationIntentV2({ ...epochA, body: bodyA });
+    const reservationA = repositories.reservePublicationIntentV2(actionA.intentId, actionA.actionId, {
+      jobId: claimed.id,
+      jobEpoch: claimed.evidenceEpoch!,
+      jobClaimToken: claimed.claimToken,
+    });
+    if (!reservationA) throw new Error("expected owner epoch A reservation");
+    expect(
+      database.sqlite
+        .query<{ owner_claim_token: string }, [string]>("SELECT owner_claim_token FROM action_reservations WHERE id = ?")
+        .get(actionA.actionId),
+    ).toEqual({ owner_claim_token: claimed.claimToken });
+    database.sqlite.query("UPDATE review_jobs SET claim_token = ? WHERE id = ?").run("reclaimed-worker-token", claimed.id);
+    expect(repositories.fencePublicationV2({
+        ...actionA,
+        actionKey: publicationActionKeyV2(epochA),
+        bodyDigest: publicationBodyDigestV2(bodyA),
+        claimToken: reservationA.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeFalse();
+    database.sqlite.query("UPDATE review_jobs SET claim_token = ? WHERE id = ?").run(claimed.claimToken, claimed.id);
+    expect(
+      repositories.fencePublicationV2({
+        ...actionA,
+        actionKey: publicationActionKeyV2(epochA),
+        bodyDigest: publicationBodyDigestV2(bodyA),
+        claimToken: reservationA.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
+    expect(repositories.markPublicationPostAmbiguousV2(actionA.intentId, actionA.actionId, "formal_review")).toBeTrue();
+    const workA = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!workA) throw new Error("expected epoch A reconciliation work");
+    expect(repositories.applyPublicationReconciliationObservation({ ...workA, observation: "NOT_OBSERVED" })).toBe(
+      "inconclusive",
+    );
+    database.sqlite.query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(workA.actionId);
+    const confirmedAbsence = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!confirmedAbsence) throw new Error("expected repeated epoch A reconciliation work");
+    expect(repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" })).toBe("absent");
+    expect(
+      repositories.reservePublicationIntentV2(actionA.intentId, actionA.actionId, {
+        jobId: claimed.id,
+        jobEpoch: claimed.evidenceEpoch!,
+        jobClaimToken: claimed.claimToken,
+      }),
+    ).toBeNull();
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "epoch A terminal");
+    const requestB = "2026-08-29T08:01:00.000Z";
+    const observationB = createDescriptionObservationV1({ title: "Epoch B", body: "new authority" });
+    const descriptionB = makeDescriptionSnapshotKey({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      observedDescriptionDigest: observationB.observedDescriptionDigest,
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha: reviewIdentity.baseSha,
+      observedDescriptionDigest: observationB.observedDescriptionDigest,
+      projectionDigest: observationB.projection.projectionDigest,
+      projection: observationB.projection,
+    });
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      source: "poll",
+      requestedAt: requestB,
+    });
+    repositories.recordCiAndEnqueue(configured.id, 8, headSha, "PASSED", undefined, {
+      ...reviewIdentity,
+      policyDigest: configured.policyDigest,
+      observedDescriptionDigest: observationB.observedDescriptionDigest,
+      projectionDigest: observationB.projection.projectionDigest,
+    });
+    const claimedB = repositories.claimNextReviewJob();
+    if (!claimedB?.claimToken) throw new Error("owner epoch B was not claimed");
+    const epochB = identity(
+      claimedB.evidenceEpoch!,
+      requestB,
+      observationB.observedDescriptionDigest,
+      observationB.projection.projectionDigest,
+      descriptionB,
+    );
+    const bodyB = `epoch B\n${publicationMarkerV2(epochB)}`;
+    const actionB = repositories.materializePublicationIntentV2({ ...epochB, body: bodyB });
+    const reservationB = repositories.reservePublicationIntentV2(actionB.intentId, actionB.actionId, {
+      jobId: claimedB.id,
+      jobEpoch: claimedB.evidenceEpoch!,
+      jobClaimToken: claimedB.claimToken,
+    });
+    expect(reservationB).not.toBeNull();
+    expect(actionB.identityDigest).not.toBe(actionA.identityDigest);
+  } finally { database.close();
+  }
+});
+
+test("jobless CI failure fence loses request, repository config, and policy revocation races", () => {
+  for (const revoke of ["none", "request", "config", "policy"] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const configured = {
+        ...repository,
+        id: `ci-fence-${revoke}`,
+        externalId: `ci-fence-${revoke}`,
+        reviewConfigId: reviewIdentity.reviewConfigId,
+        policyDigest: "9".repeat(64),
+        enabled: true,
+      };
+      repositories.upsertRepository(configured);
+      const pullRequestNumber = 90;
+      const headSha = "a".repeat(40);
+      const baseSha = "b".repeat(40);
+      const requestEpoch = `2026-08-29T09:0${revoke === "none" ? 0 : revoke === "request" ? 1 : revoke === "config" ? 2 : 3}:00.000Z`;
+      const observation = createDescriptionObservationV1({ title: "CI failed", body: revoke });
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: configured.id,
+        pullRequestNumber,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: observation.observedDescriptionDigest,
+        projectionDigest: observation.projection.projectionDigest,
+        projection: observation.projection,
+      });
+      repositories.upsertReviewRequest({
+        repositoryId: configured.id,
+        pullRequestNumber,
+        headSha,
+        source: "poll",
+        requestedAt: requestEpoch,
+      });
+      const snapshotId = repositories.recordCiSnapshot(
+        configured.id,
+        pullRequestNumber,
+        headSha,
+        "FAILED",
+        undefined,
+        false,
+        `authorization-${revoke}`,
+      );
+      const ciFingerprint = database.sqlite
+        .query<{ authorization_fingerprint: string }, [string]>(
+          "SELECT authorization_fingerprint FROM ci_snapshots WHERE id = ?",
+        )
+        .get(snapshotId)!.authorization_fingerprint;
+      const descriptionSnapshotKey = makeDescriptionSnapshotKey({
+        repositoryId: configured.id,
+        pullRequestNumber,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: observation.observedDescriptionDigest,
+      });
+      const identity: PublicationIntentV2Identity = {
+        channel: "ci_failure",
+        repositoryId: configured.id,
+        pullRequestNumber,
+        headSha,
+        baseSha,
+        verdict: "CHANGES_REQUESTED",
+        evidenceEpoch: "8".repeat(64),
+        requestEpoch,
+        ciFingerprint,
+        reviewConfigId: configured.reviewConfigId,
+        policyDigest: configured.policyDigest,
+        observedDescriptionDigest: observation.observedDescriptionDigest,
+        projectionDigest: observation.projection.projectionDigest,
+        descriptionSnapshotKey,
+      };
+      const body = `CI failure\n${publicationMarkerV2(identity)}`;
+      const action = repositories.materializePublicationIntentV2({ ...identity, body });
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId);
+      if (!reservation) throw new Error("expected jobless CI reservation");
+      if (revoke === "request")
+        database.sqlite
+          .query("UPDATE review_requests SET cleared_at = ?, cleared_reason = 'test' WHERE repository_id = ? AND pull_request_number = ?")
+          .run(new Date().toISOString(), configured.id, pullRequestNumber);
+      else if (revoke === "config")
+        database.sqlite.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run("7".repeat(64), configured.id);
+      else if (revoke === "policy")
+        database.sqlite.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run("6".repeat(64), configured.id);
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(identity),
+          bodyDigest: publicationBodyDigestV2(body),
+          claimToken: reservation.claimToken,
+          target: "pr_comment",
+        }),
+      ).toBe(revoke === "none");
+    } finally {
+      database.close();
+    }
+  }
 });
 
 test("controller reservation retry reuses the same session and recovery preserves a live running-job reservation", () => {
@@ -116,7 +567,8 @@ test("controller reservation retry reuses the same session and recovery preserve
       baseSha: reviewIdentity.baseSha,
       presetId: reviewIdentity.reviewConfigId,
       generation: first.generation,
-    }, first.sessionId, first.taskId);
+    }, first.sessionId, first.taskId,
+    );
     const retried = repositories.reserveControllerGeneration({
       sessionId: "d125-retry-must-not-win",
       jobId: job.id,
@@ -135,10 +587,14 @@ test("controller reservation retry reuses the same session and recovery preserve
       baseSha: reviewIdentity.baseSha,
       presetId: reviewIdentity.reviewConfigId,
       generation: retried.generation,
-    }, retried.sessionId, retried.taskId)).not.toThrow();
+    }, retried.sessionId, retried.taskId,
+      ),
+    ).not.toThrow();
     repositories.reconcileExpiredLeases();
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get(first.sessionId)).toEqual({ state: "ADMITTED" });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ?").get(job.id)).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get(first.sessionId),
+    ).toEqual({ state: "ADMITTED" });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ?").get(job.id),
+    ).toEqual({ count: 1 });
   } finally { database.close(); }
 });
 
@@ -169,20 +625,25 @@ test("fresh controller attempts can advance past terminal sessions without consu
         baseSha: reviewIdentity.baseSha,
         presetId: reviewIdentity.reviewConfigId,
         generation: reserved.generation,
-      }, reserved.sessionId, reserved.taskId);
+      }, reserved.sessionId, reserved.taskId,
+      );
       database.sqlite.query("UPDATE review_sessions SET state = 'FAILED', finished_at = ?, job_id = ? WHERE id = ?")
         .run(new Date().toISOString(), job.id, reserved.sessionId);
       if (attempt < 2) {
-        expect(repositories.retryReviewJob(job.id, job.claimToken!, `controller attempt ${attempt + 1} failed`)).toBeTrue();
+        expect(repositories.retryReviewJob(job.id, job.claimToken!, `controller attempt ${attempt + 1} failed`),
+        ).toBeTrue();
         job = repositories.claimNextReviewJob();
         if (!job?.claimToken) throw new Error("review retry was not reclaimed");
       }
     }
-    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)")
+    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)",
+      )
       .run("legacy-budget-a", repository.id, job.id, new Date().toISOString());
-    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)")
+    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)",
+      )
       .run("legacy-budget-b", repository.id, job.id, new Date().toISOString());
-    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)")
+    database.sqlite.query("INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at) VALUES (?, ?, 'review.generation.restarted', ?, '{}', ?)",
+      )
       .run("legacy-budget-c", repository.id, job.id, new Date().toISOString());
     const next = repositories.reserveControllerGeneration({
       sessionId: "fresh-g4",
@@ -194,8 +655,11 @@ test("fresh controller attempts can advance past terminal sessions without consu
       presetId: reviewIdentity.reviewConfigId,
     });
     expect(next.generation).toBe(4);
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ?").get(job.id)).toEqual({ count: 1 });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?").get(job.id)).toEqual({ count: 3 });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_sessions WHERE job_id = ?").get(job.id),
+    ).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.generation.restarted' AND subject = ?",
+        ).get(job.id),
+    ).toEqual({ count: 3 });
   } finally { database.close(); }
 });
 
@@ -226,13 +690,16 @@ test("CI schedules only a passed current head and delivery recording is idempote
     expect(repositories.claimWebhookDelivery("github", "delivery-unprocessed", "digest-retry")).toBeNull();
 
     expect(repositories.recordCiAndEnqueue(repository.id, 7, "old-head", "FAILED")).toBeNull();
-    database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?")
+    database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
+      )
       .run("2000-01-01T00:00:00.000Z", repository.id, 7, "old-head");
     const job = repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED", undefined, reviewIdentity);
     expect(job?.state).toBe("QUEUED");
-    expect(repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED", undefined, reviewIdentity)?.id).toBe(job?.id);
+    expect(repositories.recordCiAndEnqueue(repository.id, 7, "current-head", "PASSED", undefined, reviewIdentity)?.id,
+    ).toBe(job?.id);
     repositories.recordCiSnapshot(repository.id, 7, "new-head", "PENDING");
-    database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?")
+    database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ?",
+      )
       .run("2099-01-01T00:00:00.000Z", repository.id, 7, "new-head");
     expect(repositories.enqueueReviewForPassedHead(repository.id, 7, "current-head", reviewIdentity)).toBeNull();
   } finally {
@@ -246,7 +713,9 @@ test("repository CI policy persists and permits a failing exact head without rev
     const repositories = new Repositories(database);
     const head = "a".repeat(40);
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
-    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled", webhookAttempts: 0, requirePassedCi: false, requiredCiChecks: [], commentOnSelfReview: true }]);
+    expect(repositories.listRepositories()).toEqual([{ ...repository, enabled: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled", webhookAttempts: 0, requirePassedCi: false, requiredCiChecks: [], commentOnSelfReview: true,
+      },
+    ]);
     const job = repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED", undefined, reviewIdentity);
     expect(job?.state).toBe("QUEUED");
     const running = repositories.claimNextReviewJob();
@@ -262,8 +731,11 @@ test("repository review policy persists durable comment fallback configuration",
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false });
-    expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false }]);
-    expect(database.sqlite.query<{ required_ci_checks: string; comment_on_self_review: number }, [string]>("SELECT required_ci_checks, comment_on_self_review FROM repositories WHERE id = ?").get(repository.id))
+    expect(repositories.listRepositories()).toMatchObject([{ ...repository, requiredCiChecks: ["unit", "lint"], commentOnSelfReview: false },
+    ]);
+    expect(database.sqlite.query<{ required_ci_checks: string; comment_on_self_review: number }, [string]>("SELECT required_ci_checks, comment_on_self_review FROM repositories WHERE id = ?",
+        ).get(repository.id),
+    )
       .toEqual({ required_ci_checks: '["unit","lint"]', comment_on_self_review: 0 });
   } finally {
     database.close();
@@ -273,10 +745,13 @@ test("webhook intent is durable and known-hook cleanup is idempotent", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, useWebhook: true, webhookId: 17, webhookUrl: "https://parang.example/webhook", webhookState: "enabled" });
-    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: true, webhookId: 17, webhookState: "enabled" });
+    repositories.upsertRepository({ ...repository, useWebhook: true, webhookId: 17, webhookUrl: "https://parang.example/webhook", webhookState: "enabled",
+    });
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: true, webhookId: 17, webhookState: "enabled",
+    });
     expect(repositories.setUseWebhookIntent(repository.id, false)).toBe("updated");
-    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookId: 17, webhookState: "disabling" });
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookId: 17, webhookState: "disabling",
+    });
     expect(repositories.completeWebhookLifecycle(repository.id, false)).toBeTrue();
     expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookState: "disabled" });
   } finally {
@@ -293,20 +768,30 @@ test("contiguous storage migrations preserve existing repositories", async () =>
       legacy.exec(migration.sql);
       legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, "2000-01-01T00:00:00.000Z");
     }
-    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
-      .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
-    legacy.query("INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at) VALUES (?, ?, ?, ?, 'RESOLVED', 'APPROVED', ?, ?)")
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)",
+      )
+      .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z",
+      );
+    legacy.query("INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at) VALUES (?, ?, ?, ?, 'RESOLVED', 'APPROVED', ?, ?)",
+      )
       .run("snapshot-v26", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:02:00.000Z");
     legacy.close();
     const migrated = new ParangDatabase(path);
-    expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled" });
-    expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual({ status: "RESOLVED" });
-    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 48 });
-    migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)")
+    expect(new Repositories(migrated).listRepositories()[0]).toMatchObject({ requiredCiChecks: [], commentOnSelfReview: true, useWebhook: false, ciSource: "rest_check_runs", webhookState: "disabled",
+    });
+    expect(migrated.sqlite.query<{ status: string }, [string]>("SELECT status FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26"),
+    ).toEqual({ status: "RESOLVED" });
+    expect(migrated.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
+    ).toEqual({ version: SCHEMA_VERSION });
+    migrated.sqlite.query("INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
       .run("dismissal-v28", repository.id, 7, "a".repeat(40), "2000-01-01T00:01:00.000Z", "2000-01-01T00:03:00.000Z");
-    expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ id: "dismissal-v28" });
+    expect(migrated.sqlite.query<{ id: string }, [string]>("SELECT id FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id),
+    ).toEqual({ id: "dismissal-v28" });
     migrated.sqlite.query("DELETE FROM repositories WHERE id = ?").run(repository.id);
-    expect(migrated.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM merged_review_dismissals WHERE repository_id = ?").get(repository.id)).toEqual({ count: 0 });
+    expect(migrated.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM merged_review_dismissals WHERE repository_id = ?",
+        ).get(repository.id),
+    ).toEqual({ count: 0 });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -320,7 +805,8 @@ test("review description snapshots migrate, insert idempotently, and read only b
     repositories.upsertRepository(repository);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
-    const observation = createDescriptionObservationV1({ title: "Add cache", body: `${"x".repeat(16_384)} suffix-not-retained` });
+    const observation = createDescriptionObservationV1({ title: "Add cache", body: `${"x".repeat(16_384)} suffix-not-retained`,
+    });
     const input = {
       repositoryId: repository.id,
       pullRequestNumber: 7,
@@ -332,14 +818,22 @@ test("review description snapshots migrate, insert idempotently, and read only b
       observedAt: "2026-08-25T00:00:00.000Z",
     };
     const first = repositories.insertOrGetReviewDescriptionSnapshot(input);
-    const second = repositories.insertOrGetReviewDescriptionSnapshot({ ...input, observedAt: "2026-08-25T00:01:00.000Z" });
+    const second = repositories.insertOrGetReviewDescriptionSnapshot({ ...input, observedAt: "2026-08-25T00:01:00.000Z",
+    });
     expect(second).toEqual(first);
     expect(repositories.readReviewDescriptionSnapshot(input)).toEqual(first);
-    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 48 });
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get()).toEqual({ count: 1 });
-    const stored = database.sqlite.query<{ projection_json: string }, [string]>("SELECT projection_json FROM review_description_snapshots WHERE repository_id = ?").get(repository.id);
+    expect(database.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
+    ).toEqual({ version: SCHEMA_VERSION });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get(),
+    ).toEqual({ count: 1 });
+    const stored = database.sqlite.query<{ projection_json: string }, [string]>("SELECT projection_json FROM review_description_snapshots WHERE repository_id = ?",
+      ).get(repository.id);
     expect(stored?.projection_json.includes("suffix-not-retained")).toBeFalse();
-    expect(() => repositories.insertOrGetReviewDescriptionSnapshot({ ...input, projection: { ...input.projection, title: { ...input.projection.title, text: "Different", retainedUtf8Bytes: 9, totalUtf8Bytes: 9, omittedUtf8Bytes: 0 } } })).toThrow(/digest|conflicts/);
+    expect(() => repositories.insertOrGetReviewDescriptionSnapshot({ ...input, projection: { ...input.projection, title: { ...input.projection.title, text: "Different", retainedUtf8Bytes: 9, totalUtf8Bytes: 9, omittedUtf8Bytes: 0,
+          },
+        },
+      }),
+    ).toThrow(/digest|conflicts/);
   } finally {
     database.close();
   }
@@ -373,8 +867,10 @@ test("review description snapshots distinguish full-observation and retained-pro
       observedDescriptionDigest: secondObservation.observedDescriptionDigest,
       projectionDigest: secondObservation.projection.projectionDigest,
       projection: secondObservation.projection,
-    })).toMatchObject({ observedDescriptionDigest: secondObservation.observedDescriptionDigest });
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get()).toEqual({ count: 2 });
+    }),
+    ).toMatchObject({ observedDescriptionDigest: secondObservation.observedDescriptionDigest });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_description_snapshots").get(),
+    ).toEqual({ count: 2 });
     expect(() => repositories.insertOrGetReviewDescriptionSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 8,
@@ -383,7 +879,8 @@ test("review description snapshots distinguish full-observation and retained-pro
       observedDescriptionDigest: "not-a-digest",
       projectionDigest: firstObservation.projection.projectionDigest,
       projection: firstObservation.projection,
-    })).toThrow(/digest/);
+    }),
+    ).toThrow(/digest/);
   } finally {
     database.close();
   }
@@ -416,7 +913,8 @@ test("description identity changes produce a distinct same-head evidence epoch a
       ...reviewIdentity,
       observedDescriptionDigest: secondObservation.observedDescriptionDigest,
       projectionDigest: secondObservation.projection.projectionDigest,
-    }).digest).toBe(second!.evidenceEpoch!);
+    }).digest,
+    ).toBe(second!.evidenceEpoch!);
     expect(repositories.getReviewIdentity(repository.id, 81, headSha)).toMatchObject({
       observedDescriptionDigest: secondObservation.observedDescriptionDigest,
       projectionDigest: secondObservation.projection.projectionDigest,
@@ -432,11 +930,14 @@ test("legacy review jobs without description identity are readable but non-curre
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
     const headSha = "f".repeat(40);
-    const legacy = repositories.recordCiAndEnqueue(repository.id, 82, headSha, "PASSED", undefined, legacyReviewIdentity);
+    const legacy = repositories.recordCiAndEnqueue(repository.id, 82, headSha, "PASSED", undefined, legacyReviewIdentity,
+    );
     expect(legacy).toBeDefined();
     expect(descriptionIdentityIsCurrent(legacy ?? {})).toBeFalse();
-    expect(descriptionIdentityIsCurrent({ observedDescriptionDigest: "a".repeat(64), projectionDigest: "b".repeat(64) })).toBeTrue();
-    expect(descriptionIdentityIsCurrent({ observedDescriptionDigest: "A".repeat(64), projectionDigest: "b".repeat(64) })).toBeFalse();
+    expect(descriptionIdentityIsCurrent({ observedDescriptionDigest: "a".repeat(64), projectionDigest: "b".repeat(64) }),
+    ).toBeTrue();
+    expect(descriptionIdentityIsCurrent({ observedDescriptionDigest: "A".repeat(64), projectionDigest: "b".repeat(64) }),
+    ).toBeFalse();
   } finally {
     database.close();
   }
@@ -446,20 +947,26 @@ test("claiming terminalizes queued jobs without a complete description identity"
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-claim-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true };
+    const configured = { ...repository, id: "legacy-claim-repo", reviewConfigId: reviewIdentity.reviewConfigId, enabled: true,
+    };
     repositories.upsertRepository(configured);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 83, "f".repeat(40), "PASSED", undefined, legacyReviewIdentity);
+    const queued = repositories.recordCiAndEnqueue(configured.id, 83, "f".repeat(40), "PASSED", undefined, legacyReviewIdentity,
+    );
     if (!queued) throw new Error("expected an unsealed queued review job");
 
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(database.sqlite.query<{ state: string; error: string | null; completion_code: string | null; claim_token: string | null; lease_expires_at: string | null }, [string]>("SELECT state, error, completion_code, claim_token, lease_expires_at FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+    expect(database.sqlite.query<{ state: string; error: string | null; completion_code: string | null; claim_token: string | null; lease_expires_at: string | null;
+          }, [string]>("SELECT state, error, completion_code, claim_token, lease_expires_at FROM review_jobs WHERE id = ?").get(queued.id),
+    ).toEqual({
       state: "CANCELLED",
       error: "description_changed",
       completion_code: "description_changed",
       claim_token: null,
       lease_expires_at: null,
     });
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ? AND state = 'RUNNING'").get(queued.id)).toEqual({ count: 0 });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ? AND state = 'RUNNING'",
+        ).get(queued.id),
+    ).toEqual({ count: 0 });
   } finally {
     database.close();
   }
@@ -472,7 +979,8 @@ test("publication description identity rejects malformed keys and binds availabl
     observedDescriptionDigest,
     projectionDigest,
     descriptionSnapshotKey: "not-a-snapshot-key",
-  })).toBeFalse();
+  }),
+  ).toBeFalse();
   const exact = {
     repositoryId: repository.id,
     pullRequestNumber: 83,
@@ -512,62 +1020,191 @@ test("publication intents and action reservations retain description snapshot id
       projectionDigest: observation.projection.projectionDigest,
       projection: observation.projection,
     });
-    const descriptionSnapshotKey = makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 83, headSha, baseSha, observedDescriptionDigest: observation.observedDescriptionDigest });
-    const actionKey = "publish:APPROVED:identity-83";
-    const intent = repositories.upsertReviewPublicationIntent({
+    const descriptionSnapshotKey = makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 83, headSha, baseSha, observedDescriptionDigest: observation.observedDescriptionDigest,
+    });
+    const identity: PublicationIntentV2Identity = {
+      channel: "ci_failure",
       repositoryId: repository.id,
       pullRequestNumber: 83,
       headSha,
       baseSha,
-      reviewConfigId: reviewIdentity.reviewConfigId,
-      evidenceEpoch: "3".repeat(64),
-      descriptionIdentity: { observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, snapshotKey: descriptionSnapshotKey },
-      actionKey,
       verdict: "APPROVED",
-      body: "review body <!-- parang:identity-83 -->",
+      evidenceEpoch: "3".repeat(64),
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: "4".repeat(64),
+      observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey,
+    };
+    const body = `review body\n${publicationMarkerV2(identity)}`;
+    const intent = repositories.materializePublicationIntentV2({ ...identity, body });
+    expect(database.sqlite.query<{ observed_description_digest: string; projection_digest: string; description_snapshot_key: string }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?",
+        ).get(intent.intentId),
+    ).toEqual({ observed_description_digest: observation.observedDescriptionDigest, projection_digest: observation.projection.projectionDigest, description_snapshot_key: descriptionSnapshotKey,
     });
-    expect(intent).toMatchObject({ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey });
-    expect(publicationDescriptionIdentityIsCurrent(intent)).toBeTrue();
-    expect(database.sqlite.query<{ observed_description_digest: string; projection_digest: string; description_snapshot_key: string }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?").get(intent.id)).toEqual({ observed_description_digest: observation.observedDescriptionDigest, projection_digest: observation.projection.projectionDigest, description_snapshot_key: descriptionSnapshotKey });
 
-    const reservation = repositories.reserveAction(repository.id, 83, headSha, actionKey, { body: intent.body }, undefined, undefined, intent.evidenceEpoch, { observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, snapshotKey: descriptionSnapshotKey });
-    expect(reservation).not.toBeNull();
-    if (reservation === null) throw new Error("description-bound action reservation was not acquired");
-    repositories.markActionAmbiguous(repository.id, 83, headSha, actionKey, reservation.claimToken);
-    expect(repositories.listAmbiguousActionReservations()).toMatchObject([{ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey }]);
-    expect(repositories.listPublicationReconciliationActions()).toMatchObject([{ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey }]);
+    const timestamp = new Date().toISOString();
+    database.sqlite
+      .query(
+        "UPDATE review_publication_intents SET state = 'ACTIVE', updated_at = ? WHERE id = ? AND identity_digest = ?",
+      )
+      .run(timestamp, intent.intentId, intent.identityDigest);
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'formal_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+      ).run(timestamp, timestamp, intent.actionId, intent.intentId, intent.identityDigest);
+    expect(repositories.claimPublicationReconciliationWork(1)).toMatchObject([{ observedDescriptionDigest: observation.observedDescriptionDigest, projectionDigest: observation.projection.projectionDigest, descriptionSnapshotKey,
+      },
+    ]);
   } finally {
     database.close();
   }
 });
 
-test("legacy publication rows migrate with null description identity and remain non-current", async () => {
+test("v48 publication rows migrate to forensic-only v49 evidence with no live job timestamp", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-publication-identity-migration-"));
   const path = join(root, "parang.sqlite");
   const timestamp = "2000-01-01T00:00:00.000Z";
   try {
     const legacy = new Database(path, { create: true, strict: true });
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
-    for (const migration of migrations.slice(0, -1)) {
+    for (const migration of migrations.filter(item => item.version <= 48)) {
       legacy.exec(migration.sql);
       legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
     }
-    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
-      .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, timestamp, timestamp);
-    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, 'PENDING', ?, ?)")
-      .run("legacy-intent-identity", repository.id, 84, "3".repeat(40), "4".repeat(40), reviewIdentity.reviewConfigId, "5".repeat(64), "publish:APPROVED:legacy-identity", "legacy body <!-- parang:legacy-identity -->", timestamp, timestamp);
-    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at) VALUES (?, ?, ?, ?, ?, 'AMBIGUOUS', ?)")
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)",
+      )
+      .run(repository.id, repository.externalId, repository.owner, repository.name, repository.defaultBranch, timestamp, timestamp,
+      );
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, 'PENDING', ?, ?)",
+      )
+      .run("legacy-intent-identity", repository.id, 84, "3".repeat(40), "4".repeat(40), reviewIdentity.reviewConfigId, "5".repeat(64), "publish:APPROVED:legacy-identity", "legacy body <!-- parang:legacy-identity -->", timestamp, timestamp,
+      );
+    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at) VALUES (?, ?, ?, ?, ?, 'AMBIGUOUS', ?)",
+      )
       .run("legacy-action-identity", repository.id, 84, "3".repeat(40), "publish:APPROVED:legacy-identity", timestamp);
+    const exactMarker = "<!-- parang:legacy-exact -->";
+    const exactBody = `legacy exact body\n${exactMarker}`;
+    const exactMarkerDigest = createHash("sha256").update(exactMarker).digest("hex");
+    legacy
+      .query(
+        "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code, evidence_epoch, policy_digest) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'Formal review publication became stale', 'publication_ambiguous', ?, ?)",
+      )
+      .run(
+        "legacy-exact-job",
+        repository.id,
+        85,
+        "6".repeat(40),
+        "7".repeat(40),
+        reviewIdentity.reviewConfigId,
+        timestamp,
+        timestamp,
+        "8".repeat(64),
+        "9".repeat(64),
+      );
+    legacy
+      .query(
+        "INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, 'AMBIGUOUS', ?, ?)",
+      )
+      .run(
+        "legacy-exact-intent",
+        repository.id,
+        85,
+        "6".repeat(40),
+        "7".repeat(40),
+        reviewIdentity.reviewConfigId,
+        "9".repeat(64),
+        "8".repeat(64),
+        "publish:APPROVED:legacy-exact",
+        exactBody,
+        "legacy-exact-job",
+        timestamp,
+        timestamp,
+      );
+    legacy
+      .query(
+        "INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id, evidence_epoch, detail_json) VALUES (?, ?, ?, ?, ?, 'AMBIGUOUS', ?, ?, ?, ?)",
+      )
+      .run(
+        "legacy-exact-action",
+        repository.id,
+        85,
+        "6".repeat(40),
+        "publish:APPROVED:legacy-exact",
+        timestamp,
+        "legacy-exact-job",
+        "8".repeat(64),
+        JSON.stringify({ target: "formal_review", verdict: "APPROVED", markerDigest: exactMarkerDigest }),
+      );
+    for (const [index, mismatch] of ["marker", "verdict", "identity", "job_epoch"].entries()) {
+      const pullRequestNumber = 86 + index;
+      const suffix = `legacy-mismatch-${mismatch}`;
+      const jobId = `${suffix}-job`;
+      const intentId = `${suffix}-intent`;
+      const actionKey = `publish:APPROVED:${suffix}`;
+      const intentKey = mismatch === "identity" ? `${actionKey}:other` : actionKey;
+      legacy.query(
+        "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code, evidence_epoch, policy_digest) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'Formal review publication became stale', 'publication_ambiguous', ?, ?)",
+      ).run(jobId, repository.id, pullRequestNumber, "6".repeat(40), "7".repeat(40), reviewIdentity.reviewConfigId,
+        timestamp, timestamp, (mismatch === "job_epoch" ? "0" : "8").repeat(64), "9".repeat(64));
+      legacy.query(
+        "INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, 'AMBIGUOUS', ?, ?)",
+      ).run(intentId, repository.id, pullRequestNumber, "6".repeat(40), "7".repeat(40), reviewIdentity.reviewConfigId,
+        "9".repeat(64), "8".repeat(64), intentKey, exactBody, jobId, timestamp, timestamp);
+      legacy.query(
+        "INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id, evidence_epoch, detail_json) VALUES (?, ?, ?, ?, ?, 'AMBIGUOUS', ?, ?, ?, ?)",
+      ).run(`${suffix}-action`, repository.id, pullRequestNumber, "6".repeat(40), actionKey, timestamp, jobId,
+        "8".repeat(64), JSON.stringify({ target: "formal_review",
+          verdict: mismatch === "verdict" ? "CHANGES_REQUESTED" : "APPROVED",
+          markerDigest: mismatch === "marker" ? "0".repeat(64) : exactMarkerDigest }));
+    }
     legacy.close();
 
     const migrated = new ParangDatabase(path);
     const repositories = new Repositories(migrated);
-    const intent = repositories.getReviewPublicationIntent(repository.id, 84, "3".repeat(40), "publish:APPROVED:legacy-identity");
-    expect(intent).toBeDefined();
-    expect(publicationDescriptionIdentityIsCurrent(intent ?? {})).toBeFalse();
-    expect(repositories.listAmbiguousActionReservations()).toEqual([{ repositoryId: repository.id, pullRequestNumber: 84, headSha: "3".repeat(40), actionKey: "publish:APPROVED:legacy-identity" }]);
-    expect(repositories.listPublicationReconciliationActions()).toEqual([]);
-    expect(migrated.sqlite.query<{ observed_description_digest: string | null; projection_digest: string | null; description_snapshot_key: string | null }, [string]>("SELECT observed_description_digest, projection_digest, description_snapshot_key FROM review_publication_intents WHERE id = ?").get("legacy-intent-identity")).toEqual({ observed_description_digest: null, projection_digest: null, description_snapshot_key: null });
+    expect(repositories.claimPublicationReconciliationWork(10)).toEqual([]);
+    expect(migrated.sqlite.query<{ classification: string }, []>(
+          "SELECT classification FROM legacy_publication_forensics_v49 ORDER BY classification LIMIT 1",
+        )
+        .get(),
+    ).toEqual({ classification: "LEGACY_PRE_FENCE_RETIRED" });
+    expect(
+      migrated.sqlite
+        .query<
+          { body_digest: string; marker_digest: string; publication_target: string; classification: string }, [string]>(
+          "SELECT body_digest, marker_digest, publication_target, classification FROM legacy_publication_forensics_v49 WHERE legacy_action_id = ?",
+        ).get("legacy-exact-action"),
+    ).toEqual({
+      body_digest: createHash("sha256").update(exactBody).digest("hex"),
+      marker_digest: exactMarkerDigest,
+      publication_target: "formal_review",
+      classification: "LEGACY_READ_ONLY_RECONCILING",
+    });
+    expect(
+      migrated.sqlite.query<{ count: number }, []>(
+        "SELECT COUNT(*) AS count FROM legacy_publication_forensics_v49 WHERE legacy_action_id LIKE 'legacy-mismatch-%-action' AND classification = 'LEGACY_PUBLICATION_UNPROVABLE'",
+      ).get(),
+    ).toEqual({ count: 4 });
+    const legacyCandidate = repositories.listLegacyPublicationStaleCandidates(10)[0];
+    if (!legacyCandidate) throw new Error("expected exact legacy reconciliation candidate");
+    const legacyClassification = repositories.classifyLegacyPublicationStaleCandidate(legacyCandidate);
+    expect(legacyClassification.kind).toBe("reconciling");
+    if (legacyClassification.kind !== "reconciling") throw new Error("expected reconciling classification");
+    expect(repositories.applyLegacyPublicationStaleDecision(legacyCandidate.jobId, {
+      kind: "publication_observed",
+      detail: legacyClassification.detail,
+    })).toBe("resolved");
+    expect(repositories.applyLegacyPublicationStaleDecision(legacyCandidate.jobId, {
+      kind: "publication_observed",
+      detail: legacyClassification.detail,
+    })).toBe(
+      "already_applied",
+    );
+    expect(
+      migrated.sqlite
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM pragma_table_info('review_jobs') WHERE name = 'publication_committed_at'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -585,39 +1222,58 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
       legacy.exec(migration.sql);
       legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
     }
-    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, 'acme', 'unsealed', 'main', 1, 1, ?, ?)")
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, 'acme', 'unsealed', 'main', 1, 1, ?, ?)",
+      )
       .run("unsealed-repo", "acme/unsealed", timestamp, timestamp);
-    const insertJob = (id: string, pullRequestNumber: number, state: "QUEUED" | "FAILED", error: string | null): void => {
-      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "b".repeat(40), "c".repeat(64), state, timestamp, state === "FAILED" ? timestamp : null, error, error);
+    const insertJob = (id: string, pullRequestNumber: number, state: "QUEUED" | "FAILED", error: string | null,
+    ): void => {
+      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(id, pullRequestNumber, `${pullRequestNumber}`.repeat(40), "b".repeat(40), "c".repeat(64), state, timestamp, state === "FAILED" ? timestamp : null, error, error,
+        );
     };
     insertJob("legacy-live-unsealed", 201, "QUEUED", null);
     insertJob("legacy-retry-unsealed", 202, "FAILED", "transient failure");
     insertJob("legacy-boundary-unsealed", 203, "FAILED", "publication_ambiguous");
-    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)")
-      .run("legacy-pending-unsealed", 202, "202".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:pending", "pending <!-- parang:pending-unsealed -->", "legacy-retry-unsealed", "PENDING", timestamp, timestamp);
-    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)")
-      .run("legacy-deferred-unsealed", 202, "202".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:deferred", "deferred <!-- parang:deferred-unsealed -->", "legacy-retry-unsealed", "DEFERRED", timestamp, timestamp);
-    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)")
-      .run("legacy-ambiguous-unsealed", 203, "203".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:ambiguous", "ambiguous <!-- parang:ambiguous-unsealed -->", "legacy-boundary-unsealed", "AMBIGUOUS", timestamp, timestamp);
-    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id) VALUES (?, 'unsealed-repo', ?, ?, ?, 'RESERVED', ?, ?)")
-      .run("legacy-reserved-unsealed", 202, "202".repeat(20), "publish:APPROVED:pending", timestamp, "legacy-retry-unsealed");
-    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id) VALUES (?, 'unsealed-repo', ?, ?, ?, 'AMBIGUOUS', ?, ?)")
-      .run("legacy-ambiguous-action", 203, "203".repeat(20), "publish:APPROVED:ambiguous", timestamp, "legacy-boundary-unsealed");
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)",
+      )
+      .run("legacy-pending-unsealed", 202, "202".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:pending", "pending <!-- parang:pending-unsealed -->", "legacy-retry-unsealed", "PENDING", timestamp, timestamp,
+      );
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)",
+      )
+      .run("legacy-deferred-unsealed", 202, "202".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:deferred", "deferred <!-- parang:deferred-unsealed -->", "legacy-retry-unsealed", "DEFERRED", timestamp, timestamp,
+      );
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, 'unsealed-repo', ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?)",
+      )
+      .run("legacy-ambiguous-unsealed", 203, "203".repeat(20), "b".repeat(40), "c".repeat(64), "e".repeat(64), "publish:APPROVED:ambiguous", "ambiguous <!-- parang:ambiguous-unsealed -->", "legacy-boundary-unsealed", "AMBIGUOUS", timestamp, timestamp,
+      );
+    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id) VALUES (?, 'unsealed-repo', ?, ?, ?, 'RESERVED', ?, ?)",
+      )
+      .run("legacy-reserved-unsealed", 202, "202".repeat(20), "publish:APPROVED:pending", timestamp, "legacy-retry-unsealed",
+      );
+    legacy.query("INSERT INTO action_reservations (id, repository_id, pull_request_number, head_sha, action_key, state, reserved_at, job_id) VALUES (?, 'unsealed-repo', ?, ?, ?, 'AMBIGUOUS', ?, ?)",
+      )
+      .run("legacy-ambiguous-action", 203, "203".repeat(20), "publish:APPROVED:ambiguous", timestamp, "legacy-boundary-unsealed",
+      );
     legacy.close();
 
     const migrated = new ParangDatabase(path);
-    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-live-unsealed")).toEqual({ state: "CANCELLED", completion_code: "orchestration_migration" });
-    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get("legacy-retry-unsealed")).toEqual({ state: "FAILED", completion_code: "transient failure" });
-    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-pending-unsealed")).toEqual({ state: "RELEASED", last_error: "orchestration_migration" });
-    expect(migrated.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get("legacy-deferred-unsealed")).toEqual({ state: "RELEASED", last_error: "orchestration_migration" });
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get("legacy-reserved-unsealed")).toEqual({ state: "RELEASED" });
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_publication_intents WHERE id = ?").get("legacy-ambiguous-unsealed")).toEqual({ state: "AMBIGUOUS" });
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get("legacy-ambiguous-action")).toEqual({ state: "AMBIGUOUS" });
+    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        ).get("legacy-live-unsealed"),
+    ).toEqual({ state: "CANCELLED", completion_code: "orchestration_migration" });
+    expect(migrated.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?",
+        ).get("legacy-retry-unsealed"),
+    ).toEqual({ state: "FAILED", completion_code: "transient failure" });
     const repositories = new Repositories(migrated);
-    expect(migrated.sqlite.query<{ phase: string; code: string; reconciliation: string }, [string]>("SELECT json_extract(detail_json, '$.phase') AS phase, json_extract(detail_json, '$.code') AS code, json_extract(detail_json, '$.reconciliation') AS reconciliation FROM review_publication_intents WHERE id = ?").get("legacy-ambiguous-unsealed")).toEqual({ phase: "recovery", code: "legacy_publication_unprovable", reconciliation: "quarantined" });
-    expect(migrated.sqlite.query<{ phase: string; code: string; reconciliation: string }, [string]>("SELECT json_extract(detail_json, '$.phase') AS phase, json_extract(detail_json, '$.code') AS code, json_extract(detail_json, '$.reconciliation') AS reconciliation FROM action_reservations WHERE id = ?").get("legacy-ambiguous-action")).toEqual({ phase: "recovery", code: "legacy_publication_unprovable", reconciliation: "quarantined" });
-    expect(repositories.listPublicationReconciliationActions()).toEqual([]);
+    expect(migrated.sqlite.query<{ classification: string; count: number }, []>(
+          "SELECT classification, COUNT(*) AS count FROM legacy_publication_forensics_v49 WHERE classification = 'LEGACY_PUBLICATION_UNPROVABLE'",
+        ).get(),
+    ).toEqual({ classification: "LEGACY_PUBLICATION_UNPROVABLE", count: 1 });
+    expect(migrated.sqlite.query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM pragma_table_info('review_jobs') WHERE name = 'publication_committed_at'",
+        ).get(),
+    ).toEqual({ count: 0 });
+    expect(repositories.claimPublicationReconciliationWork(10)).toEqual([]);
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(repositories.retryFailedReviewJob("legacy-retry-unsealed", "missing-ci", 0)).toBe("blocked_stale");
     migrated.close();
@@ -626,7 +1282,7 @@ test("legacy unsealed live, retry, and pre-publication state is quarantined duri
   }
 }, 15_000);
 
-test("description edits release pre-POST publication state atomically while preserving ambiguous boundaries", () => {
+test("description edits do not release CI publication state and preserve ambiguous boundaries", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -635,7 +1291,8 @@ test("description edits release pre-POST publication state atomically while pres
     const requestEpoch = "2026-08-25T00:00:00.000Z";
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 301, headSha, source: "poll", requestedAt: requestEpoch });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 301, headSha, source: "poll", requestedAt: requestEpoch,
+    });
     const firstObservation = createDescriptionObservationV1({ title: "First", body: "before edit" });
     const secondObservation = createDescriptionObservationV1({ title: "Second", body: "after edit" });
     const initial = repositories.recordCiAndEnqueue(configured.id, 301, headSha, "PASSED", undefined, {
@@ -645,34 +1302,59 @@ test("description edits release pre-POST publication state atomically while pres
       projectionDigest: firstObservation.projection.projectionDigest,
     });
     if (!initial) throw new Error("expected initial automatic job");
-    const identity = (observation: typeof firstObservation, actionKey: string) => ({
-      observedDescriptionDigest: observation.observedDescriptionDigest,
-      projectionDigest: observation.projection.projectionDigest,
-      snapshotKey: makeDescriptionSnapshotKey({ repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, observedDescriptionDigest: observation.observedDescriptionDigest }),
-      actionKey,
+    const identity = (evidenceEpoch: string): PublicationIntentV2Identity => ({
+      channel: "ci_failure",
+      repositoryId: configured.id,
+      pullRequestNumber: 301,
+      headSha,
+      baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch,
+      requestEpoch,
+      reviewConfigId: configured.reviewConfigId!,
+      policyDigest: "4".repeat(64),
+      observedDescriptionDigest: firstObservation.observedDescriptionDigest,
+      projectionDigest: firstObservation.projection.projectionDigest,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({ repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, observedDescriptionDigest: firstObservation.observedDescriptionDigest,
+      }),
     });
-    const pendingKey = "publish:APPROVED:edit-pending";
-    const deferredKey = "publish:APPROVED:edit-deferred";
-    const ambiguousKey = "publish:APPROVED:edit-ambiguous";
-    const pendingIntent = repositories.upsertReviewPublicationIntent({
-      repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, reviewConfigId: configured.reviewConfigId!, evidenceEpoch: "1".repeat(64),
-      ...identity(firstObservation, pendingKey), verdict: "APPROVED", body: "pending <!-- parang:edit-pending -->", jobId: initial.id, state: "PENDING",
-    });
-    const deferredIntent = repositories.upsertReviewPublicationIntent({
-      repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, reviewConfigId: configured.reviewConfigId!, evidenceEpoch: "2".repeat(64),
-      ...identity(firstObservation, deferredKey), verdict: "APPROVED", body: "deferred <!-- parang:edit-deferred -->", jobId: initial.id, state: "DEFERRED",
-    });
-    const pendingReservation = repositories.reserveAction(configured.id, 301, headSha, pendingKey, { body: pendingIntent.body }, undefined, initial.id, pendingIntent.evidenceEpoch, identity(firstObservation, pendingKey));
-    const deferredReservation = repositories.reserveAction(configured.id, 301, headSha, deferredKey, { body: deferredIntent.body }, undefined, initial.id, deferredIntent.evidenceEpoch, identity(firstObservation, deferredKey));
-    expect(pendingReservation).not.toBeNull();
-    expect(deferredReservation).not.toBeNull();
-    const ambiguousReservation = repositories.reserveAction(configured.id, 301, headSha, ambiguousKey, { body: "ambiguous <!-- parang:edit-ambiguous -->" }, undefined, initial.id, "3".repeat(64), identity(firstObservation, ambiguousKey));
-    if (!ambiguousReservation) throw new Error("expected ambiguous reservation");
-    repositories.markActionAmbiguous(configured.id, 301, headSha, ambiguousKey, ambiguousReservation.claimToken);
-    repositories.upsertReviewPublicationIntent({
-      repositoryId: configured.id, pullRequestNumber: 301, headSha, baseSha, reviewConfigId: configured.reviewConfigId!, evidenceEpoch: "3".repeat(64),
-      ...identity(firstObservation, ambiguousKey), verdict: "APPROVED", body: "ambiguous <!-- parang:edit-ambiguous -->", jobId: initial.id, state: "AMBIGUOUS",
-    });
+    const materialize = (label: string, evidenceEpoch: string) => {
+      const publicationIdentity = identity(evidenceEpoch);
+      const body = `${label}\n${publicationMarkerV2(publicationIdentity)}`;
+      return {
+        publicationIdentity,
+        body,
+        action: repositories.materializePublicationIntentV2({ ...publicationIdentity, body }),
+      };
+    };
+    const pending = materialize("pending", "1".repeat(64));
+    const deferred = materialize("deferred", "2".repeat(64));
+    const deferredReservation = repositories.reservePublicationIntentV2(
+      deferred.action.intentId,
+      deferred.action.actionId,
+    );
+    if (!deferredReservation) throw new Error("expected deferred reservation");
+    expect(
+      repositories.deferPublicationReservationV2(
+        deferred.action.intentId,
+        deferred.action.actionId,
+        deferredReservation.claimToken,
+        "2999-01-01T00:00:00.000Z",
+        "rate_limited",
+      ),
+    ).toBeTrue();
+    const ambiguous = materialize("ambiguous", "3".repeat(64));
+    const timestamp = new Date().toISOString();
+    database.sqlite
+      .query(
+        "UPDATE review_publication_intents SET state = 'ACTIVE', updated_at = ? WHERE id = ? AND identity_digest = ?",
+      )
+      .run(timestamp, ambiguous.action.intentId, ambiguous.action.identityDigest);
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'formal_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+      )
+      .run(timestamp, timestamp, ambiguous.action.actionId, ambiguous.action.intentId, ambiguous.action.identityDigest);
 
     const outcome = repositories.reconcileAutomaticDescriptionEdit({
       repositoryId: configured.id,
@@ -687,14 +1369,24 @@ test("description edits release pre-POST publication state atomically while pres
       projectionDigest: secondObservation.projection.projectionDigest,
       projection: secondObservation.projection,
     });
-    expect(outcome).toMatchObject({ outcome: "requeued", job: { id: initial.id, observedDescriptionDigest: secondObservation.observedDescriptionDigest } });
-    expect(database.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get(pendingIntent.id)).toEqual({ state: "RELEASED", last_error: "description_changed" });
-    expect(database.sqlite.query<{ state: string; last_error: string | null }, [string]>("SELECT state, last_error FROM review_publication_intents WHERE id = ?").get(deferredIntent.id)).toEqual({ state: "RELEASED", last_error: "description_changed" });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE action_key = ?").get(pendingKey)).toEqual({ state: "RELEASED" });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE action_key = ?").get(deferredKey)).toEqual({ state: "RELEASED" });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE action_key = ?").get(ambiguousKey)).toEqual({ state: "AMBIGUOUS" });
-    const ambiguousIntent = repositories.getReviewPublicationIntent(configured.id, 301, headSha, ambiguousKey, "3".repeat(64));
-    expect(ambiguousIntent?.state).toBe("AMBIGUOUS");
+    expect(outcome).toMatchObject({ outcome: "requeued", job: { id: initial.id, observedDescriptionDigest: secondObservation.observedDescriptionDigest },
+    });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_publication_intents WHERE id = ?").get(pending.action.intentId),
+    ).toEqual({ state: "PENDING" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_publication_intents WHERE id = ?").get(deferred.action.intentId),
+    ).toEqual({ state: "DEFERRED" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get(pending.action.actionId),
+    ).toEqual({ state: "PENDING" });
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?")
+        .get(deferred.action.actionId),
+    ).toEqual({ state: "DEFERRED" });
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?")
+        .get(ambiguous.action.actionId),
+    ).toEqual({ state: "AMBIGUOUS" });
   } finally {
     database.close();
   }
@@ -705,7 +1397,8 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
   const path = join(root, "parang.sqlite");
   const timestamp = "2000-01-01T00:00:00.000Z";
   const headFor = (number: number): string => number.toString(16).padStart(2, "0").repeat(20);
-  const diagnostic = (lane: string, overrides: Record<string, unknown> = {}): string => JSON.stringify({ lane, category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false, ...overrides });
+  const diagnostic = (lane: string, overrides: Record<string, unknown> = {}): string => JSON.stringify({ lane, category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false, ...overrides,
+    });
   try {
     const legacy = new Database(path, { create: true, strict: true });
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
@@ -713,25 +1406,34 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
       legacy.exec(migration.sql);
       legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
     }
-    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)")
+    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, 1, 1, ?, ?)",
+      )
       .run("lane-context-repo", "lane-context-external", "acme", "lane-context", "main", timestamp, timestamp);
     const insertJob = (jobId: string, pullRequestNumber: number): void => {
-      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'controller_lanes_exhausted', 'controller_lanes_exhausted')")
-        .run(jobId, "lane-context-repo", pullRequestNumber, headFor(pullRequestNumber), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, timestamp, timestamp);
+      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'controller_lanes_exhausted', 'controller_lanes_exhausted')",
+        )
+        .run(jobId, "lane-context-repo", pullRequestNumber, headFor(pullRequestNumber), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, timestamp, timestamp,
+        );
     };
-    const insertGeneration = (_jobId: string, pullRequestNumber: number, sessionId: string, generation: number, jobOwner: string | null, laneDiagnostics: readonly string[], state = "FAILED"): void => {
-      legacy.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(sessionId, "lane-context-repo", pullRequestNumber, headFor(pullRequestNumber), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, generation, `${sessionId}-task`, jobOwner, state, timestamp, timestamp, timestamp);
+    const insertGeneration = (_jobId: string, pullRequestNumber: number, sessionId: string, generation: number, jobOwner: string | null, laneDiagnostics: readonly string[], state = "FAILED",
+    ): void => {
+      legacy.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(sessionId, "lane-context-repo", pullRequestNumber, headFor(pullRequestNumber), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, generation, `${sessionId}-task`, jobOwner, state, timestamp, timestamp, timestamp,
+        );
       for (const [index, lane] of ["A1", "A2", "A3", "A4", "A5"].entries()) {
         const terminalJson = laneDiagnostics[index];
         if (terminalJson === undefined) continue;
-        legacy.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?)")
-          .run(`${sessionId}-${lane}`, sessionId, generation, lane, state, terminalJson, timestamp, timestamp, timestamp, `${sessionId}-protocol`, `${sessionId}-${lane}-protocol`, "d".repeat(64));
+        legacy.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(`${sessionId}-${lane}`, sessionId, generation, lane, state, terminalJson, timestamp, timestamp, timestamp, `${sessionId}-protocol`, `${sessionId}-${lane}-protocol`, "d".repeat(64),
+          );
       }
     };
 
     insertJob("legacy-exact", 101);
-    insertGeneration("legacy-exact", 101, "legacy-exact-session", 1, "legacy-exact", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
+    insertGeneration("legacy-exact", 101, "legacy-exact-session", 1, "legacy-exact", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5"),
+    ]);
 
     insertJob("legacy-mixed", 102);
     insertGeneration("legacy-mixed", 102, "legacy-mixed-session", 1, "legacy-mixed", [
@@ -739,33 +1441,49 @@ test("legacy lane-context migration stamps only exact preexisting complete gener
     ]);
 
     insertJob("legacy-partial", 103);
-    insertGeneration("legacy-partial", 103, "legacy-partial-session", 1, "legacy-partial", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4")]);
+    insertGeneration("legacy-partial", 103, "legacy-partial-session", 1, "legacy-partial", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"),
+    ]);
 
     insertJob("legacy-publication-owned", 104);
-    insertGeneration("legacy-publication-owned", 104, "legacy-publication-owned-session", 1, "legacy-publication-owned", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
-    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', 'legacy publication', ?, 'PENDING', ?, ?)")
-      .run("legacy-publication-intent", "lane-context-repo", 104, headFor(104), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, "e".repeat(64), "publish:APPROVED:legacy", "legacy-publication-owned", timestamp, timestamp);
+    insertGeneration("legacy-publication-owned", 104, "legacy-publication-owned-session", 1, "legacy-publication-owned", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")],
+    );
+    legacy.query("INSERT INTO review_publication_intents (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, evidence_epoch, action_key, verdict, body, job_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', 'legacy publication', ?, 'PENDING', ?, ?)",
+      )
+      .run("legacy-publication-intent", "lane-context-repo", 104, headFor(104), reviewIdentity.baseSha, reviewIdentity.reviewConfigId, "e".repeat(64), "publish:APPROVED:legacy", "legacy-publication-owned", timestamp, timestamp,
+      );
 
     insertJob("legacy-detached", 105);
-    insertGeneration("legacy-detached", 105, "legacy-detached-session", 1, null, [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
+    insertGeneration("legacy-detached", 105, "legacy-detached-session", 1, null, [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5"),
+    ]);
 
     insertJob("legacy-owned-partial", 106);
-    insertGeneration("legacy-owned-partial", 106, "legacy-owned-partial-old", 1, null, [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5")]);
-    insertGeneration("legacy-owned-partial", 106, "legacy-owned-partial-current", 2, "legacy-owned-partial", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4")]);
+    insertGeneration("legacy-owned-partial", 106, "legacy-owned-partial-old", 1, null, [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"), diagnostic("A5"),
+    ]);
+    insertGeneration("legacy-owned-partial", 106, "legacy-owned-partial-current", 2, "legacy-owned-partial", [diagnostic("A1"), diagnostic("A2"), diagnostic("A3"), diagnostic("A4"),
+    ]);
     legacy.close();
 
     const migrated = new ParangDatabase(path);
-    const readSignature = (sessionId: string, lane: string): string | null => migrated.sqlite.query<{ legacy_signature: string | null }, [string, string]>("SELECT json_extract(terminal_json, '$.legacySignature') AS legacy_signature FROM review_lane_allocations WHERE session_id = ? AND lane = ?").get(sessionId, lane)?.legacy_signature ?? null;
-    expect(["A1", "A2", "A3", "A4", "A5"].map((lane) => readSignature("legacy-exact-session", lane))).toEqual([LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE]);
-    expect(["A1", "A2", "A3", "A4", "A5"].map((lane) => readSignature("legacy-detached-session", lane))).toEqual([LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE]);
-    for (const sessionId of ["legacy-mixed-session", "legacy-partial-session", "legacy-publication-owned-session", "legacy-owned-partial-old", "legacy-owned-partial-current"]) {
-      expect(migrated.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get(sessionId, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 0 });
+    const readSignature = (sessionId: string, lane: string): string | null => migrated.sqlite.query<{ legacy_signature: string | null }, [string, string]>("SELECT json_extract(terminal_json, '$.legacySignature') AS legacy_signature FROM review_lane_allocations WHERE session_id = ? AND lane = ?",
+        ).get(sessionId, lane)?.legacy_signature ?? null;
+    expect(["A1", "A2", "A3", "A4", "A5"].map((lane) => readSignature("legacy-exact-session", lane))).toEqual([LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE,
+    ]);
+    expect(["A1", "A2", "A3", "A4", "A5"].map((lane) => readSignature("legacy-detached-session", lane))).toEqual([LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE,
+    ]);
+    for (const sessionId of ["legacy-mixed-session", "legacy-partial-session", "legacy-publication-owned-session", "legacy-owned-partial-old", "legacy-owned-partial-current",
+    ]) {
+      expect(migrated.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?",
+          ).get(sessionId, LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE),
+      ).toEqual({ count: 0 });
     }
     migrated.close();
 
     const reopened = new ParangDatabase(path);
-    expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 5 });
-    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 48 });
+    expect(reopened.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?",
+        ).get("legacy-exact-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE),
+    ).toEqual({ count: 5 });
+    expect(reopened.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
+    ).toEqual({ version: SCHEMA_VERSION });
     reopened.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -776,17 +1494,28 @@ test("lane-context migration does not authorize generic failures created after m
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, id: "post-migration-lane-context", reviewConfigId: reviewIdentity.reviewConfigId });
+    repositories.upsertRepository({ ...repository, id: "post-migration-lane-context", reviewConfigId: reviewIdentity.reviewConfigId,
+    });
     const timestamp = new Date().toISOString();
     const headSha = "f".repeat(40);
-    database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'controller_lanes_exhausted', 'controller_lanes_exhausted')")
-      .run("post-migration-job", "post-migration-lane-context", 107, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, timestamp, timestamp);
-    database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 'FAILED', ?, ?, ?)")
-      .run("post-migration-session", "post-migration-lane-context", 107, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, "post-migration-session-task", "post-migration-job", timestamp, timestamp, timestamp);
-    for (const lane of ["A1", "A2", "A3", "A4", "A5"]) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, 1, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)")
-      .run(`post-migration-${lane}`, "post-migration-session", lane, JSON.stringify({ category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false }), timestamp, timestamp, timestamp, "post-migration-session-protocol", `post-migration-${lane}-protocol`, "d".repeat(64));
-    expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?").get("post-migration-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE)).toEqual({ count: 0 });
-    expect(isRetryableReviewFailure("lane context contains a non-JSON value", "controller_lanes_exhausted")).toBeFalse();
+    database.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at, error, completion_code) VALUES (?, ?, ?, ?, ?, ?, 'FAILED', ?, ?, 'controller_lanes_exhausted', 'controller_lanes_exhausted')",
+      )
+      .run("post-migration-job", "post-migration-lane-context", 107, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, timestamp, timestamp,
+      );
+    database.sqlite.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 'FAILED', ?, ?, ?)",
+      )
+      .run("post-migration-session", "post-migration-lane-context", 107, headSha, reviewIdentity.baseSha, reviewIdentity.reviewConfigId, "post-migration-session-task", "post-migration-job", timestamp, timestamp, timestamp,
+      );
+    for (const lane of ["A1", "A2", "A3", "A4", "A5"]) database.sqlite.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, terminal_json, created_at, updated_at, finished_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES (?, ?, 1, ?, 1, 2, 'FAILED', ?, ?, ?, ?, ?, ?, ?)",
+        )
+      .run(`post-migration-${lane}`, "post-migration-session", lane, JSON.stringify({ category: "transport_error", rootError: "lane context contains a non-JSON value", retryable: false,
+          }), timestamp, timestamp, timestamp, "post-migration-session-protocol", `post-migration-${lane}-protocol`, "d".repeat(64),
+        );
+    expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM review_lane_allocations WHERE session_id = ? AND json_extract(terminal_json, '$.legacySignature') = ?",
+        ).get("post-migration-session", LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE),
+    ).toEqual({ count: 0 });
+    expect(isRetryableReviewFailure("lane context contains a non-JSON value", "controller_lanes_exhausted"),
+    ).toBeFalse();
   } finally {
     database.close();
   }
@@ -799,7 +1528,8 @@ test("repository identity conflicts preserve the original row and its foreign-ke
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING");
 
-    expect(() => repositories.upsertRepository({ ...repository, id: "repo-2", owner: "other" })).toThrow(RepositoryIdentityConflictError);
+    expect(() => repositories.upsertRepository({ ...repository, id: "repo-2", owner: "other" })).toThrow(RepositoryIdentityConflictError,
+    );
     expect(repositories.listRepositories()).toMatchObject([repository]);
     expect(repositories.listPendingCiObservations()).toEqual([
       { repositoryId: repository.id, pullRequestNumber: 7, headSha: "a".repeat(40) },
@@ -841,10 +1571,13 @@ test("PASSED enqueue rejects blank, legacy, and malformed review identities with
       { baseSha: "c".repeat(40), reviewConfigId: "legacy" },
       { baseSha: "not-a-commit-sha", reviewConfigId: oldPolicy },
     ]) {
-      expect(() => repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, identity)).toThrow(TypeError);
+      expect(() => repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, identity),
+      ).toThrow(TypeError);
     }
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0,
+    });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0,
+    });
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -858,11 +1591,13 @@ test("claiming never executes queued work whose policy no longer matches the rep
     const oldPolicy = "a".repeat(64);
     const currentPolicy = "b".repeat(64);
     repositories.upsertRepository({ ...repository, reviewConfigId: oldPolicy });
-    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "e".repeat(40), reviewConfigId: oldPolicy, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) });
+    repositories.recordCiAndEnqueue(repository.id, 7, "d".repeat(40), "PASSED", undefined, { baseSha: "e".repeat(40), reviewConfigId: oldPolicy, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64),
+    });
     database.sqlite.query("UPDATE repositories SET review_config_id = ? WHERE id = ?").run(currentPolicy, repository.id);
 
     expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?").get(repository.id)).toEqual({ state: "QUEUED" });
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?").get(repository.id),
+    ).toEqual({ state: "QUEUED" });
   } finally {
     database.close();
   }
@@ -922,7 +1657,8 @@ test("dashboard status bounds sessions to 200 newest rows in deterministic order
         baseSha: "b".repeat(40),
         presetId: "c".repeat(64),
         generation: 1,
-      }, sessionId, `task-${index}`);
+      }, sessionId, `task-${index}`,
+      );
       database.sqlite.query("UPDATE review_sessions SET updated_at = ? WHERE id = ?")
         .run(new Date(1_700_000_000_000 + index * 1_000).toISOString(), sessionId);
     }
@@ -944,16 +1680,18 @@ test("dashboard status exposes bounded failed and user-stopped inactive rows as 
     repositories.upsertRepository(repository);
     const stoppedIds: string[] = [];
     for (let index = 0; index <= 50; index += 1) {
-      const job = repositories.recordCiAndEnqueue(repository.id, index + 1, index.toString(16).padStart(40, "0"), "PASSED", undefined, reviewIdentity);
+      const job = repositories.recordCiAndEnqueue(repository.id, index + 1, index.toString(16).padStart(40, "0"), "PASSED", undefined, reviewIdentity,
+      );
       if (!job) throw new Error("expected a queued review job");
       const reason = index % 2 === 0 ? "cancelled_by_dashboard" : "cancelled_by_chat";
       expect(repositories.cancelDashboardJob(job.id, reason)).toMatchObject({ outcome: "cancelled", jobId: job.id });
       stoppedIds.push(job.id);
     }
-    const disallowed = repositories.recordCiAndEnqueue(repository.id, 1000, "d".repeat(40), "PASSED", undefined, reviewIdentity);
+    const disallowed = repositories.recordCiAndEnqueue(repository.id, 1000, "d".repeat(40), "PASSED", undefined, reviewIdentity,
+    );
     if (!disallowed) throw new Error("expected a disallowed stopped row");
-    expect(repositories.cancelDashboardJob(disallowed.id, "worker_failure")).toMatchObject({ outcome: "cancelled", jobId: disallowed.id });
-    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE state = 'CANCELLED'").run("2026-01-01T00:00:00.000Z");
+    expect(repositories.cancelDashboardJob(disallowed.id, "worker_failure")).toMatchObject({ outcome: "cancelled", jobId: disallowed.id,
+    });
 
     const status = repositories.dashboardStatus();
     expect(status.jobs).toHaveLength(50);
@@ -996,35 +1734,50 @@ test("dashboard history suppresses stale terminal PRs and tags only retained mer
     fail(7, "a".repeat(40));
     fail(8, "b".repeat(40));
     fail(9, "c".repeat(40));
-    const stopped = repositories.recordCiAndEnqueue(configured.id, 10, "d".repeat(40), "PASSED", undefined, reviewIdentity);
+    const stopped = repositories.recordCiAndEnqueue(configured.id, 10, "d".repeat(40), "PASSED", undefined, reviewIdentity,
+    );
     if (!stopped) throw new Error("expected a queued stopped job");
-    expect(repositories.cancelDashboardJob(stopped.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled" });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 8, headSha: "b".repeat(40), status: "STALE", staleReason: "closed" });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 9, headSha: "c".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z" });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "STALE", staleReason: "closed" });
-    const historical = repositories.recordCiAndEnqueue(configured.id, 11, "1".repeat(40), "PASSED", undefined, reviewIdentity);
+    expect(repositories.cancelDashboardJob(stopped.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled",
+    });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 8, headSha: "b".repeat(40), status: "STALE", staleReason: "closed",
+    });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 9, headSha: "c".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z",
+    });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "STALE", staleReason: "closed",
+    });
+    const historical = repositories.recordCiAndEnqueue(configured.id, 11, "1".repeat(40), "PASSED", undefined, reviewIdentity,
+    );
     if (!historical) throw new Error("expected a historical completed job");
     const historicalClaim = repositories.claimNextReviewJob();
     if (!historicalClaim?.claimToken) throw new Error("expected a historical completed claim");
-    repositories.completeReviewJob(historicalClaim.id, historicalClaim.claimToken, "APPROVED", { publicationBody: "historical completion" });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 11, headSha: "2".repeat(40), status: "STALE", staleReason: "merged" });
+    repositories.completeReviewJob(historicalClaim.id, historicalClaim.claimToken, "APPROVED", { publicationBody: "historical completion",
+    });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 11, headSha: "2".repeat(40), status: "STALE", staleReason: "merged",
+    });
     expect(repositories.dashboardStatus().jobs.map((job) => job.pullRequestNumber)).toEqual([7]);
     expect(repositories.dashboardStatus().cards.some((card) => card.pullRequestNumber === 11)).toBeFalse();
     expect(repositories.dashboardStatus().completedReviews).toMatchObject([{
       pullRequestNumber: 9,
       reviewState: "CHANGES_REQUESTED",
       tag: "MERGED WITHOUT FIX",
-    }]);
-    expect(() => repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "MERGED", reviewState: "APPROVED", submittedAt: "2026-08-20T00:00:00.000Z" })).toThrow(TypeError);
+    },
+    ]);
+    expect(() => repositories.recordCompletedReviewSnapshot({ repositoryId: configured.id, pullRequestNumber: 10, headSha: "d".repeat(40), status: "MERGED", reviewState: "APPROVED", submittedAt: "2026-08-20T00:00:00.000Z",
+      }),
+    ).toThrow(TypeError);
     repositories.recordDiscoveryHealth(configured.id, "completed_reviews", "success");
-    database.sqlite.query("UPDATE completed_review_snapshots SET observed_at = '2000-01-01T00:00:00.000Z' WHERE pull_request_number = 9").run();
-    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 9, tag: "MERGED WITHOUT FIX" }]);
+    database.sqlite.query("UPDATE completed_review_snapshots SET observed_at = '2000-01-01T00:00:00.000Z' WHERE pull_request_number = 9",
+      ).run();
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 9, tag: "MERGED WITHOUT FIX" },
+    ]);
 
     const currentHead = "e".repeat(40);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 8, headSha: currentHead, source: "poll", requestedAt: "2026-08-21T00:01:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 8, headSha: currentHead, source: "poll", requestedAt: "2026-08-21T00:01:00.000Z",
+    });
     expect(repositories.dashboardStatus().cards).toEqual(expect.arrayContaining([
       expect.objectContaining({ pullRequestNumber: 8, headSha: currentHead, kind: "REQUESTED_AWAITING_CI" }),
-    ]));
+    ]),
+    );
   } finally {
     database.close();
   }
@@ -1037,24 +1790,32 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
     repositories.upsertRepository({ ...repository, requirePassedCi: false });
     const mergedHead = "a".repeat(40);
     const mergedAt = "2026-08-20T00:00:00.000Z";
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: mergedAt });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: mergedAt,
+    });
     expect(repositories.dashboardStatus().completedReviews).toHaveLength(1);
     expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("dismissed");
     expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("dismissed");
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("dashboard.merged_review_dismissed")).toEqual({ count: 1 });
+    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?").get("dashboard.merged_review_dismissed"),
+    ).toEqual({ count: 1 });
 
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: mergedAt });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: mergedAt,
+    });
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     expect(repositories.dismissMergedCompletedReview(repository.id, 21, "b".repeat(40))).toBe("conflict");
 
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "c".repeat(40), status: "STALE", staleReason: "closed" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "c".repeat(40), status: "STALE", staleReason: "closed",
+    });
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("conflict");
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "d".repeat(40), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z" });
-    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 21, headSha: "d".repeat(40) }]);
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "e".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:00:00.000Z" });
-    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 21, headSha: "e".repeat(40), tag: "MERGED WITHOUT FIX" }]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "d".repeat(40), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z",
+    });
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 21, headSha: "d".repeat(40) },
+    ]);
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 21, headSha: "e".repeat(40), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-22T00:00:00.000Z",
+    });
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 21, headSha: "e".repeat(40), tag: "MERGED WITHOUT FIX" },
+    ]);
     expect(repositories.dismissMergedCompletedReview(repository.id, 99, mergedHead)).toBe("not_found");
     expect(repositories.dismissMergedCompletedReview("missing", 21, mergedHead)).toBe("not_found");
     expect(() => repositories.dismissMergedCompletedReview(repository.id, 0, mergedHead)).toThrow(TypeError);
@@ -1075,7 +1836,8 @@ test("dismissed merged evidence never places its terminal job in Inactive", () =
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("expected running job");
     repositories.failReviewJob(running.id, running.claimToken, "failed");
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 22, headSha, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 22, headSha, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: "2026-08-20T00:00:00.000Z",
+    });
     expect(repositories.dismissMergedCompletedReview(repository.id, 22, headSha)).toBe("dismissed");
     expect(repositories.dashboardStatus().jobs).toEqual([]);
   } finally {
@@ -1087,13 +1849,16 @@ test("current review request projection keeps one exact-head dashboard card acro
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...repository, id: "projection-repo", reviewConfigId: reviewIdentity.reviewConfigId });
+    repositories.upsertRepository({ ...repository, id: "projection-repo", reviewConfigId: reviewIdentity.reviewConfigId,
+    });
     const oldHead = "1".repeat(40);
     const currentHead = "2".repeat(40);
-    repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: oldHead, source: "webhook", requestedAt: "2026-08-21T00:00:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: oldHead, source: "webhook", requestedAt: "2026-08-21T00:00:00.000Z",
+    });
     expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, headSha: oldHead }]);
     repositories.recordCiAndEnqueue("projection-repo", 7, oldHead, "PASSED", undefined, reviewIdentity);
-    repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: currentHead, source: "poll", requestedAt: "2026-08-21T00:01:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: "projection-repo", pullRequestNumber: 7, headSha: currentHead, source: "poll", requestedAt: "2026-08-21T00:01:00.000Z",
+    });
     const transitioned = repositories.dashboardStatus();
     const transitionedCards = transitioned.cards.filter((card) => card.pullRequestNumber === 7);
     expect(transitionedCards).toHaveLength(1);
@@ -1118,117 +1883,29 @@ test("review request bootstrap preserves same-epoch failures and admits newer ex
     repositories.upsertRepository(configured);
     const failedHead = "9".repeat(40);
     const newerHead = "8".repeat(40);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z",
+    });
     const job = repositories.recordCiAndEnqueue(configured.id, 7, failedHead, "PASSED", undefined, reviewIdentity);
     if (!job) throw new Error("expected queued job");
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("expected running job");
     repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2026-08-22T00:00:00.000Z",
+    });
     expect(repositories.listReviewRequestsNeedingCi(configured.id)).toEqual([]);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 8, headSha: newerHead, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
-    expect(repositories.listReviewRequestsNeedingCi(configured.id)).toMatchObject([{ pullRequestNumber: 8, headSha: newerHead }]);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2999-01-01T00:01:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 8, headSha: newerHead, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z",
+    });
+    expect(repositories.listReviewRequestsNeedingCi(configured.id)).toMatchObject([{ pullRequestNumber: 8, headSha: newerHead },
+    ]);
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: failedHead, source: "poll", requestedAt: "2999-01-01T00:01:00.000Z",
+    });
     expect(repositories.listReviewRequestsNeedingCi(configured.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ pullRequestNumber: 7, headSha: failedHead }),
       expect.objectContaining({ pullRequestNumber: 8, headSha: newerHead }),
-    ]));
+    ]),
+    );
   } finally {
     database.close();
-  }
-});
-
-test("legacy publication-stale migration matches only the exact signature and is idempotent", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-stale-exact", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
-    repositories.upsertRepository(configured);
-    const head = "a".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
-    if (!queued) throw new Error("expected legacy fixture job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
-    const nearby = repositories.recordCiAndEnqueue(configured.id, 8, "b".repeat(40), "FAILED", undefined, reviewIdentity);
-    if (!nearby) throw new Error("expected nearby fixture job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = 'Formal review publication became stale: nearby', completion_code = NULL WHERE id = ?").run(new Date().toISOString(), nearby.id);
-    expect(repositories.listLegacyPublicationStaleCandidates()).toMatchObject([{ jobId: queued.id, error: LEGACY_PUBLICATION_STALE_ERROR }]);
-    expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(1);
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, { kind: "terminal", code: "request_not_active" })).toBe("terminal");
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, { kind: "terminal", code: "request_not_active" })).toBe("already_applied");
-    expect(database.sqlite.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE reconciliation_key = ?").get(`review.legacy_publication_stale:${queued.id}`)).toEqual({ count: 1 });
-  } finally { database.close(); }
-});
-
-test("legacy publication-stale classifications never queue a controller for publication evidence", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-stale-evidence", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
-    repositories.upsertRepository(configured);
-    const head = "c".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, legacyReviewIdentity);
-    if (!queued) throw new Error("expected legacy fixture job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
-    const body = "review body <!-- parang:legacy-marker -->";
-    const intent = repositories.upsertReviewPublicationIntent({
-      repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId,
-      evidenceEpoch: "e".repeat(64), actionKey: `publish:APPROVED:${"e".repeat(64)}`, verdict: "APPROVED", body, jobId: queued.id, state: "AMBIGUOUS",
-    });
-    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
-    if (!candidate) throw new Error("expected candidate");
-    expect(repositories.classifyLegacyPublicationStaleCandidate(candidate)).toMatchObject({ kind: "reconciling", actionKey: intent.actionKey });
-    expect(repositories.applyLegacyPublicationStaleDecision(candidate.jobId, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("terminal");
-    expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "legacy_publication_unprovable" });
-  } finally { database.close(); }
-});
-
-test("legacy publication-stale migration resumes a durable intent without resetting controller evidence", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-stale-resume", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
-    repositories.upsertRepository(configured);
-    const head = "d".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
-    if (!queued) throw new Error("expected legacy fixture job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
-    const intent = repositories.upsertReviewPublicationIntent({
-      repositoryId: configured.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId,
-      evidenceEpoch: "f".repeat(64), actionKey: `publish:APPROVED:${"f".repeat(64)}`, verdict: "APPROVED", body: "body <!-- parang:resume-marker -->", jobId: queued.id, state: "DEFERRED",
-    });
-    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
-    if (!candidate) throw new Error("expected candidate");
-    const classification = repositories.classifyLegacyPublicationStaleCandidate(candidate);
-    expect(classification).toMatchObject({ kind: "unprovable", code: "legacy_publication_unprovable" });
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, classification)).toBe("terminal");
-    expect(repositories.claimNextReviewJob()).toBeNull();
-    expect(repositories.getReviewPublicationIntent(configured.id, 7, head, intent.actionKey, intent.evidenceEpoch)?.state).toBe("DEFERRED");
-  } finally { database.close(); }
-});
-
-test("legacy publication terminal-to-live decisions return a typed live conflict", () => {
-  for (const kind of ["publication_resume", "controller_requeued"] as const) {
-    const database = new ParangDatabase(":memory:");
-    try {
-      const repositories = new Repositories(database);
-      const configured = { ...repository, id: `legacy-live-conflict-${kind}`, reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
-      repositories.upsertRepository(configured);
-      const legacyHead = kind === "publication_resume" ? "7".repeat(40) : "8".repeat(40);
-      const currentHead = kind === "publication_resume" ? "9".repeat(40) : "a".repeat(40);
-      const legacy = repositories.recordCiAndEnqueue(configured.id, 71, legacyHead, "FAILED", undefined, legacyReviewIdentity);
-      if (!legacy) throw new Error("expected legacy conflict fixture");
-      database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, legacy.id);
-      const live = repositories.recordCiAndEnqueue(configured.id, 71, currentHead, "PASSED", undefined, reviewIdentity);
-      if (!live) throw new Error("expected live conflict owner");
-      const decision = kind === "publication_resume"
-        ? { kind, intentId: "intent", detail: { code: kind } }
-        : { kind, snapshotId: repositories.recordCiSnapshot(configured.id, 71, legacyHead, "FAILED"), baseSha: reviewIdentity.baseSha, evidenceEpoch: "f".repeat(64), detail: { code: kind } };
-      expect(repositories.applyLegacyPublicationStaleDecision(legacy.id, decision)).toBe("terminal");
-      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({ state: "FAILED" });
-      expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(live.id)).toEqual({ state: "QUEUED" });
-      expect(database.sqlite.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.live_constraint' AND subject = ? AND detail_json LIKE '%' || ? || '%' ").get(`${configured.id}:71`, kind)).toEqual({ count: 0 });
-    } finally { database.close(); }
   }
 });
 
@@ -1237,57 +1914,13 @@ test("dashboard request projection reports observed terminal CI as awaiting admi
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const configured = { ...repository, id: "dashboard-observed-ci", requirePassedCi: true, reviewConfigId: reviewIdentity.reviewConfigId };
+    const configured = { ...repository, id: "dashboard-observed-ci", requirePassedCi: true, reviewConfigId: reviewIdentity.reviewConfigId,
+    };
     repositories.upsertRepository(configured);
-    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: "a".repeat(40), source: "poll" });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha: "a".repeat(40), source: "poll",
+    });
     repositories.recordCiSnapshot(configured.id, 7, "a".repeat(40), "FAILED", undefined, false);
-    expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, ciStatus: "FAILED", ciDisposition: "awaiting_admission" }]);
-  } finally { database.close(); }
-});
-
-
-test("legacy publication boundary without a deterministic marker is quarantined", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-stale-unprovable", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
-    repositories.upsertRepository(configured);
-    const head = "e".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
-    if (!queued) throw new Error("expected legacy fixture job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL, publication_committed_at = ? WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, new Date().toISOString(), queued.id);
-    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
-    if (!candidate) throw new Error("expected candidate");
-    const classification = repositories.classifyLegacyPublicationStaleCandidate(candidate);
-    expect(classification).toMatchObject({ kind: "unprovable", code: "legacy_publication_unprovable" });
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, classification)).toBe("terminal");
-    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "FAILED", completion_code: "legacy_publication_unprovable" });
-  } finally { database.close(); }
-});
-
-
-test("completed legacy publication evidence is reconciled durably without requeue", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-stale-completed", reviewConfigId: reviewIdentity.reviewConfigId, requirePassedCi: false };
-    repositories.upsertRepository(configured);
-    const head = "6".repeat(40);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, head, "FAILED", undefined, reviewIdentity);
-    if (!queued) throw new Error("expected legacy fixture job");
-    database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?").run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
-    const actionKey = `publish:APPROVED:${"6".repeat(64)}`;
-    repositories.reserveAction(configured.id, 7, head, actionKey, { body: "body <!-- parang:completed-marker -->" }, undefined, queued.id, "6".repeat(64));
-    const reservation = repositories.actionReservationState(configured.id, 7, head, actionKey);
-    expect(reservation).toBe("RESERVED");
-    const claim = repositories.reserveAction(configured.id, 7, head, actionKey, { body: "body <!-- parang:completed-marker -->" }, undefined, queued.id, "6".repeat(64));
-    expect(claim).toBeNull();
-    database.sqlite.query("UPDATE action_reservations SET state = 'COMPLETED', completed_at = ? WHERE action_key = ?").run(new Date().toISOString(), actionKey);
-    const candidate = repositories.listLegacyPublicationStaleCandidates()[0];
-    if (!candidate) throw new Error("expected candidate");
-    expect(repositories.classifyLegacyPublicationStaleCandidate(candidate)).toMatchObject({ kind: "completed" });
-    expect(repositories.applyLegacyPublicationStaleDecision(queued.id, repositories.classifyLegacyPublicationStaleCandidate(candidate))).toBe("resolved");
-    expect(database.sqlite.query<{ state: string; completion_code: string | null }, [string]>("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "COMPLETED", completion_code: "publication_reconciled" });
-    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.dashboardStatus().requested).toMatchObject([{ pullRequestNumber: 7, ciStatus: "FAILED", ciDisposition: "awaiting_admission" },
+    ]);
   } finally { database.close(); }
 });

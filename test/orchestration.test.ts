@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { publishReview } from "../src/workers/publication.js";
+import { publishReview, type PublicationDependencies } from "../src/workers/publication.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -49,7 +49,7 @@ function sealedObservation(repositories: Repositories, status: "PENDING" | "PASS
     ...(sourceUrl === undefined ? {} : { sourceUrl }),
   };
 }
-test("a stale head prevents formal-review publication before GitHub mutation", async () => {
+test("an incomplete v2 identity fails closed before GitHub mutation", async () => {
   const repositoryCalls: string[] = [];
   const repositories = {
     reserveAction: () => { repositoryCalls.push("reserve"); return true; },
@@ -61,10 +61,10 @@ test("a stale head prevents formal-review publication before GitHub mutation", a
     verifyUser: async () => ({ login: "owner" }), getPullRequest: async () => { throw new Error("must not read PR"); },
     getPullRequestChecks: async () => { throw new Error("must not read checks"); }, run: async () => { throw new Error("must not publish"); },
   };
-  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, baseSha, descriptionIdentity: publicationIdentity("repo"), body: "body" })).toMatchObject({ kind: "stale", code: "request_not_active" });
+  expect(await publishReview("CHANGES_REQUESTED", { repositories, repositoryId: "repo", gateway, isCurrent: async () => false, pr, baseSha, descriptionIdentity: publicationIdentity("repo"), body: "body" } as unknown as PublicationDependencies)).toMatchObject({ kind: "stale", code: "description_changed" });
   expect(repositoryCalls).toEqual([]);
 });
-test("publication rechecks the exact head after reservation before mutating GitHub", async () => {
+test("publication rejects a missing v2 target verifier before any currentness retry", async () => {
   const calls: string[] = [];
   const repositories = {
     reserveAction: () => { calls.push("reserve"); return true; },
@@ -84,8 +84,8 @@ test("publication rechecks the exact head after reservation before mutating GitH
   expect(await publishReview("APPROVED", {
     repositories, repositoryId: "repo", gateway, pr, baseSha, descriptionIdentity: publicationIdentity("repo"), body: "body\n<!-- parang:test:APPROVED -->",
     isCurrent: async () => ++checks === 1,
-  })).toMatchObject({ kind: "stale", code: "head_changed" });
-  expect(calls).toEqual(["reserve", "release"]);
+  } as unknown as PublicationDependencies)).toMatchObject({ kind: "stale", code: "description_changed" });
+  expect(calls).toEqual([]);
 });
 test("CI polling persists PENDING before scheduling exactly one PASSED current-head review", () => {
   const database = new ParangDatabase(":memory:");

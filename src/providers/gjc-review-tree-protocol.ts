@@ -4,10 +4,10 @@ import {
   attemptDescriptorV2Digest,
   canonicalAttemptDescriptorV2,
   type AttemptDescriptorV2,
-  type LaneArtifactV2,
   type ReviewTreeLaneV2,
   type TreeRecoverySnapshotV2,
 } from "../storage/repository-types.js";
+import type { LaneSemanticResultV1 } from "../runtime/gjc-review-tree-worker.js";
 export type { ReviewTreeLaneV2 } from "../storage/repository-types.js";
 
 /** Protocol v2 is a length-prefixed, authenticated, closed JSON protocol. */
@@ -36,8 +36,11 @@ export interface TreeProtocolLimitsV2 {
   readonly maxStreamBufferedBytes: number;
   readonly maxConcurrentChildren: number;
   readonly maxConcurrentModelRequests: number;
+  readonly maxModelRequestsPerTree: number;
   readonly maxModelEventsPerRequest: number;
   readonly maxModelBytesPerRequest: number;
+  readonly maxModelEventsPerTree: number;
+  readonly maxModelBytesPerTree: number;
   readonly maxEvidenceReadBytes: number;
   readonly maxEvidenceRequestsPerAttempt: number;
   readonly maxCheckpointBytes: number;
@@ -55,8 +58,11 @@ export const GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2: TreeProtocolLimitsV2 = Obj
   maxStreamBufferedBytes: GJC_REVIEW_TREE_MAX_STREAM_BUFFERED_BYTES_V2,
   maxConcurrentChildren: 5,
   maxConcurrentModelRequests: 5,
+  maxModelRequestsPerTree: 64,
   maxModelEventsPerRequest: 10_000,
   maxModelBytesPerRequest: 16_777_216,
+  maxModelEventsPerTree: 50_000,
+  maxModelBytesPerTree: 67_108_864,
   maxEvidenceReadBytes: 1_000_000,
   maxEvidenceRequestsPerAttempt: 256,
   maxCheckpointBytes: GJC_REVIEW_TREE_MAX_CHECKPOINT_BYTES_V2,
@@ -230,8 +236,8 @@ export type ReviewTreeArtifactCheckpointFrameV2 = MasterFrameHeader & Readonly<{
   readonly attemptId: string;
   readonly descriptorDigest: string;
   readonly checkpointKey: string;
-  readonly artifactDigest: string;
-  readonly artifact: LaneArtifactV2;
+  readonly semanticDigest: string;
+  readonly semantic: LaneSemanticResultV1;
 }>;
 export type ReviewTreeArtifactAckFrameV2 = MasterFrameHeader & Readonly<{
   readonly type: "artifact_ack";
@@ -247,6 +253,76 @@ export type ReviewTreeArtifactRejectFrameV2 = MasterFrameHeader & Readonly<{
   readonly checkpointKey: string;
   readonly artifactDigest: string;
   readonly rejectCode: "schema_invalid" | "descriptor_mismatch" | "checkpoint_conflict" | "stale_authority";
+}>;
+
+/** Each terminal observation is descriptor- and native-child-bound before host persistence. */
+export type ReviewTreeTerminalObservationFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "terminal_observation";
+  readonly lane: ReviewTreeLaneV2;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly childSessionId: string;
+  readonly taskId: string;
+  readonly terminalClass: "valid" | "malformed" | "completed_invalid" | "failed" | "aborted";
+  readonly semanticDigest?: string;
+  readonly semantic?: LaneSemanticResultV1;
+  readonly detailDigest: string;
+}>;
+export type ReviewTreeTerminalAckFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "terminal_ack";
+  readonly lane: ReviewTreeLaneV2;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly childSessionId: string;
+  readonly taskId: string;
+  readonly terminalClass: ReviewTreeTerminalObservationFrameV2["terminalClass"];
+  readonly detailDigest: string;
+}>;
+
+/** Bounded host-mediated semantic adjudication; the master never supplies findings or IDs. */
+export type ReviewTreeAdjudicationAllocateFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "adjudication_allocate";
+  readonly engineBindingDigest: string;
+  readonly rawEvidenceDigest: string;
+  readonly receiptLedgerDigest: string;
+  readonly validatedFindingsDigest: string;
+}>;
+export type ReviewTreeAdjudicationRequestFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "adjudication_request";
+  readonly adjudicationAttemptId: string;
+  readonly attempt: 1 | 2;
+  readonly engineBindingDigest: string;
+  readonly rawEvidenceDigest: string;
+  readonly receiptLedgerDigest: string;
+  readonly validatedFindingsDigest: string;
+  readonly request: JsonValue;
+}>;
+export type ReviewTreeAdjudicationSubmitFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "adjudication_submit";
+  readonly adjudicationAttemptId: string;
+  readonly engineBindingDigest: string;
+  readonly rawEvidenceDigest: string;
+  readonly receiptLedgerDigest: string;
+  readonly validatedFindingsDigest: string;
+  readonly candidate: JsonValue;
+  readonly candidateDigest: string;
+}>;
+export type ReviewTreeAdjudicationAckFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "adjudication_ack";
+  readonly adjudicationAttemptId: string;
+  readonly candidateDigest: string;
+  readonly acceptedAdjudicationDigest: string;
+  readonly finalEvidenceDigest: string;
+}>;
+export type ReviewTreeAdjudicationRejectFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "adjudication_reject";
+  readonly adjudicationAttemptId: string;
+  readonly candidateDigest?: string;
+  readonly rejectCode: "schema_invalid" | "evidence_digest_mismatch" | "ineligible_disposition" | "semantic_disagreement" | "timeout" | "exhausted";
+}>;
+export type ReviewTreeOwnerConfirmationFrameV2 = MasterFrameHeader & Readonly<{
+  readonly type: "owner_confirmation";
+  readonly reasonCode: string;
 }>;
 
 export type ReviewTreeRetryRequestFrameV2 = MasterFrameHeader & Readonly<{
@@ -368,6 +444,14 @@ export type ReviewTreeFrameV2 =
   | ReviewTreeArtifactCheckpointFrameV2
   | ReviewTreeArtifactAckFrameV2
   | ReviewTreeArtifactRejectFrameV2
+  | ReviewTreeTerminalObservationFrameV2
+  | ReviewTreeTerminalAckFrameV2
+  | ReviewTreeAdjudicationAllocateFrameV2
+  | ReviewTreeAdjudicationRequestFrameV2
+  | ReviewTreeAdjudicationSubmitFrameV2
+  | ReviewTreeAdjudicationAckFrameV2
+  | ReviewTreeAdjudicationRejectFrameV2
+  | ReviewTreeOwnerConfirmationFrameV2
   | ReviewTreeRetryRequestFrameV2
   | ReviewTreeRetryPermitFrameV2
   | ReviewTreeRetryRejectFrameV2
@@ -386,8 +470,8 @@ export type ReviewTreeFrameV2 =
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
-const digestPattern = /^[0-9a-f]{64}$/i;
-const noncePattern = /^[0-9a-f]{64}$/i;
+const digestPattern = /^[0-9a-f]{64}$/;
+const noncePattern = /^[0-9a-f]{64}$/;
 const pathPattern = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/;
 const idPattern = /^[A-Za-z0-9._:@+\-/]{1,256}$/;
 const streamIds = new Set<ReviewTreeStreamV2>(["control", "master", ...REVIEW_TREE_LANES_V2]);
@@ -430,7 +514,7 @@ function idValue(value: unknown, label: string): string {
 function digestValue(value: unknown, label: string): string {
   const result = stringValue(value, label, 64);
   if (!digestPattern.test(result)) fail("message_invalid", `${label} must be a SHA-256 digest`);
-  return result.toLowerCase();
+  return result;
 }
 function integerValue(value: unknown, label: string, max = Number.MAX_SAFE_INTEGER): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) fail("message_invalid", `${label} must be an unsigned bounded integer`);
@@ -484,7 +568,7 @@ function descriptor(value: unknown, label = "descriptor"): AttemptDescriptorV2 {
   const encoded = textEncoder.encode(canonicalAttemptDescriptorV2(candidate));
   if (encoded.byteLength > GJC_REVIEW_TREE_MAX_DESCRIPTOR_BYTES_V2) fail("descriptor_oversized", `${label} exceeds 4 KiB`);
   const digest = attemptDescriptorV2Digest(candidate);
-  if (String(value.descriptorDigest).toLowerCase() !== digest) fail("descriptor_mismatch", `${label}.descriptorDigest does not match storage canonical bytes`);
+  if (digestValue(value.descriptorDigest, `${label}.descriptorDigest`) !== digest) fail("descriptor_mismatch", `${label}.descriptorDigest does not match storage canonical bytes`);
   return Object.freeze({ ...candidate, descriptorDigest: digest });
 }
 
@@ -550,11 +634,28 @@ function childRoute(value: Record<string, unknown>, label: string): ChildFrameHe
   return Object.freeze(child);
 }
 function digestText(text: string): string { return sha256Hex(text); }
-function nonce(value: unknown, label: string): string { const result = stringValue(value, label, 64).toLowerCase(); if (!noncePattern.test(result)) fail("message_invalid", `${label} must be a 32-byte nonce`); return result; }
+function nonce(value: unknown, label: string): string { const result = stringValue(value, label, 64); if (!noncePattern.test(result)) fail("message_invalid", `${label} must be a 32-byte nonce`); return result; }
 function requestId(value: unknown, label = "requestId"): string { return idValue(value, label); }
 function validateRecovery(value: unknown): TreeRecoverySnapshotV2 {
   if (!record(value)) fail("message_invalid", "recovery snapshot must be an object");
-  keys(value, ["schemaVersion", "tree", "acceptedArtifacts", "currentAttempts", "remainingAttempts", "synthesis", "publication", "lastDurableSequences"], "recovery snapshot");
+  const optionalKeys = ["engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", "orderedOriginRawFindingIds", "adjudication", "acceptedAdjudicationDigest", "finalEvidenceDigest", "ownerConfirmation"].filter((key) => Object.hasOwn(value, key));
+  keys(value, ["schemaVersion", "tree", "acceptedArtifacts", "currentAttempts", "remainingAttempts", "synthesis", "publication", "lastDurableSequences", ...optionalKeys], "recovery snapshot");
+  for (const key of ["engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", "acceptedAdjudicationDigest", "finalEvidenceDigest"]) {
+    if (Object.hasOwn(value, key)) digestValue(value[key], `recovery snapshot.${key}`);
+  }
+  if (Object.hasOwn(value, "orderedOriginRawFindingIds")) {
+    if (!Array.isArray(value.orderedOriginRawFindingIds) || value.orderedOriginRawFindingIds.length > 250) fail("message_invalid", "recovery finding origins are bounded");
+    for (const [index, findingId] of value.orderedOriginRawFindingIds.entries()) digestValue(findingId, `recovery snapshot.orderedOriginRawFindingIds[${index}]`);
+  }
+  if (value.adjudication !== undefined && value.adjudication !== null) {
+    if (!record(value.adjudication)) fail("message_invalid", "recovery adjudication must be an object or null");
+    const optionalAdjudication = ["candidateDigest", "acceptedAdjudicationDigest"].filter((key) => Object.hasOwn(value.adjudication as Record<string, unknown>, key));
+    keys(value.adjudication, ["id", "treeId", "attempt", "state", "engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", ...optionalAdjudication], "recovery adjudication");
+  }
+  if (value.ownerConfirmation !== undefined && value.ownerConfirmation !== null) {
+    if (!record(value.ownerConfirmation)) fail("message_invalid", "recovery owner confirmation must be an object or null");
+    keys(value.ownerConfirmation, ["reasonCode", "findingCount", "createdAt"], "recovery owner confirmation");
+  }
   if (!Array.isArray(value.currentAttempts) || value.currentAttempts.length > 10) fail("message_invalid", "recovery current attempts are bounded");
   for (const current of value.currentAttempts) {
     if (!record(current)) fail("message_invalid", "recovery current attempt must be an object");
@@ -605,7 +706,7 @@ function validateFrame(value: unknown): ReviewTreeFrameV2 {
     if ((base.streamId !== "master" && base.streamId !== "control") || base.sequence !== 3) fail("handshake_invalid", "session_ready_ack must use master/control sequence three");
     return Object.freeze({ ...base, type, authorityDigest: digestValue(value.authorityDigest, "session_ready_ack.authorityDigest"), snapshotDigest: digestValue(value.snapshotDigest, "session_ready_ack.snapshotDigest"), limitsDigest: digestValue(value.limitsDigest, "session_ready_ack.limitsDigest") });
   }
-  const masterTypes = new Set(["model_request", "model_event", "model_end", "model_cancel", "model_cancelled", "evidence_read", "evidence_result", "attempt_batch_request", "attempt_batch_grant", "child_lifecycle", "artifact_checkpoint", "artifact_ack", "artifact_reject", "retry_request", "retry_permit", "retry_reject", "irc_send", "irc_deliver", "irc_ack", "synthesis_request", "synthesis_ack", "synthesis_reject", "finalization_request", "finalization_ack", "recovery_snapshot", "recovery_ack", "heartbeat", "heartbeat_ack"]);
+  const masterTypes = new Set(["model_request", "model_event", "model_end", "model_cancel", "model_cancelled", "evidence_read", "evidence_result", "attempt_batch_request", "attempt_batch_grant", "child_lifecycle", "terminal_observation", "terminal_ack", "artifact_checkpoint", "artifact_ack", "artifact_reject", "adjudication_allocate", "adjudication_request", "adjudication_submit", "adjudication_ack", "adjudication_reject", "owner_confirmation", "retry_request", "retry_permit", "retry_reject", "irc_send", "irc_deliver", "irc_ack", "synthesis_request", "synthesis_ack", "synthesis_reject", "finalization_request", "finalization_ack", "recovery_snapshot", "recovery_ack", "heartbeat", "heartbeat_ack"]);
   if (!masterTypes.has(type)) fail("message_invalid", `unknown frame type ${type}`);
   const base = masterRoute(value, type);
   if (!["model_request", "model_event", "model_end", "model_cancelled", "evidence_read", "evidence_result", "irc_deliver", "irc_ack"].includes(type) && base.streamId !== "master" && base.streamId !== "control") fail("identity_mismatch", `${type} must use master/control stream`);
@@ -675,10 +776,50 @@ function validateFrame(value: unknown): ReviewTreeFrameV2 {
     const hasPath = Object.hasOwn(value, "path"); keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "attemptId", "childSessionId", "taskId", "descriptorDigest", "requestId", "operation", "resultDigest", "value", "offset", "bytesRead", "eof", ...(hasPath ? ["path"] : [])], type); const child = childRoute(value, type); if (!GJC_REVIEW_TREE_EVIDENCE_OPERATIONS_V2.includes(value.operation as ReviewTreeEvidenceOperationV2)) fail("message_invalid", "evidence operation invalid"); if (hasPath) childPath(value.path, `${type}.path`); const resultValue = jsonValue(value.value, `${type}.value`); if (String(value.resultDigest).toLowerCase() !== sha256Hex(canonicalizeJson(resultValue))) fail("message_invalid", "evidence result digest mismatch"); if (typeof value.eof !== "boolean") fail("message_invalid", "evidence eof must be boolean"); return Object.freeze({ ...child, type, descriptorDigest: digestValue(value.descriptorDigest, `${type}.descriptorDigest`), requestId: requestId(value.requestId), operation: value.operation as ReviewTreeEvidenceOperationV2, resultDigest: digestField("resultDigest"), value: resultValue, offset: integerValue(value.offset, `${type}.offset`, 1_000_000), bytesRead: integerValue(value.bytesRead, `${type}.bytesRead`, 1_000_000), eof: value.eof, ...(hasPath ? { path: childPath(value.path, `${type}.path`) } : {}) }) as ReviewTreeEvidenceResultFrameV2;
   }
   if (type === "artifact_checkpoint") {
-    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "attemptId", "descriptorDigest", "checkpointKey", "artifactDigest", "artifact"], type); const artifact = jsonValue(value.artifact, `${type}.artifact`) as unknown as LaneArtifactV2; if (Buffer.byteLength(JSON.stringify(artifact)) > GJC_REVIEW_TREE_MAX_CHECKPOINT_BYTES_V2) fail("frame_oversized", "checkpoint exceeds 1 MiB"); const child = masterRoute(value, type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "checkpoint lane invalid"); return Object.freeze({ ...child, type, lane, attemptId: idValue(value.attemptId, `${type}.attemptId`), descriptorDigest: digestField("descriptorDigest"), checkpointKey: idValue(value.checkpointKey, `${type}.checkpointKey`), artifactDigest: digestField("artifactDigest"), artifact }) as ReviewTreeArtifactCheckpointFrameV2;
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "attemptId", "descriptorDigest", "checkpointKey", "semanticDigest", "semantic"], type); const semantic = jsonValue(value.semantic, `${type}.semantic`) as unknown as LaneSemanticResultV1; if (Buffer.byteLength(JSON.stringify(semantic)) > GJC_REVIEW_TREE_MAX_CHECKPOINT_BYTES_V2) fail("frame_oversized", "checkpoint exceeds 1 MiB"); if (sha256Hex(canonicalizeJson(semantic as unknown as JsonValue)) !== String(value.semanticDigest).toLowerCase()) fail("message_invalid", "semantic digest mismatch"); const child = masterRoute(value, type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "checkpoint lane invalid"); return Object.freeze({ ...child, type, lane, attemptId: idValue(value.attemptId, `${type}.attemptId`), descriptorDigest: digestField("descriptorDigest"), checkpointKey: idValue(value.checkpointKey, `${type}.checkpointKey`), semanticDigest: digestField("semanticDigest"), semantic }) as ReviewTreeArtifactCheckpointFrameV2;
+  }
+  if (type === "terminal_observation" || type === "terminal_ack") {
+    const observation = type === "terminal_observation"; const hasSemantic = observation && Object.hasOwn(value, "semantic"); const hasSemanticDigest = observation && Object.hasOwn(value, "semanticDigest");
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "attemptId", "descriptorDigest", "childSessionId", "taskId", "terminalClass", ...(hasSemanticDigest ? ["semanticDigest"] : []), ...(hasSemantic ? ["semantic"] : []), "detailDigest"], type);
+    const terminalClass = stringValue(value.terminalClass, `${type}.terminalClass`, 32) as ReviewTreeTerminalObservationFrameV2["terminalClass"];
+    if (!["valid", "malformed", "completed_invalid", "failed", "aborted"].includes(terminalClass)) fail("state_invalid", "terminal observation class invalid");
+    if (observation && (terminalClass === "valid") !== (hasSemantic && hasSemanticDigest)) fail("message_invalid", "only valid terminal observations carry semantic output");
+    const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "terminal observation lane invalid");
+    const shared = { ...base, type, lane, attemptId: idValue(value.attemptId, `${type}.attemptId`), descriptorDigest: digestField("descriptorDigest"), childSessionId: idValue(value.childSessionId, `${type}.childSessionId`), taskId: idValue(value.taskId, `${type}.taskId`), terminalClass, detailDigest: digestField("detailDigest") };
+    if (!observation) return Object.freeze(shared) as ReviewTreeTerminalAckFrameV2;
+    if (!hasSemantic || !hasSemanticDigest) return Object.freeze(shared) as ReviewTreeTerminalObservationFrameV2;
+    const semantic = jsonValue(value.semantic, `${type}.semantic`) as unknown as LaneSemanticResultV1;
+    if (hasSemanticDigest && sha256Hex(canonicalizeJson(semantic as unknown as JsonValue)) !== String(value.semanticDigest).toLowerCase()) fail("message_invalid", "terminal semantic digest mismatch");
+    return Object.freeze({ ...shared, semanticDigest: digestField("semanticDigest"), semantic }) as ReviewTreeTerminalObservationFrameV2;
   }
   if (type === "artifact_ack" || type === "artifact_reject") {
-    const reject = type === "artifact_reject"; keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "attemptId", "checkpointKey", "artifactDigest", ...(reject ? ["rejectCode"] : [])], type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "artifact response lane invalid"); return Object.freeze({ ...base, type, lane, attemptId: idValue(value.attemptId, `${type}.attemptId`), checkpointKey: idValue(value.checkpointKey, `${type}.checkpointKey`), artifactDigest: digestField("artifactDigest"), ...(reject ? { rejectCode: value.rejectCode as ReviewTreeArtifactRejectFrameV2["rejectCode"] } : {}) }) as ReviewTreeArtifactAckFrameV2 | ReviewTreeArtifactRejectFrameV2;
+    const reject = type === "artifact_reject"; keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "attemptId", "checkpointKey", "artifactDigest", ...(reject ? ["rejectCode"] : [])], type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "artifact response lane invalid"); if (reject && !["schema_invalid", "descriptor_mismatch", "checkpoint_conflict", "stale_authority"].includes(String(value.rejectCode))) fail("message_invalid", "artifact rejection code is invalid"); return Object.freeze({ ...base, type, lane, attemptId: idValue(value.attemptId, `${type}.attemptId`), checkpointKey: idValue(value.checkpointKey, `${type}.checkpointKey`), artifactDigest: digestField("artifactDigest"), ...(reject ? { rejectCode: value.rejectCode as ReviewTreeArtifactRejectFrameV2["rejectCode"] } : {}) }) as ReviewTreeArtifactAckFrameV2 | ReviewTreeArtifactRejectFrameV2;
+  }
+  if (type === "adjudication_allocate") {
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest"], type);
+    return Object.freeze({ ...base, type, engineBindingDigest: digestField("engineBindingDigest"), rawEvidenceDigest: digestField("rawEvidenceDigest"), receiptLedgerDigest: digestField("receiptLedgerDigest"), validatedFindingsDigest: digestField("validatedFindingsDigest") }) as ReviewTreeAdjudicationAllocateFrameV2;
+  }
+  if (type === "adjudication_request") {
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "adjudicationAttemptId", "attempt", "engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", "request"], type);
+    const attempt = integerValue(value.attempt, `${type}.attempt`, 2); if (attempt < 1) fail("message_invalid", "adjudication attempt is invalid");
+    return Object.freeze({ ...base, type, adjudicationAttemptId: idValue(value.adjudicationAttemptId, `${type}.adjudicationAttemptId`), attempt: attempt as 1 | 2, engineBindingDigest: digestField("engineBindingDigest"), rawEvidenceDigest: digestField("rawEvidenceDigest"), receiptLedgerDigest: digestField("receiptLedgerDigest"), validatedFindingsDigest: digestField("validatedFindingsDigest"), request: jsonValue(value.request, `${type}.request`) }) as ReviewTreeAdjudicationRequestFrameV2;
+  }
+  if (type === "adjudication_submit") {
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "adjudicationAttemptId", "engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", "candidate", "candidateDigest"], type);
+    return Object.freeze({ ...base, type, adjudicationAttemptId: idValue(value.adjudicationAttemptId, `${type}.adjudicationAttemptId`), engineBindingDigest: digestField("engineBindingDigest"), rawEvidenceDigest: digestField("rawEvidenceDigest"), receiptLedgerDigest: digestField("receiptLedgerDigest"), validatedFindingsDigest: digestField("validatedFindingsDigest"), candidate: jsonValue(value.candidate, `${type}.candidate`), candidateDigest: digestField("candidateDigest") }) as ReviewTreeAdjudicationSubmitFrameV2;
+  }
+  if (type === "adjudication_ack") {
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "adjudicationAttemptId", "candidateDigest", "acceptedAdjudicationDigest", "finalEvidenceDigest"], type);
+    return Object.freeze({ ...base, type, adjudicationAttemptId: idValue(value.adjudicationAttemptId, `${type}.adjudicationAttemptId`), candidateDigest: digestField("candidateDigest"), acceptedAdjudicationDigest: digestField("acceptedAdjudicationDigest"), finalEvidenceDigest: digestField("finalEvidenceDigest") }) as ReviewTreeAdjudicationAckFrameV2;
+  }
+  if (type === "adjudication_reject") {
+    const hasCandidate = Object.hasOwn(value, "candidateDigest"); keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "adjudicationAttemptId", ...(hasCandidate ? ["candidateDigest"] : []), "rejectCode"], type);
+    if (!["schema_invalid", "evidence_digest_mismatch", "ineligible_disposition", "semantic_disagreement", "timeout", "exhausted"].includes(String(value.rejectCode))) fail("message_invalid", "adjudication rejection code is invalid");
+    return Object.freeze({ ...base, type, adjudicationAttemptId: idValue(value.adjudicationAttemptId, `${type}.adjudicationAttemptId`), ...(hasCandidate ? { candidateDigest: digestField("candidateDigest") } : {}), rejectCode: value.rejectCode as ReviewTreeAdjudicationRejectFrameV2["rejectCode"] }) as ReviewTreeAdjudicationRejectFrameV2;
+  }
+  if (type === "owner_confirmation") {
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "reasonCode"], type);
+    return Object.freeze({ ...base, type, reasonCode: stringValue(value.reasonCode, `${type}.reasonCode`, 128) }) as ReviewTreeOwnerConfirmationFrameV2;
   }
   if (type === "retry_request") {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "priorAttemptId", "priorArtifactDigest", "failureClass"], type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "retry lane invalid"); return Object.freeze({ ...base, type, lane, priorAttemptId: idValue(value.priorAttemptId, `${type}.priorAttemptId`), priorArtifactDigest: digestField("priorArtifactDigest"), failureClass: stringValue(value.failureClass, `${type}.failureClass`, 128) }) as ReviewTreeRetryRequestFrameV2;
@@ -687,7 +828,7 @@ function validateFrame(value: unknown): ReviewTreeFrameV2 {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "permitId", "priorAttemptId", "priorArtifactDigest", "descriptor", "failureClass"], type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; const target = descriptor(value.descriptor, `${type}.descriptor`); if (target.lane !== lane || target.treeAuthorityId !== base.treeAuthorityId) fail("descriptor_mismatch", "retry descriptor authority does not match its tree"); return Object.freeze({ ...base, type, lane, permitId: idValue(value.permitId, `${type}.permitId`), priorAttemptId: idValue(value.priorAttemptId, `${type}.priorAttemptId`), priorArtifactDigest: digestField("priorArtifactDigest"), descriptor: target, failureClass: stringValue(value.failureClass, `${type}.failureClass`, 128) }) as ReviewTreeRetryPermitFrameV2;
   }
   if (type === "retry_reject") {
-    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "priorAttemptId", "rejectCode"], type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "retry lane invalid"); return Object.freeze({ ...base, type, lane, priorAttemptId: idValue(value.priorAttemptId, `${type}.priorAttemptId`), rejectCode: value.rejectCode as ReviewTreeRetryRejectFrameV2["rejectCode"] });
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "lane", "priorAttemptId", "rejectCode"], type); const lane = stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2; if (!REVIEW_TREE_LANES_V2.includes(lane)) fail("identity_mismatch", "retry lane invalid"); if (!["not_retryable", "exhausted", "stale_authority", "descriptor_conflict"].includes(String(value.rejectCode))) fail("message_invalid", "retry rejection code is invalid"); return Object.freeze({ ...base, type, lane, priorAttemptId: idValue(value.priorAttemptId, `${type}.priorAttemptId`), rejectCode: value.rejectCode as ReviewTreeRetryRejectFrameV2["rejectCode"] });
   }
   if (type === "irc_send" || type === "irc_deliver" || type === "irc_ack") {
     const deliver = type === "irc_deliver"; const ack = type === "irc_ack"; const expected = ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", ...(deliver || ack ? ["lane", "attemptId", "childSessionId", "taskId", "descriptorDigest"] : []), "envelopeId", "steeringSequence", ...(ack ? ["textDigest"] : ["fromRole", "toLane", "text", "textDigest"])]; keys(value, expected, type); if (!ack && value.fromRole !== "master") fail("identity_mismatch", "IRC source must be master"); const toLane = ack ? undefined : stringValue(value.toLane, `${type}.toLane`) as ReviewTreeLaneV2; if (toLane !== undefined && !REVIEW_TREE_LANES_V2.includes(toLane)) fail("identity_mismatch", "IRC sibling routing is forbidden"); const text = ack ? undefined : stringValue(value.text, `${type}.text`, GJC_REVIEW_TREE_MAX_IRC_BYTES_V2); if (text !== undefined && Buffer.byteLength(text) > GJC_REVIEW_TREE_MAX_IRC_BYTES_V2) fail("frame_oversized", "IRC envelope exceeds 4 KiB"); if (text !== undefined && digestText(text) !== String(value.textDigest).toLowerCase()) fail("message_invalid", "IRC text digest mismatch"); const child = deliver || ack ? childRoute(value, type) : base; return Object.freeze({ ...child, type, ...(deliver || ack ? { descriptorDigest: digestValue(value.descriptorDigest, `${type}.descriptorDigest`), lane: stringValue(value.lane, `${type}.lane`) as ReviewTreeLaneV2, attemptId: idValue(value.attemptId, `${type}.attemptId`), childSessionId: idValue(value.childSessionId, `${type}.childSessionId`), taskId: idValue(value.taskId, `${type}.taskId`) } : {}), envelopeId: idValue(value.envelopeId, `${type}.envelopeId`), steeringSequence: integerValue(value.steeringSequence, `${type}.steeringSequence`, 64), ...(ack ? { textDigest: digestField("textDigest") } : { fromRole: "master" as const, toLane: toLane!, text: text!, textDigest: digestField("textDigest") }) }) as ReviewTreeIrcSendFrameV2 | ReviewTreeIrcDeliverFrameV2 | ReviewTreeIrcAckFrameV2;
@@ -699,13 +840,13 @@ function validateFrame(value: unknown): ReviewTreeFrameV2 {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "synthesisAttemptId", "candidateDigest", "acceptedSynthesisDigest", "publicationIntentId"], type); return Object.freeze({ ...base, type, synthesisAttemptId: idValue(value.synthesisAttemptId, `${type}.synthesisAttemptId`), candidateDigest: digestField("candidateDigest"), acceptedSynthesisDigest: digestField("acceptedSynthesisDigest"), publicationIntentId: idValue(value.publicationIntentId, `${type}.publicationIntentId`) }) as ReviewTreeSynthesisAckFrameV2;
   }
   if (type === "synthesis_reject") {
-    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "synthesisAttemptId", "candidateDigest", "rejectCode"], type); return Object.freeze({ ...base, type, synthesisAttemptId: idValue(value.synthesisAttemptId, `${type}.synthesisAttemptId`), candidateDigest: digestField("candidateDigest"), rejectCode: value.rejectCode as ReviewTreeSynthesisRejectFrameV2["rejectCode"] });
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "synthesisAttemptId", "candidateDigest", "rejectCode"], type); if (!["schema_invalid", "evidence_digest_mismatch", "axis_verdict_mismatch", "summary_binding_mismatch", "stale_authority", "sdk_protocol_failure", "exhausted"].includes(String(value.rejectCode))) fail("message_invalid", "synthesis rejection code is invalid"); return Object.freeze({ ...base, type, synthesisAttemptId: idValue(value.synthesisAttemptId, `${type}.synthesisAttemptId`), candidateDigest: digestField("candidateDigest"), rejectCode: value.rejectCode as ReviewTreeSynthesisRejectFrameV2["rejectCode"] });
   }
   if (type === "finalization_request") {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "acceptedSynthesisDigest", "publicationIdentityDigest"], type); return Object.freeze({ ...base, type, acceptedSynthesisDigest: digestField("acceptedSynthesisDigest"), publicationIdentityDigest: digestField("publicationIdentityDigest") });
   }
   if (type === "finalization_ack") {
-    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "acceptedSynthesisDigest", "publicationIdentityDigest", "state"], type); return Object.freeze({ ...base, type, acceptedSynthesisDigest: digestField("acceptedSynthesisDigest"), publicationIdentityDigest: digestField("publicationIdentityDigest"), state: value.state as ReviewTreeFinalizationAckFrameV2["state"] });
+    keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "acceptedSynthesisDigest", "publicationIdentityDigest", "state"], type); if (!["COMPLETED", "FINALIZING", "CANCELLED"].includes(String(value.state))) fail("message_invalid", "finalization state is invalid"); return Object.freeze({ ...base, type, acceptedSynthesisDigest: digestField("acceptedSynthesisDigest"), publicationIdentityDigest: digestField("publicationIdentityDigest"), state: value.state as ReviewTreeFinalizationAckFrameV2["state"] });
   }
   if (type === "recovery_snapshot") {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "priorConnectionEpoch", "snapshot"], type); return Object.freeze({ ...base, type, priorConnectionEpoch: integerValue(value.priorConnectionEpoch, `${type}.priorConnectionEpoch`), snapshot: validateRecovery(value.snapshot) });

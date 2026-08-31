@@ -59,17 +59,37 @@ variables unset when the operator UI is not required.
 ## Recovery and rollback
 
 Inspect failures with `systemctl status parang` and `journalctl -u parang`.
-Restart with `sudo systemctl restart parang`; startup reaps expired controller
-lanes and reconciles uncertain exact-head publication before new work. Do not run
-two daemons against one database.
+Restart with `sudo systemctl restart parang`; startup first closes native claims,
+runs the exact-target GET-only publication reconciler, and awaits the native-tree
+custody repair barrier until no repair claim remains unresolved. It enables native
+claims only after authenticated snapshot, checkout, engine, owner, private
+SDK-state, and content-addressed worker-bundle preflight succeeds. A normal
+worker loss retains its exact owner for same-tree continuation; only terminal
+repair finalization releases that owner. Do
+not run two daemons against one database.
 
-To roll back, stop the service, deploy the previous tested release, retain the
-database and service-owned GJC directory, then start it again:
+Schema 54 classifies an incomplete pre-custody tree with no authenticated launch
+material as `legacy_custody_unknown`. That outcome is terminal and must not be
+used as synthetic review evidence. Inspect custody before enabling traffic:
+
+```sh
+sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database("/var/lib/parang/parang.sqlite", { readonly: true }); console.log(db.query("SELECT MAX(version) AS version FROM schema_migrations").get()); console.log(db.query("SELECT id,state,failure_code FROM review_agent_trees_v2 WHERE state NOT IN (\"COMPLETED\",\"FAILED\",\"CANCELLED\") ORDER BY updated_at").all()); console.log(db.query("SELECT state,reason,COUNT(*) AS count FROM review_tree_repair_work_v2 GROUP BY state,reason ORDER BY state,reason").all()); db.close();'
+```
+
+Rollback is forward-fix safe mode, not an old-binary restart after a custody
+migration. Stop the service, retain the database and service-owned GJC directory,
+deploy a compatible forward fix, and start one daemon:
 
 ```sh
 sudo systemctl stop parang
 sudo systemctl start parang
 ```
+
+While safe mode is active, native admission, repair model launches, and new POST
+invocations remain disabled. Diagnostics and exact post-fence GET-only
+reconciliation remain available. Never remove a custody fence, re-arm a sealed
+publication action, replace a preserved SDK session, or recreate incomplete SDK
+state by hand.
 
 Parang never merges pull requests and never posts ordinary PR comments. Its only
 GitHub mutation is the exact-commit formal review through the publisher gate.

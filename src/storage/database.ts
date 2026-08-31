@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { SCHEMA_VERSION, migrations } from "./schema.js";
+
+const publicationMarkerPattern = /<!-- parang:[A-Za-z0-9._:-]+ -->/g;
 
 export class ParangDatabase {
   readonly sqlite: Database;
@@ -26,9 +29,67 @@ export class ParangDatabase {
       if (appliedVersions.has(migration.version)) continue;
       this.transaction(() => {
         this.sqlite.exec(migration.sql);
+        if (migration.version === 49) this.sealLegacyPublicationForensics();
         this.sqlite.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
           .run(migration.version, new Date().toISOString());
       });
+    }
+  }
+
+  private sealLegacyPublicationForensics(): void {
+    const rows = this.sqlite
+      .query<
+        { id: string; legacy_action_id: string | null; legacy_intent_id: string | null; legacy_job_id: string | null; job_snapshot_json: string | null; action_snapshot_json: string | null; intent_snapshot_json: string | null; classification: string },
+        []
+      >(
+        "SELECT id, legacy_action_id, legacy_intent_id, legacy_job_id, job_snapshot_json, action_snapshot_json, intent_snapshot_json, classification FROM legacy_publication_forensics_v49",
+      )
+      .all();
+    for (const row of rows) {
+      let action: Record<string, unknown> | undefined;
+      let intent: Record<string, unknown> | undefined;
+      let job: Record<string, unknown> | undefined;
+      try {
+        job = row.job_snapshot_json === null ? undefined : JSON.parse(row.job_snapshot_json);
+        action = row.action_snapshot_json === null ? undefined : JSON.parse(row.action_snapshot_json);
+        intent = row.intent_snapshot_json === null ? undefined : JSON.parse(row.intent_snapshot_json);
+      } catch {
+        // Malformed legacy evidence stays unprovable.
+      }
+      const body = typeof intent?.body === "string" ? intent.body : undefined;
+      const markers = body?.match(publicationMarkerPattern) ?? [];
+      const bodyDigest = body === undefined ? null : createHash("sha256").update(body).digest("hex");
+      const markerDigest =
+        markers.length === 1 ? createHash("sha256").update(markers[0]!).digest("hex") : null;
+      const detail = action?.detail;
+      const proof = detail !== null && typeof detail === "object" && !Array.isArray(detail) ? detail as Record<string, unknown> : undefined;
+      const target =
+        proof?.publicationTarget === "formal_review" || proof?.publicationTarget === "pr_comment"
+          ? proof.publicationTarget
+          : proof?.target === "formal_review" || proof?.target === "pr_comment"
+            ? proof.target
+            : null;
+      let classification = row.classification;
+      const exactEvidence =
+        job?.id === row.legacy_job_id &&
+        action?.id === row.legacy_action_id && intent?.id === row.legacy_intent_id &&
+        action?.job_id === row.legacy_job_id && intent?.job_id === row.legacy_job_id &&
+        action?.action_key === intent?.action_key && action?.evidence_epoch === intent?.evidence_epoch &&
+        action?.evidence_epoch === job?.evidence_epoch &&
+        action?.repository_id === intent?.repository_id && action?.pull_request_number === intent?.pull_request_number &&
+        action?.repository_id === job?.repository_id && action?.pull_request_number === job?.pull_request_number &&
+        action?.head_sha === intent?.head_sha && action?.head_sha === job?.head_sha &&
+        intent?.base_sha === job?.base_sha && intent?.review_config_id === job?.review_config_id &&
+        intent?.policy_digest === job?.policy_digest && markerDigest !== null && proof?.markerDigest === markerDigest &&
+        proof?.verdict === intent?.verdict && target !== null;
+      if (action?.state === "AMBIGUOUS" && exactEvidence)
+        classification = "LEGACY_READ_ONLY_RECONCILING";
+      else if (classification !== "LEGACY_PRE_FENCE_RETIRED") classification = "LEGACY_PUBLICATION_UNPROVABLE";
+      this.sqlite
+        .query(
+          "UPDATE legacy_publication_forensics_v49 SET body_digest = ?, marker_digest = ?, publication_target = ?, classification = ? WHERE id = ?",
+        )
+        .run(bodyDigest, markerDigest, target, classification, row.id);
     }
   }
 

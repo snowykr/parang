@@ -1,12 +1,8 @@
 import type { GhGateway } from "./gh-gateway.js";
 import {
   assertHeadSha,
-  assertPullRequestRef,
-  repositorySlug,
-  type HeadPullRequestRef,
-
-  type Verdict,
-} from "./types.js";
+  assertPullRequestRef, type HeadPullRequestRef, repositorySlug,
+  type Verdict } from "./types.js";
 
 export interface PublishedVerdict {
   readonly verdict: Verdict;
@@ -34,29 +30,34 @@ function publicationMarker(body: string): PublicationMarker {
   return matches[0] as PublicationMarker;
 }
 
-function matchingFormalReview(value: unknown, marker: PublicationMarker, login: string, verdict: Verdict, headSha: string): boolean {
-  if (Array.isArray(value)) return value.some((item) => matchingFormalReview(item, marker, login, verdict, headSha));
+function matchingFormalReview(value: unknown, marker: PublicationMarker, body: string, login: string, verdict: Verdict, headSha: string,
+): boolean {
+  if (Array.isArray(value)) return value.some((item) => matchingFormalReview(item, marker, body, login, verdict, headSha));
   if (value === null || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   const user = record.user;
-  if (typeof record.body !== "string" || publicationMarkers(record.body).length !== 1 || publicationMarkers(record.body)[0] !== marker || user === null || typeof user !== "object" || Array.isArray(user)) return false;
+  if (record.body !== body || publicationMarkers(record.body).length !== 1 || publicationMarkers(record.body)[0] !== marker || user === null || typeof user !== "object" || Array.isArray(user)) return false;
   if (String((user as Record<string, unknown>).login).toLowerCase() !== login.toLowerCase()) return false;
   const event = verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED";
-  return record.state === event && typeof record.commit_id === "string" && record.commit_id.toLowerCase() === headSha.toLowerCase();
+  return (
+    (record.state === event || record.state === "DISMISSED") && typeof record.commit_id === "string" && record.commit_id.toLowerCase() === headSha.toLowerCase()
+  );
 }
 
-function matchingPullRequestComment(value: unknown, marker: PublicationMarker, login: string): boolean {
-  if (Array.isArray(value)) return value.some((item) => matchingPullRequestComment(item, marker, login));
+function matchingPullRequestComment(value: unknown, marker: PublicationMarker, body: string, login: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => matchingPullRequestComment(item, marker, body, login));
   if (value === null || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   const user = record.user;
-  return typeof record.body === "string"
+  return (
+    record.body === body
     && publicationMarkers(record.body).length === 1
     && publicationMarkers(record.body)[0] === marker
     && user !== null
     && typeof user === "object"
     && !Array.isArray(user)
-    && String((user as Record<string, unknown>).login).toLowerCase() === login.toLowerCase();
+    && String((user as Record<string, unknown>).login).toLowerCase() === login.toLowerCase()
+  );
 }
 
 function publicationMarkers(body: string): string[] {
@@ -68,25 +69,19 @@ export type MutationTarget = PublishedVerdict["publication"];
 export type PublicationTarget = MutationTarget;
 
 export type MutationTargetVerifier = () => Promise<MutationTarget>;
+/**
+ * Synchronous action-owned POST fence. It must durably seal `target` before
+ * the caller invokes the matching GitHub mutation endpoint.
+ */
+export type BeforePost = (target: PublicationTarget) => void;
 
-interface PublicationLookup {
-  readonly login: string;
-  readonly pullRequestAuthorLogin: string | undefined;
-  readonly isDraft: boolean;
-}
-
-async function publicationLookup(gateway: GhGateway, pr: HeadPullRequestRef): Promise<PublicationLookup> {
-  let identity: Awaited<ReturnType<GhGateway["verifyUser"]>>;
-  let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
-  try {
-    [identity, current] = await Promise.all([gateway.verifyUser(), gateway.getPullRequest(pr)]);
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    if (error instanceof PublicationFailure) throw error;
-    throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
-  }
-  return { login: identity.login, pullRequestAuthorLogin: typeof current.authorLogin === "string" ? current.authorLogin : undefined, isDraft: current.isDraft };
-}
+export type PublicationReconciliation =
+  | {
+  readonly kind: "MATCH";
+  readonly publication: PublishedVerdict }
+  | { readonly kind: "NOT_OBSERVED" }
+  | { readonly kind: "INCONCLUSIVE";
+  readonly error: unknown };
 
 async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<unknown> {
   let result: Awaited<ReturnType<GhGateway["run"]>>;
@@ -104,61 +99,47 @@ async function publicationRecords(gateway: GhGateway, endpoint: string): Promise
   }
 }
 
-/** Checks GitHub for a prior mutation bearing this review's deterministic marker. */
-export async function findPublishedVerdict(gateway: GhGateway, verdict: Verdict, pr: HeadPullRequestRef, body: string, commentOnSelfReview = true, allowStaleHead = false, allowDraft = false): Promise<PublishedVerdict | null> {
+/**
+ * Looks up a marker on exactly the target sealed at the POST fence. This is
+ * deliberately read-only: endpoint selection is never re-derived during
+ * recovery and an unreadable response is not absence evidence.
+ */
+export async function reconcilePublishedVerdict(gateway: GhGateway,
+  target: PublicationTarget, verdict: Verdict, pr: HeadPullRequestRef, body: string,
+): Promise<PublicationReconciliation> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
+  if (target !== "formal_review" && target !== "pr_comment") return { kind: "INCONCLUSIVE", error: new PublicationFailure("preflight", "GitHub publication reconciliation target is invalid") };
   const marker = publicationMarker(body);
-  // The stale-head argument is retained for callers compiled against the
-  // original API. Read-only reconciliation deliberately never applies that
-  // mutation preflight gate.
-  void allowStaleHead;
-  const lookup = await publicationLookup(gateway, pr);
-  const selfAuthored = typeof lookup.pullRequestAuthorLogin === "string" && lookup.pullRequestAuthorLogin.toLowerCase() === lookup.login.toLowerCase();
-  const commentsEndpoint = `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`;
-  const reviewsEndpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
-
-  // Self-authored reviews are issue comments. Their historical marker must
-  // remain discoverable after the PR changes state, head, or draft status.
-  if (commentOnSelfReview && selfAuthored) {
-    const records = await publicationRecords(gateway, commentsEndpoint);
-    return matchingPullRequestComment(records, marker, lookup.login) ? { verdict, body, publication: "pr_comment" } : null;
+  try {
+    const identity = await gateway.verifyUser();
+  const endpoint =
+      target === "formal_review"
+        ? `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`
+        : `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`;
+    const records = await publicationRecords(gateway, endpoint);
+    const matches =
+      target === "formal_review"
+        ? matchingFormalReview(records, marker, body, identity.login, verdict, pr.headSha)
+        : matchingPullRequestComment(records, marker, body, identity.login);
+    return matches ? { kind: "MATCH", publication: { verdict, body, publication: target } } : { kind: "NOT_OBSERVED" };
+  } catch (error) {
+    return { kind: "INCONCLUSIVE", error };
   }
-
-  const reviews = await publicationRecords(gateway, reviewsEndpoint);
-  if (matchingFormalReview(reviews, marker, lookup.login, verdict, pr.headSha)) {
-    return { verdict, body, publication: "formal_review" };
-  }
-  if (allowDraft) {
-    const comments = await publicationRecords(gateway, commentsEndpoint);
-    if (matchingPullRequestComment(comments, marker, lookup.login)) return { verdict, body, publication: "pr_comment" };
-  }
-  return null;
 }
 /** Posts one exact-head review using the host-selected mutation target. */
-export function publishVerdict(
-  gateway: GhGateway,
-  verdict: Verdict,
-  pr: HeadPullRequestRef,
-  body: string,
-  commentOnSelfReview: boolean | undefined,
-  allowDraft: boolean | undefined,
-  verifyMutationTarget: MutationTargetVerifier,
-): Promise<PublishedVerdict>;
 export async function publishVerdict(
   gateway: GhGateway,
   verdict: Verdict,
   pr: HeadPullRequestRef,
   body: string,
-  commentOnSelfReview = true,
-  allowDraft = false,
-  verifyMutationTarget?: MutationTargetVerifier,
+  allowCommentTarget: boolean,
+  verifyMutationTarget: MutationTargetVerifier,
+  beforePost: BeforePost,
 ): Promise<PublishedVerdict> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
   publicationMarker(body);
-  void commentOnSelfReview;
-  if (verifyMutationTarget === undefined) throw new PublicationFailure("preflight", "Mutation target verifier is required before publication");
   let target: MutationTarget;
   try {
     target = await verifyMutationTarget();
@@ -171,7 +152,12 @@ export async function publishVerdict(
     throw new PublicationFailure("preflight", "Mutation target verifier returned an invalid target");
   }
   if (target === "pr_comment") {
-    if (!allowDraft) throw new PublicationFailure("preflight", "Self-review issue comments cannot be bound to an exact commit");
+    if (!allowCommentTarget) throw new PublicationFailure("preflight", "Pull request comment target is not authorized");
+    try {
+      beforePost(target);
+    } catch (error) {
+      throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
+    }
     try {
       await gateway.run([
         "api", `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`, "--method", "POST",
@@ -182,6 +168,11 @@ export async function publishVerdict(
       throw new PublicationFailure("post", error instanceof Error ? error.message : String(error), { cause: error });
     }
     return { verdict, body, publication: "pr_comment" };
+  }
+  try {
+    beforePost(target);
+  } catch (error) {
+    throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
   }
   try {
     await gateway.run([

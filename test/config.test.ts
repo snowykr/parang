@@ -79,6 +79,8 @@ test("required CI proof rejects absent or duplicate required checks while option
   expect(ciStatus(policy, [passing, { name: "optional", state: "PENDING", bucket: "pending" }])).toBe("PENDING");
   expect(ciProofPassed(policy, [passing, passing])).toBeFalse();
   expect(ciStatus(policy, [passing, passing])).toBe("PENDING");
+  expect(ciProofPassed(policy, [passing, { name: "platform-not-applicable", state: "SKIPPED", bucket: "skipping" }])).toBeTrue();
+  expect(ciStatus(policy, [passing, { name: "informational", state: "NEUTRAL", bucket: "skipping" }])).toBe("PASSED");
   expect(ciProofPassed({ requirePassedCi: true, requiredCiChecks: [] }, [])).toBeFalse();
 });
 

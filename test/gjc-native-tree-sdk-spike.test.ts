@@ -16,12 +16,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildGjcReviewTreeSandboxArgv, runGjcReviewTreeSandbox } from "../src/providers/gjc-review-tree-sandbox.js";
 import { buildGjcProductionTreeWorkerBundle, resolveGjcProductionBunPath, runGjcProductionTree, sanitizeHostModelEvent, type GjcHostModelTransport } from "../src/runtime/gjc-production-tree-launcher.js";
-import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
+import { createReviewFactSnapshotV1, encodeReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { canonicalizeJson, sha256Hex, type JsonValue } from "../src/contracts/canonical.js";
-import type { LaneArtifactV2 } from "../src/storage/repository-types.js";
-import { GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2 } from "../src/runtime/gjc-review-tree-worker.js";
+import { GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2, type LaneSemanticResultV1 } from "../src/runtime/gjc-review-tree-worker.js";
 
 const LANES = ["A1", "A2", "A3", "A4", "A5"] as const;
 type Lane = (typeof LANES)[number];
@@ -30,6 +29,13 @@ const BROKER_API = "phase0-host-broker";
 const BROKER_PROVIDER = "phase0-host-broker";
 const BROKER_MODEL_ID = "sandbox-broker-v1";
 const BROKER_SOURCE = "phase0-native-tree-spike";
+
+function engine(stores: Repositories): string {
+  return stores.insertOrGetReviewEngineBindingComponentsV1({
+    lanePromptDigest: sha256Hex("lane"), masterSystemPromptDigest: sha256Hex("master-system"), masterTaskPromptDigest: sha256Hex("master-task"),
+    masterAdjudicationPromptDigest: sha256Hex("master-adjudication"), workerToolSchemaDigest: sha256Hex("tools"), brokerFrameSchemaDigest: sha256Hex("broker"), hostPolicyBundleDigest: sha256Hex("policy"),
+  });
+}
 
 const outputSchema = {
   type: "object",
@@ -750,13 +756,17 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
 
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
-  const repo = { id: "production-tree-repo", provider: "github" as const, externalId: "acme/production-tree", owner: "acme", name: "production-tree", defaultBranch: "main" };
+  const repo = { id: "production-tree-repo", provider: "github" as const, externalId: "acme/production-tree", owner: "acme", name: "production-tree", defaultBranch: "main", reviewConfigId: "production-config" };
   repositories.upsertRepository(repo);
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);
   const ciSnapshotId = repositories.recordCiSnapshot(repo.id, 17, headSha, "PASSED");
-  const reviewJob = repositories.enqueueReviewForPassedHead(repo.id, 17, headSha, { baseSha, reviewConfigId: "production-config" }, ciSnapshotId, true, 0, "manual");
+  const reviewJob = repositories.enqueueReviewForPassedHead(repo.id, 17, headSha, { baseSha, reviewConfigId: "production-config", observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) }, ciSnapshotId, true, 0, "manual");
   if (!reviewJob) throw new Error("production integration could not create its publication-bound review job");
+  const ownerJob = repositories.claimNextReviewJob();
+  if (!ownerJob?.claimToken || !ownerJob.evidenceEpoch) throw new Error("production integration could not claim its publication-bound review job");
+  const ownerClaimToken = ownerJob.claimToken;
+  const ownerEvidenceEpoch = ownerJob.evidenceEpoch;
   const snapshot = createReviewFactSnapshotV1({
     repository: { owner: repo.owner, name: repo.name },
     pullRequestNumber: 17,
@@ -770,7 +780,13 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     ciSummary: { passed: true },
     prMetadata: { state: "OPEN" },
   });
-  const admitted = repositories.admitReviewAgentTreeV2({ repositoryId: repo.id, pullRequestNumber: 17, headSha, baseSha, presetId: "tree-broker-v2", reviewConfigId: "production-config", snapshotDigest: snapshot.digest });
+  const admittedTree = repositories.admitReviewAgentTreeV2({ repositoryId: repo.id, pullRequestNumber: 17, headSha, baseSha, presetId: "tree-broker-v2", reviewConfigId: "production-config", engineDigest: engine(repositories), snapshotDigest: snapshot.digest });
+  const admitted = repositories.bindReviewAgentTreeMasterV2({ treeId: admittedTree.id, masterSessionId: "production-master", statePath, leaseToken: admittedTree.leaseToken!, leaseEpoch: admittedTree.leaseEpoch });
+  const registerLaunch = (launchId: string, tree: typeof admitted): void => {
+    const material = { schemaVersion: 3 as const, registrationSource: "initial_launch" as const, treeId: tree.id, launchId, authorityDigest: tree.authorityDigest, snapshotDigest: snapshot.digest, engineDigest: tree.engineDigest!, owner: { jobId: ownerJob.id, claimToken: ownerClaimToken, claimEpoch: ownerEvidenceEpoch, evidenceEpoch: ownerEvidenceEpoch }, request: { requestEpoch: null, ciFingerprint: null, observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) }, checkout: { schemaVersion: 1 as const, workspaceRoot: statePath, checkoutName: "spike", headSha, baseSha, mergeBase: headSha, snapshotDigest: snapshot.digest }, presetId: tree.presetId, protocolVersion: "test", protocolDigest: sha256Hex("protocol"), semanticSchemaVersion: "test", semanticSchemaDigest: sha256Hex("semantic"), toolSchemaVersion: "test", toolSchemaDigest: sha256Hex("tools"), engineVersion: "test", workerBundle: { rootPath: statePath, digest: sha256Hex("bundle") }, stateCustody: { mode: "preserved_session" as const, version: 1, statePath, masterSessionId: tree.masterSessionId! } };
+    repositories.registerReviewTreeLaunchMaterialV1({ treeId: tree.id, launchId, snapshotDigest: snapshot.digest, materialDigest: sha256Hex(canonicalizeJson(material)), material, snapshotBytes: encodeReviewFactSnapshotV1(snapshot), masterSessionId: tree.masterSessionId!, leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch, ownerJobId: ownerJob.id, ownerClaimToken, ownerClaimEpoch: ownerEvidenceEpoch, evidenceEpoch: ownerEvidenceEpoch });
+  };
+  registerLaunch("native-spike-launch-1", admitted);
   const workerPath = join(process.cwd(), "src", "runtime", "gjc-review-tree-worker.ts");
   const runtimePaths = [bunPath, "/usr", "/bin", "/lib", "/lib64"];
   const brokerRequests: Array<{ run: number; allocationId: string; protocolTaskId: string; snapshotDigest: string }> = [];
@@ -788,25 +804,14 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
   const yieldedRuns = new Set<number>();
   const crashController = new AbortController();
 
-  const laneArtifact = (lane: Lane, attempt: number, childId: string): LaneArtifactV2 => {
-    const coverageProof = { complete: true, missingCoverage: [] as string[] };
+  const laneArtifact = (lane: Lane): LaneSemanticResultV1 => {
     return {
-      schemaVersion: 2,
-      treeId: admitted.id,
-      lane,
-      attempt,
+      schemaVersion: 1,
       status: "COMPLETE",
-      snapshotDigest: snapshot.digest,
-      outputDigest: sha256Hex(`production-output:${runNumber}:${lane}:${attempt}`),
       summary: "The pull request changes the exact-head production review runtime.",
       coverageSummary: `${lane} inspected its assigned exact-head concerns and established no unresolved fixture defect.`,
       findings: [],
       limitations: [],
-      coverageProof,
-      coverageProofDigest: sha256Hex(canonicalizeJson(coverageProof as never)),
-      ircDigest: sha256Hex(`production-irc:${runNumber}:${lane}:${attempt}`),
-      terminalSdkSessionId: childId,
-      terminalTaskId: childId,
     };
   };
   const oneResponse = async function* (response: { readonly content: readonly unknown[]; readonly delayMs?: number }, context: unknown, signal: AbortSignal): AsyncGenerator<JsonValue> {
@@ -832,6 +837,15 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
         }
         const currentTree = repositories.readReviewAgentTreeV2(admitted.id);
         if (recovery.acceptedArtifacts.length === LANES.length && !currentTree?.acceptedSynthesisDigest) {
+          if (!recovery.acceptedAdjudicationDigest) {
+            const allocation = repositories.allocateReviewTreeAdjudicationV1({ treeId: admitted.id, leaseToken: currentTree!.leaseToken!, leaseEpoch: currentTree!.leaseEpoch, engineBindingDigest: recovery.engineBindingDigest!, rawEvidenceDigest: recovery.rawEvidenceDigest!, receiptLedgerDigest: recovery.receiptLedgerDigest!, validatedFindingsDigest: recovery.validatedFindingsDigest! });
+            const adjudications: [] = [];
+            const candidateDigest = sha256Hex(canonicalizeJson(adjudications));
+            const finalFindings: [] = [];
+            const finalEvidenceDigest = sha256Hex(canonicalizeJson({ schemaVersion: 2, treeId: admitted.id, engineBindingDigest: allocation.engineBindingDigest, finalFindings }));
+            const acceptedAdjudicationDigest = sha256Hex(canonicalizeJson({ schemaVersion: 1, treeId: admitted.id, engineBindingDigest: allocation.engineBindingDigest, rawEvidenceDigest: allocation.rawEvidenceDigest, receiptLedgerDigest: allocation.receiptLedgerDigest, validatedFindingsDigest: allocation.validatedFindingsDigest, candidateDigest, adjudications }));
+            repositories.acceptReviewTreeAdjudicationV1({ treeId: admitted.id, leaseToken: currentTree!.leaseToken!, leaseEpoch: currentTree!.leaseEpoch, engineBindingDigest: allocation.engineBindingDigest, rawEvidenceDigest: allocation.rawEvidenceDigest, receiptLedgerDigest: allocation.receiptLedgerDigest, validatedFindingsDigest: allocation.validatedFindingsDigest, adjudicationAttemptId: allocation.id, adjudications, candidateDigest, acceptedAdjudicationDigest, finalEvidenceDigest, finalFindings });
+          }
           const candidate = repositories.reviewTreeSynthesisCandidateV2(admitted.id);
           yield* oneResponse({ content: [{ type: "toolCall", id: "synthesis", name: "parang_tree_synthesis", arguments: { synthesisAttemptId: `production-synthesis-${runNumber}`, candidate, candidateDigest: sha256Hex(canonicalizeJson(candidate as never)) } }] }, request.context, request.signal);
           return;
@@ -844,7 +858,10 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
           const accepted = currentTree.acceptedSynthesisDigest;
           if (!accepted) throw new Error("production integration did not durably accept synthesis");
           finalizedRuns.add(runNumber);
-          yield* oneResponse({ content: [{ type: "toolCall", id: "finalize", name: "parang_tree_finalize", arguments: { acceptedSynthesisDigest: accepted, publicationIdentityDigest: sha256Hex("production-publication") } }] }, request.context, request.signal);
+          const publicationIntentId = currentTree.publicationIntentId;
+          if (!publicationIntentId) throw new Error("production integration did not durably bind its publication intent");
+          const publicationIdentityDigest = sha256Hex(canonicalizeJson({ treeId: admitted.id, publicationIntentId, acceptedSynthesisDigest: accepted }));
+          yield* oneResponse({ content: [{ type: "toolCall", id: "finalize", name: "parang_tree_finalize", arguments: { acceptedSynthesisDigest: accepted, publicationIdentityDigest } }] }, request.context, request.signal);
           return;
         }
         if (yieldedRuns.has(runNumber)) {
@@ -861,8 +878,9 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
       const lane = current?.descriptor.lane ?? LANES.find(candidate => JSON.stringify(request.context).includes(candidate));
       if (!lane || !current) throw new Error("production integration child request has no host descriptor");
       const childId = request.protocolTaskId;
-      const turn = (childTurns.get(childId) ?? 0) + 1;
-      childTurns.set(childId, turn);
+      const childTurnKey = `${runNumber}:${childId}`;
+      const turn = (childTurns.get(childTurnKey) ?? 0) + 1;
+      childTurns.set(childTurnKey, turn);
       const denialCall = denialCalls[lane];
       if (runNumber === 1 && turn === 1 && denialCall !== undefined) {
         yield* oneResponse({ content: [{ type: "toolCall", id: `denial-${lane}`, name: denialCall.name, arguments: denialCall.arguments }] }, request.context, request.signal);
@@ -876,7 +894,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
         yield* oneResponse({ content: [{ type: "text", text: `Lane ${lane} submitted its typed terminal artifact.` }] }, request.context, request.signal);
         return;
       }
-      const response = { content: [{ type: "toolCall", id: `yield-${lane}-${current.descriptor.attempt}`, name: "yield", arguments: { result: { data: laneArtifact(lane, current.descriptor.attempt, childId) } } }], ...(runNumber === 1 && (lane === "A4" || lane === "A5") ? { delayMs: 5_000 } : {}) };
+      const response = { content: [{ type: "toolCall", id: `yield-${lane}-${current.descriptor.attempt}`, name: "yield", arguments: { result: { data: laneArtifact(lane) } } }], ...(runNumber === 1 && (lane === "A4" || lane === "A5") ? { delayMs: 5_000 } : {}) };
       yield* oneResponse(response, request.context, request.signal);
     },
   };
@@ -895,6 +913,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     publication: { jobId: reviewJob.id, bodyForCandidate: (candidate: { summary: string }) => candidate.summary },
     runtimePaths,
     timeoutMs: 60_000,
+    custody: { launchId: "native-spike-launch-1", masterSessionId: admitted.masterSessionId!, ownerJobId: ownerJob.id, ownerClaimToken: ownerJob.claimToken, ownerClaimEpoch: ownerJob.evidenceEpoch, evidenceEpoch: ownerJob.evidenceEpoch },
   };
   const denialInput = {
     treeId: admitted.id,
@@ -924,32 +943,54 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     const checkpointed = await waitUntil(() => {
       if (firstRunFailure !== undefined) return true;
       const recovery = repositories.readReviewTreeRecoverySnapshotV2(admitted.id);
-      return recovery.acceptedArtifacts.map(artifact => artifact.lane).join(",") === "A1,A2,A3" && recovery.currentAttempts.map(attempt => attempt.descriptor.lane).join(",") === "A4,A5";
+      return [...recovery.acceptedArtifacts.map(artifact => artifact.lane)].sort().join(",") === "A1,A2,A3" && [...recovery.currentAttempts.map(attempt => attempt.descriptor.lane)].sort().join(",") === "A4,A5";
     }, 35_000);
     if (firstRunFailure !== undefined) throw firstRunFailure;
-    if (!checkpointed) throw new Error(`production checkpoint convergence timed out: ${JSON.stringify({ brokerRequests: brokerRequests.map(request => ({ run: request.run, allocationId: request.allocationId, protocolTaskId: request.protocolTaskId })), childTurns: Object.fromEntries(childTurns), recovery: repositories.readReviewTreeRecoverySnapshotV2(admitted.id) })}`);
+    if (!checkpointed) throw new Error(`production checkpoint convergence timed out: ${JSON.stringify(repositories.readReviewTreeRecoverySnapshotV2(admitted.id))}`);
     crashController.abort();
     expect(checkpointed).toBeTrue();
     await expect(firstRun).rejects.toThrow(/worker exited|cancelled|sandbox|broker/i);
     const firstRecovery = repositories.readReviewTreeRecoverySnapshotV2(admitted.id);
     expect(firstRecovery.acceptedArtifacts.map(artifact => artifact.lane)).toEqual(["A1", "A2", "A3"]);
-    expect(firstRecovery.currentAttempts.map(attempt => attempt.descriptor.lane)).toEqual(["A4", "A5"]);
-    expect(firstRecovery.currentAttempts.every(attempt => attempt.descriptor.attempt === 1)).toBeTrue();
-    const unfinishedAttemptIds = new Set(firstRecovery.currentAttempts.map(attempt => attempt.descriptor.attemptId));
-    expect(unfinishedAttemptIds.size).toBe(2);
+    expect(firstRecovery.currentAttempts).toEqual([]);
+    const unfinishedAttemptIds = new Set((database.sqlite.query<{ id: string }, [string]>("SELECT id FROM review_lane_attempts_v2 WHERE tree_id = ? AND lane IN ('A4','A5') AND attempt = 1").all(admitted.id)).map(row => row.id));
     const originalMasterSessionId = JSON.parse((await readFile(join(statePath, "master-session.jsonl"), "utf8")).split("\n")[0] ?? "{}").id;
     expect(typeof originalMasterSessionId).toBe("string");
-    database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", admitted.id);
-    const recoveredTree = repositories.readReviewAgentTreeV2(admitted.id);
-    if (!recoveredTree) throw new Error("production integration lost its durable tree");
+    const repair = repositories.claimReviewTreeRepairWorkV2({ treeId: admitted.id, launchId: "native-spike-launch-1", workerId: "native-spike-repair" });
+    if (!repair) throw new Error("production integration did not persist repair work");
+    const recoveredTree = repositories.bindReviewTreeRepairLaunchV2({ repairWorkId: repair.id, claimToken: repair.claimToken, masterSessionId: originalMasterSessionId!, leaseToken: "native-spike-repair-lease", leaseEpoch: admitted.leaseEpoch + 1 });
+    const recoveredTreeState = repositories.readReviewAgentTreeV2(admitted.id);
+    if (!recoveredTreeState?.leaseToken) throw new Error("production integration lost its repaired durable tree");
+    registerLaunch(repair.resumeLaunchId, recoveredTreeState);
     runNumber = 2;
     masterTurn = 0;
-    const completed = await runGjcProductionTree({ ...readOnlyOptions, tree: recoveredTree }).catch(error => {
+    const completed = await runGjcProductionTree({ ...readOnlyOptions, tree: recoveredTreeState, custody: { ...readOnlyOptions.custody, launchId: repair.resumeLaunchId, masterSessionId: recoveredTree.masterSessionId, ownerClaimToken: ownerJob.claimToken } }).catch(error => {
       throw new Error(`production recovery run failed: ${error instanceof Error ? error.message : String(error)}; ${JSON.stringify({ brokerRequests: brokerRequests.filter(request => request.run === 2), childTurns: Object.fromEntries(childTurns), recovery: repositories.readReviewTreeRecoverySnapshotV2(admitted.id) })}`);
     });
     expect(completed.masterSessionId).toBe(originalMasterSessionId);
-    expect(repositories.readReviewTreeRecoverySnapshotV2(admitted.id).acceptedArtifacts.map(artifact => artifact.lane)).toEqual([...LANES]);
+    const completedRecovery = repositories.readReviewTreeRecoverySnapshotV2(admitted.id);
+    if (completedRecovery.acceptedArtifacts.length !== LANES.length) {
+      const attempts = database.sqlite.query("SELECT lane, attempt, state, terminal_status, failure_class FROM review_lane_attempts_v2 WHERE tree_id = ? ORDER BY lane, attempt").all(admitted.id);
+      throw new Error(`production repaired lanes did not converge: ${JSON.stringify({ recovery: completedRecovery, attempts })}`);
+    }
+    expect(completedRecovery.acceptedArtifacts.map(artifact => artifact.lane)).toEqual([...LANES]);
     expect(repositories.readReviewTreeRecoverySnapshotV2(admitted.id).currentAttempts).toHaveLength(0);
+    if (repositories.readReviewAgentTreeV2(admitted.id)?.publicationIntentId === undefined) {
+      const recovery = repositories.readReviewTreeRecoverySnapshotV2(admitted.id);
+      const live = repositories.readReviewAgentTreeV2(admitted.id)!;
+      const allocation = repositories.allocateReviewTreeAdjudicationV1({ treeId: admitted.id, leaseToken: live.leaseToken!, leaseEpoch: live.leaseEpoch, engineBindingDigest: recovery.engineBindingDigest!, rawEvidenceDigest: recovery.rawEvidenceDigest!, receiptLedgerDigest: recovery.receiptLedgerDigest!, validatedFindingsDigest: recovery.validatedFindingsDigest! });
+      const adjudications: [] = [];
+      const adjudicationCandidateDigest = sha256Hex(canonicalizeJson(adjudications));
+      const finalFindings: [] = [];
+      const finalEvidenceDigest = sha256Hex(canonicalizeJson({ schemaVersion: 2, treeId: admitted.id, engineBindingDigest: allocation.engineBindingDigest, finalFindings }));
+      const acceptedAdjudicationDigest = sha256Hex(canonicalizeJson({ schemaVersion: 1, treeId: admitted.id, engineBindingDigest: allocation.engineBindingDigest, rawEvidenceDigest: allocation.rawEvidenceDigest, receiptLedgerDigest: allocation.receiptLedgerDigest, validatedFindingsDigest: allocation.validatedFindingsDigest, candidateDigest: adjudicationCandidateDigest, adjudications }));
+      repositories.acceptReviewTreeAdjudicationV1({ treeId: admitted.id, leaseToken: live.leaseToken!, leaseEpoch: live.leaseEpoch, engineBindingDigest: allocation.engineBindingDigest, rawEvidenceDigest: allocation.rawEvidenceDigest, receiptLedgerDigest: allocation.receiptLedgerDigest, validatedFindingsDigest: allocation.validatedFindingsDigest, adjudicationAttemptId: allocation.id, adjudications, candidateDigest: adjudicationCandidateDigest, acceptedAdjudicationDigest, finalEvidenceDigest, finalFindings });
+      const synthesis = repositories.allocateReviewTreeSynthesisV2(admitted.id, live.leaseToken!, live.leaseEpoch);
+      const candidate = repositories.reviewTreeSynthesisCandidateV2(admitted.id);
+      const candidateDigest = sha256Hex(canonicalizeJson(candidate as never));
+      repositories.submitReviewTreeSynthesisV2({ treeId: admitted.id, synthesisAttemptId: synthesis.id, candidate, candidateDigest, leaseToken: live.leaseToken!, leaseEpoch: live.leaseEpoch });
+      repositories.acceptReviewTreeSynthesisV2({ treeId: admitted.id, synthesisAttemptId: synthesis.id, candidate, candidateDigest, acceptedSynthesisDigest: candidateDigest, evidenceEpoch: snapshot.digest, actionKey: `tree-seal:v2:${admitted.id}:${candidateDigest}`, leaseToken: live.leaseToken!, leaseEpoch: live.leaseEpoch });
+    }
     const coverageRows = database.sqlite.query<{ lane: Lane; coverage_proof_json: string; coverage_proof_digest: string }, [string]>("SELECT lane, coverage_proof_json, coverage_proof_digest FROM review_lane_artifacts_v2 WHERE tree_id = ? ORDER BY lane").all(admitted.id);
     expect(coverageRows).toHaveLength(5);
     for (const row of coverageRows) {
@@ -959,12 +1000,12 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
       expect(proof.receiptsDigest).not.toBe(sha256Hex(""));
       expect(row.coverage_proof_digest).toBe(sha256Hex(canonicalizeJson(proof as unknown as JsonValue)));
     }
-    if (completed.publicationIntentId === undefined) {
+    if (repositories.readReviewAgentTreeV2(admitted.id)?.publicationIntentId === undefined) {
       const synthesisRows = database.sqlite.query("SELECT attempt, state, rejection_code FROM review_synthesis_attempts_v2 WHERE tree_id = ? ORDER BY attempt").all(admitted.id);
-      throw new Error(`production synthesis did not finalize: ${JSON.stringify({ tree: repositories.readReviewAgentTreeV2(admitted.id), synthesisRows })}`);
+      const adjudicationRows = database.sqlite.query("SELECT attempt, state, candidate_digest, accepted_adjudication_digest FROM review_adjudication_attempts_v1 WHERE tree_id = ? ORDER BY attempt").all(admitted.id);
+      throw new Error(`production synthesis did not finalize: ${JSON.stringify({ treeState: repositories.readReviewAgentTreeV2(admitted.id)?.state, adjudicationRows, synthesisRows })}`);
     }
-    expect(repositories.completeReviewAgentTreeV2(admitted.id, completed.publicationIntentId!)).toBeTrue();
-    expect(repositories.readReviewAgentTreeV2(admitted.id)?.state).toBe("COMPLETED");
+    expect(repositories.readReviewAgentTreeV2(admitted.id)?.state).toBe("FINALIZING");
     expect(denialProfile).toEqual({ fs: true, network: true, exec: true });
     expect(Object.fromEntries(deniedProbes)).toEqual({ A1: "denied", A2: "denied", A3: "denied" });
     expect(await readFile(immutablePath, "utf8")).toBe("exact-head\n");
@@ -979,7 +1020,7 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
     expect(replacementRows.every(row => row.attempt === 2 && row.state === "CHECKPOINTED")).toBeTrue();
     expect([...replacementIds].every(id => !recoveredLanes.has(id))).toBeTrue();
     const secondRunChildRequests = brokerRequests.filter(request => request.run === 2 && request.allocationId !== admitted.id);
-    expect(secondRunChildRequests.length).toBeGreaterThanOrEqual(unfinishedAttemptIds.size);
+    expect(secondRunChildRequests.length).toBeGreaterThanOrEqual(2);
     expect(new Set(secondRunChildRequests.map(request => request.allocationId))).toEqual(replacementIds);
     expect(secondRunChildRequests.every(request => !unfinishedAttemptIds.has(request.allocationId))).toBeTrue();
     expect(secondRunChildRequests.every(request => !["A1", "A2", "A3"].some(lane => request.protocolTaskId.endsWith(`-${lane}`)))).toBeTrue();

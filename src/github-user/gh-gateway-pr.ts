@@ -16,7 +16,9 @@ export type CoherentPullRequestObservation = Readonly<{
 const ROLLUP_PAGE_SIZE = 100;
 const ROLLUP_PAGE_LIMIT = 10;
 const CHECK_RUN_PAGE_SIZE = 100;
-const CHECK_RUN_PAGE_LIMIT = 2;
+// GitHub returns at most 100 runs per page. Keep REST observation bounded at
+// the same maintained 1,000-item ceiling as the explicit GraphQL rollup.
+const CHECK_RUN_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;

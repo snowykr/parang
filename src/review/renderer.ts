@@ -1,4 +1,4 @@
-import type { ControllerFindingProvenanceV1 } from "../../contracts/review-controller-v1/contract.js";
+import type { FinalFindingV1, TypedLimitationV1 } from "../storage/repository-types.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -18,10 +18,12 @@ export interface CiFailureRenderInput {
 export interface FormalReviewRenderInput {
   readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
   readonly summary: string;
-  readonly findings: readonly { readonly priority: "P0" | "P1" | "P2" | "P3"; readonly text: string; readonly provenance?: ControllerFindingProvenanceV1 }[];
+  /** Only host-adjudicated final findings may cross the formal review boundary. */
+  readonly findings: readonly FinalFindingV1[];
   readonly verification: readonly string[];
   readonly ciChecks?: readonly { readonly name: string; readonly state: string; readonly bucket: string; readonly link?: string | null }[];
-  readonly limitations: readonly string[];
+  /** Typed host-normalized limitations are informational and never verdict input. */
+  readonly limitations: readonly TypedLimitationV1[];
   readonly axisCoverage: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", string>>;
   readonly axisVerdicts: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", "APPROVED" | "CHANGES_REQUESTED">>;
   readonly reviewedHeadSha: string;
@@ -49,7 +51,7 @@ export function neutralizeUntrustedText(value: string): string {
 function assertFormalInput(input: Pick<FormalReviewRenderInput, "reviewedHeadSha" | "baseSha" | "evidenceDigest" | "marker">): void {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(input.reviewedHeadSha) || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(input.baseSha)) throw new TypeError("rendered review requires full head and base SHAs");
   if (!/^[0-9a-f]{64}$/i.test(input.evidenceDigest)) throw new TypeError("rendered review requires a SHA-256 evidence digest");
-  if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(input.marker)) throw new TypeError("rendered review requires a safe marker");
+  if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(input.marker) && !/^<!-- parang:pub\.v2:[0-9a-f]{64} -->$/.test(input.marker)) throw new TypeError("rendered review requires a safe marker");
 }
 
 /** Renders the sole externally visible review format; all model-derived text is neutralized and bounded. */
@@ -60,11 +62,12 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     if (!normalized) return "None.";
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };
-  const hostSnapshot = input.hostSnapshot ?? input.snapshot ?? (input.hostFiles === undefined ? undefined : { files: input.hostFiles });
-  const findings = input.findings.slice(0, 50).map((finding, index) => renderFinding(finding, index + 1, clean, hostSnapshot));
+  const findings = input.findings.slice(0, 50).map((finding, index) => renderFinding(finding, index + 1, clean));
   const verification = input.verification.slice(0, 25).map((item) => `- ${clean(item, 512)}`);
   const checks = renderCiSummary(input.ciChecks ?? [], clean);
-  const limitations = [...new Set(input.limitations.map((item) => clean(item, 512)).filter((item) => item !== "None."))].slice(0, 25).map((item) => `- ${item}`);
+  const limitationFacts = new Map<string, string>();
+  for (const limitation of input.limitations) limitationFacts.set(limitation.limitationId, clean(limitation.fact, 512));
+  const limitations = [...limitationFacts.values()].filter((item) => item !== "None.").slice(0, 25).map((item) => `- ${item}`);
   return [
     "## Verdict", "", `**${input.verdict}**`, "",
     "## Summary", "", clean(input.summary), "",
@@ -75,8 +78,8 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     ...(verification.length ? verification : ["- No additional verification evidence."]), "",
     "## Axis Coverage", "", "| Axis | Verdict | Coverage |", "|---|---|---|",
     ...(["A1", "A2", "A3", "A4", "A5"] as const).map((axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 320)} |`),
-    ...(limitations.length ? ["", "## Limitations", "", ...limitations] : []),
-    "", `<!-- parang:${input.marker} -->`,
+    "", "## Limitations", "", ...(limitations.length ? limitations : ["None."]),
+    "", input.marker.startsWith("<!-- parang:pub.v2:") ? input.marker : `<!-- parang:${input.marker} -->`,
   ].join("\n");
 }
 
@@ -97,60 +100,10 @@ function renderCiSummary(
   return lines;
 }
 
-function renderFinding(
-  finding: FormalReviewRenderInput["findings"][number],
-  index: number,
-  clean: (value: string, limit?: number) => string,
-  hostSnapshot?: FormalReviewHostSnapshot,
-): string {
-  if (finding.provenance !== undefined) {
-    const host = hostFindingReference(finding.provenance, hostSnapshot);
-    if (host !== undefined) {
-      const parts = finding.text.split(" || ");
-      const title = clean(parts[0] ?? "Finding", 256).replace(/[.\s]+$/, "") || "Finding";
-      const detail = clean(parts.length >= 3 ? parts.slice(2).join(" || ") : finding.text, 2_500).replace(/\s+Host excerpt: [\s\S]*$/i, "").replace(/\\`/g, "`").replace(/```/g, "\\`\\`\\`");
-      return `${index}. **[${finding.priority}] ${title}.**  \n   **Reference:** \`${clean(host.reference, 512)}\`  \n   ${detail}${host.excerpt ? `  \n   **Excerpt:** \`${clean(host.excerpt, 512)}\`` : ""}`;
-    }
-    // A provenance-bearing finding without host bytes cannot safely render a
-    // model-supplied path or line reference.
-    return `${index}. **[${finding.priority}]** ${clean(finding.text.split(" || ")[0] ?? finding.text)}`;
-  }
-  const parts = finding.text.split(" || ");
-  if (parts.length === 3 && /^[^\s:][^:]*:\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)*$/.test(parts[1]!)) {
-    const title = clean(parts[0]!, 256).replace(/[.\s]+$/, "") || "Finding";
-    const detail = clean(parts[2]!, 2_500).replace(/\\`/g, "`").replace(/```/g, "\\`\\`\\`");
-    return `${index}. **[${finding.priority}] ${title}.**  \n   **Reference:** \`${clean(parts[1]!, 512)}\`  \n   ${detail}`;
-  }
-  return `${index}. **[${finding.priority}]** ${clean(finding.text)}`;
-}
-
-function hostFindingReference(
-  provenance: ControllerFindingProvenanceV1,
-  hostSnapshot: FormalReviewHostSnapshot | undefined,
-): { readonly reference: string; readonly excerpt: string } | undefined {
-  if (hostSnapshot === undefined || provenance === null || typeof provenance !== "object" || provenance.lane !== "A1" || provenance.kind !== "claim_implementation_mismatch" || provenance.implementation === null || typeof provenance.implementation !== "object" || typeof provenance.implementation.path !== "string" || !Number.isSafeInteger(provenance.implementation.startByte) || !Number.isSafeInteger(provenance.implementation.endByte)) return undefined;
-  const bytes = hostSnapshot.files.get(provenance.implementation.path);
-  if (bytes === undefined || bytes.includes(0)) return undefined;
-  const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  try {
-    strictDecoder.decode(bytes);
-  } catch {
-    return undefined;
-  }
-  if (provenance.implementation.startByte < 0 || provenance.implementation.endByte <= provenance.implementation.startByte || provenance.implementation.endByte > bytes.byteLength) return undefined;
-  let prefix: string;
-  let through: string;
-  let excerpt: string;
-  try {
-    prefix = strictDecoder.decode(bytes.slice(0, provenance.implementation.startByte));
-    through = strictDecoder.decode(bytes.slice(0, provenance.implementation.endByte - 1));
-    excerpt = strictDecoder.decode(bytes.slice(provenance.implementation.startByte, provenance.implementation.endByte));
-  } catch {
-    return undefined;
-  }
-  const startLine = 1 + (prefix.match(/\n/g)?.length ?? 0);
-  const endLine = 1 + (through.match(/\n/g)?.length ?? 0);
-  return { reference: `${provenance.implementation.path}:${startLine}${endLine === startLine ? "" : `-${endLine}`}`, excerpt: excerpt.replace(/\r\n?/g, "\n").replace(/\n+/g, " ").trim().slice(0, 512) };
+function renderFinding(finding: FinalFindingV1, index: number, clean: (value: string, limit?: number) => string): string {
+  const title = clean(finding.title, 256).replace(/[.\s]+$/, "") || "Finding";
+  const detail = clean(`${finding.explanation} Action: ${finding.action}`, 2_500).replace(/\\`/g, "`").replace(/```/g, "\\`\\`\\`");
+  return `${index}. **[${finding.severity}] ${title}.**  \n   **Reference:** \`${clean(finding.targetId, 512)}\`  \n   ${detail}`;
 }
 
 function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
@@ -168,10 +121,7 @@ export function renderCiFailureReview(input: CiFailureRenderInput): string {
   return renderFormalReview({
     verdict: "CHANGES_REQUESTED",
     summary: "Required CI has not passed; code review cannot be approved.",
-    findings: input.failedChecks.slice(0, 25).map((check) => ({
-      priority: "P1" as const,
-      text: `Required check ${check.name} reported ${check.state} (${check.bucket})${check.link === undefined ? "" : `: ${check.link}`}`,
-    })),
+    findings: input.failedChecks.slice(0, 25).map((check, index) => ({ schemaVersion: 1, findingId: `ci-${index}`, originRawFindingIds: [], targetId: check.name, action: "Restore required CI to passing.", severity: "P1" as const, title: `Required check ${check.name} reported ${check.state} (${check.bucket})`, explanation: check.link === undefined ? "Required CI did not pass." : check.link, evidence: { type: "host_policy", policyId: "ci_failure", policyDigest: input.evidenceDigest, ruleId: "required_ci" } as never, evidenceDigest: input.evidenceDigest, sourceRoles: ["A4"] as const, adjudicationReasonCode: "ci_failure" })),
     verification: ["Repository policy requires passing CI; A1-A5 review lanes were not invoked."],
     ciChecks: input.failedChecks,
     limitations: [],

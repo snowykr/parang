@@ -13,6 +13,7 @@ const assigned = [{ number: 7, headSha: head, baseSha: "c".repeat(40), requested
 const requests = [{ login: "snowykr", requestedAt: requestAt }];
 const review = (id: number, state: string, commitId: string, submittedAt: string) => ({ id, state, commitId, login: "snowykr", submittedAt });
 const resolve = (reviews: ReturnType<typeof review>[], requestEvents = requests) => resolveReviewRequestAuthority({
+  repositoryIdentity: "acme/widget",
   viewerLogin: "snowykr",
   pullRequestNumber: 7,
   headSha: head,
@@ -140,7 +141,7 @@ test("native admission rejects durable epoch divergence before materializing a w
       failedChecks: [{ name: "ci", state: "FAILURE", bucket: "fail", link: "" }],
     });
     expect(posts).toBe(0);
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_publication_intents ORDER BY created_at DESC LIMIT 1").get()).toEqual({ state: "RELEASED" });
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_publication_intents ORDER BY created_at DESC LIMIT 1").get()).toBeNull();
   } finally {
     database.close();
   }

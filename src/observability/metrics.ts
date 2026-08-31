@@ -107,6 +107,12 @@ export class ControlPlaneMetrics {
   broker(outcome: "model_success" | "model_failure" | "fact_success" | "fact_failure"): void { this.registry.counter("parang_broker_events_total", "Broker protocol events", { outcome }); }
   sandbox(outcome: "started" | "exited" | "cancelled" | "fault"): void { this.registry.counter("parang_sandbox_events_total", "Sandbox lifecycle events", { outcome }); }
   synthesis(outcome: "succeeded" | "failed"): void { this.registry.counter("parang_synthesis_total", "Synthesis outcomes", { outcome }); }
+  adjudication(outcome: "validated" | "preserved" | "demoted" | "rejected" | "deduplicated" | "owner_confirmation" | "malformed" | "legacy_fence"): void {
+    this.registry.counter("parang_adjudications_total", "Host semantic adjudication outcomes", { outcome });
+  }
+  adjudicationDuration(seconds: number): void {
+    this.registry.gauge("parang_adjudication_last_duration_seconds", "Duration of the latest host semantic adjudication", Math.max(0, seconds));
+  }
   finalObservation(status: "pending" | "passed" | "failed" | "cancelled"): void { this.registry.counter("parang_final_observations_total", "Final exact-head observations", { status }); }
   api(operation: "refresh_ci" | "publish" | "discover_open" | "discover_completed" | "rollup_batch" | "rest_check_runs" | "graphql_check_rollup", outcome: "success" | "failure" | "rate_limited"): void { this.registry.counter("parang_api_requests_total", "External API operations", { operation, outcome }); }
   completion(outcome: string, phase: string): void {
@@ -117,7 +123,7 @@ export class ControlPlaneMetrics {
   publicationReconciliation(outcome: "confirmed" | "absent" | "ambiguous" | "duplicate" | "deferred"): void {
     this.registry.counter("parang_publication_reconciliation_total", "Formal publication reconciliation outcomes", { outcome });
   }
-  reviewRequestAuthority(outcome: "no_current_head_review" | "current_head_review_dismissed" | "requested_after_current_head_review" | "viewer_not_assigned" | "request_event_missing" | "current_head_review_effective" | "invalid_timestamp" | "epoch_mismatch"): void {
+  reviewRequestAuthority(outcome: "no_current_head_review" | "assigned_without_request_event" | "current_head_review_dismissed" | "requested_after_current_head_review" | "viewer_not_assigned" | "current_head_review_effective" | "invalid_timestamp" | "epoch_mismatch"): void {
     this.registry.counter("parang_review_request_authority_total", "Exact-head review request authority outcomes", { outcome });
   }
   githubRateLimit(kind: "graphql_primary" | "rest_primary" | "secondary"): void { this.registry.counter("parang_github_rate_limits_total", "GitHub rate-limit responses", { kind }); }
@@ -125,6 +131,15 @@ export class ControlPlaneMetrics {
   webhookEvent(event: "pull_request" | "pull_request_review" | "check_run" | "check_suite", outcome: "accepted" | "ignored" | "duplicate" | "failure"): void { this.registry.counter("parang_webhook_events_total", "GitHub webhook event outcomes", { event, outcome }); }
   webhookLifecycle(state: "enabling" | "enabled" | "disabling" | "disabled" | "cleanup_pending" | "enable_retry", outcome: "success" | "failure" | "pending"): void { this.registry.counter("parang_webhook_lifecycle_total", "Per-repository webhook lifecycle convergence", { state, outcome }); }
   reconcile(kind: "startup" | "poll", outcome: "success" | "failure"): void { this.registry.counter("parang_reconciliations_total", "Recovery reconciliations", { kind, outcome }); }
+  nativeCustodyBarrier(outcome: "ready" | "safe_mode"): void {
+    this.registry.counter("parang_native_custody_barriers_total", "Native startup custody barrier outcomes", { outcome });
+  }
+  nativeClaims(enabled: boolean): void {
+    this.registry.gauge("parang_native_claims_enabled", "Whether native review claims are enabled after custody verification", enabled ? 1 : 0);
+  }
+  nativeRepair(outcome: "launched" | "owner_confirmation" | "claim_lost"): void {
+    this.registry.counter("parang_native_tree_repairs_total", "Native tree repair dispatcher outcomes", { outcome });
+  }
   cleanup(outcome: "success" | "failure"): void { this.registry.counter("parang_cleanup_total", "Cleanup runs", { outcome }); }
   worktreeReclaim(outcome: "removed" | "active" | "ambiguous" | "refused" | "failed"): void {
     this.registry.counter("parang_worktree_reclaims_total", "Controller worktree reclaim decisions", { outcome });

@@ -86,6 +86,8 @@ export interface GjcReviewTreeSandboxResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly cancelled: boolean;
+  /** Host-observed process terminality. A closed broker is never terminality. */
+  readonly observedExit: Readonly<{ readonly exitCode: number; readonly cancelled: boolean }>;
   readonly artifact: Readonly<{ readonly stdoutBytes: number; readonly stderrBytes: number }>;
 }
 
@@ -249,11 +251,21 @@ export async function runGjcReviewTreeSandbox(input: GjcReviewTreeSandboxRunOpti
   const process = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]).then(([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode }));
   const timeout = input.timeoutMs === undefined ? undefined : setTimeout(() => { cancelled = true; child.kill(); }, input.timeoutMs);
   try {
-    const lifecycle = input.brokerLifecycle === undefined ? undefined : input.brokerLifecycle(child);
-    const settled = lifecycle === undefined
-      ? await process
-      : await Promise.race([process, lifecycle.then(() => process, (error) => { child.kill(); throw new GjcReviewTreeSandboxLifecycleError(error, -1, "broker lifecycle rejected before worker exit"); })]);
-    return { exitCode: settled.exitCode, stdout: settled.stdout, stderr: settled.stderr, cancelled, artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(settled.stdout), stderrBytes: Buffer.byteLength(settled.stderr) }) };
+    let lifecycleError: unknown;
+    if (input.brokerLifecycle !== undefined) {
+      try {
+        await input.brokerLifecycle(child);
+      } catch (error) {
+        lifecycleError = error;
+        cancelled = true;
+        child.kill();
+      }
+    }
+    // Always await the actual subprocess. fd-3 closure, a protocol failure,
+    // cancellation and timeout only request termination; none is terminal fact.
+    const settled = await process;
+    if (lifecycleError !== undefined) throw new GjcReviewTreeSandboxLifecycleError(lifecycleError, settled.exitCode, settled.stderr);
+    return { exitCode: settled.exitCode, stdout: settled.stdout, stderr: settled.stderr, cancelled, observedExit: Object.freeze({ exitCode: settled.exitCode, cancelled }), artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(settled.stdout), stderrBytes: Buffer.byteLength(settled.stderr) }) };
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
     input.signal?.removeEventListener("abort", cancel);

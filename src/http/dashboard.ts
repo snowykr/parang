@@ -370,7 +370,7 @@ function renderDashboard(): string {
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null};
 const message=$('message');
-const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','Publication retry is deferred.','Publication requires reconciliation.']);
+const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','CI observed · awaiting admission.','Publication retry is deferred.','Publication requires reconciliation.']);
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
 function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{const label=priorityLabels.get(option.value);if(label&&option.textContent!==label)option.textContent=label})}
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}

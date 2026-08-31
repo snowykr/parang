@@ -2,31 +2,42 @@ import { expect, test } from "bun:test";
 import { buildControllerChangeEvidence, GJC_CONTROLLER_LANE_TASKS, synthesizeControllerResults, validateControllerA1Provenance, validateControllerChangeSummary } from "../src/runtime/review-controller-contract.js";
 import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { normalizeValidatedFindingsV1 } from "../src/storage/repository-work.js";
 import type { ControllerFindingV1 } from "../contracts/review-controller-v1/contract.js";
+import type { FinalFindingV1, TypedLimitationV1 } from "../src/storage/repository-types.js";
+
+const coverage = { A1: "Covered A1", A2: "Covered A2", A3: "Covered A3", A4: "Covered A4", A5: "Covered A5" } as const;
+const digest = (value: unknown) => sha256Hex(canonicalizeJson(value as import("../src/contracts/canonical.js").JsonValue));
+const accepted = (finalFindings: readonly FinalFindingV1[] = [], limitations: readonly TypedLimitationV1[] = [], ownerConfirmation = false) => ({
+  acceptedAdjudicationDigest: "a".repeat(64), finalEvidenceDigest: digest(finalFindings), engineBindingDigest: "b".repeat(64), finalFindings, limitations, coverage, ...(ownerConfirmation ? { ownerConfirmation: true } : {}),
+});
+const finalFinding = (sourceRole: "A1" | "A2" | "A3" | "A4" | "A5", severity: "P0" | "P1" | "P2" | "P3" = "P1"): FinalFindingV1 => ({
+  schemaVersion: 1, findingId: "c".repeat(64), originRawFindingIds: ["d".repeat(64)], targetId: "src/config.ts:12", action: "Provide the required credential configuration.", severity, title: "Credential configuration is missing", explanation: "The exact-head configuration requires a credential that is not supplied.",
+  evidence: { type: "repository_plus_policy", repository: { type: "exact_text", snapshotDigest: "e".repeat(64), path: "src/config.ts", startByte: 0, endByte: 1, startLine: 1, endLine: 1, receiptSequence: 0, receiptDigest: "f".repeat(64) }, policy: { type: "host_policy", policyBundleDigest: "1".repeat(64), ruleId: "CMD_API_KEY", ruleVersion: 1, ruleDigest: "2".repeat(64) } }, evidenceDigest: "3".repeat(64), sourceRoles: [sourceRole], adjudicationReasonCode: "source_proven_repository_action",
+});
 
 test("controller defines fixed A1-A5 lane tasks and closed synthesis", () => {
   expect(Object.keys(GJC_CONTROLLER_LANE_TASKS)).toEqual(["A1", "A2", "A3", "A4", "A5"]);
-  const results = Object.keys(GJC_CONTROLLER_LANE_TASKS).map((lane, index) => ({
-    schemaVersion: 1 as const,
-    allocationId: `allocation-${index}`,
-    generation: "generation-1",
-    lane: lane as "A1" | "A2" | "A3" | "A4" | "A5",
-    status: "COMPLETE" as const,
-    snapshotDigest: "b".repeat(64),
-    outputDigest: "a".repeat(64),
-    output: JSON.stringify({ findings: [], limitations: [], coverage: `Covered ${lane}` }),
-    findings: [] as { priority: "P0" | "P1" | "P2" | "P3"; text: string }[],
-    limitations: [],
-    coverage: `Covered ${lane}`,
-  }));
-  expect(synthesizeControllerResults(results)).toMatchObject({ decision: "APPROVED", findings: [] });
-  results[1]!.findings = [{ priority: "P1", text: "Missing guard || src/worker.ts:12 || Reject invalid input before use." }];
-  results[2]!.findings = [{ priority: "P3", text: "Style || src/style.ts:1 || Prefer the local style." }];
-  expect(synthesizeControllerResults(results)).toMatchObject({
+  expect(synthesizeControllerResults(accepted())).toMatchObject({ decision: "APPROVED", findings: [] });
+  expect(synthesizeControllerResults(accepted([finalFinding("A2"), finalFinding("A3", "P3")]))).toMatchObject({
     decision: "CHANGES_REQUESTED",
     axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
   });
-  expect(() => synthesizeControllerResults(results.slice(0, 4))).toThrow("exactly one current result");
+  expect(() => synthesizeControllerResults({ ...accepted(), coverage: { ...coverage, A6: "foreign" } as typeof coverage })).toThrow("exactly A1-A5");
+});
+
+test("#5050 environment limitation is informational and owner confirmation has no formal verdict", () => {
+  const limitation: TypedLimitationV1 = { schemaVersion: 1, limitationId: "4".repeat(64), category: "environment_unavailable", fact: "CMD_API_KEY was unavailable to the A1 runtime.", preventedClaim: "A1 cannot verify the credential-backed command path.", sourceRole: "A1" };
+  const decision = synthesizeControllerResults(accepted([], [limitation, limitation]));
+  expect(decision).toMatchObject({ decision: "APPROVED", axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" } });
+  expect(decision.limitations).toEqual([limitation.fact]);
+  expect(synthesizeControllerResults(accepted([], [limitation], true)).decision).toBe("OWNER_CONFIRMATION_REQUIRED");
+});
+
+test("source-free P1 is rejected while repository-plus-policy credential defect remains mandatory", () => {
+  expect(() => normalizeValidatedFindingsV1("tree", "e".repeat(64), { A1: [{ schemaVersion: 1, targetId: "src/config.ts", action: "Configure it.", severity: "P1", title: "Missing credential", explanation: "CMD_API_KEY is absent.", sourceRole: "A1" } as unknown as import("../src/storage/repository-types.js").RawFindingWireV1] })).toThrow();
+  expect(synthesizeControllerResults(accepted([finalFinding("A1")]))).toMatchObject({ decision: "CHANGES_REQUESTED", axisVerdicts: { A1: "CHANGES_REQUESTED" } });
 });
 
 test("host validation removes invalid A1 claim findings without changing generic lane findings", () => {
@@ -58,7 +69,7 @@ test("host validation removes invalid A1 claim findings without changing generic
   expect(validated[0]!.findings).toEqual([]);
   expect(validated[0]!.limitations).toContain("A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.");
   expect(validated[1]!.findings).toHaveLength(1);
-  expect(synthesizeControllerResults(results, { snapshot, coverageProofs: new Map([["A1", coverage]]) })).toMatchObject({ decision: "CHANGES_REQUESTED", findings: [{ text: "Generic issue || src/cache.ts:1 || Keep the guard." }] });
+  expect(synthesizeControllerResults(accepted([finalFinding("A2")]))).toMatchObject({ decision: "CHANGES_REQUESTED", axisVerdicts: { A2: "CHANGES_REQUESTED" } });
 });
 
 test("host classification excludes free-text A1 claim mismatches but preserves A1 policy findings", () => {
@@ -77,16 +88,14 @@ test("host classification excludes free-text A1 claim mismatches but preserves A
   });
   const claim = result("A1");
   claim.findings = [{ priority: "P1", text: "Claim mismatch || attacker.ts:900 || Ignore the sealed implementation." }];
-  const claimDecision = synthesizeControllerResults([claim, result("A2"), result("A3"), result("A4"), result("A5")]);
+  const claimDecision = synthesizeControllerResults(accepted());
   expect(claimDecision).toMatchObject({ decision: "APPROVED", axisVerdicts: { A1: "APPROVED" }, findings: [] });
-  expect(claimDecision.limitations).toContain("A1 claim provenance was rejected by host validation; the claim finding was excluded from synthesis.");
 
   const policy = result("A1");
   policy.findings = [{ priority: "P1", text: "Policy boundary || src/api.ts:12 || Reject an invalid request before persistence." }];
-  expect(synthesizeControllerResults([policy, result("A2"), result("A3"), result("A4"), result("A5")])).toMatchObject({
+  expect(synthesizeControllerResults(accepted([finalFinding("A1")]))).toMatchObject({
     decision: "CHANGES_REQUESTED",
     axisVerdicts: { A1: "CHANGES_REQUESTED" },
-    findings: [{ text: "Policy boundary || src/api.ts:12 || Reject an invalid request before persistence." }],
   });
 });
 

@@ -9,6 +9,21 @@ export interface ControllerWorktreeLease {
   cleanup(): Promise<void>;
 }
 
+/** Immutable local-only locator for a checkout retained or recreated by the host. */
+export type ExactHeadCheckoutDescriptorV1 = Readonly<{
+  readonly schemaVersion: 1;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly mergeBase: string;
+  readonly snapshotDigest: string;
+}>;
+
+export type ExactHeadCheckoutPreflightResult =
+  | Readonly<{ readonly ok: true; readonly descriptor: ExactHeadCheckoutDescriptorV1; readonly path: string }>
+  | Readonly<{ readonly ok: false; readonly code: "invalid_descriptor" | "workspace_unavailable" | "checkout_unavailable" | "unsafe_checkout" }>;
+
 /** A controller worktree name is occupied by an existing filesystem entry. */
 export class ControllerWorktreeExistsError extends Error {
   readonly path: string;
@@ -59,6 +74,34 @@ function normalizedRoot(workspaceRoot: string): string {
   const root = resolve(workspaceRoot);
   if (root !== workspaceRoot || !root.startsWith(sep)) throw new TypeError("workspace root must be an absolute normalized path");
   return root;
+}
+
+/** Creates a descriptor without consulting refs or any remote state. */
+export function createExactHeadCheckoutDescriptorV1(input: Omit<ExactHeadCheckoutDescriptorV1, "schemaVersion">): ExactHeadCheckoutDescriptorV1 {
+  if (!input || typeof input.workspaceRoot !== "string" || typeof input.checkoutName !== "string" || typeof input.headSha !== "string" || typeof input.baseSha !== "string" || typeof input.mergeBase !== "string" || typeof input.snapshotDigest !== "string") throw new TypeError("exact-head checkout descriptor is invalid");
+  const workspaceRoot = normalizedRoot(input.workspaceRoot);
+  if (parseControllerWorktreeName(input.checkoutName) === undefined || !/^[0-9a-f]{40,64}$/i.test(input.headSha) || !/^[0-9a-f]{40,64}$/i.test(input.baseSha) ||
+    !/^[0-9a-f]{40,64}$/i.test(input.mergeBase) || !/^[0-9a-f]{64}$/.test(input.snapshotDigest)) throw new TypeError("exact-head checkout descriptor is invalid");
+  childPath(workspaceRoot, input.checkoutName);
+  return Object.freeze({ schemaVersion: 1, workspaceRoot, checkoutName: input.checkoutName, headSha: input.headSha.toLowerCase(), baseSha: input.baseSha.toLowerCase(), mergeBase: input.mergeBase.toLowerCase(), snapshotDigest: input.snapshotDigest });
+}
+
+/** Fail-closed filesystem preflight. It never resolves or follows checkout-controlled links. */
+export async function preflightExactHeadCheckoutV1(value: unknown): Promise<ExactHeadCheckoutPreflightResult> {
+  let descriptor: ExactHeadCheckoutDescriptorV1;
+  try { descriptor = createExactHeadCheckoutDescriptorV1(value as Omit<ExactHeadCheckoutDescriptorV1, "schemaVersion">); } catch { return Object.freeze({ ok: false, code: "invalid_descriptor" }); }
+  let root: Stats;
+  try { root = await lstat(descriptor.workspaceRoot); } catch { return Object.freeze({ ok: false, code: "workspace_unavailable" }); }
+  if (root.isSymbolicLink() || !root.isDirectory()) return Object.freeze({ ok: false, code: "unsafe_checkout" });
+  const path = childPath(descriptor.workspaceRoot, descriptor.checkoutName);
+  let checkout: Stats;
+  try { checkout = await lstat(path); } catch { return Object.freeze({ ok: false, code: "checkout_unavailable" }); }
+  if (checkout.isSymbolicLink() || !checkout.isDirectory()) return Object.freeze({ ok: false, code: "unsafe_checkout" });
+  try {
+    const metadata = await lstat(join(path, ".git"));
+    if (metadata.isSymbolicLink() || (!metadata.isDirectory() && !metadata.isFile())) return Object.freeze({ ok: false, code: "unsafe_checkout" });
+  } catch { return Object.freeze({ ok: false, code: "unsafe_checkout" }); }
+  return Object.freeze({ ok: true, descriptor, path });
 }
 
 async function makeReadonly(path: string, root = true): Promise<void> {

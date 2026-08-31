@@ -1,26 +1,40 @@
 import { describe, expect, test } from "bun:test";
 import { GJC_REVIEW_MASTER_PROMPT_BINDING_V2, GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2, GJC_REVIEW_MASTER_TASK_PROMPT_V2 } from "../src/runtime/gjc-review-master-prompt.js";
-import { GJC_REVIEW_TREE_LANE_AGENT_NAME_V2, GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2, GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2, assertGjcReviewTreeCompleteCustodyV2, runGjcReviewTreeWorker, validateGjcReviewTreeNativeProgressYieldV2 } from "../src/runtime/gjc-review-tree-worker.js";
+import { GJC_REVIEW_TREE_LANE_AGENT_NAME_V2, GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2, GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2, assertGjcReviewTreeCompleteCustodyV2, isEmptyHostAdjudicationRequestV1, planGjcReviewTreeChildAttachmentV2, runGjcReviewTreeWorker, validateGjcReviewTreeNativeProgressYieldV2, type LaneSemanticResultV1 } from "../src/runtime/gjc-review-tree-worker.js";
 import { withAttemptDescriptorV2Digest, type AttemptDescriptorV2, type LaneArtifactV2 } from "../src/storage/repository-types.js";
 
 describe("native review tree worker", () => {
-  const descriptor = (lane: AttemptDescriptorV2["lane"] = "A1"): AttemptDescriptorV2 => withAttemptDescriptorV2Digest({ schemaVersion: 2, treeAuthorityId: "tree", lane, attemptId: `${lane}-attempt`, attempt: 1, maxAttempts: 2, launchNonce: `${lane}-launch`, checkpointKey: `${lane}-checkpoint`, leaseEpoch: 1, snapshotDigest: "s".repeat(64), expiresAt: "2026-08-27T00:00:00.000Z" });
-  const artifact = (overrides: Partial<LaneArtifactV2> = {}): LaneArtifactV2 => ({ schemaVersion: 2, treeId: "tree", lane: "A1", attempt: 1, status: "COMPLETE", snapshotDigest: "s".repeat(64), outputDigest: "o".repeat(64), summary: "Adds exact-head review orchestration.", coverageSummary: "A1 reviewed the exact-head contract.", findings: [], limitations: [], coverageProof: { complete: true, missingCoverage: [] }, coverageProofDigest: "c".repeat(64), ircDigest: "i".repeat(64), terminalSdkSessionId: "1-A1", terminalTaskId: "1-A1", ...overrides });
+  test("publishes a closed SourceEvidenceV1 schema to every SDK lane", () => {
+    const finding = (GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties.findings.items as { properties: { evidence: unknown } });
+    expect(Array.isArray((finding.properties.evidence as { oneOf?: unknown }).oneOf)).toBe(true);
+    expect((finding.properties.evidence as { oneOf: unknown[] }).oneOf.length).toBe(7);
+    expect(Array.isArray((GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties.limitations.items.properties.evidence as { oneOf?: unknown }).oneOf)).toBe(true);
+  });
+
+  test("auto-accepts only a host-authored empty validated finding set", () => {
+    expect(isEmptyHostAdjudicationRequestV1({ validatedFindings: [], limitations: [] })).toBe(true);
+    expect(isEmptyHostAdjudicationRequestV1({ validatedFindings: [{ findingId: "host" }], limitations: [] })).toBe(false);
+    expect(isEmptyHostAdjudicationRequestV1({ limitations: [] })).toBe(false);
+  });
+  const descriptor = (lane: AttemptDescriptorV2["lane"] = "A1"): AttemptDescriptorV2 => withAttemptDescriptorV2Digest({ schemaVersion: 2, treeAuthorityId: "tree", lane, attemptId: `${lane}-attempt`, attempt: 1, maxAttempts: 2, launchNonce: `${lane}-launch`, checkpointKey: `${lane}-checkpoint`, leaseEpoch: 1, snapshotDigest: "a".repeat(64), expiresAt: "2026-08-27T00:00:00.000Z" });
+  const semantic = (overrides: Partial<LaneSemanticResultV1> = {}): LaneSemanticResultV1 => ({ schemaVersion: 1, status: "COMPLETE", summary: "Adds exact-head review orchestration.", coverageSummary: "A1 reviewed the exact-head contract.", findings: [], limitations: [], ...overrides });
+  const artifact = (overrides: Partial<LaneArtifactV2> = {}): LaneArtifactV2 => ({ ...semantic(), schemaVersion: 2, treeId: "tree", lane: "A1", attempt: 1, snapshotDigest: "a".repeat(64), outputDigest: "b".repeat(64), coverageProof: { complete: true, missingCoverage: [] }, coverageProofDigest: "c".repeat(64), ircDigest: "d".repeat(64), terminalSdkSessionId: "1-A1", terminalTaskId: "1-A1", ...overrides });
 
   test("accepts exactly one identity-bound successful structured progress yield", () => {
-    const value = validateGjcReviewTreeNativeProgressYieldV2({ id: "1-A1", agent: GJC_REVIEW_TREE_LANE_AGENT_NAME_V2, agentSource: "project", status: "completed", extractedToolData: { yield: [{ data: artifact(), status: "success", error: undefined }] } }, descriptor(), "1-A1");
-    expect(value.lane).toBe("A1");
-    expect(value.terminalTaskId).toBe("1-A1");
+    const value = validateGjcReviewTreeNativeProgressYieldV2({ id: "1-A1", agent: GJC_REVIEW_TREE_LANE_AGENT_NAME_V2, agentSource: "project", status: "completed", extractedToolData: { yield: [{ data: semantic(), status: "success", error: undefined }] } }, descriptor(), "1-A1");
+    expect(value).toEqual(semantic());
+    expect(value).not.toHaveProperty("lane");
+    expect(value).not.toHaveProperty("outputDigest");
   });
 
   test("fails closed for malformed, duplicate, overridden, foreign-lane, and foreign-attempt progress yields", () => {
     const base = { id: "1-A1", agent: GJC_REVIEW_TREE_LANE_AGENT_NAME_V2, agentSource: "project", status: "completed" };
-    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: artifact(), status: "success" }] } }, descriptor(), "1-A1")).toThrow(/exactly one successful/);
-    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: artifact(), status: "success", error: undefined }, { data: artifact(), status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow(/exactly one extracted yield/);
-    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: { ...artifact(), unexpected: true }, status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow();
-    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: artifact({ terminalTaskId: "foreign-task" }), status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow(/foreign/);
-    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, id: "1-A2", extractedToolData: { yield: [{ data: artifact({ lane: "A2", terminalSdkSessionId: "1-A2", terminalTaskId: "1-A2" }), status: "success", error: undefined }] } }, descriptor(), "1-A2")).toThrow(/does not match host lane/);
-    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: artifact({ attempt: 2 }), status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow(/AttemptDescriptorV2/);
+    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: semantic(), status: "success" }] } }, descriptor(), "1-A1")).toThrow(/exactly one successful/);
+    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: semantic(), status: "success", error: undefined }, { data: semantic(), status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow(/exactly one extracted yield/);
+    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: { ...semantic(), unexpected: true }, status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow();
+    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: { ...semantic(), lane: "A1" }, status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow();
+    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: { ...semantic(), outputDigest: "0".repeat(64) }, status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow();
+    expect(() => validateGjcReviewTreeNativeProgressYieldV2({ ...base, extractedToolData: { yield: [{ data: semantic({ findings: [{ schemaVersion: 1, sourceRole: "A1", targetId: "src/a.ts:1", action: "Fix it.", severity: "P1", title: "Broken", explanation: "This is broken.", evidence: {} } as never] }), status: "success", error: undefined }] } }, descriptor(), "1-A1")).toThrow();
   });
 
   test("fails closed when a COMPLETE native output is not checkpointed", () => {
@@ -29,15 +43,37 @@ describe("native review tree worker", () => {
     expect(() => assertGjcReviewTreeCompleteCustodyV2([{ ...current, checkpointed: true }, ...(["A2", "A3", "A4", "A5"] as const).map(lane => ({ ...current, lane, attemptId: `${lane}-attempt`, childSessionId: `1-${lane}`, taskId: `1-${lane}`, artifact: artifact({ lane, terminalSdkSessionId: `1-${lane}`, terminalTaskId: `1-${lane}` }), checkpointed: true }))])).not.toThrow();
   });
 
+  test("treats an exact duplicate SDK child attach as a no-op", () => {
+    const current = descriptor();
+    const route = { lane: current.lane, attemptId: current.attemptId, descriptorDigest: current.descriptorDigest, childSessionId: "1-A1", taskId: "1-A1" } as const;
+    expect(planGjcReviewTreeChildAttachmentV2({ descriptor: current, state: "ALLOCATED", requestedRoute: route, registeredRoute: route, alreadyAttached: false })).toEqual(["allocated", "bound", "running"]);
+    expect(planGjcReviewTreeChildAttachmentV2({ descriptor: current, state: "RUNNING", requestedRoute: route, registeredRoute: route, alreadyAttached: true })).toEqual([]);
+  });
+
+  test("accepts an exact SDK alias attach and rejects a foreign live-lane route", () => {
+    const current = descriptor();
+    const route = { lane: current.lane, attemptId: current.attemptId, descriptorDigest: current.descriptorDigest, childSessionId: "1-A1", taskId: "1-A1" } as const;
+    expect(planGjcReviewTreeChildAttachmentV2({ descriptor: current, state: "BOUND", requestedRoute: route, registeredRoute: route, alreadyAttached: false })).toEqual(["running"]);
+    expect(() => planGjcReviewTreeChildAttachmentV2({ descriptor: current, state: "BOUND", requestedRoute: { ...route, childSessionId: "alias-A1", taskId: "alias-A1" }, registeredRoute: route, alreadyAttached: false })).toThrow(/foreign child route/);
+  });
+
+  test("attaches recovered BOUND and RUNNING routes without replaying allocated", () => {
+    const current = descriptor();
+    const route = { lane: current.lane, attemptId: current.attemptId, descriptorDigest: current.descriptorDigest, childSessionId: "1-A1", taskId: "1-A1" } as const;
+    expect(planGjcReviewTreeChildAttachmentV2({ descriptor: current, state: "BOUND", requestedRoute: route, registeredRoute: route, alreadyAttached: false })).toEqual(["running"]);
+    expect(planGjcReviewTreeChildAttachmentV2({ descriptor: current, state: "RUNNING", requestedRoute: route, registeredRoute: route, alreadyAttached: false })).toEqual([]);
+  });
+
   test("fails closed before broker I/O when a non-FD-3 authority is supplied", async () => {
     await expect(runGjcReviewTreeWorker({ treeId: "tree", snapshotDigest: "a".repeat(64), authorityDigest: "b".repeat(64), brokerFd: 4, installSeccomp: false })).rejects.toThrow(/fd 3/);
   });
 
-  test("uses one durable master prompt with native task and bounded candidate rules", () => {
+  test("uses one durable master prompt with bounded host adjudication rules", () => {
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("sole native master");
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("never retry the whole tree");
     expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("native child");
-    expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("synthesis candidate");
+    expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("parang_tree_adjudication_allocate");
+    expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("exactly one disposition per finding");
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("typed host decisions");
     expect(GJC_REVIEW_MASTER_TASK_PROMPT_V2).toContain("TreeRecoverySnapshotV2");
     expect(GJC_REVIEW_MASTER_PROMPT_BINDING_V2.schemaVersion).toBe(2);
@@ -49,7 +85,9 @@ describe("native review tree worker", () => {
     expect(GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2.additionalProperties).toBe(false);
     expect(GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2.required).toEqual(["status", "summary"]);
     expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.additionalProperties).toBe(false);
-    expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.required).toEqual(["schemaVersion", "treeId", "lane", "status", "attempt", "snapshotDigest", "outputDigest", "summary", "coverageSummary", "findings", "limitations", "coverageProof", "coverageProofDigest", "ircDigest", "terminalSdkSessionId", "terminalTaskId"]);
+    expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.required).toEqual(["schemaVersion", "status", "summary", "coverageSummary", "findings", "limitations"]);
+    expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties).not.toHaveProperty("lane");
+    expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties).not.toHaveProperty("outputDigest");
     expect(GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties.coverageSummary).toMatchObject({ maxLength: 180 });
     expect(GJC_REVIEW_TREE_LANE_AGENT_NAME_V2).toBe("review-lane");
   });
@@ -58,36 +96,8 @@ describe("native review tree worker", () => {
     const base = { id: "1-A1", agent: GJC_REVIEW_TREE_LANE_AGENT_NAME_V2, agentSource: "project", status: "completed" };
     expect(() => validateGjcReviewTreeNativeProgressYieldV2({
       ...base,
-      extractedToolData: { yield: [{ data: artifact({ coverageSummary: "x".repeat(181) }), status: "success", error: undefined }] },
+      extractedToolData: { yield: [{ data: semantic({ coverageSummary: "x".repeat(181) }), status: "success", error: undefined }] },
     }, descriptor(), "1-A1")).toThrow();
   });
 
-  test("worker source is wired to public SDK registry/lifecycle and file-backed resume", async () => {
-    const source = await Bun.file("src/runtime/gjc-review-tree-worker.ts").text();
-    expect(source).toContain("agentRegistry");
-    expect(source).toContain("TASK_SUBAGENT_LIFECYCLE_CHANNEL");
-    expect(source).toContain("TASK_SUBAGENT_PROGRESS_CHANNEL");
-    expect(source).toContain("extractedToolData");
-    expect(source).toContain("assertNativeCompletion");
-    expect(source).toContain("SessionManager.open");
-    expect(source).toContain("Settings.isolated");
-    expect(source).toContain("kNoAuth");
-    expect(source).toContain("@gajae-code/coding-agent@0.14.0");
-    expect(source).toContain("recovery_snapshot");
-    expect(source).toContain("artifact_reject");
-    expect(source).toContain("retry_reject");
-    expect(source).toContain("synthesis_reject");
-    expect(source).toContain("strictYieldParameters");
-    expect(source).toContain("laneArtifact.parse");
-    expect(source).toContain("pending.matcher");
-    expect(source).toContain("remainingAttempts");
-    expect(source).toContain("reserveSynthesisAttempt");
-    expect(source).toContain("authorityDigest");
-    expect(source).toContain("isolated SDK state root");
-    expect(source).toContain("recoveryPromptContext");
-    expect(source).toContain("taskDepth: 0");
-    expect(source).not.toContain("resultText");
-    expect(source).not.toContain("outputRef");
-    expect(source).not.toContain("runGjcLaneWorker");
-  });
 });

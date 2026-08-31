@@ -1,17 +1,25 @@
 import { expect, test } from "bun:test";
+import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
+import { type DaemonRuntime, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
+import {
+  makeDescriptionSnapshotKey,
+  type PublicationIntentV2Identity,
+  type PublicationReconciliationWorkItem,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
-import { startDaemonLifecycle, type DaemonRuntime, seedRepositoryPolicies } from "../src/cli/main.js";
-import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
-import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
 
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main" };
+const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main",
+};
 const head = "a".repeat(40);
-const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64), observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64) };
+const reviewIdentity = { baseSha: "b".repeat(40), reviewConfigId: "c".repeat(64), observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64),
+};
 const descriptionIdentity = {
-  snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, observedDescriptionDigest: reviewIdentity.observedDescriptionDigest }),
+  snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, baseSha: reviewIdentity.baseSha, observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+  }),
   observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
   projectionDigest: reviewIdentity.projectionDigest,
 };
@@ -26,28 +34,21 @@ test("startup recovers active leases while periodic recovery only reclaims expir
     repositories.claimNextReviewJob();
     const outbox = repositories.enqueueOutbox("review.completed", { id: 1 });
     repositories.claimNextOutboxMessage();
-    const action = repositories.reserveAction(repository.id, 7, head, "publish:APPROVED");
-    expect(action).not.toBeNull();
-    if (action === null) throw new Error("action reservation was not acquired");
-    database.sqlite.query("UPDATE action_reservations SET lease_expires_at = ? WHERE repository_id = ? AND action_key = ?")
-      .run("2025-12-31T23:59:59.999Z", repository.id, "publish:APPROVED");
-    expect(() => repositories.heartbeatActionReservation(repository.id, 7, head, "publish:APPROVED", action.claimToken)).toThrow();
-    expect(() => repositories.releaseActionReservation(repository.id, 7, head, "publish:APPROVED", action.claimToken)).toThrow();
-
     expect(reconcileStartup({ repositories, at })).toEqual({
       recoveredReviewJobs: 1,
       recoveredOutboxMessages: 1,
       recoveredWebhookDeliveries: 0,
-      ambiguousActions: 1,
+      ambiguousActions: 0,
       reapedLaneAllocations: 0,
       cancelledReviewSessions: 0,
     });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state).toBe("QUEUED");
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state).toBe("PENDING");
-    expect(repositories.listAmbiguousActionReservations()).toHaveLength(1);
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)?.state,
+    ).toBe("QUEUED");
+    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
+    ).toBe("PENDING");
 
-    const activeJob = repositories.claimNextReviewJob()!;
-    const activeOutbox = repositories.claimNextOutboxMessage()!;
+    const activeJob = repositories.claimNextReviewJob(1)!;
+    repositories.claimNextOutboxMessage(1)!;
     expect(reconcileExpiredLeases({ repositories, at })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
@@ -57,10 +58,7 @@ test("startup recovers active leases while periodic recovery only reclaims expir
       cancelledReviewSessions: 0,
     });
     expect(repositories.claimNextReviewJob()).toBeNull();
-    database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeJob.id);
-    database.sqlite.query("UPDATE outbox SET lease_expires_at = ? WHERE id = ?").run("2025-12-31T23:59:59.999Z", activeOutbox.id);
-
-    expect(reconcileExpiredLeases({ repositories, at })).toEqual({
+    expect(reconcileExpiredLeases({ repositories, at: "2999-01-01T00:00:00.000Z" })).toEqual({
       recoveredReviewJobs: 1,
       recoveredOutboxMessages: 1,
       recoveredWebhookDeliveries: 0,
@@ -109,7 +107,8 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
       remove: () => false,
       list: () => [],
       status: () => ({}),
-    })).resolves.toBeUndefined();
+    }),
+    ).resolves.toBeUndefined();
   } finally {
     database.close();
   }
@@ -123,7 +122,9 @@ test("startup repository seeding surfaces conflicting local repository identitie
     expect(() => seedRepositoryPolicies({
       providers: {},
       repositories: [{ ...repository, id: "repo-2", enabled: true }],
-    }, repositories)).toThrow(RepositoryIdentityConflictError);
+    }, repositories,
+      ),
+    ).toThrow(RepositoryIdentityConflictError);
     expect(repositories.listRepositories()).toMatchObject([repository]);
   } finally {
     database.close();
@@ -153,7 +154,8 @@ test("lifecycle revokes a recovered review when its active exact head becomes PE
     const stop = startDaemonLifecycle(repositories, runtime);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(executeStarted).toBeFalse();
-    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("CANCELLED");
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe("CANCELLED",
+    );
     releaseExecution();
     await stop();
   } finally {
@@ -185,9 +187,12 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     const rerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(rerun?.id).toBe(first?.id);
     const pendingRerun = repositories.claimNextReviewJob();
-    expect(pendingRerun).toBeNull();
+    expect(pendingRerun?.id).toBe(first?.id);
+    if (!pendingRerun?.claimToken) throw new Error("non-publication completion was not requeued");
+    repositories.cancelReviewJob(pendingRerun.id, pendingRerun.claimToken, "request_not_active");
     expect(repositories.claimNextReviewJob()).toBeNull();
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z" });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, source: "poll", requestedAt: "2999-01-01T00:00:00.000Z",
+    });
     repositories.recordCiAndEnqueue(repository.id, 7, head, "FAILED");
     const failedRerun = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
     expect(failedRerun?.id).toBe(first?.id);
@@ -202,14 +207,41 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const actionKey = "publish-ci:CHANGES_REQUESTED";
-    const reservation = repositories.reserveAction(repository.id, 7, head, actionKey, { body: "CI failure marker" });
-    if (!reservation) throw new Error("reservation was not acquired");
-    repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
+    const identity: PublicationIntentV2Identity = {
+      channel: "ci_failure",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha: reviewIdentity.baseSha,
+      verdict: "CHANGES_REQUESTED",
+      evidenceEpoch: "1".repeat(64),
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: "2".repeat(64),
+      observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+      projectionDigest: reviewIdentity.projectionDigest,
+      descriptionSnapshotKey: descriptionIdentity.snapshotKey,
+    };
+    const body = `CI failure\n${publicationMarkerV2(identity)}`;
+    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    database.sqlite
+      .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
+      .run(action.intentId, action.identityDigest);
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'pr_comment', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+      )
+      .run(at, at, action.actionId, action.intentId, action.identityDigest);
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!work) throw new Error("expected reconciliation work");
 
-    expect(repositories.confirmAmbiguousActionAbsent(repository.id, 7, head, actionKey)).toBeTrue();
-    expect(repositories.isActionConfirmedAbsent(repository.id, 7, head, actionKey)).toBeTrue();
-    expect(repositories.actionReservationDetail(repository.id, 7, head, actionKey)).toEqual({ outcome: "CONFIRMED_ABSENT" });
+    expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
+      "inconclusive",
+    );
+    database.sqlite.query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(work.actionId);
+    const confirmedAbsence = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!confirmedAbsence) throw new Error("expected repeated reconciliation work");
+    expect(repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" })).toBe("absent");
+    expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId)).toBeNull();
     expect(reconcileStartup({ repositories, at })).toEqual({
       recoveredReviewJobs: 0,
       recoveredOutboxMessages: 0,
@@ -218,7 +250,10 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       reapedLaneAllocations: 0,
       cancelledReviewSessions: 0,
     });
-    expect(repositories.isActionConfirmedAbsent(repository.id, 7, head, actionKey)).toBeTrue();
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+    ).toEqual({ state: "ABSENT" });
   } finally {
     database.close();
   }
@@ -233,27 +268,47 @@ test("completed review detail retains the publication body for reconciliation", 
     if (!job?.claimToken) throw new Error("review job was not claimed");
     repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", { publicationBody: "durable review" });
 
-    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({ publicationBody: "durable review" });
+    expect(repositories.getCompletedReviewDetail(repository.id, 7, head)).toEqual({ publicationBody: "durable review",
+    });
   } finally {
     database.close();
   }
 });
-test("lifecycle routes ambiguous formal-review reservations to their reconciler", async () => {
+test("lifecycle routes the exact target-bound v2 work item to its reconciler", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    for (const actionKey of ["publish:APPROVED"]) {
-      const reservation = repositories.reserveAction(repository.id, 7, head, actionKey, descriptionIdentity, undefined, undefined, undefined, descriptionIdentity);
-      if (reservation === null) throw new Error(`failed to reserve ${actionKey}`);
-      repositories.markActionAmbiguous(repository.id, 7, head, actionKey, reservation.claimToken);
-    }
-    const reconciled: string[] = [];
+    const identity: PublicationIntentV2Identity = {
+      channel: "ci_failure",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha: reviewIdentity.baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch: "3".repeat(64),
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: "4".repeat(64),
+      observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+      projectionDigest: reviewIdentity.projectionDigest,
+      descriptionSnapshotKey: descriptionIdentity.snapshotKey,
+    };
+    const body = `review\n${publicationMarkerV2(identity)}`;
+    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    database.sqlite
+      .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
+      .run(action.intentId, action.identityDigest);
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'formal_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+      )
+      .run(at, at, action.actionId, action.intentId, action.identityDigest);
+    const reconciled: PublicationReconciliationWorkItem[] = [];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "PENDING" }),
       executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} }),
-      reconcileAmbiguousPublication: async (_repository, pullRequestNumber, headSha, verdict, actionKey) => {
-        reconciled.push(`${actionKey}:${verdict}:${pullRequestNumber}:${headSha}`);
+      reconcilePublication: async (work) => {
+        reconciled.push(work);
       },
       reconciliationIntervalMs: 1_000,
       reviewPollIntervalMs: 1_000,
@@ -261,7 +316,14 @@ test("lifecycle routes ambiguous formal-review reservations to their reconciler"
     await new Promise((resolve) => setTimeout(resolve, 20));
     await stop();
 
-    expect(reconciled).toEqual([`publish:APPROVED:APPROVED:7:${head}`]);
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0]).toMatchObject({
+      ...action,
+      publicationTarget: "formal_review",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+    });
   } finally {
     database.close();
   }
@@ -270,7 +332,8 @@ test("lifecycle routes ambiguous formal-review reservations to their reconciler"
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
-  const packageManifest = await Bun.file("package.json").json() as { readonly dependencies?: Readonly<Record<string, string>> };
+  const packageManifest = (await Bun.file("package.json").json()) as { readonly dependencies?: Readonly<Record<string, string>>;
+  };
   expect(environment).toContain("PARANG_DATABASE_PATH=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");

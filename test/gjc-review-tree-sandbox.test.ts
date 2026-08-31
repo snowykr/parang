@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   GjcReviewTreeSandboxError,
   buildGjcReviewTreeSandboxArgv,
@@ -44,6 +44,13 @@ async function fixture(): Promise<{ root: string; options: GjcReviewTreeSandboxB
   };
 }
 
+function engine(stores: Repositories): string {
+  return stores.insertOrGetReviewEngineBindingComponentsV1({
+    lanePromptDigest: "1".repeat(64), masterSystemPromptDigest: "2".repeat(64), masterTaskPromptDigest: "3".repeat(64),
+    masterAdjudicationPromptDigest: "4".repeat(64), workerToolSchemaDigest: "5".repeat(64), brokerFrameSchemaDigest: "6".repeat(64), hostPolicyBundleDigest: "7".repeat(64),
+  });
+}
+
 describe("review tree sandbox v2", () => {
   test("executes the production worker path and fails closed when isolation is unavailable", async () => {
     const { root, options } = await fixture();
@@ -57,7 +64,7 @@ describe("review tree sandbox v2", () => {
         throw new Error(`production sandbox proof is blocked: ${String(error)}`);
       }
       const bundle = await buildGjcProductionTreeWorkerBundle(workerPath, options.writableSdkStatePath);
-      expect(bundle.rootPath).toContain(join(options.writableSdkStatePath, "worker-bundles", bundle.digest));
+      expect(bundle.rootPath).toContain(join(dirname(options.writableSdkStatePath), "worker-bundles", bundle.digest));
       expect(bundle.entryPath).toBe(join(bundle.rootPath, "tree-worker.js"));
       expect(bundle.outputs.length).toBeGreaterThan(0);
       expect(JSON.parse(await readFile(bundle.manifestPath, "utf8"))).toMatchObject({ schemaVersion: 1, entryPath: "tree-worker.js" });
@@ -138,7 +145,7 @@ describe("review tree sandbox v2", () => {
       const stores = new Repositories(database);
       stores.upsertRepository({ id: "sandbox-recovery-repo", provider: "github", externalId: "acme/sandbox-recovery", owner: "acme", name: "sandbox-recovery", defaultBranch: "main" });
       const snapshotDigest = "d".repeat(64);
-      const tree = stores.admitReviewAgentTreeV2({ repositoryId: "sandbox-recovery-repo", pullRequestNumber: 9, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "preset", reviewConfigId: "config", snapshotDigest });
+      const tree = stores.admitReviewAgentTreeV2({ repositoryId: "sandbox-recovery-repo", pullRequestNumber: 9, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "preset", reviewConfigId: "config", engineDigest: engine(stores), snapshotDigest });
       const bound = stores.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/tree", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
       const descriptor = stores.allocateReviewTreeAttemptBatchV2({ treeId: tree.id, lanes: ["A1"], snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch })[0];
       if (!descriptor) throw new Error("recovery fixture did not allocate A1");
@@ -165,13 +172,69 @@ describe("review tree sandbox v2", () => {
     }
   });
 
+  test("persists one descriptor-bound malformed terminal outcome and rejects a conflicting duplicate", () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const stores = new Repositories(database);
+      stores.upsertRepository({ id: "sandbox-terminal-repo", provider: "github", externalId: "acme/sandbox-terminal", owner: "acme", name: "sandbox-terminal", defaultBranch: "main" });
+      const snapshotDigest = "9".repeat(64);
+      const tree = stores.admitReviewAgentTreeV2({ repositoryId: "sandbox-terminal-repo", pullRequestNumber: 11, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "preset", reviewConfigId: "config", engineDigest: engine(stores), snapshotDigest });
+      const bound = stores.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/tree", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
+      const descriptor = stores.allocateReviewTreeAttemptBatchV2({ treeId: tree.id, lanes: ["A1"], snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch })[0]!;
+      stores.bindReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, launchNonce: descriptor.launchNonce, childSessionId: "A1-child", taskId: "A1-child", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+      stores.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: "A1-child", taskId: "A1-child", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+      stores.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: "A1-child", taskId: "A1-child", status: "FAILED", failureClass: "schema_invalid", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+      const material = canonicalizeJson({ treeId: tree.id, launchId: "launch-1" });
+      database.sqlite.query("INSERT INTO review_tree_launch_materials_v1 (tree_id, launch_id, snapshot_digest, material_digest, material_json, created_at) VALUES (?, 'launch-1', ?, ?, ?, ?)").run(tree.id, snapshotDigest, sha256Hex(material), material, new Date().toISOString());
+      database.sqlite.query("INSERT INTO review_tree_worker_launch_receipts_v1 (tree_id, launch_id, master_session_id, lease_token, lease_epoch, created_at) VALUES (?, 'launch-1', 'master', ?, ?, ?)").run(tree.id, bound.leaseToken!, bound.leaseEpoch, new Date().toISOString());
+      const terminal = { treeId: tree.id, launchId: "launch-1", attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: "A1-child", taskId: "A1-child", disposition: "malformed" as const, detailDigest: sha256Hex(canonicalizeJson({ reason: "schema" })) };
+      expect(stores.recordReviewTreeChildTerminalOutcomeV2(terminal)).toMatchObject({ disposition: "malformed", attemptId: descriptor.attemptId });
+      expect(stores.recordReviewTreeChildTerminalOutcomeV2(terminal)).toMatchObject({ disposition: "malformed", attemptId: descriptor.attemptId });
+      expect(() => stores.recordReviewTreeChildTerminalOutcomeV2({ ...terminal, disposition: "failed" })).toThrow(/immutable receipt/);
+      expect(() => stores.recordReviewTreeChildTerminalOutcomeV2({ ...terminal, descriptorDigest: "0".repeat(64) })).toThrow(/descriptor/);
+    } finally {
+      database.close();
+    }
+  });
+
+  test("every non-accepted child disposition durably has at most one lane-local successor", () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const stores = new Repositories(database);
+      for (const [index, disposition] of (["malformed", "completed_invalid", "failed", "aborted"] as const).entries()) {
+        const repositoryId = `sandbox-outcome-${disposition}`;
+        const snapshotDigest = `${index + 1}`.repeat(64);
+        stores.upsertRepository({ id: repositoryId, provider: "github", externalId: `acme/${repositoryId}`, owner: "acme", name: repositoryId, defaultBranch: "main" });
+        const tree = stores.admitReviewAgentTreeV2({ repositoryId, pullRequestNumber: index + 20, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "preset", reviewConfigId: "config", engineDigest: engine(stores), snapshotDigest });
+        const bound = stores.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: `master-${index}`, statePath: `/state/${index}`, leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
+        const descriptor = stores.allocateReviewTreeAttemptBatchV2({ treeId: tree.id, lanes: ["A1"], snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch })[0]!;
+        stores.bindReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, launchNonce: descriptor.launchNonce, childSessionId: `child-${index}`, taskId: `child-${index}`, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+        stores.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: `child-${index}`, taskId: `child-${index}`, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+        stores.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: `child-${index}`, taskId: `child-${index}`, status: "FAILED", failureClass: "worker_output", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
+        const material = canonicalizeJson({ treeId: tree.id, launchId: `launch-${index}` });
+        database.sqlite.query("INSERT INTO review_tree_launch_materials_v1 (tree_id, launch_id, snapshot_digest, material_digest, material_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(tree.id, `launch-${index}`, snapshotDigest, sha256Hex(material), material, new Date().toISOString());
+        database.sqlite.query("INSERT INTO review_tree_worker_launch_receipts_v1 (tree_id, launch_id, master_session_id, lease_token, lease_epoch, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(tree.id, `launch-${index}`, `master-${index}`, bound.leaseToken!, bound.leaseEpoch, new Date().toISOString());
+        const terminal = { treeId: tree.id, launchId: `launch-${index}`, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: `child-${index}`, taskId: `child-${index}`, disposition, detailDigest: sha256Hex(canonicalizeJson({ disposition })) };
+        expect(stores.recordReviewTreeChildTerminalOutcomeV2(terminal)).toMatchObject({ disposition, attemptId: descriptor.attemptId });
+        expect(stores.recordReviewTreeChildTerminalOutcomeV2(terminal)).toMatchObject({ disposition, attemptId: descriptor.attemptId });
+        expect(database.sqlite.query<{ state: string; failure_class: string }, [string]>("SELECT state, failure_class FROM review_lane_attempts_v2 WHERE id = ?").get(descriptor.attemptId)).toEqual({ state: "RETRYABLE", failure_class: `host_outcome:${disposition}` });
+        const successors = stores.readReviewTreeRecoverySnapshotV2(tree.id).currentAttempts.filter((attempt) => attempt.descriptor.lane === "A1");
+        expect(successors).toHaveLength(1);
+        expect(successors[0]).toMatchObject({ state: "ALLOCATED", descriptor: { attempt: 2 } });
+        expect(() => stores.recordReviewTreeChildTerminalOutcomeV2({ ...terminal, detailDigest: "0".repeat(64) })).toThrow(/immutable receipt/);
+      }
+    } finally {
+      database.close();
+    }
+  });
+
   test("crash after three COMPLETE lanes preserves them and relaunches only unfinished lanes", () => {
     const database = new ParangDatabase(":memory:");
     try {
       const stores = new Repositories(database);
       stores.upsertRepository({ id: "sandbox-crash-repo", provider: "github", externalId: "acme/sandbox-crash", owner: "acme", name: "sandbox-crash", defaultBranch: "main" });
       const snapshotDigest = "f".repeat(64);
-      const tree = stores.admitReviewAgentTreeV2({ repositoryId: "sandbox-crash-repo", pullRequestNumber: 10, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "preset", reviewConfigId: "config", snapshotDigest });
+      const tree = stores.admitReviewAgentTreeV2({ repositoryId: "sandbox-crash-repo", pullRequestNumber: 10, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "preset", reviewConfigId: "config", engineDigest: engine(stores), snapshotDigest });
       const bound = stores.bindReviewAgentTreeMasterV2({ treeId: tree.id, masterSessionId: "master", statePath: "/state/tree", leaseToken: tree.leaseToken!, leaseEpoch: tree.leaseEpoch });
       const descriptors = stores.allocateReviewTreeAttemptBatchV2({ treeId: tree.id, snapshotDigest, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
       for (const descriptor of descriptors.filter(item => ["A1", "A2", "A3"].includes(item.lane))) {
@@ -179,7 +242,10 @@ describe("review tree sandbox v2", () => {
         stores.bindReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, launchNonce: descriptor.launchNonce, childSessionId: childId, taskId: childId, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
         stores.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: childId, taskId: childId, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
         stores.transitionReviewTreeAttemptV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, childSessionId: childId, taskId: childId, status: "COMPLETE", leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
-        const artifact: LaneArtifactV2 = { schemaVersion: 2, treeId: tree.id, lane: descriptor.lane, attempt: descriptor.attempt, status: "COMPLETE", snapshotDigest, outputDigest: "1".repeat(64), findings: [], limitations: [], coverageProof: { complete: true, missingCoverage: [] }, coverageProofDigest: "2".repeat(64), ircDigest: "3".repeat(64), terminalSdkSessionId: childId, terminalTaskId: childId };
+        const ledger = { receipts: [] };
+        const ledgerDigest = sha256Hex(canonicalizeJson(ledger));
+        stores.recordReviewTreeReceiptLedgerV1({ treeId: tree.id, lane: descriptor.lane, attempt: descriptor.attempt, ledger, ledgerDigest });
+        const artifact: LaneArtifactV2 = { schemaVersion: 2, treeId: tree.id, lane: descriptor.lane, attempt: descriptor.attempt, status: "COMPLETE", snapshotDigest, outputDigest: "1".repeat(64), findings: [], limitations: [], coverageProof: { complete: true, missingCoverage: [], receiptsDigest: ledgerDigest }, coverageProofDigest: "2".repeat(64), ircDigest: "3".repeat(64), terminalSdkSessionId: childId, terminalTaskId: childId };
         stores.checkpointReviewTreeArtifactV2({ treeId: tree.id, attemptId: descriptor.attemptId, descriptorDigest: descriptor.descriptorDigest, checkpointKey: descriptor.checkpointKey, artifactDigest: sha256Hex(canonicalizeJson(artifact as never)), artifact, leaseToken: bound.leaseToken!, leaseEpoch: bound.leaseEpoch });
       }
       database.sqlite.query("UPDATE review_agent_trees_v2 SET lease_expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", tree.id);

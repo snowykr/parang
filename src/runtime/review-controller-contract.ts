@@ -1,5 +1,6 @@
 import { REVIEW_LANES_V1, type ControllerChangeEvidenceV1, type ControllerLaneResultV1, type ControllerSynthesisDecisionV1, type ReviewLaneV1 } from "../../contracts/review-controller-v1/contract.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
+import type { FinalFindingV1, TypedLimitationV1 } from "../storage/repository-types.js";
 import type { GjcLaneCoverageProof, GjcLaneReadReceiptV1, ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 
 export const GJC_CONTROLLER_LANE_TASKS: Readonly<Record<ReviewLaneV1, string>> = Object.freeze({
@@ -422,52 +423,35 @@ export function controllerEvidenceDigest(snapshotDigest: string, results: readon
 }
 
 export function synthesizeControllerResults(
-  results: readonly ControllerLaneResultV1[],
-  hostContextOrSnapshot?: ControllerHostProvenanceContextV1 | ReviewFactSnapshotV1,
-  coverageProof?: GjcLaneCoverageProof,
+  accepted: Readonly<{
+    readonly acceptedAdjudicationDigest: string;
+    readonly finalEvidenceDigest: string;
+    readonly engineBindingDigest: string;
+    readonly finalFindings: readonly FinalFindingV1[];
+    readonly limitations: readonly TypedLimitationV1[];
+    readonly coverage: Readonly<Record<ReviewLaneV1, string>>;
+    readonly ownerConfirmation?: boolean;
+  }>,
 ): ControllerSynthesisDecisionV1 {
-  const validatedResults = validateControllerA1Provenance(results, hostContextOrSnapshot, coverageProof);
-  if (validatedResults.length !== REVIEW_LANES_V1.length || new Set(validatedResults.map((result) => result.lane)).size !== REVIEW_LANES_V1.length) {
-    throw new Error("synthesis requires exactly one current result for every A1-A5 lane");
+  for (const [label, digest] of [["accepted adjudication", accepted.acceptedAdjudicationDigest], ["final evidence", accepted.finalEvidenceDigest], ["engine binding", accepted.engineBindingDigest]] as const) {
+    if (!/^[0-9a-f]{64}$/.test(digest)) throw new TypeError(`${label} digest must be lowercase SHA-256`);
   }
-  const coverage = Object.fromEntries(validatedResults.map((result) => [result.lane, result.coverage])) as Record<ReviewLaneV1, string>;
-  const axisVerdicts = Object.fromEntries(validatedResults.map((result) => [
-    result.lane,
-    result.findings.some((finding) => finding.priority !== "P3") ? "CHANGES_REQUESTED" : "APPROVED",
-  ])) as Record<ReviewLaneV1, "APPROVED" | "CHANGES_REQUESTED">;
-  const allLimitations = [...new Map(validatedResults.flatMap((result) => result.limitations).map((limitation) => [
-    limitationKey(limitation), limitation.trim().replace(/\s+/g, " "),
-  ])).values()].filter((limitation) => limitation.length > 0);
-  const limitations = allLimitations.slice(0, 8);
-  const provenanceLimitation = allLimitations.find((limitation) => limitation === A1_PROVENANCE_LIMITATION);
-  if (provenanceLimitation !== undefined && !limitations.includes(provenanceLimitation)) limitations[limitations.length === 8 ? 7 : limitations.length] = provenanceLimitation;
-  const findings = [...new Map(validatedResults.flatMap((result) => result.findings).map((finding) => [
-    `${finding.priority}:${finding.text.trim().toLowerCase()}`, finding,
-  ])).values()].sort((left, right) => left.priority.localeCompare(right.priority) || left.text.localeCompare(right.text)).slice(0, 50);
-  const snapshotDigest = validatedResults[0]?.snapshotDigest;
-  if (!snapshotDigest || validatedResults.some((result) => result.snapshotDigest !== snapshotDigest)) {
-    throw new Error("synthesis requires one shared current snapshot digest");
-  }
-  const evidenceDigest = controllerEvidenceDigest(snapshotDigest, validatedResults);
-  if (validatedResults.some((result) => result.status !== "COMPLETE")) {
-    return { schemaVersion: 1, decision: "OWNER_CONFIRMATION_REQUIRED", reason: "one or more current lanes did not produce a complete artifact", findings, limitations, coverage, axisVerdicts, evidenceDigest };
-  }
-  const actionable = findings.filter((finding) => finding.priority !== "P3");
-  const leadingTitles = actionable.slice(0, 2).map((finding) => finding.text.split(" || ")[0]?.trim().replace(/[.\s]+$/, "")).filter((title): title is string => Boolean(title));
+  const finalCanonical = canonicalizeJson(accepted.finalFindings as unknown as import("../contracts/canonical.js").JsonValue);
+  if (sha256Hex(finalCanonical) !== accepted.finalEvidenceDigest) throw new Error("final findings do not match accepted final evidence digest");
+  if (Object.keys(accepted.coverage).sort().join(",") !== [...REVIEW_LANES_V1].sort().join(",")) throw new Error("synthesis coverage must contain exactly A1-A5");
+  const actionable = accepted.finalFindings.filter((finding) => finding.severity !== "P3");
+  const axisVerdicts = Object.fromEntries(REVIEW_LANES_V1.map((lane) => [lane, actionable.some((finding) => finding.sourceRoles.includes(lane)) ? "CHANGES_REQUESTED" : "APPROVED"])) as Record<ReviewLaneV1, "APPROVED" | "CHANGES_REQUESTED">;
+  const findings = accepted.finalFindings.map((finding) => ({ priority: finding.severity, text: `${finding.title} || ${finding.targetId} || ${finding.explanation} Action: ${finding.action}` })).slice(0, 50);
+  const limitations = [...new Map(accepted.limitations.map((limitation) => [limitation.limitationId, limitation.fact.trim().replace(/\s+/g, " ")])).values()].slice(0, 8);
+  const evidenceDigest = sha256Hex(canonicalizeJson({ acceptedAdjudicationDigest: accepted.acceptedAdjudicationDigest, finalEvidenceDigest: accepted.finalEvidenceDigest, engineBindingDigest: accepted.engineBindingDigest }));
+  if (accepted.ownerConfirmation === true) return { schemaVersion: 1, decision: "OWNER_CONFIRMATION_REQUIRED", reason: "Host adjudication requires owner confirmation; no formal verdict may be published.", findings: [], limitations, coverage: accepted.coverage, axisVerdicts, evidenceDigest };
+  const leadingTitles = actionable.slice(0, 2).map((finding) => finding.title.trim().replace(/[.\s]+$/, "")).filter((title) => title.length > 0);
   return {
     schemaVersion: 1,
     decision: actionable.length > 0 ? "CHANGES_REQUESTED" : "APPROVED",
     reason: actionable.length > 0
       ? `The five-axis review completed against the exact head and identified ${actionable.length} actionable ${actionable.length === 1 ? "issue" : "issues"}${leadingTitles.length ? `, led by ${leadingTitles.join(" and ")}` : ""}. These findings require changes before approval.`
       : "The five-axis review completed against the exact head without actionable P0-P2 findings. The reviewed API, correctness, security, verification, and compatibility boundaries are approved.",
-    findings, limitations, coverage, axisVerdicts, evidenceDigest,
+    findings, limitations, coverage: accepted.coverage, axisVerdicts, evidenceDigest,
   };
-}
-
-function limitationKey(value: string): string {
-  const normalized = value.trim().replace(/\s+/g, " ").toLowerCase();
-  if (normalized.includes("ci") && normalized.includes("fail")) return "ci-failure-evidence";
-  if (normalized.includes("ci summary") && (normalized.includes("empty") || normalized.includes("no record") || normalized.includes("no entr"))) return "ci-summary-unavailable";
-  if (normalized.includes("runtime") && (normalized.includes("not performed") || normalized.includes("not available") || normalized.includes("not include"))) return "runtime-evidence-unavailable";
-  return normalized;
 }

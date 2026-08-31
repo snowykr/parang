@@ -1,25 +1,43 @@
+import { controllerPolicyDigestV1 } from "../../../contracts/review-controller-v1/contract.js";
+import { DEFAULT_GJC_PRESET } from "../../config/gjc-preset.js";
 import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
-import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../../config/types.js";
-import { startWebhookServer } from "../../http/server.js";
+import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
+import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
+import { startWebhookServer } from "../../http/server.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
-import { ReviewIngressDispatcher, dispatchVerifiedChatEvent } from "../../ingress/dispatch.js";
-import { dispatchGitHubWebhookReview, durableGitHubTargets, githubPollReviewIntent, manualGitHubReviewIntent, type GitHubRepositoryTargets } from "../../ingress/github.js";
+import { dispatchVerifiedChatEvent, ReviewIngressDispatcher } from "../../ingress/dispatch.js";
+import { dispatchGitHubWebhookReview, durableGitHubTargets,
+  type GitHubRepositoryTargets,
+  manualGitHubReviewIntent,
+} from "../../ingress/github.js";
 import { verifySlackEvent, verifySlackUrlChallenge } from "../../ingress/slack.js";
 import type { ExactHeadReviewRequest, ReviewIntentResolver, ReviewRequestIntent } from "../../ingress/types.js";
-import { DiscordInteractionReplyTransport, DiscordTransport, OutboxDispatcher, SlackReplyTransport, SlackTransport, TelegramTransport, type NotificationTransport } from "../../notifications/outbox.js";
-import { createProductionRuntime } from "../../runtime/production.js";
-import { createGjcHostModelTransport } from "../../runtime/gjc-host-model-transport.js";
+import { DiscordInteractionReplyTransport, DiscordTransport,
+  type NotificationTransport,
+  OutboxDispatcher, SlackReplyTransport, SlackTransport, TelegramTransport,
+} from "../../notifications/outbox.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
+import { createGjcHostModelTransport } from "../../runtime/gjc-host-model-transport.js";
+import { createProductionRuntime } from "../../runtime/production.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
-import { configuredGitHubHost, createProductionRepositoryCliApiFromEnvironment, policyRepository, type RepositoryCliApi } from "../repository-api.js";
-import { policyReviewConfigId } from "../policy-identity.js";
-import { dispatchDaemonWebhook, startDaemonLifecycle, type DaemonRuntime, type RetryReviewRequestResult } from "./lifecycle.js";
 import type { RetryReviewOutcome } from "../../storage/repository-types.js";
 import { isRetryableReviewFailure } from "../../storage/repository-types.js";
-import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
+import type { CiObservation } from "../../workers/ci-gate.js";
+import { policyReviewConfigId } from "../policy-identity.js";
+import {
+  configuredGitHubHost,
+  createProductionRepositoryCliApiFromEnvironment,
+  policyRepository, type RepositoryCliApi,
+} from "../repository-api.js";
+import {
+  type DaemonRuntime,
+  dispatchDaemonWebhook,
+  type RetryReviewRequestResult,
+  startDaemonLifecycle,
+} from "./lifecycle.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
@@ -37,7 +55,9 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
   try {
     const repositories = new Repositories(database);
     seedRepositoryPolicies(config, repositories);
-    const createdRuntime = runtime ?? await createProductionRuntime({ config, repositories, metrics, ...(modelTransport === undefined ? {} : { modelTransport }) });
+    const createdRuntime = runtime ??
+      (await createProductionRuntime({ config, repositories, metrics, ...(modelTransport === undefined ? {} : { modelTransport }),
+      }));
     const repositoryDashboard = repositories as unknown as DashboardRepositoryApi;
     const durableConcurrency = repositoryDashboard.getDashboardConcurrency?.();
     const initialConcurrency = durableConcurrency ?? config.maxConcurrentReviews ?? 3;
@@ -52,28 +72,15 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
     await provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
     const webhookConvergenceTimer = setInterval(() => {
-      void provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch((error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }));
+      void provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch((error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
+      );
     }, pollIntervalMs);
     const diagnose = (component: "outbox" | "cleanup", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
-    const ingress = createReviewIngress(repositories, daemonRuntime);
-    const stopLifecycle = startDaemonLifecycle(repositories, daemonRuntime, async (observation) => {
-      const repository = repositories.getEnabledRepository(observation.repositoryId);
-      if (!repository || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return;
-      const presetId = repository.reviewConfigId;
-      if (presetId === undefined) return;
-      await ingress.reviews.dispatch(githubPollReviewIntent({
-        repositoryId: repository.id,
-        pullRequestNumber: observation.pullRequestNumber,
-        actor: "github-poll",
-        headSha: observation.headSha,
-        baseSha: observation.baseSha,
-        presetId,
-        pullRequestUrl: `https://${repository.githubHost ?? "github.com"}/${repository.externalId}/pull/${observation.pullRequestNumber}`,
-        ...(observation.reviewRequestAt === undefined ? {} : { reviewRequestAt: observation.reviewRequestAt }),
-      }));
-    });
+    const reviewPolicyDigest = controllerPolicyDigestV1(config.gjc?.preset ?? DEFAULT_GJC_PRESET);
+    const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
+    const stopLifecycle = startDaemonLifecycle(repositories, daemonRuntime, createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest));
     // Lifecycle startup performs lease reconciliation, process reaping, and
     // controller-workspace recovery before the periodic janitor is started.
     const stopCleanup = startCleanupWorker({
@@ -81,7 +88,8 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       maxAgeMs: nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000),
       isReclaimable: (name) => daemonRuntime.isWorktreeReclaimable?.(name) ?? false,
       diagnose: (message) => daemonRuntime.diagnose?.({ component: "cleanup", error: new Error(message) }),
-    }, diagnose, stopLifecycle.startupReady);
+    }, diagnose, stopLifecycle.startupReady,
+    );
     const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
     const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
@@ -89,7 +97,8 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     const dashboard = trustedTailnetDashboard || (dashboardUser !== undefined && dashboardPassword !== undefined && dashboardUser.length > 0 && dashboardPassword.length > 0)
       ? createDashboardHandler({
         ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
-        controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency, repositoryLifecycle, ingress),
+        controls: createDashboardControls(repositories, daemonRuntime, initialConcurrency, repositoryLifecycle, ingress,
+            ),
       })
       : undefined;
     let server: ReturnType<typeof startWebhookServer> | undefined;
@@ -136,27 +145,34 @@ interface DaemonRuntimeWithConcurrency extends DaemonRuntime {
 
 interface DashboardRepositoryApi {
   readonly dashboardStatus?: () => DashboardStatus;
-  readonly dashboardConcurrency?: (defaultConcurrency?: number) => { readonly limit: number; readonly active: number; readonly queued?: number };
+  readonly dashboardConcurrency?: (defaultConcurrency?: number) => { readonly limit: number; readonly active: number; readonly queued?: number;
+  };
   readonly getDashboardConcurrency?: () => number | undefined;
-  readonly setDashboardConcurrency?: (target: number) => { readonly limit: number; readonly active: number; readonly queued?: number };
+  readonly setDashboardConcurrency?: (target: number) => { readonly limit: number; readonly active: number; readonly queued?: number;
+  };
   readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
   readonly cancelDashboardJob?: (jobId: string, reason: string) => unknown;
   readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
-  readonly commitDashboardPublication?: (jobId: string, claimToken: string) => boolean;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
-  readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean) => "updated" | "not_found" | "pending" | Promise<"updated" | "not_found" | "pending">;
-  readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
-  readonly dismissCompletedCard: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
-  readonly getRetryableFailedJob?: (jobId: string) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
-  readonly retryFailedReviewJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha?: string) => RetryReviewOutcome;
+  readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean,
+  ) => "updated" | "not_found" | "pending" | Promise<"updated" | "not_found" | "pending">;
+  readonly dismissMergedCompletedReview: (repositoryId: string, pullRequestNumber: number, headSha: string,
+  ) => "dismissed" | "not_found" | "conflict";
+  readonly dismissCompletedCard: (repositoryId: string, pullRequestNumber: number, headSha: string,
+  ) => "dismissed" | "not_found" | "conflict";
+  readonly getRetryableFailedJob?: (jobId: string,
+  ) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
+  readonly retryFailedReviewJob?: (jobId: string, ciSnapshotId: string, priority: number, baseSha?: string,
+  ) => RetryReviewOutcome;
 }
 
 function retryValidationOutcome(error: unknown): RetryReviewOutcome | undefined {
   if (isTransientGhError(error) || classifyGhError(error)) return undefined;
   const message = error instanceof Error ? error.message : String(error);
   if (/(?:ci\b|check\b|running|passed)/i.test(message)) return "ci_blocked";
-  if (error instanceof TypeError || /(?:review request|exact[- ]head|head (?:changed|moved|does not)|draft|closed|merged|policy|config|repository|evidence unavailable|unsupported production provider|pull request|invalid|missing|unavailable)/i.test(message)) return "blocked_stale";
+  if (error instanceof TypeError || /(?:review request|exact[- ]head|head (?:changed|moved|does not)|draft|closed|merged|policy|config|repository|evidence unavailable|unsupported production provider|pull request|invalid|missing|unavailable)/i.test(message,
+    )) return "blocked_stale";
   return undefined;
 }
 
@@ -175,9 +191,11 @@ export function createDashboardControls(
     return { target, active: persisted?.active ?? 0, queued: persisted?.queued ?? 0 };
   };
   const status = (): DashboardStatus => {
-    const projection = store.dashboardStatus?.() ?? { cards: [], jobs: [], waitingForCi: [], completedReviews: [], requested: [], queueDepth: 0, concurrency: { target: defaultConcurrency, active: 0 } };
+    const projection = store.dashboardStatus?.() ?? { cards: [], jobs: [], waitingForCi: [], completedReviews: [], requested: [], queueDepth: 0, concurrency: { target: defaultConcurrency, active: 0 },
+    };
     const concurrency = readConcurrency();
-    return { ...projection, concurrency: { target: concurrency.target, active: concurrency.active }, queueDepth: concurrency.queued };
+    return { ...projection, concurrency: { target: concurrency.target, active: concurrency.active }, queueDepth: concurrency.queued,
+    };
   };
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
     const result = (store.setReviewJobPriority ?? store.setReviewPriority)?.(jobId, priority);
@@ -220,9 +238,10 @@ export function createDashboardControls(
   const retry = async (jobId: string): Promise<RetryReviewOutcome> => {
     const job = store.getRetryableFailedJob?.(jobId);
     if (!job) return "not_found";
-    if (job.publicationCommittedAt) return "blocked_publication_committed";
+    if (job.publicationFenced) return "blocked_publication_committed";
     if (job.error === "cancelled_by_dashboard" || job.error === "cancelled_by_chat") return "blocked_cancelled";
-    if (["request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped"].includes(job.completionCode ?? "")) {
+    if (["request_not_active", "review_request_removed", "head_changed", "base_changed", "review_config_changed", "controller_policy_changed", "ci_running", "ci_not_authorized", "snapshot_capacity_exceeded", "publication_ambiguous", "publication_duplicate_active", "self_review_unpublishable", "claim_cancelled", "operator_stopped",
+      ].includes(job.completionCode ?? "")) {
       return job.completionCode === "ci_running" ? "ci_blocked" : "blocked_stale";
     }
     if (/(?:ci\b|check\b)/i.test(job.error ?? "")) return "ci_blocked";
@@ -287,11 +306,13 @@ export function createDashboardControls(
   };
 }
 
-export function cancelControllerReview(repositories: Repositories, runtime: DaemonRuntime, sessionId: string): "cancelled" | "not_found" | "terminal" {
+export function cancelControllerReview(repositories: Repositories, runtime: DaemonRuntime, sessionId: string,
+): "cancelled" | "not_found" | "terminal" {
   return cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_chat");
 }
 
-function cancelSessionDurablyAndAbort(repositories: Repositories, runtime: DaemonRuntime, sessionId: string, reason: string): "cancelled" | "not_found" | "terminal" {
+function cancelSessionDurablyAndAbort(repositories: Repositories, runtime: DaemonRuntime, sessionId: string, reason: string,
+): "cancelled" | "not_found" | "terminal" {
   const review = repositories.reviewControllerStatus().find((candidate) => candidate.sessionId === sessionId);
   if (!review) return "not_found";
   const cancelled = repositories.cancelReviewSession(sessionId, reason);
@@ -304,9 +325,31 @@ function cancelSessionDurablyAndAbort(repositories: Repositories, runtime: Daemo
   return "cancelled";
 }
 
+export function createProductionPassedReviewDispatcher(
+  repositories: Repositories,
+  policyDigest: string,
+): (observation: CiObservation) => Promise<void> {
+  return async (observation) => {
+    const repository = repositories.getEnabledRepository(observation.repositoryId);
+    if (!repository || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) return;
+    const presetId = repository.reviewConfigId;
+    if (presetId === undefined || observation.observedDescriptionDigest === undefined || observation.projectionDigest === undefined) return;
+    repositories.recordCiAndEnqueue(observation.repositoryId, observation.pullRequestNumber, observation.headSha, "PASSED", observation.sourceUrl, {
+      baseSha: observation.baseSha,
+      reviewConfigId: presetId,
+      policyDigest,
+      ...(observation.reviewRequestAt === undefined ? {} : { requestEpoch: observation.reviewRequestAt }),
+      ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+      observedDescriptionDigest: observation.observedDescriptionDigest,
+      projectionDigest: observation.projectionDigest,
+    }, false, true, 0, observation.ciFingerprint);
+  };
+}
+
 export function createReviewIngress(
   repositories: Repositories,
   runtime: DaemonRuntime,
+  policyDigest?: string,
 ): ReviewIngress {
   const targets = durableGitHubTargets(repositories);
   const resolver: ReviewIntentResolver = {
@@ -318,11 +361,13 @@ export function createReviewIngress(
         ? await runtime.resolvePullRequest?.(policyRepositoryConfig, intent.pullRequestNumber)
         : undefined;
       const discovered = explicit === undefined
-        ? (await runtime.discoverOpenPullRequests?.(policyRepositoryConfig) ?? []).find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber)
+        ? ((await runtime.discoverOpenPullRequests?.(policyRepositoryConfig)) ?? []).find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber,
+            )
         : undefined;
       const headSha = explicit?.headSha ?? discovered?.headSha;
       if (headSha === undefined) return undefined;
-      const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha, intent.headSha === undefined);
+      const observation = await runtime.refreshCi(policyRepository(repository), intent.pullRequestNumber, headSha, intent.headSha === undefined,
+      );
       const observedDescriptionDigest = observation?.observedDescriptionDigest ?? explicit?.observedDescriptionDigest ?? discovered?.observedDescriptionDigest;
       const projectionDigest = observation?.projectionDigest ?? explicit?.projectionDigest ?? discovered?.projectionDigest;
       const intentProjection = observation?.intentProjection ?? explicit?.intentProjection ?? discovered?.intentProjection;
@@ -337,7 +382,8 @@ export function createReviewIngress(
         projectionDigest,
         projection: intentProjection,
       });
-      repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status, observation.sourceUrl, observation.running, observation.ciFingerprint);
+      repositories.recordCiSnapshot(observation.repositoryId, observation.pullRequestNumber, observation.headSha, observation.status, observation.sourceUrl, observation.running, observation.ciFingerprint,
+      );
       return {
         repositoryId: repository.id, pullRequestNumber: observation.pullRequestNumber, actor: intent.actor,
         headSha: observation.headSha, baseSha: observation.baseSha, presetId: repository.reviewConfigId,
@@ -349,9 +395,12 @@ export function createReviewIngress(
   return { targets, reviews: new ReviewIngressDispatcher({
     repositories,
     resolver,
-    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId, observedDescriptionDigest: request.observedDescriptionDigest!, projectionDigest: request.projectionDigest! }, undefined, true, 0, request.requestAuthority ?? "assignment"); },
+    queue: (request) => { repositories.enqueueReviewForPassedHead(request.repositoryId, request.pullRequestNumber, request.headSha, { baseSha: request.baseSha, reviewConfigId: request.presetId, ...(policyDigest === undefined ? {} : { policyDigest }), observedDescriptionDigest: request.observedDescriptionDigest!, projectionDigest: request.projectionDigest!,
+          }, undefined, true, 0, request.requestAuthority ?? "assignment",
+        ); },
     ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
-  }) };
+  }),
+  };
 }
 
 function createChatAdapters(
@@ -396,7 +445,8 @@ function createChatAdapters(
       if (verifyDiscordSignature(body, request.headers, publicKey) && jsonInteractionType(body) === 1) {
         return Response.json({ type: 1 });
       }
-      const event = verifyDiscordEvent(body, request.headers, { publicKey, guildId: config.ingress!.discord!.guildId, channelId: config.ingress!.discord!.channelId, actorIds: [config.ingress!.discord!.actorId] });
+      const event = verifyDiscordEvent(body, request.headers, { publicKey, guildId: config.ingress!.discord!.guildId, channelId: config.ingress!.discord!.channelId, actorIds: [config.ingress!.discord!.actorId],
+      });
       if (event === undefined) return new Response("Unauthorized", { status: 401 });
       dispatch(event);
       return Response.json({ type: 5 });
@@ -407,7 +457,8 @@ function createChatAdapters(
     adapters["/ingress/slack"] = async (request) => {
       if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
       const body = await request.text();
-      const slack = { signingSecret, workspaceId: config.ingress!.slack!.workspaceId, channelId: config.ingress!.slack!.channelId, actorIds: [config.ingress!.slack!.actorId] };
+      const slack = { signingSecret, workspaceId: config.ingress!.slack!.workspaceId, channelId: config.ingress!.slack!.channelId, actorIds: [config.ingress!.slack!.actorId],
+      };
       const challenge = verifySlackUrlChallenge(body, request.headers, slack);
       if (challenge !== undefined) return new Response(challenge, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
       const event = verifySlackEvent(body, request.headers, slack);
@@ -443,7 +494,8 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
   }
 }
 
-export async function provisionSeededRepositories(_config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi, rateLimitGate?: RateLimitGate): Promise<void> {
+export async function provisionSeededRepositories(_config: ParangConfig, repositories: Repositories, lifecycle: RepositoryCliApi, rateLimitGate?: RateLimitGate,
+): Promise<void> {
   if (rateLimitGate?.isBlocked()) return;
   for (const repository of repositories.listRepositories()) {
     try {
@@ -460,11 +512,14 @@ export async function provisionSeededRepositories(_config: ParangConfig, reposit
       if (classified) {
         rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
         repositories.failWebhookLifecycle(repository.id, classified.message, repository.useWebhook === true);
-        repositories.appendAudit(repository.id, repository.useWebhook === true ? "webhook.provision_rate_limited" : "webhook.migration_rate_limited", repository.externalId, { kind: classified.kind });
+        repositories.appendAudit(repository.id, repository.useWebhook === true ? "webhook.provision_rate_limited" : "webhook.migration_rate_limited", repository.externalId, { kind: classified.kind },
+        );
         break;
       }
-      repositories.failWebhookLifecycle(repository.id, error instanceof Error ? error.message : String(error), repository.useWebhook === true);
-      repositories.appendAudit(repository.id, repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed", repository.externalId, { error: error instanceof Error ? error.message : String(error) });
+      repositories.failWebhookLifecycle(repository.id, error instanceof Error ? error.message : String(error), repository.useWebhook === true,
+      );
+      repositories.appendAudit(repository.id, repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed", repository.externalId, { error: error instanceof Error ? error.message : String(error) },
+      );
     }
   }
 }
@@ -473,7 +528,8 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   const notifications = config.notifications;
   if (notifications === undefined && config.ingress === undefined) return undefined;
   const slackReplyToken = config.ingress?.slack === undefined ? "" : requiredEnvironment("PARANG_SLACK_BOT_TOKEN");
-  const transports: NotificationTransport[] = [new DiscordInteractionReplyTransport(), new SlackReplyTransport(slackReplyToken)];
+  const transports: NotificationTransport[] = [new DiscordInteractionReplyTransport(), new SlackReplyTransport(slackReplyToken),
+  ];
   if (notifications === undefined) return new OutboxDispatcher(repositories, transports);
   // Command replies are always provider-native callback deliveries, never
   // notifications webhooks.
@@ -486,7 +542,8 @@ function createOutboxDispatcher(repositories: Repositories, config: ParangConfig
   return new OutboxDispatcher(repositories, transports);
 }
 
-function startOutboxWorker(dispatcher: OutboxDispatcher, diagnose: (component: "outbox", error: unknown) => void): () => Promise<void> {
+function startOutboxWorker(dispatcher: OutboxDispatcher, diagnose: (component: "outbox", error: unknown) => void,
+): () => Promise<void> {
   let running = false;
   let inFlight: Promise<void> | undefined;
   const dispatch = async (): Promise<void> => {
@@ -508,7 +565,8 @@ function startOutboxWorker(dispatcher: OutboxDispatcher, diagnose: (component: "
   return async () => { clearInterval(timer); await inFlight; };
 }
 
-function startCleanupWorker(options: Parameters<typeof cleanupStaleArtifacts>[0], diagnose: (component: "cleanup", error: unknown) => void, ready?: Promise<void>): () => Promise<void> {
+function startCleanupWorker(options: Parameters<typeof cleanupStaleArtifacts>[0], diagnose: (component: "cleanup", error: unknown) => void, ready?: Promise<void>,
+): () => Promise<void> {
   let running = false;
   let inFlight: Promise<void> | undefined;
   const cleanup = async (): Promise<void> => {

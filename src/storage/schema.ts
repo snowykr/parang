@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 48;
+export const SCHEMA_VERSION = 67;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -1347,4 +1347,1053 @@ CREATE INDEX completed_review_card_dismissals_identity
   ON completed_review_card_dismissals(repository_id, pull_request_number, head_sha, submitted_at);
 `,
   },
+  {
+    version: 49,
+    sql: `
+-- v49 deliberately does not promote any v48 row.  A job timestamp or an
+-- old action completion cannot prove a remote mutation, so it is retained
+-- only as forensic evidence and cannot acquire a v2 identity or target.
+PRAGMA foreign_keys = ON;
+ALTER TABLE repositories ADD COLUMN policy_digest TEXT
+  CHECK (policy_digest IS NULL OR (length(policy_digest) = 64 AND policy_digest NOT GLOB '*[^0-9a-f]*'));
+CREATE TABLE legacy_publication_forensics_v49 (
+  id TEXT PRIMARY KEY,
+  legacy_action_id TEXT,
+  legacy_intent_id TEXT,
+  legacy_job_id TEXT,
+  publication_committed_at TEXT,
+  job_snapshot_json TEXT,
+  action_snapshot_json TEXT,
+  intent_snapshot_json TEXT,
+  body_digest TEXT,
+  marker_digest TEXT,
+  publication_target TEXT CHECK (publication_target IS NULL OR publication_target IN ('formal_review','pr_comment')),
+  classification TEXT NOT NULL CHECK (classification IN ('LEGACY_VERIFIED_CONFIRMED','LEGACY_UNVERIFIED_COMPLETED','LEGACY_READ_ONLY_RECONCILING','LEGACY_PUBLICATION_UNPROVABLE','LEGACY_PRE_FENCE_RETIRED')),
+  reconciliation_token TEXT UNIQUE,
+  reconciliation_lease_expires_at TEXT,
+  reconciled_at TEXT,
+  reconciliation_key TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO legacy_publication_forensics_v49
+  (id, legacy_action_id, legacy_intent_id, legacy_job_id, publication_committed_at, job_snapshot_json, action_snapshot_json, intent_snapshot_json, body_digest, marker_digest, publication_target, classification, reconciliation_key, created_at)
+SELECT lower(hex(randomblob(16))), a.id, i.id, COALESCE(a.job_id, i.job_id), j.publication_committed_at,
+  json_object('id', j.id, 'repository_id', j.repository_id, 'pull_request_number', j.pull_request_number, 'head_sha', j.head_sha, 'base_sha', j.base_sha, 'review_config_id', j.review_config_id, 'policy_digest', j.policy_digest, 'evidence_epoch', j.evidence_epoch),
+  json_object('id', a.id, 'job_id', a.job_id, 'state', a.state, 'action_key', a.action_key, 'detail', CASE WHEN json_valid(a.detail_json) THEN json(a.detail_json) ELSE a.detail_json END, 'repository_id', a.repository_id, 'pull_request_number', a.pull_request_number, 'head_sha', a.head_sha, 'evidence_epoch', a.evidence_epoch),
+  json_object('id', i.id, 'job_id', i.job_id, 'state', i.state, 'action_key', i.action_key, 'detail', CASE WHEN json_valid(i.detail_json) THEN json(i.detail_json) ELSE i.detail_json END, 'repository_id', i.repository_id, 'pull_request_number', i.pull_request_number, 'head_sha', i.head_sha, 'base_sha', i.base_sha, 'review_config_id', i.review_config_id, 'policy_digest', i.policy_digest, 'evidence_epoch', i.evidence_epoch, 'request_epoch', i.request_epoch, 'ci_fingerprint', i.ci_fingerprint, 'verdict', i.verdict, 'body', i.body),
+  NULL, NULL,
+  CASE WHEN json_extract(a.detail_json, '$.publicationTarget') IN ('formal_review','pr_comment') THEN json_extract(a.detail_json, '$.publicationTarget')
+       WHEN json_extract(a.detail_json, '$.target') IN ('formal_review','pr_comment') THEN json_extract(a.detail_json, '$.target') END,
+  CASE WHEN j.publication_committed_at IS NULL AND a.state IN ('RELEASED') AND i.state IN ('PENDING','DEFERRED','RELEASED') THEN 'LEGACY_PRE_FENCE_RETIRED'
+       WHEN a.state = 'COMPLETED' THEN 'LEGACY_UNVERIFIED_COMPLETED'
+       ELSE 'LEGACY_PUBLICATION_UNPROVABLE' END,
+  'v49-publication:' || COALESCE(a.id, 'no-action') || ':' || COALESCE(i.id, 'no-intent') || ':' || j.id,
+  CURRENT_TIMESTAMP
+FROM review_jobs AS j
+LEFT JOIN action_reservations AS a ON a.job_id = j.id
+LEFT JOIN review_publication_intents AS i ON i.job_id = j.id
+WHERE j.publication_committed_at IS NOT NULL OR a.id IS NOT NULL OR i.id IS NOT NULL;
+INSERT OR IGNORE INTO legacy_publication_forensics_v49
+  (id, legacy_action_id, legacy_intent_id, legacy_job_id, publication_committed_at, job_snapshot_json, action_snapshot_json, intent_snapshot_json, body_digest, marker_digest, publication_target, classification, reconciliation_key, created_at)
+SELECT lower(hex(randomblob(16))), a.id, NULL, a.job_id, j.publication_committed_at,
+  CASE WHEN j.id IS NULL THEN NULL ELSE json_object('id', j.id, 'repository_id', j.repository_id, 'pull_request_number', j.pull_request_number, 'head_sha', j.head_sha, 'base_sha', j.base_sha, 'review_config_id', j.review_config_id, 'policy_digest', j.policy_digest, 'evidence_epoch', j.evidence_epoch) END,
+  json_object('state', a.state, 'action_key', a.action_key, 'detail', CASE WHEN json_valid(a.detail_json) THEN json(a.detail_json) ELSE a.detail_json END, 'repository_id', a.repository_id, 'pull_request_number', a.pull_request_number, 'head_sha', a.head_sha, 'evidence_epoch', a.evidence_epoch), NULL,
+  NULL, NULL, NULL,
+  CASE WHEN a.state IN ('RESERVED','AMBIGUOUS') THEN 'LEGACY_PUBLICATION_UNPROVABLE'
+       WHEN a.state = 'RELEASED' THEN 'LEGACY_PRE_FENCE_RETIRED'
+       WHEN a.state = 'COMPLETED' THEN 'LEGACY_UNVERIFIED_COMPLETED'
+       ELSE 'LEGACY_PUBLICATION_UNPROVABLE' END,
+  'v49-publication:' || a.id || ':no-intent:' || COALESCE(a.job_id, 'no-job'), CURRENT_TIMESTAMP
+FROM action_reservations AS a LEFT JOIN review_jobs AS j ON j.id = a.job_id
+WHERE NOT EXISTS (SELECT 1 FROM legacy_publication_forensics_v49 AS f WHERE f.legacy_action_id = a.id);
+INSERT OR IGNORE INTO legacy_publication_forensics_v49
+  (id, legacy_action_id, legacy_intent_id, legacy_job_id, publication_committed_at, job_snapshot_json, action_snapshot_json, intent_snapshot_json, body_digest, marker_digest, publication_target, classification, reconciliation_key, created_at)
+SELECT lower(hex(randomblob(16))), NULL, i.id, i.job_id, j.publication_committed_at,
+  CASE WHEN j.id IS NULL THEN NULL ELSE json_object('id', j.id, 'repository_id', j.repository_id, 'pull_request_number', j.pull_request_number, 'head_sha', j.head_sha, 'base_sha', j.base_sha, 'review_config_id', j.review_config_id, 'policy_digest', j.policy_digest, 'evidence_epoch', j.evidence_epoch) END,
+  NULL,
+  json_object('state', i.state, 'action_key', i.action_key, 'detail', CASE WHEN json_valid(i.detail_json) THEN json(i.detail_json) ELSE i.detail_json END, 'repository_id', i.repository_id, 'pull_request_number', i.pull_request_number, 'head_sha', i.head_sha, 'base_sha', i.base_sha, 'review_config_id', i.review_config_id, 'policy_digest', i.policy_digest, 'evidence_epoch', i.evidence_epoch, 'request_epoch', i.request_epoch, 'ci_fingerprint', i.ci_fingerprint, 'verdict', i.verdict, 'body', i.body),
+  NULL, NULL, NULL,
+  CASE WHEN i.state IN ('AMBIGUOUS','RECONCILING') THEN 'LEGACY_PUBLICATION_UNPROVABLE'
+       WHEN i.state IN ('PENDING','DEFERRED','RELEASED') THEN 'LEGACY_PRE_FENCE_RETIRED'
+       WHEN i.state = 'COMPLETED' THEN 'LEGACY_UNVERIFIED_COMPLETED'
+       ELSE 'LEGACY_PUBLICATION_UNPROVABLE' END,
+  'v49-publication:no-action:' || i.id || ':' || COALESCE(i.job_id, 'no-job'), CURRENT_TIMESTAMP
+FROM review_publication_intents AS i LEFT JOIN review_jobs AS j ON j.id = i.job_id
+WHERE NOT EXISTS (SELECT 1 FROM legacy_publication_forensics_v49 AS f WHERE f.legacy_intent_id = i.id);
+
+-- ALTER TABLE RENAME preserves index names.  Release all names that the v2
+-- ledger owns before creating replacements; unrelated indexes/triggers stay.
+DROP INDEX review_publication_intents_reconcile;
+DROP INDEX review_publication_intents_job;
+DROP INDEX review_publication_intents_retry;
+DROP INDEX action_reservations_reconciliation;
+ALTER TABLE action_reservations RENAME TO action_reservations_v48;
+ALTER TABLE review_publication_intents RENAME TO review_publication_intents_v48;
+CREATE TABLE review_publication_intents (
+  id TEXT PRIMARY KEY,
+  identity_version INTEGER NOT NULL CHECK (identity_version = 2),
+  identity_digest TEXT NOT NULL UNIQUE CHECK (length(identity_digest) = 64 AND identity_digest NOT GLOB '*[^0-9a-f]*'),
+  channel TEXT NOT NULL CHECK (channel IN ('review','ci_failure')),
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL CHECK (length(head_sha) IN (40,64) AND head_sha NOT GLOB '*[^0-9a-f]*'),
+  base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64) AND base_sha NOT GLOB '*[^0-9a-f]*'),
+  verdict TEXT NOT NULL CHECK (verdict IN ('APPROVED','CHANGES_REQUESTED')),
+  evidence_epoch TEXT NOT NULL CHECK (length(evidence_epoch) = 64 AND evidence_epoch NOT GLOB '*[^0-9a-f]*'),
+  request_epoch TEXT,
+  ci_fingerprint TEXT CHECK (ci_fingerprint IS NULL OR (length(ci_fingerprint) = 64 AND ci_fingerprint NOT GLOB '*[^0-9a-f]*')),
+  review_config_id TEXT NOT NULL, policy_digest TEXT NOT NULL CHECK (length(policy_digest) = 64 AND policy_digest NOT GLOB '*[^0-9a-f]*'),
+  observed_description_digest TEXT NOT NULL CHECK (length(observed_description_digest) = 64 AND observed_description_digest NOT GLOB '*[^0-9a-f]*'),
+  projection_digest TEXT NOT NULL CHECK (length(projection_digest) = 64 AND projection_digest NOT GLOB '*[^0-9a-f]*'), description_snapshot_key TEXT NOT NULL,
+  action_key TEXT NOT NULL UNIQUE, marker TEXT NOT NULL UNIQUE, body TEXT NOT NULL, body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest NOT GLOB '*[^0-9a-f]*'),
+  source_tree_id TEXT REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT, source_snapshot_digest TEXT, accepted_synthesis_digest TEXT,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','DEFERRED','ACTIVE','CONFIRMED','ABSENT','RELEASED')),
+  retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0), retry_limit INTEGER NOT NULL DEFAULT 3 CHECK (retry_limit BETWEEN 1 AND 20), retry_not_before TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, confirmed_at TEXT, absent_at TEXT, released_at TEXT, detail_json TEXT, last_error TEXT,
+  UNIQUE(id, identity_digest, action_key), CHECK (action_key = 'pub.v2:' || channel || ':' || verdict || ':' || identity_digest), CHECK (marker = '<!-- parang:pub.v2:' || identity_digest || ' -->')
+);
+CREATE TABLE action_reservations (
+  id TEXT PRIMARY KEY, publication_intent_id TEXT NOT NULL UNIQUE, identity_digest TEXT NOT NULL UNIQUE CHECK (length(identity_digest) = 64 AND identity_digest NOT GLOB '*[^0-9a-f]*'),
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE, pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0), head_sha TEXT NOT NULL, action_key TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','DEFERRED','RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT','RELEASED')),
+  publication_target TEXT CHECK (publication_target IS NULL OR publication_target IN ('formal_review','pr_comment')), claim_token TEXT, reserved_at TEXT, post_fenced_at TEXT, confirmed_at TEXT, absent_at TEXT, released_at TEXT, heartbeat_at TEXT, lease_expires_at TEXT,
+  owner_job_id TEXT REFERENCES review_jobs(id) ON DELETE SET NULL, owner_job_epoch TEXT CHECK (owner_job_epoch IS NULL OR (length(owner_job_epoch) = 64 AND owner_job_epoch NOT GLOB '*[^0-9a-f]*')), owner_claim_token TEXT, reconciliation_token TEXT UNIQUE, reconciliation_lease_expires_at TEXT, detail_json TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(repository_id, pull_request_number, head_sha, action_key), FOREIGN KEY (publication_intent_id, identity_digest, action_key) REFERENCES review_publication_intents(id, identity_digest, action_key) ON DELETE RESTRICT,
+  CHECK ((state IN ('PENDING','DEFERRED','RESERVED','RELEASED') AND publication_target IS NULL) OR (state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') AND publication_target IS NOT NULL))
+);
+CREATE INDEX review_publication_intents_reconcile ON review_publication_intents(state, retry_not_before, updated_at);
+CREATE INDEX action_reservations_reconciliation ON action_reservations(state, reconciliation_lease_expires_at, updated_at);
+CREATE INDEX action_reservations_owner ON action_reservations(owner_job_id, owner_job_epoch, state);
+CREATE TRIGGER review_publication_intents_v49_immutable BEFORE UPDATE ON review_publication_intents
+WHEN NEW.identity_digest <> OLD.identity_digest OR NEW.channel <> OLD.channel OR NEW.repository_id <> OLD.repository_id OR NEW.pull_request_number <> OLD.pull_request_number OR NEW.head_sha <> OLD.head_sha OR NEW.base_sha <> OLD.base_sha OR NEW.verdict <> OLD.verdict OR NEW.evidence_epoch <> OLD.evidence_epoch
+ OR NEW.request_epoch IS NOT OLD.request_epoch OR NEW.ci_fingerprint IS NOT OLD.ci_fingerprint OR NEW.review_config_id <> OLD.review_config_id OR NEW.policy_digest <> OLD.policy_digest
+ OR NEW.observed_description_digest <> OLD.observed_description_digest OR NEW.projection_digest <> OLD.projection_digest OR NEW.description_snapshot_key <> OLD.description_snapshot_key
+ OR NEW.action_key <> OLD.action_key OR NEW.marker <> OLD.marker OR NEW.body <> OLD.body OR NEW.body_digest <> OLD.body_digest OR NEW.source_tree_id IS NOT OLD.source_tree_id OR NEW.source_snapshot_digest IS NOT OLD.source_snapshot_digest OR NEW.accepted_synthesis_digest IS NOT OLD.accepted_synthesis_digest
+BEGIN SELECT RAISE(ABORT, 'publication v2 identity is immutable'); END;
+CREATE TRIGGER action_reservations_v49_monotonic BEFORE UPDATE ON action_reservations
+WHEN NEW.publication_intent_id <> OLD.publication_intent_id OR NEW.identity_digest <> OLD.identity_digest OR NEW.repository_id <> OLD.repository_id OR NEW.pull_request_number <> OLD.pull_request_number OR NEW.head_sha <> OLD.head_sha OR NEW.action_key <> OLD.action_key
+ OR (OLD.state NOT IN ('PENDING','DEFERRED') AND OLD.owner_job_id IS NOT NULL AND (NEW.owner_job_id IS NOT OLD.owner_job_id OR NEW.owner_job_epoch IS NOT OLD.owner_job_epoch OR NEW.owner_claim_token IS NOT OLD.owner_claim_token))
+ OR (OLD.publication_target IS NOT NULL AND NEW.publication_target IS NOT OLD.publication_target)
+ OR (OLD.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT','RELEASED') AND NEW.state IN ('PENDING','DEFERRED','RESERVED'))
+ OR (OLD.state IN ('CONFIRMED','ABSENT','RELEASED') AND NEW.state <> OLD.state)
+BEGIN SELECT RAISE(ABORT, 'publication action is monotonic'); END;
+DROP TABLE action_reservations_v48;
+DROP TABLE review_publication_intents_v48;
+ALTER TABLE review_jobs DROP COLUMN publication_committed_at;
+`,
+  },
+  {
+    version: 50,
+    sql: `
+-- Immutable deterministic host-adjudication provenance. Existing v49 trees,
+-- identities, action keys, markers, and publication rows are not rewritten.
+CREATE TABLE review_engine_bindings_v1 (
+  digest TEXT PRIMARY KEY CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*' AND digest = lower(digest)),
+  binding_json TEXT NOT NULL CHECK (json_valid(binding_json) = 1 AND length(CAST(binding_json AS BLOB)) <= 32768),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER review_engine_bindings_v1_no_update BEFORE UPDATE ON review_engine_bindings_v1 BEGIN SELECT RAISE(ABORT, 'engine binding is immutable'); END;
+CREATE TRIGGER review_engine_bindings_v1_no_delete BEFORE DELETE ON review_engine_bindings_v1 BEGIN SELECT RAISE(ABORT, 'engine binding is immutable'); END;
+
+CREATE TABLE review_tree_generations_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind IN ('root','retry')),
+  base_authority_digest TEXT NOT NULL CHECK (length(base_authority_digest) = 64 AND base_authority_digest NOT GLOB '*[^0-9a-f]*' AND base_authority_digest = lower(base_authority_digest)),
+  retry_generation INTEGER NOT NULL CHECK (retry_generation >= 0),
+  retry_nonce TEXT,
+  previous_tree_id TEXT REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  root_tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  authorization_id TEXT,
+  operator_request_id TEXT,
+  created_at TEXT NOT NULL,
+  CHECK ((kind = 'root' AND retry_generation = 0 AND retry_nonce IS NULL AND previous_tree_id IS NULL AND authorization_id IS NULL AND operator_request_id IS NULL AND tree_id = root_tree_id)
+      OR (kind = 'retry' AND retry_generation >= 1 AND length(retry_nonce) = 32 AND retry_nonce NOT GLOB '*[^0-9a-f]*' AND retry_nonce = lower(retry_nonce) AND previous_tree_id IS NOT NULL AND authorization_id IS NOT NULL AND length(CAST(authorization_id AS BLOB)) BETWEEN 1 AND 256 AND operator_request_id IS NOT NULL AND length(CAST(operator_request_id AS BLOB)) BETWEEN 1 AND 256 AND tree_id <> previous_tree_id)),
+  UNIQUE(root_tree_id, retry_generation)
+);
+CREATE UNIQUE INDEX review_tree_generations_v1_nonce ON review_tree_generations_v1(retry_nonce) WHERE retry_nonce IS NOT NULL;
+CREATE UNIQUE INDEX review_tree_generations_v1_previous ON review_tree_generations_v1(previous_tree_id) WHERE previous_tree_id IS NOT NULL;
+CREATE UNIQUE INDEX review_tree_generations_v1_authorization ON review_tree_generations_v1(authorization_id) WHERE authorization_id IS NOT NULL;
+CREATE UNIQUE INDEX review_tree_generations_v1_operator_request ON review_tree_generations_v1(operator_request_id) WHERE operator_request_id IS NOT NULL;
+CREATE TRIGGER review_tree_generations_v1_no_update BEFORE UPDATE ON review_tree_generations_v1 BEGIN SELECT RAISE(ABORT, 'review tree generation is immutable'); END;
+CREATE TRIGGER review_tree_generations_v1_no_delete BEFORE DELETE ON review_tree_generations_v1 BEGIN SELECT RAISE(ABORT, 'review tree generation is immutable'); END;
+
+CREATE TABLE review_tree_adjudication_states_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('RUNNING','ADJUDICATION_READY','ADJUDICATING','ADJUDICATED','SYNTHESIS_READY','SYNTHESIZING','FINALIZING','COMPLETED','OWNER_CONFIRMATION','FAILED','CANCELLED')),
+  engine_binding_digest TEXT NOT NULL REFERENCES review_engine_bindings_v1(digest) ON DELETE RESTRICT,
+  raw_evidence_digest TEXT CHECK (raw_evidence_digest IS NULL OR (length(raw_evidence_digest) = 64 AND raw_evidence_digest NOT GLOB '*[^0-9a-f]*')),
+  receipt_ledger_digest TEXT CHECK (receipt_ledger_digest IS NULL OR (length(receipt_ledger_digest) = 64 AND receipt_ledger_digest NOT GLOB '*[^0-9a-f]*')),
+  validated_findings_digest TEXT CHECK (validated_findings_digest IS NULL OR (length(validated_findings_digest) = 64 AND validated_findings_digest NOT GLOB '*[^0-9a-f]*')),
+  accepted_adjudication_digest TEXT CHECK (accepted_adjudication_digest IS NULL OR (length(accepted_adjudication_digest) = 64 AND accepted_adjudication_digest NOT GLOB '*[^0-9a-f]*')),
+  final_evidence_digest TEXT CHECK (final_evidence_digest IS NULL OR (length(final_evidence_digest) = 64 AND final_evidence_digest NOT GLOB '*[^0-9a-f]*')),
+  lease_token TEXT, lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0), lease_expires_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  CHECK (state NOT IN ('ADJUDICATED','SYNTHESIS_READY','SYNTHESIZING','FINALIZING','COMPLETED') OR (accepted_adjudication_digest IS NOT NULL AND final_evidence_digest IS NOT NULL)),
+  CHECK (state NOT IN ('OWNER_CONFIRMATION','FAILED','CANCELLED','COMPLETED') OR (lease_token IS NULL AND lease_expires_at IS NULL))
+);
+CREATE TRIGGER review_tree_adjudication_states_v1_monotonic BEFORE UPDATE ON review_tree_adjudication_states_v1
+WHEN NEW.tree_id <> OLD.tree_id OR NEW.engine_binding_digest <> OLD.engine_binding_digest
+  OR (OLD.raw_evidence_digest IS NOT NULL AND NEW.raw_evidence_digest IS NOT OLD.raw_evidence_digest)
+  OR (OLD.receipt_ledger_digest IS NOT NULL AND NEW.receipt_ledger_digest IS NOT OLD.receipt_ledger_digest)
+  OR (OLD.validated_findings_digest IS NOT NULL AND NEW.validated_findings_digest IS NOT OLD.validated_findings_digest)
+  OR (OLD.accepted_adjudication_digest IS NOT NULL AND NEW.accepted_adjudication_digest IS NOT OLD.accepted_adjudication_digest)
+  OR (OLD.final_evidence_digest IS NOT NULL AND NEW.final_evidence_digest IS NOT OLD.final_evidence_digest)
+  OR NOT (NEW.state = OLD.state
+    OR (OLD.state = 'RUNNING' AND NEW.state IN ('ADJUDICATION_READY','OWNER_CONFIRMATION','FAILED','CANCELLED'))
+    OR (OLD.state = 'ADJUDICATION_READY' AND NEW.state IN ('ADJUDICATING','OWNER_CONFIRMATION','FAILED','CANCELLED'))
+    OR (OLD.state = 'ADJUDICATING' AND NEW.state IN ('ADJUDICATION_READY','ADJUDICATED','OWNER_CONFIRMATION','FAILED','CANCELLED'))
+    OR (OLD.state = 'ADJUDICATED' AND NEW.state IN ('SYNTHESIS_READY','OWNER_CONFIRMATION','FAILED','CANCELLED'))
+    OR (OLD.state = 'SYNTHESIS_READY' AND NEW.state IN ('SYNTHESIZING','OWNER_CONFIRMATION','FAILED','CANCELLED'))
+    OR (OLD.state = 'SYNTHESIZING' AND NEW.state IN ('SYNTHESIS_READY','FINALIZING','OWNER_CONFIRMATION','FAILED','CANCELLED'))
+    OR (OLD.state = 'FINALIZING' AND NEW.state IN ('COMPLETED','FAILED')))
+BEGIN SELECT RAISE(ABORT, 'review adjudication state is immutable or non-monotonic'); END;
+CREATE TRIGGER review_agent_tree_engine_v1_immutable BEFORE UPDATE OF engine_digest ON review_agent_trees_v2
+WHEN NEW.engine_digest IS NOT OLD.engine_digest BEGIN SELECT RAISE(ABORT, 'review engine binding is immutable'); END;
+
+CREATE TABLE review_tree_artifact_rejections_v1 (
+  id TEXT PRIMARY KEY, tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  attempt_id TEXT NOT NULL REFERENCES review_lane_attempts_v2(id) ON DELETE RESTRICT,
+  artifact_digest TEXT NOT NULL CHECK (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*'),
+  rejection_code TEXT NOT NULL CHECK (rejection_code IN ('schema_invalid','source_unanchored','receipt_mismatch','finding_identity_conflict','integrity_failure')),
+  diagnostic_digest TEXT NOT NULL CHECK (length(diagnostic_digest) = 64 AND diagnostic_digest NOT GLOB '*[^0-9a-f]*'),
+  created_at TEXT NOT NULL, UNIQUE(tree_id, attempt_id, artifact_digest)
+);
+CREATE TABLE review_tree_receipt_ledgers_v1 (
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')), attempt INTEGER NOT NULL CHECK (attempt > 0),
+  ledger_digest TEXT NOT NULL CHECK (length(ledger_digest) = 64 AND ledger_digest NOT GLOB '*[^0-9a-f]*'),
+  ledger_json TEXT NOT NULL CHECK (json_valid(ledger_json) = 1 AND length(CAST(ledger_json AS BLOB)) <= 262144),
+  created_at TEXT NOT NULL, PRIMARY KEY(tree_id, lane, attempt)
+);
+CREATE TABLE review_tree_validations_v1 (
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')), attempt INTEGER NOT NULL CHECK (attempt > 0),
+  artifact_digest TEXT NOT NULL CHECK (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*'),
+  raw_evidence_digest TEXT NOT NULL CHECK (length(raw_evidence_digest) = 64 AND raw_evidence_digest NOT GLOB '*[^0-9a-f]*'),
+  receipt_ledger_digest TEXT NOT NULL CHECK (length(receipt_ledger_digest) = 64 AND receipt_ledger_digest NOT GLOB '*[^0-9a-f]*'),
+  validated_findings_digest TEXT NOT NULL CHECK (length(validated_findings_digest) = 64 AND validated_findings_digest NOT GLOB '*[^0-9a-f]*'),
+  typed_limitations_digest TEXT NOT NULL CHECK (length(typed_limitations_digest) = 64 AND typed_limitations_digest NOT GLOB '*[^0-9a-f]*'),
+  validation_json TEXT NOT NULL CHECK (json_valid(validation_json) = 1 AND length(CAST(validation_json AS BLOB)) <= 262144),
+  created_at TEXT NOT NULL, PRIMARY KEY(tree_id, lane), UNIQUE(tree_id, lane, attempt)
+);
+CREATE TABLE review_finding_origins_v1 (
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  finding_id TEXT NOT NULL CHECK (length(finding_id) = 64 AND finding_id NOT GLOB '*[^0-9a-f]*'), raw_finding_id TEXT NOT NULL CHECK (length(raw_finding_id) = 64 AND raw_finding_id NOT GLOB '*[^0-9a-f]*'), lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')),
+  raw_index INTEGER NOT NULL CHECK (raw_index >= 0), wire_finding_digest TEXT NOT NULL CHECK (length(wire_finding_digest) = 64 AND wire_finding_digest NOT GLOB '*[^0-9a-f]*'),
+  created_at TEXT NOT NULL, PRIMARY KEY(tree_id, raw_finding_id), UNIQUE(tree_id, lane, raw_index)
+);
+
+CREATE TABLE review_adjudication_attempts_v1 (
+  id TEXT PRIMARY KEY, tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 2), state TEXT NOT NULL CHECK (state IN ('ALLOCATED','SUBMITTED','ACCEPTED','REJECTED','EXHAUSTED')),
+  engine_binding_digest TEXT NOT NULL REFERENCES review_engine_bindings_v1(digest) ON DELETE RESTRICT,
+  raw_evidence_digest TEXT NOT NULL CHECK (length(raw_evidence_digest) = 64 AND raw_evidence_digest NOT GLOB '*[^0-9a-f]*'),
+  receipt_ledger_digest TEXT NOT NULL CHECK (length(receipt_ledger_digest) = 64 AND receipt_ledger_digest NOT GLOB '*[^0-9a-f]*'),
+  validated_findings_digest TEXT NOT NULL CHECK (length(validated_findings_digest) = 64 AND validated_findings_digest NOT GLOB '*[^0-9a-f]*'),
+  candidate_digest TEXT, candidate_json TEXT, accepted_adjudication_digest TEXT, rejection_code TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, submitted_at TEXT, finished_at TEXT,
+  UNIQUE(tree_id, attempt),
+  CHECK ((candidate_digest IS NULL AND candidate_json IS NULL) OR (length(candidate_digest) = 64 AND candidate_digest NOT GLOB '*[^0-9a-f]*' AND json_valid(candidate_json) = 1 AND length(CAST(candidate_json AS BLOB)) <= 262144)),
+  CHECK (accepted_adjudication_digest IS NULL OR (length(accepted_adjudication_digest) = 64 AND accepted_adjudication_digest NOT GLOB '*[^0-9a-f]*')),
+  CHECK (state <> 'ACCEPTED' OR accepted_adjudication_digest IS NOT NULL)
+);
+CREATE UNIQUE INDEX review_adjudication_attempts_v1_live ON review_adjudication_attempts_v1(tree_id) WHERE state IN ('ALLOCATED','SUBMITTED');
+CREATE UNIQUE INDEX review_adjudication_attempts_v1_accepted ON review_adjudication_attempts_v1(tree_id) WHERE state = 'ACCEPTED';
+CREATE TRIGGER review_adjudication_attempts_v1_monotonic BEFORE UPDATE ON review_adjudication_attempts_v1
+WHEN NEW.id <> OLD.id OR NEW.tree_id <> OLD.tree_id OR NEW.attempt <> OLD.attempt OR NEW.engine_binding_digest <> OLD.engine_binding_digest
+  OR NEW.raw_evidence_digest <> OLD.raw_evidence_digest OR NEW.receipt_ledger_digest <> OLD.receipt_ledger_digest OR NEW.validated_findings_digest <> OLD.validated_findings_digest
+  OR (OLD.candidate_digest IS NOT NULL AND (NEW.candidate_digest IS NOT OLD.candidate_digest OR NEW.candidate_json IS NOT OLD.candidate_json))
+  OR (OLD.accepted_adjudication_digest IS NOT NULL AND NEW.accepted_adjudication_digest IS NOT OLD.accepted_adjudication_digest)
+  OR NOT (NEW.state = OLD.state OR (OLD.state = 'ALLOCATED' AND NEW.state IN ('SUBMITTED','REJECTED','EXHAUSTED')) OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('ACCEPTED','REJECTED','EXHAUSTED')))
+BEGIN SELECT RAISE(ABORT, 'adjudication attempt is immutable or non-monotonic'); END;
+CREATE TABLE review_adjudication_final_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  attempt_id TEXT NOT NULL UNIQUE REFERENCES review_adjudication_attempts_v1(id) ON DELETE RESTRICT,
+  accepted_adjudication_digest TEXT NOT NULL UNIQUE CHECK (length(accepted_adjudication_digest) = 64 AND accepted_adjudication_digest NOT GLOB '*[^0-9a-f]*'),
+  adjudication_json TEXT NOT NULL CHECK (json_valid(adjudication_json) = 1 AND length(CAST(adjudication_json AS BLOB)) <= 262144),
+  final_evidence_digest TEXT NOT NULL UNIQUE CHECK (length(final_evidence_digest) = 64 AND final_evidence_digest NOT GLOB '*[^0-9a-f]*'),
+  final_findings_json TEXT NOT NULL CHECK (json_valid(final_findings_json) = 1 AND length(CAST(final_findings_json AS BLOB)) <= 262144),
+  overall_verdict TEXT NOT NULL CHECK (overall_verdict IN ('APPROVED','CHANGES_REQUESTED')),
+  axis_verdicts_json TEXT NOT NULL CHECK (json_valid(axis_verdicts_json) = 1 AND length(CAST(axis_verdicts_json AS BLOB)) <= 4096), created_at TEXT NOT NULL
+);
+CREATE TABLE review_owner_confirmations_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  reason_code TEXT NOT NULL CHECK (reason_code IN ('raw_artifact_exhausted','semantic_disagreement','conflicting_attempts','insufficient_semantic_confidence','adjudication_exhausted','adjudication_timeout')),
+  descriptor_json TEXT NOT NULL CHECK (json_valid(descriptor_json) = 1 AND length(CAST(descriptor_json AS BLOB)) <= 16384),
+  finding_count INTEGER NOT NULL CHECK (finding_count >= 0), created_at TEXT NOT NULL
+);
+
+CREATE TRIGGER review_tree_validation_ready_v1 AFTER INSERT ON review_tree_validations_v1
+WHEN (SELECT COUNT(*) FROM review_tree_validations_v1 WHERE tree_id = NEW.tree_id) = 5
+BEGIN
+  UPDATE review_tree_adjudication_states_v1 SET state = 'ADJUDICATION_READY', updated_at = CURRENT_TIMESTAMP
+  WHERE tree_id = NEW.tree_id AND state = 'RUNNING';
+END;
+CREATE TRIGGER review_synthesis_requires_adjudication_v1 BEFORE INSERT ON review_synthesis_attempts_v2
+WHEN NOT EXISTS (SELECT 1 FROM review_tree_adjudication_states_v1 s JOIN review_adjudication_final_v1 f ON f.tree_id = s.tree_id
+  JOIN review_adjudication_attempts_v1 a ON a.id = f.attempt_id AND a.state = 'ACCEPTED'
+  WHERE s.tree_id = NEW.tree_id AND s.state = 'SYNTHESIS_READY' AND s.accepted_adjudication_digest = f.accepted_adjudication_digest AND s.final_evidence_digest = f.final_evidence_digest)
+BEGIN SELECT RAISE(ABORT, 'synthesis requires accepted current-engine adjudication'); END;
+
+CREATE TABLE review_publication_source_provenance_v1 (
+  publication_intent_id TEXT PRIMARY KEY REFERENCES review_publication_intents(id) ON DELETE RESTRICT,
+  publication_identity_digest TEXT NOT NULL CHECK (length(publication_identity_digest) = 64 AND publication_identity_digest NOT GLOB '*[^0-9a-f]*'), source_tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  source_snapshot_digest TEXT NOT NULL CHECK (length(source_snapshot_digest) = 64 AND source_snapshot_digest NOT GLOB '*[^0-9a-f]*'), engine_binding_digest TEXT NOT NULL REFERENCES review_engine_bindings_v1(digest) ON DELETE RESTRICT,
+  raw_evidence_digest TEXT NOT NULL CHECK (length(raw_evidence_digest) = 64 AND raw_evidence_digest NOT GLOB '*[^0-9a-f]*'), receipt_ledger_digest TEXT NOT NULL CHECK (length(receipt_ledger_digest) = 64 AND receipt_ledger_digest NOT GLOB '*[^0-9a-f]*'), validated_findings_digest TEXT NOT NULL CHECK (length(validated_findings_digest) = 64 AND validated_findings_digest NOT GLOB '*[^0-9a-f]*'),
+  accepted_adjudication_digest TEXT NOT NULL CHECK (length(accepted_adjudication_digest) = 64 AND accepted_adjudication_digest NOT GLOB '*[^0-9a-f]*'), final_evidence_digest TEXT NOT NULL CHECK (length(final_evidence_digest) = 64 AND final_evidence_digest NOT GLOB '*[^0-9a-f]*'), accepted_synthesis_digest TEXT NOT NULL CHECK (length(accepted_synthesis_digest) = 64 AND accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*'),
+  provenance_json TEXT NOT NULL CHECK (json_valid(provenance_json) = 1 AND length(CAST(provenance_json AS BLOB)) <= 32768), created_at TEXT NOT NULL,
+  FOREIGN KEY(source_tree_id) REFERENCES review_adjudication_final_v1(tree_id) ON DELETE RESTRICT
+);
+CREATE TRIGGER review_publication_source_provenance_v1_no_update BEFORE UPDATE ON review_publication_source_provenance_v1 BEGIN SELECT RAISE(ABORT, 'publication source provenance is immutable'); END;
+CREATE TRIGGER review_publication_source_provenance_v1_no_delete BEFORE DELETE ON review_publication_source_provenance_v1 BEGIN SELECT RAISE(ABORT, 'publication source provenance is immutable'); END;
+CREATE TRIGGER review_owner_cannot_publish_v1 BEFORE INSERT ON review_publication_source_provenance_v1
+WHEN EXISTS (SELECT 1 FROM review_owner_confirmations_v1 o WHERE o.tree_id = NEW.source_tree_id)
+BEGIN SELECT RAISE(ABORT, 'owner confirmation cannot publish'); END;
+CREATE TRIGGER review_owner_cannot_create_tree_intent_v1 BEFORE INSERT ON review_tree_publication_intents_v2
+WHEN EXISTS (SELECT 1 FROM review_owner_confirmations_v1 o WHERE o.tree_id = NEW.tree_id)
+BEGIN SELECT RAISE(ABORT, 'owner confirmation cannot create publication intent'); END;
+CREATE TRIGGER review_owner_cannot_create_publication_intent_v1 BEFORE INSERT ON review_publication_intents
+WHEN NEW.source_tree_id IS NOT NULL AND EXISTS (SELECT 1 FROM review_owner_confirmations_v1 o WHERE o.tree_id = NEW.source_tree_id)
+BEGIN SELECT RAISE(ABORT, 'owner confirmation cannot create publication intent'); END;
+
+CREATE TABLE legacy_engine_adjudication_fences_v1 (
+  forensic_id TEXT PRIMARY KEY REFERENCES legacy_publication_forensics_v49(id) ON DELETE RESTRICT,
+  original_intent_state TEXT, original_action_state TEXT, original_publication_target TEXT,
+  original_post_fenced_at TEXT,
+  classification TEXT NOT NULL CHECK (classification IN ('LEGACY_PRE_FENCE_RETIRED','LEGACY_GET_ONLY','LEGACY_TERMINAL_CONFIRMED','LEGACY_TERMINAL_ABSENT','LEGACY_RELEASED','LEGACY_PUBLICATION_UNPROVABLE')),
+  original_snapshot_json TEXT NOT NULL CHECK (json_valid(original_snapshot_json) = 1 AND length(CAST(original_snapshot_json AS BLOB)) <= 262144),
+  created_at TEXT NOT NULL
+);
+INSERT INTO legacy_engine_adjudication_fences_v1
+  (forensic_id, original_intent_state, original_action_state, original_publication_target, original_post_fenced_at, classification, original_snapshot_json, created_at)
+SELECT id,
+  json_extract(intent_snapshot_json, '$.state'), json_extract(action_snapshot_json, '$.state'), publication_target,
+  COALESCE(json_extract(action_snapshot_json, '$.post_fenced_at'), json_extract(action_snapshot_json, '$.detail.postFencedAt')),
+  CASE
+    WHEN json_extract(intent_snapshot_json, '$.state') IN ('CONFIRMED','COMPLETED') AND json_extract(action_snapshot_json, '$.state') IN ('CONFIRMED','COMPLETED') THEN 'LEGACY_TERMINAL_CONFIRMED'
+    WHEN json_extract(intent_snapshot_json, '$.state') = 'ABSENT' AND json_extract(action_snapshot_json, '$.state') = 'ABSENT' THEN 'LEGACY_TERMINAL_ABSENT'
+    WHEN json_extract(intent_snapshot_json, '$.state') = 'RELEASED' AND (action_snapshot_json IS NULL OR json_extract(action_snapshot_json, '$.state') = 'RELEASED') THEN 'LEGACY_RELEASED'
+    WHEN publication_target IS NOT NULL OR COALESCE(json_extract(action_snapshot_json, '$.post_fenced_at'), json_extract(action_snapshot_json, '$.detail.postFencedAt')) IS NOT NULL
+      OR json_extract(action_snapshot_json, '$.state') IN ('POST_FENCED','AMBIGUOUS','RECONCILING') THEN 'LEGACY_GET_ONLY'
+    WHEN json_extract(intent_snapshot_json, '$.state') IN ('PENDING','DEFERRED','ACTIVE')
+      AND (action_snapshot_json IS NULL OR json_extract(action_snapshot_json, '$.state') IN ('PENDING','DEFERRED','RESERVED'))
+      AND publication_target IS NULL THEN 'LEGACY_PRE_FENCE_RETIRED'
+    ELSE 'LEGACY_PUBLICATION_UNPROVABLE'
+  END,
+  json_object('job', CASE WHEN json_valid(job_snapshot_json) THEN json(job_snapshot_json) ELSE job_snapshot_json END,
+    'action', CASE WHEN json_valid(action_snapshot_json) THEN json(action_snapshot_json) ELSE action_snapshot_json END,
+    'intent', CASE WHEN json_valid(intent_snapshot_json) THEN json(intent_snapshot_json) ELSE intent_snapshot_json END),
+  CURRENT_TIMESTAMP
+FROM legacy_publication_forensics_v49;
+CREATE TRIGGER legacy_engine_adjudication_fences_v1_no_update BEFORE UPDATE ON legacy_engine_adjudication_fences_v1 BEGIN SELECT RAISE(ABORT, 'legacy adjudication fence is immutable'); END;
+CREATE TRIGGER legacy_engine_adjudication_fences_v1_no_delete BEFORE DELETE ON legacy_engine_adjudication_fences_v1 BEGIN SELECT RAISE(ABORT, 'legacy adjudication fence is immutable'); END;
+
+CREATE TRIGGER review_tree_receipt_ledgers_v1_no_update BEFORE UPDATE ON review_tree_receipt_ledgers_v1 BEGIN SELECT RAISE(ABORT, 'receipt ledger is immutable'); END;
+CREATE TRIGGER review_tree_receipt_ledgers_v1_no_delete BEFORE DELETE ON review_tree_receipt_ledgers_v1 BEGIN SELECT RAISE(ABORT, 'receipt ledger is append-only'); END;
+CREATE TRIGGER review_tree_validations_v1_no_update BEFORE UPDATE ON review_tree_validations_v1 BEGIN SELECT RAISE(ABORT, 'validation provenance is immutable'); END;
+CREATE TRIGGER review_tree_validations_v1_no_delete BEFORE DELETE ON review_tree_validations_v1 BEGIN SELECT RAISE(ABORT, 'validation provenance is append-only'); END;
+CREATE TRIGGER review_finding_origins_v1_no_update BEFORE UPDATE ON review_finding_origins_v1 BEGIN SELECT RAISE(ABORT, 'finding origin is immutable'); END;
+CREATE TRIGGER review_finding_origins_v1_no_delete BEFORE DELETE ON review_finding_origins_v1 BEGIN SELECT RAISE(ABORT, 'finding origin is append-only'); END;
+CREATE TRIGGER review_adjudication_final_v1_no_update BEFORE UPDATE ON review_adjudication_final_v1 BEGIN SELECT RAISE(ABORT, 'accepted adjudication is immutable'); END;
+CREATE TRIGGER review_adjudication_final_v1_no_delete BEFORE DELETE ON review_adjudication_final_v1 BEGIN SELECT RAISE(ABORT, 'accepted adjudication is append-only'); END;
+CREATE TRIGGER review_owner_confirmations_v1_no_update BEFORE UPDATE ON review_owner_confirmations_v1 BEGIN SELECT RAISE(ABORT, 'owner confirmation is terminal'); END;
+CREATE TRIGGER review_owner_confirmations_v1_no_delete BEFORE DELETE ON review_owner_confirmations_v1 BEGIN SELECT RAISE(ABORT, 'owner confirmation is terminal'); END;
+`,
+  },
+  {
+    version: 51,
+    sql: `
+-- Native review publication is never provenance-free. CI publication remains
+-- deliberately non-native and cannot carry tree or synthesis authority.
+CREATE TRIGGER review_publication_intents_v51_channel_provenance BEFORE INSERT ON review_publication_intents
+WHEN (NEW.channel = 'review' AND (NEW.source_tree_id IS NULL OR NEW.source_snapshot_digest IS NULL OR NEW.accepted_synthesis_digest IS NULL))
+  OR (NEW.channel = 'ci_failure' AND (NEW.source_tree_id IS NOT NULL OR NEW.source_snapshot_digest IS NOT NULL OR NEW.accepted_synthesis_digest IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'publication channel provenance is invalid'); END;
+
+-- The provenance row is inserted atomically after the intent and action rows.
+-- No native action may become live until that immutable row exists.
+CREATE TRIGGER action_reservations_v51_require_native_provenance BEFORE UPDATE OF state ON action_reservations
+WHEN NEW.state IN ('RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
+  AND EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.publication_intent_id AND i.channel = 'review')
+  AND NOT EXISTS (SELECT 1 FROM review_publication_source_provenance_v1 p WHERE p.publication_intent_id = NEW.publication_intent_id AND p.publication_identity_digest = NEW.identity_digest)
+BEGIN SELECT RAISE(ABORT, 'native publication requires immutable source provenance'); END;
+`,
+  },
+  {
+    version: 52,
+    sql: `
+-- Host-authoritative durable custody.  These records are additive: v2 child
+-- artifact bytes remain sealed and historical trees remain custody-unknown.
+CREATE TABLE review_tree_job_owners_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  claim_token TEXT NOT NULL, claim_epoch TEXT NOT NULL, evidence_epoch TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(job_id, claim_epoch)
+);
+CREATE TRIGGER review_tree_job_owners_v1_immutable BEFORE UPDATE ON review_tree_job_owners_v1 BEGIN SELECT RAISE(ABORT, 'tree owner is immutable'); END;
+CREATE TRIGGER review_tree_job_owners_v1_no_delete BEFORE DELETE ON review_tree_job_owners_v1 BEGIN SELECT RAISE(ABORT, 'tree owner is immutable'); END;
+
+CREATE TABLE review_tree_launch_materials_v1 (
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  launch_id TEXT NOT NULL, snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*'),
+  material_digest TEXT NOT NULL CHECK (length(material_digest) = 64 AND material_digest NOT GLOB '*[^0-9a-f]*'),
+  material_json TEXT NOT NULL CHECK (json_valid(material_json) = 1 AND length(CAST(material_json AS BLOB)) <= 1048576),
+  created_at TEXT NOT NULL, PRIMARY KEY(tree_id, launch_id), UNIQUE(material_digest)
+);
+CREATE TRIGGER review_tree_launch_materials_v1_immutable BEFORE UPDATE ON review_tree_launch_materials_v1 BEGIN SELECT RAISE(ABORT, 'launch material is immutable'); END;
+CREATE TRIGGER review_tree_launch_materials_v1_no_delete BEFORE DELETE ON review_tree_launch_materials_v1 BEGIN SELECT RAISE(ABORT, 'launch material is immutable'); END;
+
+CREATE TABLE review_tree_worker_launch_receipts_v1 (
+  tree_id TEXT NOT NULL, launch_id TEXT NOT NULL, master_session_id TEXT NOT NULL, lease_token TEXT NOT NULL, lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0), created_at TEXT NOT NULL,
+  PRIMARY KEY(tree_id, launch_id), FOREIGN KEY(tree_id, launch_id) REFERENCES review_tree_launch_materials_v1(tree_id, launch_id) ON DELETE RESTRICT
+);
+CREATE TABLE review_tree_worker_exit_receipts_v1 (
+  tree_id TEXT NOT NULL, launch_id TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, outcome TEXT NOT NULL CHECK (outcome IN ('completed','publication_fenced','owner_confirmation','failed','aborted')),
+  exit_code INTEGER NOT NULL, detail_digest TEXT NOT NULL CHECK (length(detail_digest) = 64 AND detail_digest NOT GLOB '*[^0-9a-f]*'), created_at TEXT NOT NULL,
+  PRIMARY KEY(tree_id, launch_id), FOREIGN KEY(tree_id, launch_id) REFERENCES review_tree_launch_materials_v1(tree_id, launch_id) ON DELETE RESTRICT
+);
+CREATE TABLE review_tree_child_terminal_outcomes_v2 (
+  tree_id TEXT NOT NULL, launch_id TEXT NOT NULL, attempt_id TEXT NOT NULL REFERENCES review_lane_attempts_v2(id) ON DELETE RESTRICT, descriptor_digest TEXT NOT NULL,
+  child_session_id TEXT NOT NULL, task_id TEXT NOT NULL, disposition TEXT NOT NULL CHECK (disposition IN ('accepted','malformed','completed_invalid','failed','aborted')),
+  detail_digest TEXT NOT NULL CHECK (length(detail_digest) = 64 AND detail_digest NOT GLOB '*[^0-9a-f]*'), artifact_digest TEXT CHECK (artifact_digest IS NULL OR (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*')),
+  created_at TEXT NOT NULL, PRIMARY KEY(tree_id, launch_id, attempt_id), FOREIGN KEY(tree_id, launch_id) REFERENCES review_tree_launch_materials_v1(tree_id, launch_id) ON DELETE RESTRICT
+);
+CREATE TABLE review_tree_observed_events_v2 (
+  tree_id TEXT NOT NULL, launch_id TEXT NOT NULL, stream_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('evidence_read','protocol','irc','worker_launch','worker_exit')), payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64 AND payload_digest NOT GLOB '*[^0-9a-f]*'), created_at TEXT NOT NULL,
+  PRIMARY KEY(tree_id, launch_id, stream_id, sequence), FOREIGN KEY(tree_id, launch_id) REFERENCES review_tree_launch_materials_v1(tree_id, launch_id) ON DELETE RESTRICT
+);
+CREATE TABLE review_tree_execution_fences_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT, fence INTEGER NOT NULL DEFAULT 0 CHECK (fence >= 0), terminal_kind TEXT, updated_at TEXT NOT NULL
+);
+CREATE TRIGGER review_tree_execution_fences_v1_monotonic BEFORE UPDATE ON review_tree_execution_fences_v1
+WHEN NEW.fence < OLD.fence OR (OLD.terminal_kind IS NOT NULL AND NEW.terminal_kind IS NOT OLD.terminal_kind)
+BEGIN SELECT RAISE(ABORT, 'tree execution fence is monotonic'); END;
+CREATE TABLE review_tree_repair_work_v2 (
+  id TEXT PRIMARY KEY, tree_id TEXT NOT NULL, launch_id TEXT NOT NULL, reason TEXT NOT NULL CHECK (reason IN ('worker_exit_missing','lease_expired','material_missing')),
+  state TEXT NOT NULL CHECK (state IN ('PENDING','CLAIMED','BOUND','TERMINAL')), claim_token TEXT, claim_epoch INTEGER NOT NULL DEFAULT 0, worker_id TEXT, lease_expires_at TEXT, master_session_id TEXT, lease_token TEXT, lease_epoch INTEGER,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(tree_id, launch_id), FOREIGN KEY(tree_id) REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT
+);
+CREATE INDEX review_tree_repair_work_v2_claimable ON review_tree_repair_work_v2(state, lease_expires_at, updated_at);
+`,
+  },
+  {
+    version: 53,
+    sql: `
+-- Content-addressed canonical snapshot bytes are independent of launch JSON
+-- and checkout paths.  The 4MiB bound exceeds current ReviewFactSnapshotV1.
+-- and checkout paths. The 64MiB bound covers the current 16MiB decoded file
+-- budget plus canonical JSON/base64 overhead without making the blob unbounded.
+CREATE TABLE review_tree_snapshot_blobs_v1 (
+  digest TEXT PRIMARY KEY CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  bytes BLOB NOT NULL CHECK (length(bytes) BETWEEN 1 AND 67108864), created_at TEXT NOT NULL
+);
+CREATE TRIGGER review_tree_snapshot_blobs_v1_immutable BEFORE UPDATE ON review_tree_snapshot_blobs_v1 BEGIN SELECT RAISE(ABORT, 'snapshot bytes are immutable'); END;
+CREATE TRIGGER review_tree_snapshot_blobs_v1_no_delete BEFORE DELETE ON review_tree_snapshot_blobs_v1 BEGIN SELECT RAISE(ABORT, 'snapshot bytes are immutable'); END;
+ALTER TABLE review_tree_launch_materials_v1 ADD COLUMN snapshot_content_digest TEXT REFERENCES review_tree_snapshot_blobs_v1(digest);
+CREATE INDEX review_tree_launch_materials_v1_snapshot_content ON review_tree_launch_materials_v1(snapshot_content_digest);
+ALTER TABLE review_tree_repair_work_v2 ADD COLUMN resume_launch_id TEXT;
+CREATE UNIQUE INDEX review_tree_repair_work_v2_resume_launch ON review_tree_repair_work_v2(resume_launch_id) WHERE resume_launch_id IS NOT NULL;
+`,
+  },
+  {
+    version: 54,
+    sql: `
+-- Pre-custody native trees have no authenticated launch bytes. They cannot be
+-- resumed or converted into synthetic host evidence; terminalize them once.
+INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at)
+SELECT lower(hex(randomblob(16))), tree.repository_id, 'review.tree.repair.material_failed', tree.id,
+  json_object('custody', 'legacy_custody_unknown', 'reason', 'pre_v52_launch_material_absent'), CURRENT_TIMESTAMP
+FROM review_agent_trees_v2 tree
+WHERE tree.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')
+  AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id);
+INSERT INTO review_tree_execution_fences_v1 (tree_id, fence, terminal_kind, updated_at)
+SELECT tree.id, 1, 'owner_confirmation', CURRENT_TIMESTAMP
+FROM review_agent_trees_v2 tree
+WHERE tree.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')
+  AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
+ON CONFLICT(tree_id) DO UPDATE SET fence = review_tree_execution_fences_v1.fence + 1,
+  terminal_kind = COALESCE(review_tree_execution_fences_v1.terminal_kind, 'owner_confirmation'), updated_at = excluded.updated_at;
+UPDATE review_lane_attempts_v2 SET state = 'CANCELLED', terminal_status = 'CANCELLED', failure_class = 'legacy_custody_unknown',
+  lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE state IN ('ALLOCATED','BOUND','RUNNING','TERMINAL','RETRYABLE')
+  AND tree_id IN (SELECT tree.id FROM review_agent_trees_v2 tree WHERE tree.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')
+    AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id));
+UPDATE review_tree_adjudication_states_v1 SET state = 'OWNER_CONFIRMATION', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE state NOT IN ('COMPLETED','OWNER_CONFIRMATION','FAILED','CANCELLED')
+  AND tree_id IN (SELECT tree.id FROM review_agent_trees_v2 tree WHERE tree.state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')
+    AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id));
+UPDATE review_agent_trees_v2 SET state = 'FAILED', failure_code = 'legacy_custody_unknown', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE state IN ('RUNNING','SYNTHESIS_READY','SYNTHESIZING','FINALIZING')
+  AND publication_intent_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = review_agent_trees_v2.id);
+`,
+  },
+  {
+    version: 55,
+    sql: `
+-- Snapshot blobs are immutable while a repairable tree references them. Bound
+-- aggregate admission instead of deleting potentially repair-required bytes.
+CREATE TRIGGER review_tree_snapshot_blobs_v1_aggregate_quota BEFORE INSERT ON review_tree_snapshot_blobs_v1
+WHEN NOT EXISTS (SELECT 1 FROM review_tree_snapshot_blobs_v1 WHERE digest = NEW.digest)
+  AND (SELECT COALESCE(SUM(length(bytes)), 0) FROM review_tree_snapshot_blobs_v1) + length(NEW.bytes) > 268435456
+BEGIN SELECT RAISE(ABORT, 'review tree snapshot custody quota exceeded'); END;
+
+-- Opaque pre-v55 material cannot be made executable by migration. Queue it
+-- for fail-closed owner-confirmation repair; do not invent missing authority.
+INSERT INTO review_tree_repair_work_v2
+  (id, tree_id, launch_id, reason, state, created_at, updated_at)
+SELECT 'repair:legacy-material:' || lower(hex(randomblob(16))), material.tree_id, material.launch_id,
+  'material_missing', 'PENDING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+FROM review_tree_launch_materials_v1 material
+WHERE json_extract(material.material_json, '$.schemaVersion') IS NOT 2
+ON CONFLICT(tree_id, launch_id) DO NOTHING;
+`,
+  },
+  {
+    version: 56,
+    sql: `
+-- Each executable launch has an immutable, independently readable custody
+-- receipt. Repair cannot rely on a path/session claim embedded in JSON alone.
+CREATE TABLE review_tree_state_custody_receipts_v1 (
+  tree_id TEXT NOT NULL, launch_id TEXT NOT NULL,
+  state_path TEXT NOT NULL CHECK (length(state_path) BETWEEN 1 AND 4096),
+  master_session_id TEXT NOT NULL CHECK (length(master_session_id) BETWEEN 1 AND 256),
+  custody_version INTEGER NOT NULL CHECK (custody_version > 0),
+  state_digest TEXT NOT NULL CHECK (length(state_digest) = 64 AND state_digest NOT GLOB '*[^0-9a-f]*'),
+  receipt_digest TEXT NOT NULL CHECK (length(receipt_digest) = 64 AND receipt_digest NOT GLOB '*[^0-9a-f]*'),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(tree_id, launch_id), UNIQUE(receipt_digest),
+  FOREIGN KEY(tree_id, launch_id) REFERENCES review_tree_launch_materials_v1(tree_id, launch_id) ON DELETE RESTRICT
+);
+CREATE TRIGGER review_tree_state_custody_receipts_v1_no_update BEFORE UPDATE ON review_tree_state_custody_receipts_v1 BEGIN SELECT RAISE(ABORT, 'state custody receipt is immutable'); END;
+CREATE TRIGGER review_tree_state_custody_receipts_v1_no_delete BEFORE DELETE ON review_tree_state_custody_receipts_v1 BEGIN SELECT RAISE(ABORT, 'state custody receipt is immutable'); END;
+`,
+  },
+  {
+    version: 57,
+    sql: `
+CREATE TABLE review_tree_superseded_launches_v1 (
+  tree_id TEXT NOT NULL,
+  launch_id TEXT NOT NULL,
+  repair_work_id TEXT NOT NULL REFERENCES review_tree_repair_work_v2(id),
+  superseded_at TEXT NOT NULL,
+  PRIMARY KEY (tree_id, launch_id),
+  FOREIGN KEY (tree_id, launch_id) REFERENCES review_tree_launch_materials_v1(tree_id, launch_id)
+);
+CREATE TRIGGER review_tree_superseded_launches_v1_immutable BEFORE UPDATE ON review_tree_superseded_launches_v1 BEGIN SELECT RAISE(ABORT, 'superseded repair launch is immutable'); END;
+CREATE TRIGGER review_tree_superseded_launches_v1_no_delete BEFORE DELETE ON review_tree_superseded_launches_v1 BEGIN SELECT RAISE(ABORT, 'superseded repair launch is immutable'); END;
+`,
+  },
+  {
+    version: 58,
+    sql: `
+-- final_evidence_digest is a content digest. Independent trees with the same
+-- final finding set (especially []) legitimately share it; tree identity is
+-- carried by the primary key and accepted_adjudication_digest instead.
+-- final_evidence_digest v2 is domain-bound to tree and engine identity in the
+-- repository boundary. The existing UNIQUE constraint therefore remains a
+-- useful corruption fence even when independent trees have identical findings.
+SELECT 1;
+`,
+  },
+  {
+    version: 59,
+    sql: `
+-- v54 predated immutable admission receipts and omitted ADMITTED trees that
+-- crashed before launch material registration. They have no repair authority.
+INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at)
+SELECT lower(hex(randomblob(16))), tree.repository_id, 'review.tree.repair.material_failed', tree.id,
+  json_object('custody', 'legacy_custody_unknown', 'reason', 'admitted_launch_material_absent'), CURRENT_TIMESTAMP
+FROM review_agent_trees_v2 tree
+WHERE tree.state = 'ADMITTED'
+  AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id);
+INSERT INTO review_tree_execution_fences_v1 (tree_id, fence, terminal_kind, updated_at)
+SELECT tree.id, 1, 'owner_confirmation', CURRENT_TIMESTAMP
+FROM review_agent_trees_v2 tree
+WHERE tree.state = 'ADMITTED'
+  AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
+ON CONFLICT(tree_id) DO UPDATE SET fence = review_tree_execution_fences_v1.fence + 1,
+  terminal_kind = COALESCE(review_tree_execution_fences_v1.terminal_kind, 'owner_confirmation'), updated_at = excluded.updated_at;
+UPDATE review_jobs SET state = 'FAILED', finished_at = CURRENT_TIMESTAMP, error = 'legacy_custody_unknown',
+  completion_code = 'legacy_custody_unknown', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+WHERE state IN ('QUEUED','RUNNING') AND id IN (
+  SELECT owner.job_id FROM review_tree_job_owners_v1 owner JOIN review_agent_trees_v2 tree ON tree.id = owner.tree_id
+  WHERE tree.state = 'ADMITTED' AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
+);
+`,
+  },
+  {
+    version: 60,
+    sql: `
+-- One immutable semantic tree may be published again only under a materially
+-- new evidence/request epoch. Preserve every historical binding and move the
+-- tree's pointer to the newest pending binding instead of rewriting history.
+DROP TRIGGER review_agent_trees_v2_publication_binding;
+ALTER TABLE review_tree_publication_intents_v2 RENAME TO review_tree_publication_intents_v2_old;
+CREATE TABLE review_tree_publication_intents_v2 (
+  id TEXT PRIMARY KEY,
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE CASCADE,
+  authority_digest TEXT NOT NULL CHECK (length(authority_digest) = 64 AND authority_digest NOT GLOB '*[^0-9a-f]*' AND authority_digest = lower(authority_digest)),
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  accepted_synthesis_digest TEXT NOT NULL CHECK (length(accepted_synthesis_digest) = 64 AND accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*' AND accepted_synthesis_digest = lower(accepted_synthesis_digest)),
+  evidence_epoch TEXT NOT NULL,
+  request_epoch TEXT,
+  ci_fingerprint TEXT,
+  description_identity_json TEXT,
+  action_key TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','COMPLETED','RELEASED')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+INSERT INTO review_tree_publication_intents_v2 SELECT * FROM review_tree_publication_intents_v2_old;
+DROP TABLE review_tree_publication_intents_v2_old;
+CREATE UNIQUE INDEX review_tree_publication_intents_v2_live_action
+  ON review_tree_publication_intents_v2(action_key) WHERE state <> 'RELEASED';
+CREATE TRIGGER review_agent_trees_v2_publication_binding
+BEFORE UPDATE OF state ON review_agent_trees_v2
+WHEN NEW.state IN ('FINALIZING','COMPLETED') AND NOT EXISTS (
+  SELECT 1 FROM review_tree_publication_intents_v2 i
+  WHERE i.id = NEW.publication_intent_id AND i.tree_id = NEW.id
+    AND i.authority_digest = NEW.authority_digest AND i.snapshot_digest = NEW.snapshot_digest
+    AND i.accepted_synthesis_digest = NEW.accepted_synthesis_digest
+    AND (NEW.state <> 'COMPLETED' OR i.state = 'COMPLETED')
+)
+BEGIN SELECT RAISE(ABORT, 'review tree publication intent does not match tree identity'); END;
+CREATE TRIGGER review_owner_cannot_create_tree_intent_v1 BEFORE INSERT ON review_tree_publication_intents_v2
+WHEN EXISTS (SELECT 1 FROM review_owner_confirmations_v1 o WHERE o.tree_id = NEW.tree_id)
+BEGIN SELECT RAISE(ABORT, 'owner confirmation cannot create publication intent'); END;
+
+-- A v59 controller could confirm the remote action and then fail while trying
+-- to complete a reused FINALIZING tree through its historical binding. Repair
+-- only exact confirmed action/source tuples; this path never performs a POST.
+INSERT OR IGNORE INTO review_tree_publication_intents_v2
+  (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
+SELECT 'reuse:' || publication.id, tree.id, tree.authority_digest, tree.snapshot_digest, tree.accepted_synthesis_digest,
+  publication.evidence_epoch, publication.request_epoch, publication.ci_fingerprint,
+  json_object('observedDescriptionDigest', publication.observed_description_digest, 'projectionDigest', publication.projection_digest, 'descriptionSnapshotKey', publication.description_snapshot_key),
+  publication.action_key, 'COMPLETED', actions.confirmed_at, actions.confirmed_at
+FROM review_agent_trees_v2 tree
+JOIN review_publication_intents publication ON publication.source_tree_id = tree.id
+  AND publication.source_snapshot_digest = tree.snapshot_digest
+  AND publication.accepted_synthesis_digest = tree.accepted_synthesis_digest
+JOIN action_reservations actions ON actions.publication_intent_id = publication.id
+  AND actions.state = 'CONFIRMED' AND actions.confirmed_at IS NOT NULL
+WHERE tree.state = 'FINALIZING' AND publication.state = 'CONFIRMED' AND publication.channel = 'review'
+  AND NOT EXISTS (
+    SELECT 1 FROM action_reservations newer_actions
+    JOIN review_publication_intents newer_publication ON newer_publication.id = newer_actions.publication_intent_id
+    WHERE newer_publication.source_tree_id = tree.id AND newer_actions.state = 'CONFIRMED'
+      AND newer_actions.confirmed_at > actions.confirmed_at
+  );
+UPDATE review_agent_trees_v2
+SET publication_intent_id = (
+  SELECT 'reuse:' || publication.id FROM review_publication_intents publication
+  JOIN action_reservations actions ON actions.publication_intent_id = publication.id
+  WHERE publication.source_tree_id = review_agent_trees_v2.id AND publication.state = 'CONFIRMED' AND actions.state = 'CONFIRMED'
+  ORDER BY actions.confirmed_at DESC LIMIT 1
+), updated_at = CURRENT_TIMESTAMP
+WHERE state = 'FINALIZING' AND EXISTS (
+  SELECT 1 FROM review_tree_publication_intents_v2 binding
+  WHERE binding.id = (
+    SELECT 'reuse:' || publication.id FROM review_publication_intents publication
+    JOIN action_reservations actions ON actions.publication_intent_id = publication.id
+    WHERE publication.source_tree_id = review_agent_trees_v2.id AND publication.state = 'CONFIRMED' AND actions.state = 'CONFIRMED'
+    ORDER BY actions.confirmed_at DESC LIMIT 1
+  ) AND binding.state = 'COMPLETED'
+);
+UPDATE review_tree_adjudication_states_v1 SET state = 'COMPLETED', updated_at = CURRENT_TIMESTAMP
+WHERE state = 'FINALIZING' AND tree_id IN (
+  SELECT tree.id FROM review_agent_trees_v2 tree JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
+  WHERE tree.state = 'FINALIZING' AND binding.state = 'COMPLETED'
+);
+UPDATE review_agent_trees_v2 SET state = 'COMPLETED', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE state = 'FINALIZING' AND EXISTS (
+  SELECT 1 FROM review_tree_publication_intents_v2 binding
+  WHERE binding.id = review_agent_trees_v2.publication_intent_id AND binding.tree_id = review_agent_trees_v2.id AND binding.state = 'COMPLETED'
+);
+UPDATE review_jobs SET state = 'COMPLETED', error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL,
+  lease_expires_at = NULL, claim_token = NULL, finished_at = COALESCE((
+    SELECT actions.confirmed_at FROM action_reservations actions
+    JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id
+    WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch = review_jobs.evidence_epoch
+      AND actions.state = 'CONFIRMED' AND publication.source_tree_id IN (
+        SELECT owner.tree_id FROM review_tree_job_owners_v1 owner WHERE owner.job_id = review_jobs.id AND owner.evidence_epoch = review_jobs.evidence_epoch
+      ) ORDER BY actions.confirmed_at DESC LIMIT 1
+  ), CURRENT_TIMESTAMP)
+WHERE state IN ('FAILED','CANCELLED') AND EXISTS (
+  SELECT 1 FROM action_reservations actions
+  JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id
+  JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id AND tree.state = 'COMPLETED'
+  WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch = review_jobs.evidence_epoch AND actions.state = 'CONFIRMED'
+);
+UPDATE review_runs SET state = 'COMPLETED', error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_confirmed',
+  phase = 'publication', verdict = (
+    SELECT publication.verdict FROM action_reservations actions
+    JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id
+    WHERE actions.owner_job_id = review_runs.job_id AND actions.owner_job_epoch = review_runs.evidence_epoch AND actions.state = 'CONFIRMED'
+    ORDER BY actions.confirmed_at DESC LIMIT 1
+  ), finished_at = COALESCE((
+    SELECT actions.confirmed_at FROM action_reservations actions
+    WHERE actions.owner_job_id = review_runs.job_id AND actions.owner_job_epoch = review_runs.evidence_epoch AND actions.state = 'CONFIRMED'
+    ORDER BY actions.confirmed_at DESC LIMIT 1
+  ), CURRENT_TIMESTAMP)
+WHERE id = (SELECT latest.id FROM review_runs latest WHERE latest.job_id = review_runs.job_id ORDER BY latest.attempt DESC LIMIT 1)
+  AND EXISTS (SELECT 1 FROM review_jobs jobs WHERE jobs.id = review_runs.job_id AND jobs.state = 'COMPLETED' AND jobs.completion_code = 'completed_publication');
+`,
+  },
+  {
+    version: 61,
+    sql: `
+-- Recover an exact confirmed action that reached GitHub after v60 but whose
+-- controller exited before completing its current native binding and owner.
+UPDATE review_tree_publication_intents_v2 AS binding SET state = 'COMPLETED', updated_at = CURRENT_TIMESTAMP
+WHERE binding.state = 'PENDING' AND EXISTS (
+  SELECT 1 FROM review_agent_trees_v2 tree
+  JOIN review_publication_intents publication ON publication.source_tree_id = tree.id
+    AND publication.source_snapshot_digest = tree.snapshot_digest
+    AND publication.accepted_synthesis_digest = tree.accepted_synthesis_digest
+  JOIN action_reservations actions ON actions.publication_intent_id = publication.id
+  WHERE tree.publication_intent_id = binding.id AND tree.state = 'FINALIZING'
+    AND publication.state = 'CONFIRMED' AND actions.state = 'CONFIRMED'
+    AND actions.identity_digest = publication.identity_digest
+    AND actions.action_key = publication.action_key
+    AND binding.tree_id = tree.id
+    AND binding.authority_digest = tree.authority_digest
+    AND binding.snapshot_digest = tree.snapshot_digest
+    AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+    AND publication.evidence_epoch = binding.evidence_epoch
+    AND publication.request_epoch IS binding.request_epoch
+    AND publication.ci_fingerprint IS binding.ci_fingerprint
+    AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+    AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+    AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+    AND binding.action_key = publication.action_key
+    AND EXISTS (
+      SELECT 1 FROM review_tree_job_owners_v1 owner
+      WHERE owner.tree_id = tree.id AND owner.job_id = actions.owner_job_id
+        AND owner.evidence_epoch = actions.owner_job_epoch
+        AND owner.claim_token = actions.owner_claim_token
+    )
+);
+UPDATE review_tree_adjudication_states_v1 SET state = 'COMPLETED', updated_at = CURRENT_TIMESTAMP
+WHERE state = 'FINALIZING' AND tree_id IN (
+  SELECT tree.id FROM review_agent_trees_v2 tree JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
+  WHERE tree.state = 'FINALIZING' AND binding.state = 'COMPLETED'
+);
+UPDATE review_agent_trees_v2 SET state = 'COMPLETED', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE state = 'FINALIZING' AND EXISTS (
+  SELECT 1 FROM review_tree_publication_intents_v2 binding
+  WHERE binding.id = review_agent_trees_v2.publication_intent_id AND binding.tree_id = review_agent_trees_v2.id AND binding.state = 'COMPLETED'
+);
+UPDATE review_jobs SET state = 'COMPLETED', error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL,
+  lease_expires_at = NULL, claim_token = NULL, finished_at = COALESCE((
+    SELECT actions.confirmed_at FROM action_reservations actions
+    JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id
+    JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id AND tree.state = 'COMPLETED'
+    JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
+    WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch = review_jobs.evidence_epoch AND actions.state = 'CONFIRMED'
+      AND actions.identity_digest = publication.identity_digest AND actions.action_key = publication.action_key
+      AND publication.source_snapshot_digest = tree.snapshot_digest AND publication.accepted_synthesis_digest = tree.accepted_synthesis_digest
+      AND tree.publication_intent_id = binding.id AND binding.tree_id = tree.id
+      AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+      AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+      AND binding.evidence_epoch = publication.evidence_epoch AND binding.request_epoch IS publication.request_epoch
+      AND binding.ci_fingerprint IS publication.ci_fingerprint
+      AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+      AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+      AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+      AND binding.action_key = publication.action_key
+      AND EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner WHERE owner.tree_id = tree.id AND owner.job_id = review_jobs.id AND owner.evidence_epoch = review_jobs.evidence_epoch AND owner.claim_token = actions.owner_claim_token)
+    ORDER BY actions.confirmed_at DESC LIMIT 1
+  ), CURRENT_TIMESTAMP)
+WHERE state IN ('RUNNING','FAILED','CANCELLED') AND EXISTS (
+  SELECT 1 FROM action_reservations actions
+  JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id
+  JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id AND tree.state = 'COMPLETED'
+  JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
+  WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch = review_jobs.evidence_epoch AND actions.state = 'CONFIRMED'
+    AND actions.identity_digest = publication.identity_digest AND actions.action_key = publication.action_key
+    AND publication.source_snapshot_digest = tree.snapshot_digest AND publication.accepted_synthesis_digest = tree.accepted_synthesis_digest
+    AND binding.tree_id = tree.id AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+    AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest AND binding.state = 'COMPLETED'
+    AND binding.evidence_epoch = publication.evidence_epoch AND binding.request_epoch IS publication.request_epoch
+    AND binding.ci_fingerprint IS publication.ci_fingerprint
+    AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+    AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+    AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+    AND binding.action_key = publication.action_key
+    AND EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner WHERE owner.tree_id = tree.id AND owner.job_id = review_jobs.id AND owner.evidence_epoch = review_jobs.evidence_epoch AND owner.claim_token = actions.owner_claim_token)
+);
+UPDATE review_runs SET state = 'COMPLETED', error = NULL, outcome_kind = 'completed_publication', outcome_code = 'completed_publication', phase = 'publication',
+  verdict = (SELECT publication.verdict FROM action_reservations actions JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id WHERE actions.owner_job_id = review_runs.job_id AND actions.owner_job_epoch = review_runs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC LIMIT 1),
+  finished_at = COALESCE((SELECT actions.confirmed_at FROM action_reservations actions WHERE actions.owner_job_id = review_runs.job_id AND actions.owner_job_epoch = review_runs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC LIMIT 1), CURRENT_TIMESTAMP)
+WHERE state IN ('RUNNING','FAILED','CANCELLED')
+  AND EXISTS (SELECT 1 FROM review_jobs jobs WHERE jobs.id = review_runs.job_id AND jobs.evidence_epoch = review_runs.evidence_epoch AND jobs.state = 'COMPLETED' AND jobs.completion_code = 'completed_publication')
+  AND EXISTS (
+    SELECT 1 FROM action_reservations actions
+    JOIN review_publication_intents publication ON publication.id = actions.publication_intent_id
+    JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id AND tree.state = 'COMPLETED'
+    JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id
+    WHERE actions.owner_job_id = review_runs.job_id AND actions.owner_job_epoch = review_runs.evidence_epoch AND actions.state = 'CONFIRMED'
+      AND actions.identity_digest = publication.identity_digest AND actions.action_key = publication.action_key
+      AND publication.source_snapshot_digest = tree.snapshot_digest AND publication.accepted_synthesis_digest = tree.accepted_synthesis_digest
+      AND binding.tree_id = tree.id AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+      AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest AND binding.state = 'COMPLETED'
+      AND binding.evidence_epoch = publication.evidence_epoch AND binding.request_epoch IS publication.request_epoch
+      AND binding.ci_fingerprint IS publication.ci_fingerprint
+      AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+      AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+      AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+      AND binding.action_key = publication.action_key
+      AND EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner WHERE owner.tree_id = tree.id AND owner.job_id = review_runs.job_id AND owner.evidence_epoch = review_runs.evidence_epoch AND owner.claim_token = actions.owner_claim_token)
+  );
+`,
+  },
+  {
+    version: 62,
+    sql: `
+-- Runtime/storage authority hardening release marker. Version 61 performs the
+-- exact confirmed-action repair; version 62 ensures already-v61 installations
+-- cannot be mistaken for this hardened runtime during operational rollout.
+SELECT 1;
+`,
+  },
+  {
+    version: 63,
+    sql: `
+UPDATE review_runs SET outcome_kind = 'completed_publication', outcome_code = 'completed_publication'
+WHERE outcome_kind = 'published' AND EXISTS (
+  SELECT 1 FROM review_jobs job WHERE job.id = review_runs.job_id
+    AND job.state = 'COMPLETED' AND job.completion_code = 'completed_publication'
+);
+UPDATE review_jobs SET state = 'FAILED', error = 'legacy_publication_authority_unknown',
+  completion_code = 'legacy_publication_authority_unknown'
+WHERE state = 'COMPLETED' AND completion_code = 'completed_publication' AND NOT EXISTS (
+  SELECT 1 FROM action_reservations action
+  JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
+  LEFT JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id
+  LEFT JOIN review_tree_publication_intents_v2 binding ON binding.tree_id = tree.id
+    AND binding.action_key = publication.action_key AND binding.evidence_epoch = publication.evidence_epoch
+    AND binding.request_epoch IS publication.request_epoch AND binding.ci_fingerprint IS publication.ci_fingerprint
+  WHERE action.owner_job_id = review_jobs.id AND action.owner_job_epoch = review_jobs.evidence_epoch
+    AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
+    AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key
+    AND (publication.source_tree_id IS NULL OR (
+      tree.state = 'COMPLETED' AND binding.state = 'COMPLETED' AND binding.tree_id = tree.id
+      AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+      AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+      AND binding.evidence_epoch = publication.evidence_epoch AND binding.request_epoch IS publication.request_epoch
+      AND binding.ci_fingerprint IS publication.ci_fingerprint AND binding.action_key = publication.action_key
+      AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+      AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+      AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+    ))
+    AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id = action.owner_claim_token
+      AND run.job_id = review_jobs.id AND run.evidence_epoch = review_jobs.evidence_epoch)
+);
+UPDATE review_runs SET state = 'FAILED', error = 'legacy_publication_authority_unknown',
+  outcome_kind = 'publication_reconciliation', outcome_code = 'legacy_publication_authority_unknown', phase = 'reconciliation'
+WHERE state = 'COMPLETED' AND EXISTS (
+  SELECT 1 FROM review_jobs job WHERE job.id = review_runs.job_id
+    AND job.state = 'FAILED' AND job.completion_code = 'legacy_publication_authority_unknown'
+);
+`,
+  },
+  {
+    version: 64,
+    sql: `
+INSERT INTO review_tree_publication_intents_v2
+  (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
+SELECT 'repair:' || publication.id, tree.id, tree.authority_digest, tree.snapshot_digest,
+  tree.accepted_synthesis_digest, publication.evidence_epoch, publication.request_epoch, publication.ci_fingerprint,
+  json_object('observedDescriptionDigest', publication.observed_description_digest,
+    'projectionDigest', publication.projection_digest,
+    'descriptionSnapshotKey', publication.description_snapshot_key),
+  publication.action_key, 'COMPLETED', COALESCE(action.confirmed_at, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP
+FROM review_publication_intents publication
+JOIN action_reservations action ON action.publication_intent_id = publication.id
+  AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key
+JOIN review_runs owner_run ON owner_run.id = action.owner_claim_token
+  AND owner_run.job_id = action.owner_job_id AND owner_run.evidence_epoch = action.owner_job_epoch
+JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id
+  AND tree.snapshot_digest = publication.source_snapshot_digest
+  AND tree.accepted_synthesis_digest = publication.accepted_synthesis_digest
+WHERE publication.channel = 'review' AND publication.state = 'CONFIRMED' AND action.state = 'CONFIRMED'
+  AND action.confirmed_at IS NOT NULL AND tree.state = 'COMPLETED'
+  AND NOT EXISTS (SELECT 1 FROM review_tree_publication_intents_v2 binding
+    WHERE binding.tree_id = tree.id AND binding.action_key = publication.action_key
+      AND binding.authority_digest = tree.authority_digest
+      AND binding.snapshot_digest = tree.snapshot_digest
+      AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+      AND binding.evidence_epoch = publication.evidence_epoch
+      AND binding.request_epoch IS publication.request_epoch
+      AND binding.ci_fingerprint IS publication.ci_fingerprint
+      AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+      AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+      AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key)
+ON CONFLICT(id) DO NOTHING;
+UPDATE review_agent_trees_v2 AS tree SET publication_intent_id = (
+  SELECT binding.id FROM review_tree_publication_intents_v2 binding
+  JOIN review_publication_intents publication ON publication.source_tree_id = tree.id
+    AND publication.action_key = binding.action_key AND publication.evidence_epoch = binding.evidence_epoch
+    AND publication.request_epoch IS binding.request_epoch AND publication.ci_fingerprint IS binding.ci_fingerprint
+  JOIN action_reservations action ON action.publication_intent_id = publication.id AND action.state = 'CONFIRMED'
+    AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key
+  WHERE binding.tree_id = tree.id AND binding.state = 'COMPLETED' AND publication.state = 'CONFIRMED'
+    AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+    AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+    AND publication.source_snapshot_digest = tree.snapshot_digest
+    AND publication.accepted_synthesis_digest = tree.accepted_synthesis_digest
+    AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+    AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+    AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+  ORDER BY action.confirmed_at DESC, action.id DESC LIMIT 1
+), updated_at = CURRENT_TIMESTAMP
+WHERE tree.state = 'COMPLETED' AND EXISTS (
+  SELECT 1 FROM review_tree_publication_intents_v2 binding
+  JOIN review_publication_intents publication ON publication.source_tree_id = tree.id AND publication.action_key = binding.action_key
+  JOIN action_reservations action ON action.publication_intent_id = publication.id AND action.state = 'CONFIRMED'
+    AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key
+  WHERE binding.tree_id = tree.id AND binding.state = 'COMPLETED' AND publication.state = 'CONFIRMED'
+    AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+    AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+    AND binding.evidence_epoch = publication.evidence_epoch AND binding.request_epoch IS publication.request_epoch
+    AND binding.ci_fingerprint IS publication.ci_fingerprint
+    AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+    AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+    AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+);
+CREATE TRIGGER review_tree_publication_binding_identity_immutable_v1 BEFORE UPDATE ON review_tree_publication_intents_v2
+WHEN OLD.id <> NEW.id OR OLD.tree_id <> NEW.tree_id OR OLD.authority_digest <> NEW.authority_digest
+  OR OLD.snapshot_digest <> NEW.snapshot_digest OR OLD.accepted_synthesis_digest <> NEW.accepted_synthesis_digest
+  OR OLD.evidence_epoch <> NEW.evidence_epoch OR OLD.request_epoch IS NOT NEW.request_epoch
+  OR OLD.ci_fingerprint IS NOT NEW.ci_fingerprint OR OLD.description_identity_json IS NOT NEW.description_identity_json
+  OR OLD.action_key <> NEW.action_key
+BEGIN SELECT RAISE(ABORT, 'review tree publication binding identity is immutable'); END;
+CREATE TRIGGER review_tree_publication_binding_state_monotonic_v1 BEFORE UPDATE ON review_tree_publication_intents_v2
+WHEN OLD.state <> NEW.state AND NOT (OLD.state = 'PENDING' AND NEW.state IN ('COMPLETED','RELEASED'))
+BEGIN SELECT RAISE(ABORT, 'review tree publication binding state is monotonic'); END;
+CREATE TRIGGER review_tree_publication_binding_no_delete_v1 BEFORE DELETE ON review_tree_publication_intents_v2
+BEGIN SELECT RAISE(ABORT, 'review tree publication bindings are append-only'); END;
+`,
+  },
+  {
+    version: 65,
+    sql: `
+UPDATE review_jobs AS job SET state = 'COMPLETED', error = NULL, completion_code = 'completed_publication'
+WHERE job.state = 'FAILED' AND job.completion_code = 'legacy_publication_authority_unknown' AND EXISTS (
+  SELECT 1 FROM action_reservations action
+  JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
+  LEFT JOIN review_agent_trees_v2 tree ON tree.id = publication.source_tree_id
+  LEFT JOIN review_tree_publication_intents_v2 binding ON binding.tree_id = tree.id
+    AND binding.action_key = publication.action_key AND binding.evidence_epoch = publication.evidence_epoch
+    AND binding.request_epoch IS publication.request_epoch AND binding.ci_fingerprint IS publication.ci_fingerprint
+  JOIN review_runs run ON run.id = action.owner_claim_token AND run.job_id = job.id AND run.evidence_epoch = job.evidence_epoch
+  WHERE action.owner_job_id = job.id AND action.owner_job_epoch = job.evidence_epoch
+    AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
+    AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key
+    AND (publication.source_tree_id IS NULL OR (
+      tree.state = 'COMPLETED' AND binding.state = 'COMPLETED'
+      AND binding.authority_digest = tree.authority_digest AND binding.snapshot_digest = tree.snapshot_digest
+      AND binding.accepted_synthesis_digest = tree.accepted_synthesis_digest
+      AND json_extract(binding.description_identity_json, '$.observedDescriptionDigest') = publication.observed_description_digest
+      AND json_extract(binding.description_identity_json, '$.projectionDigest') = publication.projection_digest
+      AND json_extract(binding.description_identity_json, '$.descriptionSnapshotKey') = publication.description_snapshot_key
+    ))
+);
+UPDATE review_runs AS run SET state = 'COMPLETED', error = NULL, outcome_kind = 'completed_publication',
+  outcome_code = CASE WHEN EXISTS (
+    SELECT 1 FROM action_reservations action WHERE action.owner_claim_token = run.id
+      AND json_extract(action.detail_json, '$.event') = 'post-confirmed'
+  ) THEN 'publication_confirmed' ELSE 'publication_reconciled' END,
+  phase = 'publication'
+WHERE run.state = 'FAILED' AND run.outcome_code = 'legacy_publication_authority_unknown'
+  AND EXISTS (SELECT 1 FROM review_jobs job WHERE job.id = run.job_id AND job.evidence_epoch = run.evidence_epoch
+    AND job.state = 'COMPLETED' AND job.completion_code = 'completed_publication');
+UPDATE review_runs SET outcome_code = 'publication_confirmed'
+WHERE outcome_kind = 'completed_publication' AND outcome_code = 'completed_publication';
+`,
+  },
+  {
+    version: 66,
+    sql: `
+UPDATE review_runs AS run SET state = 'FAILED', finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+  error = 'superseded_publication_continuation', outcome_kind = 'retryable_lane_runtime_failure',
+  outcome_code = 'superseded_publication_continuation', phase = 'publication'
+WHERE run.state = 'RUNNING' AND EXISTS (
+  SELECT 1 FROM review_jobs job WHERE job.id = run.job_id AND job.state = 'COMPLETED'
+    AND job.completion_code = 'completed_publication'
+) AND NOT EXISTS (
+  SELECT 1 FROM action_reservations action JOIN review_publication_intents publication
+    ON publication.id = action.publication_intent_id
+  WHERE action.owner_job_id = run.job_id AND action.owner_claim_token = run.id
+    AND action.owner_job_epoch = run.evidence_epoch AND action.state = 'CONFIRMED'
+    AND publication.state = 'CONFIRMED' AND action.identity_digest = publication.identity_digest
+    AND action.action_key = publication.action_key
+);
+UPDATE review_jobs AS job SET state = 'FAILED', error = 'legacy_publication_authority_unknown',
+  completion_code = 'legacy_publication_authority_unknown'
+WHERE job.state = 'COMPLETED' AND job.completion_code = 'completed_publication' AND EXISTS (
+  SELECT 1 FROM review_publication_intents publication
+  JOIN action_reservations action ON action.publication_intent_id = publication.id
+  JOIN review_tree_publication_intents_v2 binding ON binding.id = 'repair:' || publication.id
+  WHERE action.owner_job_id = job.id AND publication.source_tree_id = binding.tree_id
+    AND (publication.channel <> 'review' OR action.confirmed_at IS NULL
+      OR action.owner_job_epoch IS NULL OR action.owner_claim_token IS NULL
+      OR NOT EXISTS (SELECT 1 FROM review_runs run WHERE run.id = action.owner_claim_token
+        AND run.job_id = action.owner_job_id AND run.evidence_epoch = action.owner_job_epoch))
+);
+`,
+  },
+  {
+    version: 67,
+    sql: `
+UPDATE review_runs AS run SET
+  state = (SELECT job.state FROM review_jobs job WHERE job.id = run.job_id),
+  finished_at = COALESCE(finished_at, (SELECT job.finished_at FROM review_jobs job WHERE job.id = run.job_id), CURRENT_TIMESTAMP),
+  error = COALESCE(error, (SELECT job.error FROM review_jobs job WHERE job.id = run.job_id), 'orphan_run_terminalized'),
+  outcome_kind = COALESCE(outcome_kind, CASE (SELECT job.state FROM review_jobs job WHERE job.id = run.job_id)
+    WHEN 'CANCELLED' THEN 'claim_cancelled' ELSE 'retryable_lane_runtime_failure' END),
+  outcome_code = COALESCE(outcome_code, (SELECT job.completion_code FROM review_jobs job WHERE job.id = run.job_id), 'orphan_run_terminalized'),
+  phase = COALESCE(phase, 'operator')
+WHERE run.state = 'RUNNING' AND EXISTS (
+  SELECT 1 FROM review_jobs job WHERE job.id = run.job_id
+    AND job.state IN ('COMPLETED','FAILED','CANCELLED')
+    AND NOT (job.state = 'RUNNING' AND job.claim_token = run.id AND job.evidence_epoch = run.evidence_epoch)
+);
+UPDATE review_tree_adjudication_states_v1 SET state = 'FAILED', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE tree_id IN (
+  SELECT tree.id FROM review_agent_trees_v2 tree
+  WHERE tree.state NOT IN ('COMPLETED','FAILED','CANCELLED')
+    AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
+    AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner JOIN review_jobs job ON job.id = owner.job_id
+      WHERE owner.tree_id = tree.id AND job.state IN ('QUEUED','RUNNING'))
+);
+UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = CURRENT_TIMESTAMP
+WHERE state = 'PENDING' AND tree_id IN (
+  SELECT tree.id FROM review_agent_trees_v2 tree
+  WHERE tree.state NOT IN ('COMPLETED','FAILED','CANCELLED')
+    AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
+    AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner JOIN review_jobs job ON job.id = owner.job_id
+      WHERE owner.tree_id = tree.id AND job.state IN ('QUEUED','RUNNING'))
+);
+UPDATE review_agent_trees_v2 AS tree SET state = 'FAILED', failure_code = 'legacy_custody_unknown',
+  publication_intent_id = NULL, accepted_synthesis_digest = NULL,
+  master_session_id = COALESCE(master_session_id, 'legacy-custody-unknown'),
+  state_path = COALESCE(state_path, '/legacy-custody-unknown/' || id),
+  lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE tree.state NOT IN ('COMPLETED','FAILED','CANCELLED')
+  AND NOT EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = tree.id)
+  AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 owner JOIN review_jobs job ON job.id = owner.job_id
+    WHERE owner.tree_id = tree.id AND job.state IN ('QUEUED','RUNNING'));
+`,
+  },
 ];
+/*
+-- Content-addressed canonical snapshot bytes are independent of launch JSON
+-- and checkout paths. The 64MiB bound covers the current 16MiB decoded file
+-- Content-addressed canonical snapshot bytes are independent of launch JSON
+-- and checkout paths. The 64MiB bound covers the current 16MiB decoded file
+*/

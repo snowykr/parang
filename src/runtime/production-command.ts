@@ -103,7 +103,10 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   }
 }
 export function passed(checks: readonly { readonly bucket: string }[]): boolean { return checks.length > 0 && checks.every(isPassed); }
-export function isPassed(check: { readonly bucket: string }): boolean { return check.bucket === "pass" || check.bucket === "PASS"; }
+/** GitHub treats successful, neutral, and skipped terminal check runs as non-failing CI authority. */
+export function isPassed(check: { readonly bucket: string }): boolean {
+  return check.bucket === "pass" || check.bucket === "PASS" || check.bucket === "skipping" || check.bucket === "SKIPPING";
+}
 type CiCheck = Readonly<{ readonly name: string; readonly state: string; readonly bucket: string; readonly needsHuman?: boolean }>;
 type CiPolicy = Readonly<{ readonly requirePassedCi?: boolean; readonly requiredCiChecks?: readonly string[] }>;
 export function ciAuthorizationFingerprint(

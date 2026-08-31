@@ -50,6 +50,11 @@ export async function runOneReview(
         else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail);
       } else if (result.completion.kind === "completed_publication") {
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
+      } else if (result.completion.code === "continuation_assigned") {
+        // Exit reconciliation has durably assigned same-tree custody to this
+        // exact live owner. Finalizing here would make the repair unbindable.
+        // Only a terminal repair receipt may finalize the owner job.
+        return true;
       } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
       } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.retry === "controller") {

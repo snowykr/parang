@@ -436,6 +436,7 @@ test("exact-head authority ignores old-head reviews and remains idempotent for t
   const head = "b".repeat(40);
   const requestEpoch = "2026-08-24T14:50:19Z";
   expect(resolveReviewRequestAuthority({
+    repositoryIdentity: "acme/widget",
     viewerLogin: "snowykr",
     pullRequestNumber: 4922,
     headSha: head,
@@ -445,9 +446,36 @@ test("exact-head authority ignores old-head reviews and remains idempotent for t
   })).toEqual({ kind: "requested", requestEpoch, reason: "no_current_head_review" });
 });
 
+test("exact-head authority accepts a direct assignment when GitHub omits its timeline event", () => {
+  const head = "b".repeat(40);
+  const base = {
+    repositoryIdentity: "acme/widget",
+    viewerLogin: "snowykr",
+    pullRequestNumber: 7,
+    headSha: head,
+    requestedPullRequests: [{ number: 7, headSha: head, baseSha: "c".repeat(40), requestedReviewers: ["snowykr"] }],
+    requests: [],
+  } as const;
+  const assignedWithoutEvent = resolveReviewRequestAuthority({ ...base, reviews: [] });
+  expect(assignedWithoutEvent).toEqual({
+    kind: "requested",
+    requestEpoch: "1970-01-01T00:00:00.05354606779474172477Z",
+    reason: "assigned_without_request_event",
+  });
+  expect(resolveReviewRequestAuthority({ ...base, reviews: [] })).toEqual(assignedWithoutEvent);
+  expect(resolveReviewRequestAuthority({ ...base, repositoryIdentity: "acme/other", reviews: [] })).not.toEqual(assignedWithoutEvent);
+  const otherHead = "d".repeat(40);
+  expect(resolveReviewRequestAuthority({ ...base, headSha: otherHead, requestedPullRequests: [{ ...base.requestedPullRequests[0], headSha: otherHead }], reviews: [] })).not.toEqual(assignedWithoutEvent);
+  expect(resolveReviewRequestAuthority({
+    ...base,
+    reviews: [{ id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" }],
+  })).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+});
+
 test("exact-head authority suppresses an effective review, reopens after a newer request, and honors latest dismissal", () => {
   const head = "b".repeat(40);
   const base = {
+    repositoryIdentity: "acme/widget",
     viewerLogin: "snowykr",
     pullRequestNumber: 7,
     headSha: head,
@@ -467,6 +495,7 @@ test("exact-head authority suppresses an effective review, reopens after a newer
 test("exact-head authority requires direct viewer assignment", () => {
   const head = "b".repeat(40);
   const input = {
+    repositoryIdentity: "acme/widget",
     viewerLogin: "snowykr",
     pullRequestNumber: 7,
     headSha: head,

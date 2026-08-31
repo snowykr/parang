@@ -26,20 +26,119 @@ export type ReviewFactSnapshotV1 = Readonly<{
   readonly digest: string;
 }>;
 
-export function createReviewFactSnapshotV1(input: Omit<ReviewFactSnapshotV1, "schemaVersion" | "digest">): ReviewFactSnapshotV1 {
-  if (!input.generation || input.diff.byteLength > 8_388_608 || input.files.size > 1_000) throw new TypeError("review fact snapshot exceeds authority bounds");
-  for (const [path, bytes] of input.files) {
-    if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]{1,4096}$/.test(path) || bytes.byteLength > 8_388_608) throw new TypeError("review fact snapshot contains an invalid file path or size");
+// 16 MiB of changed blobs plus an 8 MiB diff expand to roughly 32 MiB in base64.
+const MAX_SNAPSHOT_BYTES_V1 = 41_943_040;
+const MAX_SNAPSHOT_FILES_V1 = 1_000;
+const MAX_SNAPSHOT_FILE_BYTES_V1 = 8_388_608;
+const MAX_SNAPSHOT_TOTAL_FILE_BYTES_V1 = 16_777_216;
+const MAX_SNAPSHOT_PATH_BYTES_V1 = 4_096;
+const shaPattern = /^[0-9a-f]{40,64}$/i;
+const digestPattern = /^[0-9a-f]{64}$/;
+const snapshotPathPattern = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?:\/|$))[^\0]{1,4096}$/;
+
+type EncodedReviewFactSnapshotV1 = Readonly<{
+  readonly schemaVersion: 1;
+  readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewPolicyId: string | null;
+  readonly reviewConfigId: string | null;
+  readonly generation: string;
+  readonly manifest: JsonValue;
+  readonly diff: string;
+  readonly files: readonly (readonly [string, string])[];
+  readonly ciSummary: JsonValue;
+  readonly prMetadata: JsonValue;
+  readonly intentProjection: JsonValue | null;
+  readonly digest: string;
+}>;
+
+function compareSnapshotPaths(left: string, right: string): number {
+  // Kept aligned with the V1 digest domain established before durable custody.
+  return left.localeCompare(right);
+}
+
+function validateSnapshotPath(path: string): void {
+  if (!snapshotPathPattern.test(path) || Buffer.byteLength(path) > MAX_SNAPSHOT_PATH_BYTES_V1) throw new TypeError("review fact snapshot contains an invalid file path");
+}
+
+function validateSnapshotInput(input: Omit<ReviewFactSnapshotV1, "schemaVersion" | "digest">): void {
+  if (typeof input.repository.owner !== "string" || !input.repository.owner || typeof input.repository.name !== "string" || !input.repository.name || !Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1 ||
+    typeof input.headSha !== "string" || !shaPattern.test(input.headSha) || typeof input.baseSha !== "string" || !shaPattern.test(input.baseSha) || typeof input.generation !== "string" || !input.generation || !(input.diff instanceof Uint8Array) || input.diff.byteLength > MAX_SNAPSHOT_FILE_BYTES_V1 || !(input.files instanceof Map) || input.files.size > MAX_SNAPSHOT_FILES_V1 ||
+    (input.reviewPolicyId !== undefined && typeof input.reviewPolicyId !== "string") || (input.reviewConfigId !== undefined && typeof input.reviewConfigId !== "string")) {
+    throw new TypeError("review fact snapshot exceeds authority bounds");
   }
-  const digest = sha256Hex(canonicalizeJson({
-    schemaVersion: 1, repository: input.repository, pullRequestNumber: input.pullRequestNumber,
+  let totalFileBytes = 0;
+  for (const [path, bytes] of input.files) {
+    validateSnapshotPath(path);
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_SNAPSHOT_FILE_BYTES_V1) throw new TypeError("review fact snapshot contains an invalid file size");
+    totalFileBytes += bytes.byteLength;
+    if (totalFileBytes > MAX_SNAPSHOT_TOTAL_FILE_BYTES_V1) throw new TypeError("review fact snapshot exceeds authority bounds");
+  }
+  canonicalizeJson(input.manifest);
+  canonicalizeJson(input.ciSummary);
+  canonicalizeJson(input.prMetadata);
+  if (input.intentProjection !== undefined) canonicalizeJson(input.intentProjection as unknown as JsonValue);
+}
+
+function snapshotPayload(input: Omit<ReviewFactSnapshotV1, "schemaVersion" | "digest">): Omit<EncodedReviewFactSnapshotV1, "digest"> {
+  return {
+    schemaVersion: 1, repository: { owner: input.repository.owner, name: input.repository.name }, pullRequestNumber: input.pullRequestNumber,
     headSha: input.headSha, baseSha: input.baseSha, reviewPolicyId: input.reviewPolicyId ?? null,
     reviewConfigId: input.reviewConfigId ?? null, generation: input.generation, manifest: input.manifest,
     diff: Buffer.from(input.diff).toString("base64"),
-    files: [...input.files].sort(([a], [b]) => a.localeCompare(b)).map(([path, bytes]) => [path, Buffer.from(bytes).toString("base64")]),
-    ciSummary: input.ciSummary, prMetadata: input.prMetadata, intentProjection: input.intentProjection ?? null,
-  } as unknown as JsonValue));
+    files: [...input.files].sort(([a], [b]) => compareSnapshotPaths(a, b)).map(([path, bytes]) => [path, Buffer.from(bytes).toString("base64")] as const),
+    ciSummary: input.ciSummary, prMetadata: input.prMetadata, intentProjection: input.intentProjection === undefined ? null : input.intentProjection as unknown as JsonValue,
+  };
+}
+
+export function createReviewFactSnapshotV1(input: Omit<ReviewFactSnapshotV1, "schemaVersion" | "digest">): ReviewFactSnapshotV1 {
+  validateSnapshotInput(input);
+  const digest = sha256Hex(canonicalizeJson(snapshotPayload(input) as unknown as JsonValue));
   return Object.freeze({ ...input, schemaVersion: 1, diff: new Uint8Array(input.diff), files: new Map([...input.files].map(([path, bytes]) => [path, new Uint8Array(bytes)])), digest });
+}
+
+/** Canonical durable representation. Its bytes, including field and map order, are part of the digest authority. */
+export function encodeReviewFactSnapshotV1(snapshot: ReviewFactSnapshotV1): Uint8Array {
+  const rebuilt = createReviewFactSnapshotV1(snapshot);
+  if (rebuilt.digest !== snapshot.digest) throw new TypeError("review fact snapshot digest does not authenticate its contents");
+  const encoded = { ...snapshotPayload(rebuilt), digest: rebuilt.digest } as EncodedReviewFactSnapshotV1;
+  const bytes = new TextEncoder().encode(canonicalizeJson(encoded as unknown as JsonValue));
+  if (bytes.byteLength > MAX_SNAPSHOT_BYTES_V1) throw new TypeError("encoded review fact snapshot exceeds authority bounds");
+  return bytes;
+}
+
+/** Decodes only the single canonical durable representation and reconstructs immutable validated bytes/maps. */
+export function decodeReviewFactSnapshotV1(bytes: Uint8Array): ReviewFactSnapshotV1 {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_SNAPSHOT_BYTES_V1) throw new TypeError("encoded review fact snapshot exceeds authority bounds");
+  let text: string;
+  let value: unknown;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); value = JSON.parse(text); } catch { throw new TypeError("encoded review fact snapshot is not valid UTF-8 JSON"); }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new TypeError("encoded review fact snapshot has an invalid shape");
+  const record = value as Record<string, unknown>;
+  const allowed = ["schemaVersion", "repository", "pullRequestNumber", "headSha", "baseSha", "reviewPolicyId", "reviewConfigId", "generation", "manifest", "diff", "files", "ciSummary", "prMetadata", "intentProjection", "digest"];
+  if (Object.keys(record).length !== allowed.length || Object.keys(record).some((key) => !allowed.includes(key)) || record.schemaVersion !== 1 || typeof record.digest !== "string" || !digestPattern.test(record.digest)) throw new TypeError("encoded review fact snapshot has an invalid shape");
+  const repository = record.repository;
+  if (repository === null || typeof repository !== "object" || Array.isArray(repository) || typeof (repository as Record<string, unknown>).owner !== "string" || typeof (repository as Record<string, unknown>).name !== "string") throw new TypeError("encoded review fact snapshot has an invalid repository");
+  if (!Array.isArray(record.files) || typeof record.diff !== "string" || (record.reviewPolicyId !== null && typeof record.reviewPolicyId !== "string") || (record.reviewConfigId !== null && typeof record.reviewConfigId !== "string") || (record.intentProjection !== null && (typeof record.intentProjection !== "object" || record.intentProjection === null))) throw new TypeError("encoded review fact snapshot has an invalid payload");
+  const decodeBase64 = (encoded: string): Uint8Array => {
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) throw new TypeError("encoded review fact snapshot has invalid base64");
+    const decoded = new Uint8Array(Buffer.from(encoded, "base64"));
+    if (Buffer.from(decoded).toString("base64") !== encoded) throw new TypeError("encoded review fact snapshot has noncanonical base64");
+    return decoded;
+  };
+  const files = new Map<string, Uint8Array>();
+  let previous: string | undefined;
+  for (const item of record.files) {
+    if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== "string" || typeof item[1] !== "string" || (previous !== undefined && compareSnapshotPaths(previous, item[0]) >= 0)) throw new TypeError("encoded review fact snapshot has unordered files");
+    validateSnapshotPath(item[0]);
+    files.set(item[0], decodeBase64(item[1]));
+    previous = item[0];
+  }
+  const snapshot = createReviewFactSnapshotV1({ repository: repository as { readonly owner: string; readonly name: string }, pullRequestNumber: record.pullRequestNumber as number, headSha: record.headSha as string, baseSha: record.baseSha as string, ...(record.reviewPolicyId === null ? {} : { reviewPolicyId: record.reviewPolicyId as string }), ...(record.reviewConfigId === null ? {} : { reviewConfigId: record.reviewConfigId as string }), generation: record.generation as string, manifest: record.manifest as JsonValue, diff: decodeBase64(record.diff), files, ciSummary: record.ciSummary as JsonValue, prMetadata: record.prMetadata as JsonValue, ...(record.intentProjection === null ? {} : { intentProjection: record.intentProjection as PullRequestIntentProjectionV1 }) });
+  if (snapshot.digest !== record.digest || new TextDecoder().decode(encodeReviewFactSnapshotV1(snapshot)) !== text) throw new TypeError("encoded review fact snapshot is corrupt or noncanonical");
+  return snapshot;
 }
 
 export interface GjcLaneReadRequest {
