@@ -1,4 +1,4 @@
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { REVIEW_TREE_LANES_V2, type ReviewTreeLaneV2 } from "../storage/repository-types.js";
 
 export const GJC_LANE_SYSTEM_PROMPT =
@@ -32,6 +32,8 @@ export const GJC_NATIVE_LANE_PROMPT_BINDING_V2 = Object.freeze({
   lanes: [...REVIEW_TREE_LANES_V2],
   system: GJC_NATIVE_LANE_SYSTEM_PROMPT_V2,
   tasks: GJC_NATIVE_LANE_TASKS_V2,
+  assignedAxisPrefix: " Assigned axis ",
+  taskSeparator: ": ",
   evidenceContract: "brokered-full-diff-exact-head-v1",
 });
 
@@ -41,7 +43,13 @@ export const GJC_NATIVE_LANE_PROMPT_DIGEST_V2 = sha256Hex(
 
 export function composeGjcNativeLanePromptV2(lane: ReviewTreeLaneV2): string {
   if (!REVIEW_TREE_LANES_V2.includes(lane)) throw new Error("native review lane must be A1 through A5");
-  return `${GJC_NATIVE_LANE_SYSTEM_PROMPT_V2} Assigned axis ${lane}: ${GJC_NATIVE_LANE_TASKS_V2[lane]}`;
+  return [
+    GJC_NATIVE_LANE_PROMPT_BINDING_V2.system,
+    GJC_NATIVE_LANE_PROMPT_BINDING_V2.assignedAxisPrefix,
+    lane,
+    GJC_NATIVE_LANE_PROMPT_BINDING_V2.taskSeparator,
+    GJC_NATIVE_LANE_PROMPT_BINDING_V2.tasks[lane],
+  ].join("");
 }
 
 const COMMON_LANE_FACT_OPERATIONS = ["manifest", "read_diff", "read_file", "ci_summary", "pr_metadata"] as const;

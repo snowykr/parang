@@ -371,6 +371,15 @@ describe("native review tree worker", () => {
     expect(prompt).toContain("do not suppress a finding merely because");
     expect(prompt).not.toContain("never a second reviewer");
     expect(prompt).not.toContain("Never create a finding");
+    expect(prompt).toBe(
+      [
+        GJC_NATIVE_LANE_PROMPT_BINDING_V2.system,
+        GJC_NATIVE_LANE_PROMPT_BINDING_V2.assignedAxisPrefix,
+        "A2",
+        GJC_NATIVE_LANE_PROMPT_BINDING_V2.taskSeparator,
+        GJC_NATIVE_LANE_PROMPT_BINDING_V2.tasks.A2,
+      ].join(""),
+    );
     expect(GJC_NATIVE_LANE_PROMPT_DIGEST_V2).toBe(
       sha256Hex(canonicalizeJson(GJC_NATIVE_LANE_PROMPT_BINDING_V2 as unknown as JsonValue)),
     );
