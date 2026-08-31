@@ -17,6 +17,8 @@ import {
   GJC_REVIEW_TREE_LANE_AGENT_NAME_V2,
   GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2,
   GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2,
+  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
+  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2,
   isEmptyHostAdjudicationRequestV1,
   type LaneSemanticResultV1,
   planGjcReviewTreeChildAttachmentV2,
@@ -374,6 +376,10 @@ describe("native review tree worker", () => {
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("evidence_does_not_establish_defect");
     expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain(
       "A scope or intent mismatch backed only by diff_hunk evidence must be rejected",
+    );
+    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2.adjudication.dispositionPolicy).toBe("semantic_evidence_v2");
+    expect(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2).toBe(
+      sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2 as unknown as JsonValue)),
     );
   });
 

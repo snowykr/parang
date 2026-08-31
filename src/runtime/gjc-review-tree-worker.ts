@@ -338,18 +338,18 @@ export const GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2 = Object.freeze({
 });
 
 /** Canonical tool/output schema binding included in EngineBindingV1. */
-export const GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V1 = Object.freeze({
-  schemaVersion: 1,
+export const GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2 = Object.freeze({
+  schemaVersion: 2,
   laneOutput: GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2,
   masterOutput: GJC_REVIEW_TREE_MASTER_OUTPUT_SCHEMA_V2,
   adjudication: {
     dispositions: ["preserve", "demote", "reject", "owner_confirmation"],
     maximumAttempts: 2,
-    mandatoryDispositionPolicy: "host_preserve_v1",
+    dispositionPolicy: "semantic_evidence_v2",
   },
 });
-export const GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V1 = sha256Hex(
-  canonicalizeJson(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V1),
+export const GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2 = sha256Hex(
+  canonicalizeJson(GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V2),
 );
 
 export const GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2: ReviewTreeSynthesisCandidateV2 = {

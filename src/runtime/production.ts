@@ -83,7 +83,7 @@ import {
 } from "./gjc-review-master-prompt.js";
 import {
   GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
-  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V1,
+  GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
 } from "./gjc-review-tree-worker.js";
 import {
   bunCommandRunner,
@@ -185,7 +185,7 @@ function currentEngineBindingDigest(repositories: Repositories, hostPolicyBundle
     masterSystemPromptDigest: digest(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2),
     masterTaskPromptDigest: digest(GJC_REVIEW_MASTER_TASK_PROMPT_V2),
     masterAdjudicationPromptDigest: digest(GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2),
-    workerToolSchemaDigest: GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V1,
+    workerToolSchemaDigest: GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
     brokerFrameSchemaDigest: digest(GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2 as unknown as JsonValue),
     hostPolicyBundleDigest,
   });
@@ -2161,8 +2161,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       protocolDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2 as unknown as JsonValue)),
       semanticSchemaVersion: "review-master-binding-v2",
       semanticSchemaDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_MASTER_PROMPT_BINDING_V2 as unknown as JsonValue)),
-      toolSchemaVersion: "review-tree-worker-tools-v1",
-      toolSchemaDigest: GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V1,
+      toolSchemaVersion: "review-tree-worker-tools-v2",
+      toolSchemaDigest: GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_DIGEST_V2,
       engineVersion: "review-engine-v1",
       workerBundle: { rootPath: workerBundle.rootPath, digest: workerBundle.digest },
       stateCustody: { mode: "preserved_session", version: 1, statePath, masterSessionId: tree.masterSessionId },
