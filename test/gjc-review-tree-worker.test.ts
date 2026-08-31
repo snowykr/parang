@@ -144,6 +144,49 @@ describe("native review tree worker", () => {
     ).toThrow(/requires exact repository evidence/);
   });
 
+  test("rejects an unproved limitation on a COMPLETE lane", () => {
+    expect(() =>
+      parseLaneSemanticResultV1(
+        semantic({
+          limitations: [
+            {
+              schemaVersion: 1,
+              category: "evidence_unavailable",
+              fact: "The file-read tool exposed no usable argument contract.",
+              preventedClaim: "No file-level defect exists.",
+              sourceRole: "A1",
+            },
+          ],
+        }),
+        descriptor(),
+      ),
+    ).toThrow(/COMPLETE lane limitations require receipt-bound evidence/);
+
+    expect(
+      parseLaneSemanticResultV1(
+        semantic({
+          limitations: [
+            {
+              schemaVersion: 1,
+              category: "platform_unknown",
+              fact: "The authenticated host policy does not cover the target platform.",
+              preventedClaim: "The change is compatible with that target platform.",
+              evidence: {
+                type: "host_policy",
+                policyBundleDigest: "b".repeat(64),
+                ruleId: "supported-platforms",
+                ruleVersion: 1,
+                ruleDigest: "c".repeat(64),
+              },
+              sourceRole: "A1",
+            },
+          ],
+        }),
+        descriptor(),
+      ).limitations,
+    ).toHaveLength(1);
+  });
+
   test("accepts exactly one identity-bound successful structured progress yield", () => {
     const value = validateGjcReviewTreeNativeProgressYieldV2(
       {
