@@ -9629,6 +9629,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           );
         if (intentChanged.changes !== 1) throw new Error("review publication intent completion CAS failed");
       }
+      this.database.sqlite
+        .query(
+          "UPDATE review_tree_publication_intents_v2 SET state = 'RELEASED', updated_at = ? WHERE tree_id = ? AND id <> ? AND state = 'PENDING'",
+        )
+        .run(timestamp, treeId, publicationIntentId);
       if (tree.state === "COMPLETED") {
         this.appendAudit(null, "review.tree.publication.completed", treeId, { publicationIntentId });
         return true;
