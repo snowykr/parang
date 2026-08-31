@@ -92,15 +92,7 @@ function artifact(
       evidence: finding(lane, snapshotDigest).evidence,
     },
     findings: withFinding ? [finding(lane, snapshotDigest)] : [],
-    limitations: [
-      {
-        schemaVersion: 1,
-        sourceRole: lane,
-        category: "environment_unavailable",
-        fact: "Network access was unavailable.",
-        preventedClaim: "No external service behavior was asserted.",
-      },
-    ],
+    limitations: [],
     coverageProof: { complete: true, missingCoverage: [], receiptsDigest: receiptDigest },
     coverageProofDigest: digest(`coverage:${lane}`),
     ircDigest: digest(`irc:${lane}`),
