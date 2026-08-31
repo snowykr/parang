@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { z } from "zod";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import {
   composeGjcNativeLanePromptV2,
@@ -25,6 +26,7 @@ import {
   type LaneSemanticResultV1,
   parseLaneSemanticResultV1,
   planGjcReviewTreeChildAttachmentV2,
+  projectModelContextForBrokerV1,
   runGjcReviewTreeWorker,
   validateGjcReviewTreeNativeProgressYieldV2,
 } from "../src/runtime/gjc-review-tree-worker.js";
@@ -53,6 +55,25 @@ describe("native review tree worker", () => {
         (GJC_REVIEW_TREE_LANE_OUTPUT_SCHEMA_V2.properties.conclusion.properties.evidence as { oneOf?: unknown }).oneOf,
       ),
     ).toBe(true);
+  });
+
+  test("projects Zod custom-tool parameters into the broker wire context", () => {
+    const context = projectModelContextForBrokerV1({
+      tools: [
+        {
+          name: "parang_lane_fact_read",
+          parameters: z
+            .object({
+              path: z.string().min(1),
+              offset: z.number().int().min(0),
+              length: z.number().int().positive(),
+            })
+            .strict(),
+        },
+      ],
+    }) as { tools: Array<{ parameters: { properties: Record<string, unknown>; required: string[] } }> };
+    expect(Object.keys(context.tools[0]!.parameters.properties).sort()).toEqual(["length", "offset", "path"]);
+    expect(context.tools[0]!.parameters.required.sort()).toEqual(["length", "offset", "path"]);
   });
 
   test("auto-accepts only a host-authored empty validated finding set", () => {

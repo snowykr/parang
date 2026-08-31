@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { Api, Model } from "@gajae-code/ai/core";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { isZodSchema, zodToWireSchema } from "@gajae-code/ai/utils/schema";
 import { kNoAuth, ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import type { ToolDefinition } from "@gajae-code/coding-agent/extensibility/extensions/types";
 import { type AgentRef, AgentRegistry, type RegisterInput } from "@gajae-code/coding-agent/registry/agent-registry";
@@ -1129,6 +1130,23 @@ function boundedContext(value: unknown): import("../contracts/canonical.js").Jso
     throw new Error("tree worker context is not JSON");
   };
   return walk(clone);
+}
+
+export function projectModelContextForBrokerV1(value: unknown): JsonValue {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return boundedContext(value);
+  const context = value as Record<string, unknown>;
+  if (!Array.isArray(context.tools)) return boundedContext(context);
+  return boundedContext({
+    ...context,
+    tools: context.tools.map((tool) => {
+      if (tool === null || typeof tool !== "object" || Array.isArray(tool)) return tool;
+      const record = tool as Record<string, unknown>;
+      return {
+        ...record,
+        parameters: isZodSchema(record.parameters) ? zodToWireSchema(record.parameters) : record.parameters,
+      };
+    }),
+  });
 }
 
 function recoveryPromptContext(snapshot: TreeRecoverySnapshotV2 | undefined): string {
@@ -2782,7 +2800,7 @@ export async function runGjcReviewTreeWorker(options: GjcReviewTreeWorkerOptions
       type: "model_request",
       requestId: randomUUID(),
       role: "master",
-      context: boundedContext(context),
+      context: projectModelContextForBrokerV1(context),
       maxTokens: Math.min(streamOptions?.maxTokens ?? 8_192, 8_192),
     });
   const childStreamUnsubscribers: Array<() => void> = [];
@@ -2849,7 +2867,7 @@ export async function runGjcReviewTreeWorker(options: GjcReviewTreeWorkerOptions
         childSessionId,
         taskId,
         descriptorDigest: descriptor.descriptorDigest,
-        context: boundedContext(context),
+        context: projectModelContextForBrokerV1(context),
         maxTokens: Math.min(streamOptions?.maxTokens ?? 8_192, 8_192),
       });
   };
