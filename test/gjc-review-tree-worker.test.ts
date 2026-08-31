@@ -12,7 +12,6 @@ import {
 } from "../src/runtime/gjc-review-master-prompt.js";
 import {
   assertGjcReviewTreeCompleteCustodyV2,
-  deterministicMandatoryAdjudicationV1,
   GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2,
   GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
   GJC_REVIEW_TREE_LANE_AGENT_NAME_V2,
@@ -53,30 +52,6 @@ describe("native review tree worker", () => {
     expect(isEmptyHostAdjudicationRequestV1({ limitations: [] })).toBe(false);
   });
 
-  test("auto-preserves only host-classified mandatory blockers", () => {
-    const mandatory = {
-      findingId: "a".repeat(64),
-      kind: "repository_defect",
-      eligibility: { hostClass: "mandatory_blocker", allowed: ["preserve", "owner_confirmation"] },
-    } as unknown as JsonValue;
-    expect(deterministicMandatoryAdjudicationV1({ validatedFindings: [mandatory] })).toEqual([
-      {
-        schemaVersion: 1,
-        findingId: "a".repeat(64),
-        disposition: "preserve",
-        reasonCode: "source_proven_repository_action",
-        rationale: "Host eligibility classifies this exact source-proven finding as a mandatory blocker.",
-      },
-    ]);
-    expect(
-      deterministicMandatoryAdjudicationV1({
-        validatedFindings: [
-          { ...(mandatory as object), eligibility: { hostClass: "bounded_verification_gap" } } as unknown as JsonValue,
-        ],
-      }),
-    ).toBeUndefined();
-    expect(deterministicMandatoryAdjudicationV1({ validatedFindings: [] })).toBeUndefined();
-  });
   const descriptor = (lane: AttemptDescriptorV2["lane"] = "A1"): AttemptDescriptorV2 =>
     withAttemptDescriptorV2Digest({
       schemaVersion: 2,
@@ -369,6 +344,8 @@ describe("native review tree worker", () => {
     expect(prompt).toContain("independently inspect");
     expect(prompt).toContain("architecture, functional correctness, concurrency");
     expect(prompt).toContain("do not suppress a finding merely because");
+    expect(prompt).toContain("observable behavior change, timing change, or scope addition is not by itself a defect");
+    expect(prompt).toContain("Scope or intent mismatch claims require intent_plus_implementation evidence");
     expect(prompt).not.toContain("never a second reviewer");
     expect(prompt).not.toContain("Never create a finding");
     expect(prompt).toBe(
@@ -394,6 +371,10 @@ describe("native review tree worker", () => {
     );
     expect(completeChildBinding).not.toContain(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2);
     expect(completeChildBinding).not.toContain(GJC_REVIEW_MASTER_TASK_PROMPT_V2);
+    expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain("evidence_does_not_establish_defect");
+    expect(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2).toContain(
+      "A scope or intent mismatch backed only by diff_hunk evidence must be rejected",
+    );
   });
 
   test("requires broker-observed full-diff traversal instead of inline truncation", () => {

@@ -4,8 +4,10 @@ import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canoni
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type {
-  AttemptDescriptorV2,
+  AcceptedReviewTreePublicationAuthorityV1,
   AdjudicationAttemptV1,
+  AdjudicationHostExcerptV1,
+  AttemptDescriptorV2,
   CiStatus,
   CompletedReviewObservation,
   CompletedReviewSnapshot,
@@ -15,12 +17,18 @@ import type {
   DashboardStatus,
   DismissCompletedCardOutcome,
   DismissMergedReviewOutcome,
+  EngineBindingComponentsV1,
+  EngineBindingV1,
+  FinalFindingV1,
+  FindingAdjudicationV1,
   JobState,
   LaneArtifactStatusV2,
   LaneArtifactV2,
   LaneAttemptV2,
   PendingCiObservation,
   PublicationIntentState,
+  RawFindingV1,
+  RawFindingWireV1,
   RetryableFailedJob,
   RetryReviewOutcome,
   ReviewAgentTreeAdmissionV2,
@@ -34,56 +42,48 @@ import type {
   ReviewEvidenceEpoch,
   ReviewIdentity,
   ReviewJob,
+  ReviewPublicationSourceProvenanceV1,
   ReviewRequestProjection,
-  ReviewTreeArtifactCheckpointV2,
   ReviewTreeAdjudicationAcceptanceV1,
   ReviewTreeAdjudicationAllocateV1,
+  ReviewTreeAdjudicationRequestV1,
   ReviewTreeAdjudicationSubmitV1,
+  ReviewTreeArtifactCheckpointV2,
   ReviewTreeAttemptBatchRequestV2,
   ReviewTreeAttemptBindV2,
   ReviewTreeAttemptLifecycleV2,
+  ReviewTreeChildTerminalOutcomeV2,
+  ReviewTreeDurableWatermarkV2,
+  ReviewTreeExecutableLaunchMaterialV2,
+  ReviewTreeGenerationV1,
   ReviewTreeLaneV2,
+  ReviewTreeLaunchMaterialRegistrationV1,
+  ReviewTreeLaunchMaterialV1,
   ReviewTreeMasterBindV2,
+  ReviewTreeObservedEventV2,
+  ReviewTreeOwnerContinuationAuthorityV1,
+  ReviewTreeRepairBindInputV2,
+  ReviewTreeRepairCandidateV2,
+  ReviewTreeRepairClaimInputV2,
+  ReviewTreeRepairLaunchV2,
+  ReviewTreeRepairWorkV2,
+  ReviewTreeRetryGenerationV1,
   ReviewTreeRetryPermitV2,
   ReviewTreeRetryRequestV2,
-  ReviewPublicationSourceProvenanceV1,
-  ReviewTreeGenerationV1,
-  ReviewTreeRetryGenerationV1,
+  ReviewTreeSnapshotBytesV1,
+  ReviewTreeStateCustodyReceiptRegistrationV1,
+  ReviewTreeStateCustodyReceiptV1,
   ReviewTreeSynthesisAcceptV2,
   ReviewTreeSynthesisCandidateV2,
   ReviewTreeSynthesisSubmitV2,
   ReviewTreeTerminalV2,
-  ReviewTreeLaunchMaterialV1,
-  ReviewTreeLaunchMaterialRegistrationV1,
-  ReviewTreeExecutableLaunchMaterialV2,
-  ReviewTreeStateCustodyReceiptV1,
-  ReviewTreeStateCustodyReceiptRegistrationV1,
-  ReviewTreeOwnerContinuationAuthorityV1,
-  ReviewTreeSnapshotBytesV1,
-  ReviewTreeChildTerminalOutcomeV2,
-  ReviewTreeObservedEventV2,
-  ReviewTreeDurableWatermarkV2,
-  ReviewTreeWorkerExitReconciliationV2,
   ReviewTreeWorkerExitReconciliationInputV2,
-  ReviewTreeRepairCandidateV2,
-  ReviewTreeRepairWorkV2,
-  ReviewTreeRepairLaunchV2,
-  ReviewTreeRepairClaimInputV2,
-  ReviewTreeRepairBindInputV2,
+  ReviewTreeWorkerExitReconciliationV2,
+  SourceEvidenceV1,
+  SourceRoleV1,
   SynthesisAttemptV2,
   SynthesisRejectionCodeV2,
   TreeRecoverySnapshotV2,
-  AcceptedReviewTreePublicationAuthorityV1,
-  AdjudicationHostExcerptV1,
-  EngineBindingComponentsV1,
-  EngineBindingV1,
-  FinalFindingV1,
-  FindingAdjudicationV1,
-  RawFindingV1,
-  RawFindingWireV1,
-  ReviewTreeAdjudicationRequestV1,
-  SourceEvidenceV1,
-  SourceRoleV1,
   TypedLimitationV1,
   TypedLimitationWireV1,
   ValidatedFindingKindV1,
@@ -94,6 +94,7 @@ import {
   assertReviewCompletion,
   attemptDescriptorV2Digest,
   descriptionIdentityIsCurrent,
+  engineBindingV1Digest,
   isRetryableReviewFailure,
   LEGACY_PUBLICATION_STALE_ERROR,
   MAX_REVIEW_DESCRIPTION_PROJECTION_BYTES,
@@ -104,16 +105,16 @@ import {
   MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2,
   MAX_REVIEW_TREE_TEXT_BYTES_V2,
   makeDescriptionSnapshotKey,
+  makeEngineBindingV1,
   publicationDescriptionIdentityIsCurrent,
   REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
   REVIEW_TREE_LANES_V2,
   REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2,
   ReviewDescriptionSnapshotConflictError,
-  engineBindingV1Digest,
-  makeEngineBindingV1,
-  withAttemptDescriptorV2Digest,
   reviewTreeRetryAuthorityDigestV1,
+  withAttemptDescriptorV2Digest,
 } from "./repository-types.js";
+
 type JobRow = {
   id: string;
   repository_id: string;
@@ -625,7 +626,12 @@ const DISPOSITION_REASONS_V1 = Object.freeze({
     "verification_gap_actionable",
   ]),
   demote: new Set(["impact_informational_by_host_rule"]),
-  reject: new Set(["host_forced_non_actionable", "host_duplicate_origin", "informational_not_material"]),
+  reject: new Set([
+    "host_forced_non_actionable",
+    "host_duplicate_origin",
+    "informational_not_material",
+    "evidence_does_not_establish_defect",
+  ]),
   owner_confirmation: new Set(["semantic_disagreement", "conflicting_attempts", "insufficient_semantic_confidence"]),
 });
 
@@ -1008,7 +1014,7 @@ function eligibilityV1(
 ): ValidatedFindingV1["eligibility"] {
   if (severity !== "P3" && kind !== "verification_gap")
     return {
-      allowed: ["preserve", "owner_confirmation"],
+      allowed: ["preserve", "reject", "owner_confirmation"],
       hostClass: "mandatory_blocker",
       hostReasonCode: "source_proven_mandatory_blocker",
     };
@@ -7420,9 +7426,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  acceptReviewTreeAdjudicationV1(
-    input: ReviewTreeAdjudicationAcceptanceV1,
-  ):
+  acceptReviewTreeAdjudicationV1(input: ReviewTreeAdjudicationAcceptanceV1):
     | {
         readonly finalFindings: readonly FinalFindingV1[];
         readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
@@ -9136,9 +9140,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  listReviewTreeMigrationDrainV2(
-    limit = 100,
-  ): readonly {
+  listReviewTreeMigrationDrainV2(limit = 100): readonly {
     readonly legacySessionId: string;
     readonly state: "PENDING" | "DRAINED";
     readonly observedAt: string;
@@ -10612,15 +10614,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         });
       }
       if (!exhausted && laneAllocationAllowed) {
-        exhausted = this.database.sqlite
-          .query<{ id: string }, [string]>(
-            `SELECT attempt.id FROM review_lane_attempts_v2 attempt
+        exhausted =
+          this.database.sqlite
+            .query<{ id: string }, [string]>(
+              `SELECT attempt.id FROM review_lane_attempts_v2 attempt
              WHERE attempt.tree_id = ? AND attempt.state = 'EXHAUSTED'
                AND NOT EXISTS (SELECT 1 FROM review_lane_artifacts_v2 artifact
                  WHERE artifact.tree_id = attempt.tree_id AND artifact.lane = attempt.lane AND artifact.status = 'COMPLETE')
              LIMIT 1`,
-          )
-          .get(input.treeId) !== null;
+            )
+            .get(input.treeId) !== null;
       }
       this.database.sqlite
         .query(

@@ -372,40 +372,6 @@ export function isEmptyHostAdjudicationRequestV1(request: JsonValue): boolean {
   return Array.isArray(validatedFindings) && validatedFindings.length === 0;
 }
 
-export function deterministicMandatoryAdjudicationV1(request: JsonValue): readonly FindingAdjudicationV1[] | undefined {
-  if (request === null || typeof request !== "object" || Array.isArray(request)) return undefined;
-  const findings = (request as Readonly<Record<string, JsonValue>>).validatedFindings;
-  if (!Array.isArray(findings) || findings.length === 0) return undefined;
-  const decisions: FindingAdjudicationV1[] = [];
-  for (const value of findings) {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-    const finding = value as Readonly<Record<string, JsonValue>>;
-    const eligibility = finding.eligibility;
-    if (
-      typeof finding.findingId !== "string" ||
-      eligibility === null ||
-      typeof eligibility !== "object" ||
-      Array.isArray(eligibility) ||
-      (eligibility as Readonly<Record<string, JsonValue>>).hostClass !== "mandatory_blocker"
-    )
-      return undefined;
-    const reasonCode =
-      finding.kind === "policy_violation"
-        ? "source_proven_policy_violation"
-        : finding.kind === "claim_implementation_mismatch"
-          ? "source_proven_claim_mismatch"
-          : "source_proven_repository_action";
-    decisions.push({
-      schemaVersion: 1,
-      findingId: finding.findingId,
-      disposition: "preserve",
-      reasonCode,
-      rationale: "Host eligibility classifies this exact source-proven finding as a mandatory blocker.",
-    });
-  }
-  return Object.freeze(decisions);
-}
-
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const boundedPath = z.string().min(1).max(4_096);
 const receipt = { receiptSequence: z.number().int().min(1), receiptDigest: sha256 };
@@ -1460,17 +1426,6 @@ class TreeWorkerBridge {
         receiptLedgerDigest: response.receiptLedgerDigest,
         validatedFindingsDigest: response.validatedFindingsDigest,
         adjudications: [],
-      });
-    }
-    const mandatory = deterministicMandatoryAdjudicationV1(response.request);
-    if (mandatory !== undefined) {
-      return await this.submitHostAdjudication({
-        adjudicationAttemptId: response.adjudicationAttemptId,
-        engineBindingDigest: response.engineBindingDigest,
-        rawEvidenceDigest: response.rawEvidenceDigest,
-        receiptLedgerDigest: response.receiptLedgerDigest,
-        validatedFindingsDigest: response.validatedFindingsDigest,
-        adjudications: mandatory,
       });
     }
     return response;

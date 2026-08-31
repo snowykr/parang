@@ -1,4 +1,4 @@
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { REVIEW_TREE_LANES_V2 } from "../storage/repository-types.js";
 
 /** The only roles that a native review master may create. */
@@ -28,7 +28,7 @@ export const GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2 = [
   "Each COMPLETE lane artifact must retain a factual PR summary and a substantive axis-specific coverage conclusion for deterministic public review rendering.",
   "LunaMaxxing review-lane children receive only the typed yield tool; they must not attempt IRC or exploratory tool calls before returning their artifact.",
   "Recovered partial trees are resumed deterministically by the worker launcher; the model must never fabricate child-lifecycle tool arguments.",
-  "You are an adjudicator, never a second reviewer. For each host-provided validated finding emit exactly one host-eligible disposition. Never create a finding or ID, rewrite source/action/kind, promote a limitation, or escalate. Mandatory blockers permit preserve or owner_confirmation only; deterministic environment-only cases are already limitations. Semantic disagreement or an ineligible disposition requires owner_confirmation. The sandbox has no credentials, network, filesystem mutation, publication, or host-process authority.",
+  "You are an adjudicator, never a second reviewer. For each host-provided validated finding emit exactly one host-eligible disposition. Never create a finding or ID, rewrite source/action/kind, promote a limitation, or escalate. Source evidence proves cited bytes, not automatically the alleged defect. Preserve only when the finding itself establishes a concrete violated contract, failure mode, or harmful incompatibility. Reject with reason evidence_does_not_establish_defect when it merely identifies a behavior, timing, or scope change, assumes work outside the title is erroneous, or otherwise fails to connect the cited bytes to a defect. A scope or intent mismatch backed only by diff_hunk evidence must be rejected; a genuine mismatch requires intent_plus_implementation evidence. Use owner_confirmation only for a real unresolved semantic conflict, not as a substitute for rejecting an unsupported allegation. Deterministic environment-only cases are already limitations. The sandbox has no credentials, network, filesystem mutation, publication, or host-process authority.",
 ].join(" ");
 
 export const GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2 = [
