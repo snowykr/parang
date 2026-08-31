@@ -379,7 +379,10 @@ describe("native review tree worker", () => {
     );
     const completeChildBinding = canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue);
     expect(completeChildBinding).toContain("tools: yield,parang_lane_evidence_next");
-    expect(completeChildBinding).toContain("Exact descriptor authority: <canonical-descriptor>");
+    expect(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentDescriptorPrefix).toBe(" Exact descriptor authority: ");
+    expect(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentEvidencePrefix).toBe(
+      ". Immutable receipt and intent authority: ",
+    );
     expect(completeChildBinding).not.toContain(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2);
     expect(completeChildBinding).not.toContain(GJC_REVIEW_MASTER_TASK_PROMPT_V2);
   });

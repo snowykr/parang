@@ -806,8 +806,9 @@ export const GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 = Object.freeze({
   schemaVersion: 2,
   agentDefinition: GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
   nativeLanePrompt: GJC_NATIVE_LANE_PROMPT_BINDING_V2,
-  assignmentEnvelope:
-    "<native-lane-prompt> Exact descriptor authority: <canonical-descriptor>. Immutable receipt and intent authority: <host-evidence-authority>. <assignment-suffix>",
+  assignmentDescriptorPrefix: " Exact descriptor authority: ",
+  assignmentEvidencePrefix: ". Immutable receipt and intent authority: ",
+  assignmentSuffixPrefix: ". ",
   assignmentSuffix: GJC_REVIEW_TREE_LANE_ASSIGNMENT_SUFFIX_V2,
 });
 
@@ -820,7 +821,15 @@ function composeGjcReviewTreeLaneAssignmentV2(
   descriptor: AttemptDescriptorV2,
   evidenceAuthority: string,
 ): string {
-  return `${composeGjcNativeLanePromptV2(lane)} Exact descriptor authority: ${canonicalizeJson(descriptor as unknown as JsonValue)}. Immutable receipt and intent authority: ${evidenceAuthority}. ${GJC_REVIEW_TREE_LANE_ASSIGNMENT_SUFFIX_V2}`;
+  return [
+    composeGjcNativeLanePromptV2(lane),
+    GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentDescriptorPrefix,
+    canonicalizeJson(descriptor as unknown as JsonValue),
+    GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentEvidencePrefix,
+    evidenceAuthority,
+    GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentSuffixPrefix,
+    GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2.assignmentSuffix,
+  ].join("");
 }
 
 class CredentiallessTreeModelRegistry extends ModelRegistry {

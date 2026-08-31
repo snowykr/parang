@@ -166,6 +166,14 @@ function acceptedPublicationAuthority(
   return repositories.readAcceptedReviewTreePublicationAuthorityV1(treeId);
 }
 
+export function reviewTreeContinuationPublicationBodyV2(
+  repositories: Repositories,
+  treeId: string,
+  renderFallback: () => string,
+): string {
+  return repositories.readReviewTreePendingPublicationBodyV2(treeId) ?? renderFallback();
+}
+
 function currentEngineBindingDigest(repositories: Repositories, hostPolicyBundleDigest: string): string {
   const digest = (value: JsonValue): string => sha256Hex(canonicalizeJson(value));
   return (
@@ -1925,8 +1933,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         projectionDigest: descriptionIdentity.projectionDigest,
         descriptionSnapshotKey: descriptionIdentity.snapshotKey,
       };
-      const body =
-        options.repositories.readReviewTreePendingPublicationBodyV2(existing.id) ??
+      const body = reviewTreeContinuationPublicationBodyV2(options.repositories, existing.id, () =>
         renderFormalReview({
           verdict: recoveredVerdict,
           summary: recoveredCandidate.summary,
@@ -1940,7 +1947,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           baseSha: job.baseSha,
           evidenceDigest: snapshot.digest,
           marker: publicationMarkerV2(identity),
-        });
+        }),
+      );
       const publication = await publishReview(recoveredVerdict, {
         repositories: options.repositories,
         repositoryId: repository.id,

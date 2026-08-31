@@ -29,6 +29,7 @@ import {
   GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
   type LaneSemanticResultV1,
 } from "../src/runtime/gjc-review-tree-worker.js";
+import { reviewTreeContinuationPublicationBodyV2 } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -2088,6 +2089,11 @@ test("production brokerLifecycle converges after kill-after-three with denial pr
       ),
     ).toBeTrue();
     expect(repositories.readReviewTreePendingPublicationBodyV2(admitted.id)).toBe(durableBody);
+    expect(
+      reviewTreeContinuationPublicationBodyV2(repositories, admitted.id, () => {
+        throw new Error("continuation must not rerender a durable exact publication body");
+      }),
+    ).toBe(durableBody);
     expect(denialProfile).toEqual({ fs: true, network: true, exec: true });
     expect(Object.fromEntries(deniedProbes)).toEqual({ A1: "denied", A2: "denied", A3: "denied" });
     expect(await readFile(immutablePath, "utf8")).toBe("exact-head\n");
