@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 71;
+export const SCHEMA_VERSION = 72;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2448,6 +2448,40 @@ CREATE TRIGGER review_tree_snapshot_blobs_v1_no_delete BEFORE DELETE ON review_t
 WHEN NOT EXISTS (SELECT 1 FROM review_tree_snapshot_reclaims_v1 reclaim WHERE reclaim.digest = OLD.digest)
   OR EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.snapshot_content_digest = OLD.digest)
 BEGIN SELECT RAISE(ABORT, 'snapshot bytes are immutable'); END;
+`,
+  },
+  {
+    version: 72,
+    sql: `
+DROP TRIGGER review_adjudication_attempts_v1_monotonic;
+DROP INDEX review_adjudication_attempts_v1_live;
+DROP INDEX review_adjudication_attempts_v1_accepted;
+ALTER TABLE review_adjudication_attempts_v1 RENAME TO review_adjudication_attempts_v1_old;
+CREATE TABLE review_adjudication_attempts_v1 (
+  id TEXT PRIMARY KEY, tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 10), state TEXT NOT NULL CHECK (state IN ('ALLOCATED','SUBMITTED','ACCEPTED','REJECTED','EXHAUSTED')),
+  engine_binding_digest TEXT NOT NULL REFERENCES review_engine_bindings_v1(digest) ON DELETE RESTRICT,
+  raw_evidence_digest TEXT NOT NULL CHECK (length(raw_evidence_digest) = 64 AND raw_evidence_digest NOT GLOB '*[^0-9a-f]*'),
+  receipt_ledger_digest TEXT NOT NULL CHECK (length(receipt_ledger_digest) = 64 AND receipt_ledger_digest NOT GLOB '*[^0-9a-f]*'),
+  validated_findings_digest TEXT NOT NULL CHECK (length(validated_findings_digest) = 64 AND validated_findings_digest NOT GLOB '*[^0-9a-f]*'),
+  candidate_digest TEXT, candidate_json TEXT, accepted_adjudication_digest TEXT, rejection_code TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, submitted_at TEXT, finished_at TEXT,
+  UNIQUE(tree_id, attempt),
+  CHECK ((candidate_digest IS NULL AND candidate_json IS NULL) OR (length(candidate_digest) = 64 AND candidate_digest NOT GLOB '*[^0-9a-f]*' AND json_valid(candidate_json) = 1 AND length(CAST(candidate_json AS BLOB)) <= 262144)),
+  CHECK (accepted_adjudication_digest IS NULL OR (length(accepted_adjudication_digest) = 64 AND accepted_adjudication_digest NOT GLOB '*[^0-9a-f]*')),
+  CHECK (state <> 'ACCEPTED' OR accepted_adjudication_digest IS NOT NULL)
+);
+INSERT INTO review_adjudication_attempts_v1 SELECT * FROM review_adjudication_attempts_v1_old;
+DROP TABLE review_adjudication_attempts_v1_old;
+CREATE UNIQUE INDEX review_adjudication_attempts_v1_live ON review_adjudication_attempts_v1(tree_id) WHERE state IN ('ALLOCATED','SUBMITTED');
+CREATE UNIQUE INDEX review_adjudication_attempts_v1_accepted ON review_adjudication_attempts_v1(tree_id) WHERE state = 'ACCEPTED';
+CREATE TRIGGER review_adjudication_attempts_v1_monotonic BEFORE UPDATE ON review_adjudication_attempts_v1
+WHEN NEW.id <> OLD.id OR NEW.tree_id <> OLD.tree_id OR NEW.attempt <> OLD.attempt OR NEW.engine_binding_digest <> OLD.engine_binding_digest
+  OR NEW.raw_evidence_digest <> OLD.raw_evidence_digest OR NEW.receipt_ledger_digest <> OLD.receipt_ledger_digest OR NEW.validated_findings_digest <> OLD.validated_findings_digest
+  OR (OLD.candidate_digest IS NOT NULL AND (NEW.candidate_digest IS NOT OLD.candidate_digest OR NEW.candidate_json IS NOT OLD.candidate_json))
+  OR (OLD.accepted_adjudication_digest IS NOT NULL AND NEW.accepted_adjudication_digest IS NOT OLD.accepted_adjudication_digest)
+  OR NOT (NEW.state = OLD.state OR (OLD.state = 'ALLOCATED' AND NEW.state IN ('SUBMITTED','REJECTED','EXHAUSTED')) OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('ACCEPTED','REJECTED','EXHAUSTED')))
+BEGIN SELECT RAISE(ABORT, 'adjudication attempt is immutable or non-monotonic'); END;
 `,
   },
 ];

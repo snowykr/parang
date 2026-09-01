@@ -27,12 +27,18 @@ export class ParangDatabase {
     }
     for (const migration of migrations) {
       if (appliedVersions.has(migration.version)) continue;
-      this.transaction(() => {
-        this.sqlite.exec(migration.sql);
-        if (migration.version === 49) this.sealLegacyPublicationForensics();
-        this.sqlite.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-          .run(migration.version, new Date().toISOString());
-      });
+      const rewritesSchema = migration.version === 72;
+      if (rewritesSchema) this.sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
+      try {
+        this.transaction(() => {
+          this.sqlite.exec(migration.sql);
+          if (migration.version === 49) this.sealLegacyPublicationForensics();
+          this.sqlite.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+            .run(migration.version, new Date().toISOString());
+        });
+      } finally {
+        if (rewritesSchema) this.sqlite.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON");
+      }
     }
   }
 

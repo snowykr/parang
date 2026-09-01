@@ -593,11 +593,12 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(71);
-  expect(migrations.at(-1)?.version).toBe(71);
+  expect(SCHEMA_VERSION).toBe(72);
+  expect(migrations.at(-1)?.version).toBe(72);
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
   expect(migrations.find((migration) => migration.version === 55)?.sql).toContain("snapshot custody quota exceeded");
+  expect(migrations.find((migration) => migration.version === 72)?.sql).toContain("attempt BETWEEN 1 AND 10");
   expect(migrations.find((migration) => migration.version === 59)?.sql).toContain("admitted_launch_material_absent");
   expect(migrations.find((migration) => migration.version === 56)?.sql).toContain(
     "review_tree_state_custody_receipts_v1",
