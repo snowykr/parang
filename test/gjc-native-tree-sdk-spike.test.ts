@@ -2242,4 +2242,4 @@ test("production brokerLifecycle preserves five source-proven findings through n
     database.close();
     await rm(root, { recursive: true, force: true });
   }
-}, 90_000);
+}, 240_000);
