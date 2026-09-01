@@ -681,6 +681,7 @@ export function startDaemonLifecycle(
         );
         return;
       }
+      if (!startupCustodyReady) return;
       // Remote reconciliation contains synchronous durable scans. Keep the
       // event loop available for review heartbeats and native repair custody
       // while any exact-owner controller remains active.
@@ -728,7 +729,7 @@ export function startDaemonLifecycle(
     return configuredMaxConcurrentReviews;
   };
   const review = (): void => {
-    if (stopped || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
+    if (stopped || periodicReconciliation || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
     while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track((async () => {

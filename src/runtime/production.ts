@@ -104,13 +104,13 @@ export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.
 export const GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
   readFileSync(fileURLToPath(import.meta.url), "utf8"),
 );
-export const GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V8 = sha256Hex(
+export const GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V9 = sha256Hex(
   canonicalizeJson({
     workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
     durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
     controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
     laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
-    custodySchedulerVersion: "native-custody-scheduler-v4",
+    custodySchedulerVersion: "native-custody-scheduler-v5",
   }),
 );
 
@@ -211,7 +211,7 @@ function currentEngineBindingDigest(repositories: Repositories, hostPolicyBundle
     masterSystemPromptDigest: digest(GJC_REVIEW_MASTER_SYSTEM_PROMPT_V2),
     masterTaskPromptDigest: digest(GJC_REVIEW_MASTER_TASK_PROMPT_V2),
     masterAdjudicationPromptDigest: digest(GJC_REVIEW_MASTER_SYNTHESIS_PROMPT_V2),
-    workerToolSchemaDigest: GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V8,
+    workerToolSchemaDigest: GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V9,
     brokerFrameSchemaDigest: digest(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue),
     hostPolicyBundleDigest,
   });
@@ -2183,8 +2183,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       protocolDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue)),
       semanticSchemaVersion: "review-master-binding-v2",
       semanticSchemaDigest: sha256Hex(canonicalizeJson(GJC_REVIEW_MASTER_PROMPT_BINDING_V2 as unknown as JsonValue)),
-      toolSchemaVersion: "review-tree-execution-authority-v8",
-      toolSchemaDigest: GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V8,
+      toolSchemaVersion: "review-tree-execution-authority-v9",
+      toolSchemaDigest: GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V9,
       engineVersion: "review-engine-v1",
       workerBundle: { rootPath: workerBundle.rootPath, digest: workerBundle.digest },
       stateCustody: { mode: "preserved_session", version: 1, statePath, masterSessionId: tree.masterSessionId },
@@ -2565,8 +2565,8 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         material.protocolVersion !== "review-tree-protocol-v2.1" ||
         material.protocolDigest !==
           sha256Hex(canonicalizeJson(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue)) ||
-        material.toolSchemaVersion !== "review-tree-execution-authority-v8" ||
-        material.toolSchemaDigest !== GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V8 ||
+        material.toolSchemaVersion !== "review-tree-execution-authority-v9" ||
+        material.toolSchemaDigest !== GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V9 ||
         material.semanticSchemaVersion !== "review-master-binding-v2" ||
         material.semanticSchemaDigest !==
           sha256Hex(canonicalizeJson(GJC_REVIEW_MASTER_PROMPT_BINDING_V2 as unknown as JsonValue))
