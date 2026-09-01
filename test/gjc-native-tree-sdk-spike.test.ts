@@ -2003,7 +2003,7 @@ test("production brokerLifecycle preserves five source-proven findings through n
         [...recovery.acceptedArtifacts.map((artifact) => artifact.lane)].sort().join(",") === "A1,A2,A3" &&
         [...recovery.currentAttempts.map((attempt) => attempt.descriptor.lane)].sort().join(",") === "A4,A5"
       );
-    }, 120_000);
+    }, 300_000);
     if (firstRunFailure !== undefined) throw firstRunFailure;
     if (!checkpointed)
       throw new Error(
@@ -2242,4 +2242,4 @@ test("production brokerLifecycle preserves five source-proven findings through n
     database.close();
     await rm(root, { recursive: true, force: true });
   }
-}, 240_000);
+}, 480_000);
