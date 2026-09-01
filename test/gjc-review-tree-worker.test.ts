@@ -240,6 +240,17 @@ describe("native review tree worker", () => {
     ).toBe("INCONCLUSIVE");
   });
 
+  test("normalizes a nullable COMPLETE failure class out of durable artifacts", () => {
+    expect(
+      parseLaneSemanticResultV1(
+        semantic({
+          failureClass: null as never,
+        }),
+        descriptor(),
+      ),
+    ).not.toHaveProperty("failureClass");
+  });
+
   test("accepts exactly one identity-bound successful structured progress yield", () => {
     const value = validateGjcReviewTreeNativeProgressYieldV2(
       {

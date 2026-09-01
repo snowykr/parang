@@ -644,7 +644,15 @@ export type LaneSemanticResultV1 = Readonly<{
 }>;
 
 export function parseLaneSemanticResultV1(value: unknown, descriptor: AttemptDescriptorV2): LaneSemanticResultV1 {
-  const parsed = laneSemanticResultSchemaV1.parse(value);
+  let normalizedValue = value;
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (record.failureClass === null) {
+      const { failureClass: _failureClass, ...withoutNullFailureClass } = record;
+      normalizedValue = withoutNullFailureClass;
+    }
+  }
+  const parsed = laneSemanticResultSchemaV1.parse(normalizedValue);
   const findings: RawFindingWireV1[] = parsed.findings.map((finding) => ({
     schemaVersion: finding.schemaVersion,
     targetId: finding.targetId,
@@ -689,7 +697,7 @@ export function parseLaneSemanticResultV1(value: unknown, descriptor: AttemptDes
   return {
     schemaVersion: parsed.schemaVersion,
     status: parsed.status,
-    ...(parsed.failureClass === undefined ? {} : { failureClass: parsed.failureClass }),
+    ...(parsed.failureClass == null ? {} : { failureClass: parsed.failureClass }),
     summary: parsed.summary,
     coverageSummary: parsed.coverageSummary,
     conclusion: {
