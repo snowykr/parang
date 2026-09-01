@@ -2734,6 +2734,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
                   ...prepared.descriptionIdentity,
                 },
               }),
+          timeoutMs: 120_000,
           signal: aborter.signal,
           onWorkerStarted: (pid) => workerPids.add(pid),
           onWorkerExited: (pid) => workerPids.delete(pid),
