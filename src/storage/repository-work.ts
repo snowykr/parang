@@ -7421,7 +7421,8 @@ export class RepositoryWork extends RepositoryLifecycle {
             "SELECT MAX(attempt) AS attempt FROM review_adjudication_attempts_v1 WHERE tree_id = ?",
           )
           .get(tree.id)?.attempt ?? 0) + 1;
-      if (attempt > 2) throw new Error("review adjudication attempt budget is exhausted");
+      if (attempt > REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1)
+        throw new Error("review adjudication attempt budget is exhausted");
       const id = randomUUID();
       const timestamp = now();
       this.database.sqlite
