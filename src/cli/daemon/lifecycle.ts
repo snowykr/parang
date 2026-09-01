@@ -650,12 +650,6 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     try {
-      if (runtime.rateLimitGate?.isBlocked()) {
-        reconcileExpiredLeases({ repositories });
-        runtime.metrics?.githubBlockedSeconds(Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000),
-        );
-        return;
-      }
       try {
         await runtime.reconcileNativeTreeCustody?.();
         if (repositories.scanStrandedReviewTreesV2(1).length > 0) throw new Error("periodic native custody repair left stranded work");
@@ -664,6 +658,12 @@ export function startDaemonLifecycle(
         // Only durable custody repair and its stranded-tree invariant govern
         // native claim admission. GitHub observation must not close claims.
         enterNativeSafeMode(error);
+        return;
+      }
+      if (runtime.rateLimitGate?.isBlocked()) {
+        reconcileExpiredLeases({ repositories });
+        runtime.metrics?.githubBlockedSeconds(Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000),
+        );
         return;
       }
       await reconcile();

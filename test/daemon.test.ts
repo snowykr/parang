@@ -14,6 +14,7 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
@@ -2835,6 +2836,34 @@ test("periodic native custody repair failures disable native claims", async () =
     expect(custodyPasses).toBeGreaterThan(1);
     expect(nativeClaims.slice(0, 2)).toEqual([false, true]);
     expect(nativeClaims.at(-1)).toBeFalse();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("periodic native custody repair runs while GitHub rate-limit gate is blocked", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const gate = new RateLimitGate();
+    gate.recordBlocked("rest_primary", Date.now() + 60_000);
+    let custodyPasses = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+      },
+      rateLimitGate: gate,
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await Bun.sleep(20);
+
+    expect(custodyPasses).toBeGreaterThan(1);
     await stop();
   } finally {
     database.close();
