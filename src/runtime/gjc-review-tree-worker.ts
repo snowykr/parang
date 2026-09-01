@@ -365,7 +365,63 @@ const GJC_REVIEW_TREE_ADJUDICATION_SUBMISSION_SCHEMA_V3 = z
     rawEvidenceDigest: z.string().regex(/^[0-9a-f]{64}$/),
     receiptLedgerDigest: z.string().regex(/^[0-9a-f]{64}$/),
     validatedFindingsDigest: z.string().regex(/^[0-9a-f]{64}$/),
-    adjudications: z.array(z.unknown()).max(125),
+    adjudications: z
+      .array(
+        z.discriminatedUnion("disposition", [
+          z
+            .object({
+              schemaVersion: z.literal(1),
+              findingId: z.string().regex(/^[0-9a-f]{64}$/),
+              disposition: z.literal("preserve"),
+              reasonCode: z.enum([
+                "source_proven_repository_action",
+                "source_proven_policy_violation",
+                "source_proven_claim_mismatch",
+                "verification_gap_actionable",
+              ]),
+              rationale: z.string().min(1).max(4000),
+            })
+            .strict(),
+          z
+            .object({
+              schemaVersion: z.literal(1),
+              findingId: z.string().regex(/^[0-9a-f]{64}$/),
+              disposition: z.literal("demote"),
+              finalSeverity: z.literal("P3"),
+              reasonCode: z.literal("impact_informational_by_host_rule"),
+              rationale: z.string().min(1).max(4000),
+            })
+            .strict(),
+          z
+            .object({
+              schemaVersion: z.literal(1),
+              findingId: z.string().regex(/^[0-9a-f]{64}$/),
+              disposition: z.literal("reject"),
+              reasonCode: z.enum([
+                "host_forced_non_actionable",
+                "host_duplicate_origin",
+                "informational_not_material",
+                "evidence_does_not_establish_defect",
+              ]),
+              rationale: z.string().min(1).max(4000),
+            })
+            .strict(),
+          z
+            .object({
+              schemaVersion: z.literal(1),
+              findingId: z.string().regex(/^[0-9a-f]{64}$/),
+              disposition: z.literal("owner_confirmation"),
+              reasonCode: z.enum([
+                "semantic_disagreement",
+                "conflicting_attempts",
+                "insufficient_semantic_confidence",
+              ]),
+              rationale: z.string().min(1).max(4000),
+            })
+            .strict(),
+        ]),
+      )
+      .max(125),
   })
   .strict();
 
