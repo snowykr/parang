@@ -2660,6 +2660,10 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       if (launch.masterSessionId !== prepared.masterSessionId)
         throw new Error("repair attempted to replace authenticated SDK session");
       const aborter = new AbortController();
+      const repairTimeout = setTimeout(
+        () => aborter.abort(new Error("native repair worker exceeded its bounded lifetime")),
+        120_000,
+      );
       let heartbeatFailure: Error | undefined;
       const heartbeat = setInterval(() => {
         try {
@@ -2751,6 +2755,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         if (heartbeatFailure !== undefined) throw heartbeatFailure;
       } finally {
         clearInterval(heartbeat);
+        clearTimeout(repairTimeout);
       }
     } finally {
       preparedRepairs.delete(`${launch.treeId}:${launch.launchId}`);

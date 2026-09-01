@@ -946,11 +946,12 @@ export interface GjcProductionTreeLauncherResult {
   readonly reconciliation?: ReturnType<Repositories["reconcileReviewTreeWorkerExitV2"]>;
 }
 
-function frameRead(fd: number, maxBytes: number): Promise<Uint8Array | undefined> {
+function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array | undefined> {
   const operation = async (): Promise<Uint8Array | undefined> => {
     const header = Buffer.alloc(4);
     let offset = 0;
     while (offset < header.length) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
       try {
         const result = await readAsync(fd, header, offset, header.length - offset, null);
         if (result.bytesRead === 0) {
@@ -972,6 +973,7 @@ function frameRead(fd: number, maxBytes: number): Promise<Uint8Array | undefined
     header.copy(frame);
     offset = 4;
     while (offset < frame.length) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
       try {
         const result = await readAsync(fd, frame, offset, frame.length - offset, null);
         if (result.bytesRead <= 0) throw new Error("tree broker closed during frame");
@@ -1573,14 +1575,14 @@ export async function runGjcProductionTree(
     } finally {
       protocol.sequencer.release("control", encodedChallenge.byteLength);
     }
-    const responseBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
+    const responseBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes, input.signal);
     if (!responseBytes) throw new Error("native tree worker closed before challenge response");
     const response = protocol.decode(responseBytes);
     protocol.sequencer.release(response.streamId, responseBytes.byteLength);
     if (response.type !== "challenge_response")
       throw new Error("native tree worker returned an invalid challenge response");
     GjcReviewTreeProtocolV2.verifyChallengeResponse(challenge, response);
-    const readyBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
+    const readyBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes, input.signal);
     if (!readyBytes) throw new Error("native tree worker closed before session binding");
     const ready = protocol.decode(readyBytes);
     protocol.sequencer.release(ready.streamId, readyBytes.byteLength);
@@ -1642,7 +1644,7 @@ export async function runGjcProductionTree(
     });
 
     for (;;) {
-      const bytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes);
+      const bytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes, input.signal);
       if (!bytes) return;
       const incoming = parseReviewTreeFrameV2(bytes);
       if (
