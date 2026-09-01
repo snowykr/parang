@@ -2158,7 +2158,25 @@ export class RepositoryWork extends RepositoryLifecycle {
         .map((review) => `${review.repositoryId}:${review.pullRequestNumber}`),
     );
     const jobs = this.database.sqlite
-      .query<DashboardCardJobRow, []>(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
+      .query<DashboardCardJobRow, []>(`WITH relevant_job_rows AS (
+        SELECT rowid FROM review_jobs WHERE state IN ('RUNNING','QUEUED')
+        UNION
+        SELECT MAX(rowid) FROM review_jobs GROUP BY repository_id, pull_request_number
+        UNION
+        SELECT jobs.rowid
+        FROM review_jobs AS jobs
+        JOIN review_requests AS requests
+          ON requests.repository_id = jobs.repository_id
+          AND requests.pull_request_number = jobs.pull_request_number
+          AND lower(requests.head_sha) = lower(jobs.head_sha)
+          AND requests.cleared_at IS NULL
+        UNION
+        SELECT jobs.rowid
+        FROM review_jobs AS jobs
+        JOIN action_reservations AS actions ON actions.owner_job_id = jobs.id
+        WHERE actions.state NOT IN ('ABSENT','RELEASED')
+      )
+      SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
@@ -2182,7 +2200,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       repositories.review_config_id AS current_review_config_id,
       repositories.policy_digest AS current_policy_digest,
       repositories.require_passed_ci
-      FROM review_jobs AS jobs
+      FROM relevant_job_rows
+      JOIN review_jobs AS jobs ON jobs.rowid = relevant_job_rows.rowid
       JOIN repositories ON repositories.id = jobs.repository_id
       ORDER BY jobs.rowid DESC LIMIT ${DASHBOARD_JOB_LIMIT * 5}`)
       .all();
