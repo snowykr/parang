@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import type { LaneArtifactV2, RawFindingWireV1, REVIEW_TREE_LANES_V2 } from "../src/storage/repository-types.js";
+import {
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
+  type LaneArtifactV2,
+  type RawFindingWireV1,
+  type REVIEW_TREE_LANES_V2,
+} from "../src/storage/repository-types.js";
 
 const digest = (value: string) => sha256Hex(value);
 const repository = {
@@ -511,7 +516,7 @@ test("semantic adjudication can reject source-cited text that does not establish
   }
 });
 
-test("adjudication replays its first allocation, then two rejected attempts terminalize owner confirmation", () => {
+test("adjudication replays its first allocation, then the bounded rejected attempts terminalize owner confirmation", () => {
   const fixture = setup();
   try {
     completeAll(fixture);
@@ -530,12 +535,23 @@ test("adjudication replays its first allocation, then two rejected attempts term
     expect(fixture.stores.rejectReviewTreeAdjudicationV1({ ...input, rejectionCode: "timeout" })).toEqual({
       state: "ADJUDICATION_READY",
     });
-    const second = allocation(fixture);
-    expect(second.attempt).toBe(2);
+    for (let attempt = 2; attempt < REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1; attempt += 1) {
+      const retry = allocation(fixture);
+      expect(retry.attempt).toBe(attempt);
+      expect(
+        fixture.stores.rejectReviewTreeAdjudicationV1({
+          ...input,
+          adjudicationAttemptId: retry.id,
+          rejectionCode: "timeout",
+        }),
+      ).toEqual({ state: "ADJUDICATION_READY" });
+    }
+    const final = allocation(fixture);
+    expect(final.attempt).toBe(REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1);
     expect(
       fixture.stores.rejectReviewTreeAdjudicationV1({
         ...input,
-        adjudicationAttemptId: second.id,
+        adjudicationAttemptId: final.id,
         rejectionCode: "semantic_disagreement",
       }),
     ).toEqual({ state: "OWNER_CONFIRMATION" });
