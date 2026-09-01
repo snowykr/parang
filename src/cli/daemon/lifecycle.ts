@@ -298,6 +298,7 @@ export function startDaemonLifecycle(
     diagnose("reconciliation", new Error(`native claims disabled by custody barrier: ${reason.slice(0, 1_000)}`));
   };
   let startupCustodyReady = false;
+  let startupCustodyPrerequisitesReady = false;
   let nativeCustodyRepairInFlight: Promise<boolean> | undefined;
   const reconcileNativeCustody = (): Promise<boolean> => {
     if (nativeCustodyRepairInFlight !== undefined) return nativeCustodyRepairInFlight;
@@ -309,7 +310,6 @@ export function startDaemonLifecycle(
           if (pass === 31) throw new Error("native custody repair did not reach a durable terminal boundary");
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
-        if (!nativeClaimsEnabled && startupCustodyReady) setNativeClaimsEnabled(true);
         return true;
       } catch (error) {
         // Only durable custody repair and its stranded-tree invariant govern
@@ -321,6 +321,38 @@ export function startDaemonLifecycle(
       }
     })();
     return nativeCustodyRepairInFlight;
+  };
+  let nativeCustodyAdmissionInFlight: Promise<boolean> | undefined;
+  const completeNativeCustodyAdmission = (): Promise<boolean> => {
+    if (nativeCustodyAdmissionInFlight !== undefined) return nativeCustodyAdmissionInFlight;
+    nativeCustodyAdmissionInFlight = (async () => {
+      try {
+        if (!(await reconcileNativeCustody())) return false;
+        if (!startupCustodyPrerequisitesReady) return false;
+        if (
+          runtime.reconcileNativeTreeCustody === undefined &&
+          repositories.scanStrandedReviewTreesV2(1).length > 0
+        ) {
+          throw new Error("stranded native tree requires a custody repair dispatcher");
+        }
+        if (!startupCustodyReady) {
+          if (stopped) return false;
+          await runtime.reapControllerRuntime?.();
+          if (stopped) return false;
+          await runtime.reconcileControllerWorkspaces?.();
+          if (stopped) return false;
+          startupCustodyReady = true;
+        }
+        if (!nativeClaimsEnabled) setNativeClaimsEnabled(true);
+        return true;
+      } catch (error) {
+        enterNativeSafeMode(error);
+        return false;
+      } finally {
+        nativeCustodyAdmissionInFlight = undefined;
+      }
+    })();
+    return nativeCustodyAdmissionInFlight;
   };
   runtime.setNativeClaimsEnabled?.(false, "startup custody barrier");
   const transientFailureKind = (error: unknown): "rate_limited" | "transient" | undefined => classifyGhError(error) ? "rate_limited" : isTransientGhError(error) ? "transient" : undefined;
@@ -675,7 +707,7 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     try {
-      if (!(await reconcileNativeCustody())) return;
+      if (!(await completeNativeCustodyAdmission())) return;
       if (runtime.rateLimitGate?.isBlocked()) {
         reconcileExpiredLeases({ repositories });
         runtime.metrics?.githubBlockedSeconds(Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000),
@@ -796,15 +828,8 @@ export function startDaemonLifecycle(
       // Publication reconciliation is intentionally retained while claims are
       // closed: it is exact-target, GET-only observation at this stage.
       await reconcile();
-      if (!(await reconcileNativeCustody())) return;
-      if (runtime.reconcileNativeTreeCustody === undefined && repositories.scanStrandedReviewTreesV2(1).length > 0) {
-        throw new Error("stranded native tree requires a custody repair dispatcher");
-      }
-      if (stopped) return;
-      await runtime.reapControllerRuntime?.();
-      await runtime.reconcileControllerWorkspaces?.();
-      startupCustodyReady = true;
-      setNativeClaimsEnabled(true);
+      startupCustodyPrerequisitesReady = true;
+      if (!(await completeNativeCustodyAdmission())) return;
     } catch (error) {
       enterNativeSafeMode(error);
     }
@@ -827,7 +852,7 @@ export function startDaemonLifecycle(
     if (!stopped) track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const nativeCustodyTimer = setInterval(() => {
-    if (!stopped) track(reconcileNativeCustody().then(() => undefined));
+    if (!stopped) track(completeNativeCustodyAdmission().then(() => undefined));
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const reviewTimer = setInterval(() => { if (!stopped) review(); }, runtime.reviewPollIntervalMs ?? 1_000);
   const stop = async (): Promise<void> => {

@@ -2842,6 +2842,196 @@ test("periodic native custody repair failures disable native claims", async () =
   }
 });
 
+test("startup custody failure recovers admission after a later clean repair pass", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, requirePassedCi: false };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, configured.reviewConfigId));
+    const nativeClaims: boolean[] = [];
+    let custodyPasses = 0;
+    let runtimeReaps = 0;
+    let workspaceReconciliations = 0;
+    let reviewExecutions = 0;
+    const releaseRuntimeReap = Promise.withResolvers<void>();
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        reviewExecutions += 1;
+        return { verdict: "APPROVED" as const, detail: {} };
+      },
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+        if (custodyPasses === 1) throw new Error("transient startup custody failure");
+      },
+      reapControllerRuntime: async () => {
+        runtimeReaps += 1;
+        await releaseRuntimeReap.promise;
+      },
+      reconcileControllerWorkspaces: async () => {
+        workspaceReconciliations += 1;
+      },
+      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 5,
+    });
+
+    await stop.startupReady;
+    for (let attempt = 0; runtimeReaps === 0 && attempt < 40; attempt += 1) await Bun.sleep(5);
+    await Bun.sleep(20);
+    const claimsBeforeCleanupCompleted = nativeClaims.at(-1);
+    const runtimeReapsBeforeCleanupCompleted = runtimeReaps;
+    const workspaceReconciliationsBeforeRuntimeReap = workspaceReconciliations;
+    releaseRuntimeReap.resolve();
+    for (let attempt = 0; nativeClaims.at(-1) !== true && attempt < 40; attempt += 1) await Bun.sleep(5);
+    for (let attempt = 0; reviewExecutions === 0 && attempt < 40; attempt += 1) await Bun.sleep(5);
+
+    expect(nativeClaims.slice(0, 2)).toEqual([false, false]);
+    expect(claimsBeforeCleanupCompleted).toBeFalse();
+    expect(runtimeReapsBeforeCleanupCompleted).toBe(1);
+    expect(workspaceReconciliationsBeforeRuntimeReap).toBe(0);
+    expect(nativeClaims.at(-1)).toBeTrue();
+    expect(runtimeReaps).toBe(1);
+    expect(workspaceReconciliations).toBe(1);
+    expect(reviewExecutions).toBe(1);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("periodic custody failure re-enables claims without repeating startup cleanup", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const nativeClaims: boolean[] = [];
+    let custodyPasses = 0;
+    let runtimeReaps = 0;
+    let workspaceReconciliations = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+        if (custodyPasses === 2) throw new Error("transient periodic custody failure");
+      },
+      reapControllerRuntime: async () => {
+        runtimeReaps += 1;
+      },
+      reconcileControllerWorkspaces: async () => {
+        workspaceReconciliations += 1;
+      },
+      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await stop.startupReady;
+    for (
+      let attempt = 0;
+      !(nativeClaims.includes(false, 2) && nativeClaims.at(-1) === true) && attempt < 40;
+      attempt += 1
+    )
+      await Bun.sleep(5);
+
+    expect(nativeClaims).toEqual([false, true, false, true]);
+    expect(runtimeReaps).toBe(1);
+    expect(workspaceReconciliations).toBe(1);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("custody repair continues while startup prerequisites block admission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const releaseMigrationVerification = Promise.withResolvers<void>();
+    const nativeClaims: boolean[] = [];
+    let custodyPasses = 0;
+    let runtimeReaps = 0;
+    let workspaceReconciliations = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      verifyNativeCustodyMigration: async () => releaseMigrationVerification.promise,
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+      },
+      reapControllerRuntime: async () => {
+        runtimeReaps += 1;
+      },
+      reconcileControllerWorkspaces: async () => {
+        workspaceReconciliations += 1;
+      },
+      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await Bun.sleep(25);
+    const passesBeforePrerequisites = custodyPasses;
+    expect(passesBeforePrerequisites).toBeGreaterThan(0);
+    expect(runtimeReaps).toBe(0);
+    expect(workspaceReconciliations).toBe(0);
+    expect(nativeClaims).toEqual([false]);
+
+    releaseMigrationVerification.resolve();
+    await stop.startupReady;
+
+    expect(custodyPasses).toBeGreaterThanOrEqual(passesBeforePrerequisites);
+    expect(runtimeReaps).toBe(1);
+    expect(workspaceReconciliations).toBe(1);
+    expect(nativeClaims).toEqual([false, true]);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("admission rechecks stranded custody when no repair dispatcher exists", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let custodyScans = 0;
+    repositories.scanStrandedReviewTreesV2 = () => {
+      custodyScans += 1;
+      return custodyScans === 1 ? [] : [{} as never];
+    };
+    const nativeClaims: boolean[] = [];
+    let runtimeReaps = 0;
+    let workspaceReconciliations = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reapControllerRuntime: async () => {
+        runtimeReaps += 1;
+      },
+      reconcileControllerWorkspaces: async () => {
+        workspaceReconciliations += 1;
+      },
+      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await stop.startupReady;
+
+    expect(custodyScans).toBe(2);
+    expect(runtimeReaps).toBe(0);
+    expect(workspaceReconciliations).toBe(0);
+    expect(nativeClaims).toEqual([false, false]);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
 test("startup native custody repair yields between stranded-tree passes", async () => {
   const database = new ParangDatabase(":memory:");
   try {
