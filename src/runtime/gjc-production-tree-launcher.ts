@@ -2278,7 +2278,7 @@ export async function runGjcProductionTree(
           sequence: 0,
           sdkMasterSessionId: masterSessionId,
           adjudicationAttemptId: attempt.id,
-          attempt: attempt.attempt as 1 | 2,
+          attempt: attempt.attempt,
           engineBindingDigest: attempt.engineBindingDigest,
           rawEvidenceDigest: attempt.rawEvidenceDigest,
           receiptLedgerDigest: attempt.receiptLedgerDigest,

@@ -5,6 +5,7 @@ import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canoni
 import {
   attemptDescriptorV2Digest,
   canonicalAttemptDescriptorV2,
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   type AttemptDescriptorV2,
   type ReviewTreeLaneV2,
   type TreeRecoverySnapshotV2,
@@ -295,7 +296,7 @@ export type ReviewTreeAdjudicationAllocateFrameV2 = MasterFrameHeader & Readonly
 export type ReviewTreeAdjudicationRequestFrameV2 = MasterFrameHeader & Readonly<{
   readonly type: "adjudication_request";
   readonly adjudicationAttemptId: string;
-  readonly attempt: 1 | 2;
+  readonly attempt: number;
   readonly engineBindingDigest: string;
   readonly rawEvidenceDigest: string;
   readonly receiptLedgerDigest: string;
@@ -812,8 +813,8 @@ function validateFrame(value: unknown): ReviewTreeFrameV2 {
   }
   if (type === "adjudication_request") {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "adjudicationAttemptId", "attempt", "engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", "request"], type);
-    const attempt = integerValue(value.attempt, `${type}.attempt`, 2); if (attempt < 1) fail("message_invalid", "adjudication attempt is invalid");
-    return Object.freeze({ ...base, type, adjudicationAttemptId: idValue(value.adjudicationAttemptId, `${type}.adjudicationAttemptId`), attempt: attempt as 1 | 2, engineBindingDigest: digestField("engineBindingDigest"), rawEvidenceDigest: digestField("rawEvidenceDigest"), receiptLedgerDigest: digestField("receiptLedgerDigest"), validatedFindingsDigest: digestField("validatedFindingsDigest"), request: jsonValue(value.request, `${type}.request`) }) as ReviewTreeAdjudicationRequestFrameV2;
+    const attempt = integerValue(value.attempt, `${type}.attempt`, REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1); if (attempt < 1) fail("message_invalid", "adjudication attempt is invalid");
+    return Object.freeze({ ...base, type, adjudicationAttemptId: idValue(value.adjudicationAttemptId, `${type}.adjudicationAttemptId`), attempt, engineBindingDigest: digestField("engineBindingDigest"), rawEvidenceDigest: digestField("rawEvidenceDigest"), receiptLedgerDigest: digestField("receiptLedgerDigest"), validatedFindingsDigest: digestField("validatedFindingsDigest"), request: jsonValue(value.request, `${type}.request`) }) as ReviewTreeAdjudicationRequestFrameV2;
   }
   if (type === "adjudication_submit") {
     keys(value, ["version", "type", "treeAuthorityId", "connectionId", "connectionEpoch", "streamId", "sequence", "sdkMasterSessionId", "adjudicationAttemptId", "engineBindingDigest", "rawEvidenceDigest", "receiptLedgerDigest", "validatedFindingsDigest", "candidate", "candidateDigest"], type);
