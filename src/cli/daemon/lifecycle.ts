@@ -764,7 +764,7 @@ export function startDaemonLifecycle(
     return configuredMaxConcurrentReviews;
   };
   const review = (): void => {
-    if (stopped || periodicReconciliation || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
+    if (stopped || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
     while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track((async () => {

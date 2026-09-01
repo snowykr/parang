@@ -3168,6 +3168,48 @@ test("slow GitHub reconciliation does not block native custody repair cadence", 
   }
 });
 
+test("review polling claims queued work during slow remote reconciliation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let executionStarted = false;
+    let completedReviewScans = 0;
+    const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: Record<string, never> }>();
+    const remoteStarted = Promise.withResolvers<void>();
+    const releaseRemote = Promise.withResolvers<void>();
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        executionStarted = true;
+        return execution.promise;
+      },
+      discoverCompletedReviews: async () => {
+        completedReviewScans += 1;
+        if (completedReviewScans > 1) {
+          remoteStarted.resolve();
+          await releaseRemote.promise;
+        }
+        return [];
+      },
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 5,
+    });
+
+    await stop.startupReady;
+    await remoteStarted.promise;
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    for (let attempt = 0; !executionStarted && attempt < 40; attempt += 1) await Bun.sleep(5);
+
+    expect(executionStarted).toBeTrue();
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    releaseRemote.resolve();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
 test("remote reconciliation yields while an exact-owner review is active", async () => {
   const database = new ParangDatabase(":memory:");
   try {
