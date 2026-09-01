@@ -266,11 +266,14 @@ export function createDashboardControls(
       queueDepth: 0,
       concurrency: { target: defaultConcurrency, active: 0 },
     };
-    const concurrency = readConcurrency();
+    const target =
+      store.getDashboardConcurrency?.() ??
+      worker.getConcurrencyTarget?.() ??
+      worker.maxConcurrentReviews ??
+      projection.concurrency.target;
     return {
       ...projection,
-      concurrency: { target: concurrency.target, active: concurrency.active },
-      queueDepth: concurrency.queued,
+      concurrency: { target, active: projection.concurrency.active },
     };
   };
   const setPriority = (jobId: string, priority: number): "updated" | "not_found" | "conflict" => {
