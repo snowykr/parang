@@ -958,7 +958,11 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
     while (offset < header.length) {
       if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
       try {
-        const result = await readAsync(fd, header, offset, header.length - offset, null);
+        const result = await withAbort(
+          readAsync(fd, header, offset, header.length - offset, null),
+          signal,
+          "tree broker read aborted",
+        );
         if (result.bytesRead === 0) {
           if (offset === 0) return undefined;
           throw new Error("tree broker closed during frame header");
@@ -980,7 +984,11 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
     while (offset < frame.length) {
       if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
       try {
-        const result = await readAsync(fd, frame, offset, frame.length - offset, null);
+        const result = await withAbort(
+          readAsync(fd, frame, offset, frame.length - offset, null),
+          signal,
+          "tree broker read aborted",
+        );
         if (result.bytesRead <= 0) throw new Error("tree broker closed during frame");
         offset += result.bytesRead;
       } catch (error) {
@@ -996,10 +1004,35 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
   return operation();
 }
 
-async function frameWrite(fd: number, frame: Uint8Array): Promise<void> {
+function withAbort<T>(operation: Promise<T>, signal: AbortSignal | undefined, message: string): Promise<T> {
+  if (signal === undefined) return operation;
+  if (signal.aborted)
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error(message));
+  return new Promise<T>((resolve, reject) => {
+    const aborted = (): void =>
+      reject(signal.reason instanceof Error ? signal.reason : new Error(message));
+    signal.addEventListener("abort", aborted, { once: true });
+    void operation.then(
+      (value) => {
+        signal.removeEventListener("abort", aborted);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", aborted);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function frameWrite(fd: number, frame: Uint8Array, signal?: AbortSignal): Promise<void> {
   for (let offset = 0; offset < frame.byteLength; ) {
     try {
-      const result = await writeAsync(fd, frame, offset, frame.byteLength - offset, null);
+      const result = await withAbort(
+        writeAsync(fd, frame, offset, frame.byteLength - offset, null),
+        signal,
+        "tree broker write aborted",
+      );
       if (result.bytesWritten <= 0) throw new Error("tree broker closed while writing");
       offset += result.bytesWritten;
     } catch (error) {
@@ -1544,7 +1577,7 @@ export async function runGjcProductionTree(
       const streamId = String(frame.streamId);
       const encoded = hostFrame(frame);
       try {
-        await frameWrite(brokerFd, encoded);
+        await frameWrite(brokerFd, encoded, input.signal);
       } finally {
         protocol?.sequencer.release(streamId, encoded.byteLength);
       }
@@ -1577,7 +1610,7 @@ export async function runGjcProductionTree(
     });
     const encodedChallenge = protocol.encode(challenge);
     try {
-      await frameWrite(brokerFd, encodedChallenge);
+      await frameWrite(brokerFd, encodedChallenge, input.signal);
     } finally {
       protocol.sequencer.release("control", encodedChallenge.byteLength);
     }
