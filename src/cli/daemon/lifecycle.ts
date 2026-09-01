@@ -707,6 +707,12 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     try {
+      // A live in-process controller still owns and heartbeats its exact job.
+      // Repair dispatch must not race that controller or revoke its custody.
+      if (activeReviewWorkers > 0) {
+        await refreshPendingCi(refreshedExactHeads);
+        return;
+      }
       if (!(await completeNativeCustodyAdmission())) return;
       if (runtime.rateLimitGate?.isBlocked()) {
         reconcileExpiredLeases({ repositories });
@@ -715,13 +721,6 @@ export function startDaemonLifecycle(
         return;
       }
       if (!startupCustodyReady) return;
-      // Remote reconciliation contains synchronous durable scans. Keep the
-      // event loop available for review heartbeats and native repair custody
-      // while any exact-owner controller remains active.
-      if (activeReviewWorkers > 0) {
-        await refreshPendingCi(refreshedExactHeads);
-        return;
-      }
       await reconcile();
       if (runtime.rateLimitGate?.isBlocked()) {
         const blockedUntil = runtime.rateLimitGate.blockedUntil();
@@ -852,7 +851,7 @@ export function startDaemonLifecycle(
     if (!stopped) track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const nativeCustodyTimer = setInterval(() => {
-    if (!stopped) track(completeNativeCustodyAdmission().then(() => undefined));
+    if (!stopped && activeReviewWorkers === 0) track(completeNativeCustodyAdmission().then(() => undefined));
   }, runtime.reconciliationIntervalMs ?? 30_000);
   const reviewTimer = setInterval(() => { if (!stopped) review(); }, runtime.reviewPollIntervalMs ?? 1_000);
   const stop = async (): Promise<void> => {

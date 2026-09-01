@@ -3093,6 +3093,45 @@ test("periodic native custody repair runs while GitHub rate-limit gate is blocke
   }
 });
 
+test("native custody repair waits for an active in-process review controller", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: Record<string, never> }>();
+    let executionStarted = false;
+    let custodyPasses = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        executionStarted = true;
+        return execution.promise;
+      },
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+      },
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 5,
+    });
+
+    await stop.startupReady;
+    for (let attempt = 0; !executionStarted && attempt < 40; attempt += 1) await Bun.sleep(5);
+    expect(executionStarted).toBeTrue();
+    const passesWhileReviewActive = custodyPasses;
+    await Bun.sleep(25);
+    expect(custodyPasses).toBe(passesWhileReviewActive);
+
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    for (let attempt = 0; custodyPasses === passesWhileReviewActive && attempt < 40; attempt += 1)
+      await Bun.sleep(5);
+    expect(custodyPasses).toBeGreaterThan(passesWhileReviewActive);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
 test("slow GitHub reconciliation does not block native custody repair cadence", async () => {
   const database = new ParangDatabase(":memory:");
   try {
