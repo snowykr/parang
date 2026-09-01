@@ -2969,10 +2969,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
       .all();
     const inactive = this.database.sqlite
-      .query<
-        DashboardJobRow,
-        [string]
-      >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
+      .query<DashboardJobRow, [string]>(`WITH current_completed_snapshots AS (
+        SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+        FROM completed_review_snapshots
+        GROUP BY repository_id, pull_request_number
+      ), newer_active_jobs AS (
+        SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+        FROM review_jobs
+        WHERE state IN ('QUEUED', 'RUNNING', 'COMPLETED')
+        GROUP BY repository_id, pull_request_number
+      )
+      SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host, review_jobs.head_sha, review_jobs.base_sha, review_jobs.state, review_jobs.priority, review_jobs.requested_at, review_jobs.started_at, review_jobs.finished_at, review_jobs.error, review_jobs.completion_code, review_jobs.retry_not_before,
       (SELECT CASE WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED' WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS' WHEN actions.state = 'RECONCILING' THEN 'RECONCILING' WHEN intents.state = 'DEFERRED' THEN 'DEFERRED' ELSE 'PENDING' END FROM action_reservations actions JOIN review_publication_intents intents ON intents.id = actions.publication_intent_id WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch ORDER BY actions.updated_at DESC LIMIT 1) AS publication_state,
       EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
       FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id
@@ -2986,30 +2993,18 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND active_request.cleared_at IS NULL
       ))
       AND NOT EXISTS (
-        SELECT 1 FROM completed_review_snapshots AS snapshot
-        WHERE snapshot.repository_id = review_jobs.repository_id AND snapshot.pull_request_number = review_jobs.pull_request_number
-          AND snapshot.status IN ('STALE', 'MERGED')
-          AND NOT EXISTS (
-            SELECT 1 FROM completed_review_snapshots AS newer
-            WHERE newer.repository_id = snapshot.repository_id AND newer.pull_request_number = snapshot.pull_request_number
-              AND newer.rowid > snapshot.rowid
-          )
+        SELECT 1
+        FROM current_completed_snapshots
+        JOIN completed_review_snapshots AS snapshot ON snapshot.rowid = current_completed_snapshots.rowid
+        WHERE current_completed_snapshots.repository_id = review_jobs.repository_id
+          AND current_completed_snapshots.pull_request_number = review_jobs.pull_request_number
+          AND snapshot.status IN ('STALE', 'MERGED', 'RESOLVED')
       )
       AND NOT EXISTS (
-        SELECT 1 FROM completed_review_snapshots AS resolved
-        WHERE resolved.repository_id = review_jobs.repository_id AND resolved.pull_request_number = review_jobs.pull_request_number
-          AND resolved.status = 'RESOLVED'
-          AND NOT EXISTS (
-            SELECT 1 FROM completed_review_snapshots AS newer_resolved
-            WHERE newer_resolved.repository_id = resolved.repository_id AND newer_resolved.pull_request_number = resolved.pull_request_number
-              AND newer_resolved.rowid > resolved.rowid
-          )
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM review_jobs AS newer_job
-        WHERE newer_job.repository_id = review_jobs.repository_id AND newer_job.pull_request_number = review_jobs.pull_request_number
-          AND newer_job.rowid > review_jobs.rowid
-          AND newer_job.state IN ('QUEUED', 'RUNNING', 'COMPLETED')
+        SELECT 1 FROM newer_active_jobs
+        WHERE newer_active_jobs.repository_id = review_jobs.repository_id
+          AND newer_active_jobs.pull_request_number = review_jobs.pull_request_number
+          AND newer_active_jobs.rowid > review_jobs.rowid
       )
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`)
@@ -3073,9 +3068,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         },
         []
       >(`SELECT ci.repository_id, ci.pull_request_number, repositories.owner, repositories.name, repositories.github_host, ci.head_sha, ci.status
-      FROM ci_snapshots ci JOIN repositories ON repositories.id = ci.repository_id
+      FROM (
+        SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+        FROM ci_snapshots
+        GROUP BY repository_id, pull_request_number
+      ) AS current_ci_snapshots
+      JOIN ci_snapshots AS ci ON ci.rowid = current_ci_snapshots.rowid
+      JOIN repositories ON repositories.id = ci.repository_id
       WHERE ci.running = 1 AND ci.status IN ('PENDING', 'FAILED')
-      AND NOT EXISTS (SELECT 1 FROM ci_snapshots newer WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid)
       AND NOT EXISTS (SELECT 1 FROM review_jobs job WHERE job.repository_id = ci.repository_id AND job.pull_request_number = ci.pull_request_number AND job.head_sha = ci.head_sha AND job.state IN ('RUNNING', 'QUEUED'))
       ORDER BY ci.rowid DESC LIMIT ${DASHBOARD_JOB_LIMIT}`)
       .all()
@@ -3177,16 +3177,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<
           { repository_id: string; pull_request_number: number; head_sha: string },
           []
-        >(`SELECT current.repository_id, current.pull_request_number, current.head_sha
-      FROM completed_review_snapshots AS current
+        >(`WITH current_completed_snapshots AS (
+        SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+        FROM completed_review_snapshots
+        GROUP BY repository_id, pull_request_number
+      )
+      SELECT current.repository_id, current.pull_request_number, current.head_sha
+      FROM current_completed_snapshots
+      JOIN completed_review_snapshots AS current ON current.rowid = current_completed_snapshots.rowid
       WHERE current.status = 'STALE'
       AND current.stale_reason IN ('closed', 'merged', 'merged_with_fix')
-      AND NOT EXISTS (
-        SELECT 1 FROM completed_review_snapshots AS newer
-        WHERE newer.repository_id = current.repository_id
-          AND newer.pull_request_number = current.pull_request_number
-          AND newer.rowid > current.rowid
-      )`)
+      `)
         .all()
         .map((row) => `${row.repository_id}:${row.pull_request_number}:${row.head_sha.toLowerCase()}`),
     );

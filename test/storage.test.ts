@@ -3210,6 +3210,56 @@ test("dashboard history suppresses stale terminal PRs and tags only retained mer
   }
 });
 
+test("dashboard status retains the current completed card after substantial irrelevant snapshot history", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, requirePassedCi: false });
+    const headSha = "a".repeat(40);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 23,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-20T00:00:00.000Z",
+    });
+    const insertSnapshot = database.sqlite.query(
+      "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, stale_reason, observed_at) VALUES (?, ?, ?, ?, 'STALE', 'unrelated', ?)",
+    );
+    for (let index = 0; index < 10_000; index += 1)
+      insertSnapshot.run(
+        `historical-dashboard-snapshot-${index}`,
+        repository.id,
+        23,
+        headSha,
+        "2026-08-20T00:01:00.000Z",
+      );
+
+    const status = repositories.dashboardStatus();
+
+    expect(status.completedReviews).toEqual([
+      expect.objectContaining({
+        repositoryId: repository.id,
+        pullRequestNumber: 23,
+        headSha,
+        reviewState: "APPROVED",
+        submittedAt: "2026-08-20T00:00:00.000Z",
+      }),
+    ]);
+    expect(status.cards).toEqual([
+      expect.objectContaining({
+        repositoryId: repository.id,
+        pullRequestNumber: 23,
+        headSha,
+        kind: "COMPLETED",
+      }),
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
 test("merged review dismissal is exact-epoch, idempotent, and reopens only on new evidence", () => {
   const database = new ParangDatabase(":memory:");
   try {

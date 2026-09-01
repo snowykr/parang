@@ -2772,6 +2772,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     for (let pass = 0; pass < 32; pass += 1) {
       materiallessBatch = options.repositories.quarantineExpiredMateriallessReviewTreesV1(100);
       if (materiallessBatch < 100) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (materiallessBatch === 100) throw new Error("materialless native custody quarantine did not converge");
     await dispatchNativeTreeRepairs({
@@ -2816,12 +2817,14 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           throw new Error("terminal tree cleanup authority changed before receipt");
       }
       if (reclaimBatchSize < 100) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (reclaimBatchSize === 100) throw new Error("terminal native custody cleanup did not converge");
     let snapshotReferenceBatch = 0;
     for (let pass = 0; pass < 32; pass += 1) {
       snapshotReferenceBatch = options.repositories.reclaimTerminalReviewTreeSnapshotBlobsV1(500).referencesCleared;
       if (snapshotReferenceBatch < 500) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (snapshotReferenceBatch === 500) throw new Error("terminal snapshot custody cleanup did not converge");
     if (options.seams?.launchTree === undefined) {

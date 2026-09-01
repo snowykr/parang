@@ -2842,6 +2842,39 @@ test("periodic native custody repair failures disable native claims", async () =
   }
 });
 
+test("startup native custody repair yields between stranded-tree passes", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let custodyPasses = 0;
+    let macrotaskRan = false;
+    let secondPassObservedYield = false;
+    setImmediate(() => {
+      macrotaskRan = true;
+    });
+    repositories.scanStrandedReviewTreesV2 = () => (custodyPasses < 2 ? [{} as never] : []);
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+        if (custodyPasses === 2) secondPassObservedYield = macrotaskRan;
+      },
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+
+    await stop.startupReady;
+
+    expect(custodyPasses).toBe(2);
+    expect(secondPassObservedYield).toBeTrue();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
 test("periodic native custody repair runs while GitHub rate-limit gate is blocked", async () => {
   const database = new ParangDatabase(":memory:");
   try {

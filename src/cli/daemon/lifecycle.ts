@@ -307,6 +307,7 @@ export function startDaemonLifecycle(
           await runtime.reconcileNativeTreeCustody?.();
           if (repositories.scanStrandedReviewTreesV2(1).length === 0) break;
           if (pass === 31) throw new Error("native custody repair did not reach a durable terminal boundary");
+          await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (!nativeClaimsEnabled && startupCustodyReady) setNativeClaimsEnabled(true);
         return true;
@@ -765,7 +766,9 @@ export function startDaemonLifecycle(
         }
       }))
             ) {
-        // Drain durable jobs while this worker owns the polling turn.
+        // Keep dashboard, webhook, and lease callbacks responsive while this
+        // worker drains immediately-terminal durable jobs.
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
         } catch (error) {
           diagnose("review-worker", error);
