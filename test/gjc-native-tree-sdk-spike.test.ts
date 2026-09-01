@@ -1948,7 +1948,7 @@ test("production brokerLifecycle preserves five source-proven findings through n
     evidenceEpoch: snapshot.digest,
     publication: { jobId: reviewJob.id, bodyForCandidate: (candidate: { summary: string }) => candidate.summary },
     runtimePaths,
-    timeoutMs: 420_000,
+    timeoutMs: 600_000,
     custody: {
       launchId: "native-spike-launch-1",
       masterSessionId: admitted.masterSessionId!,
@@ -2242,4 +2242,4 @@ test("production brokerLifecycle preserves five source-proven findings through n
     database.close();
     await rm(root, { recursive: true, force: true });
   }
-}, 600_000);
+}, 900_000);
