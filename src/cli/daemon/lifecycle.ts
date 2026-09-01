@@ -297,6 +297,28 @@ export function startDaemonLifecycle(
     setNativeClaimsEnabled(false, reason.slice(0, 1_000));
     diagnose("reconciliation", new Error(`native claims disabled by custody barrier: ${reason.slice(0, 1_000)}`));
   };
+  let startupCustodyReady = false;
+  let nativeCustodyRepairInFlight: Promise<boolean> | undefined;
+  const reconcileNativeCustody = (): Promise<boolean> => {
+    if (nativeCustodyRepairInFlight !== undefined) return nativeCustodyRepairInFlight;
+    nativeCustodyRepairInFlight = (async () => {
+      try {
+        await runtime.reconcileNativeTreeCustody?.();
+        if (repositories.scanStrandedReviewTreesV2(1).length > 0)
+          throw new Error("periodic native custody repair left stranded work");
+        if (!nativeClaimsEnabled && startupCustodyReady) setNativeClaimsEnabled(true);
+        return true;
+      } catch (error) {
+        // Only durable custody repair and its stranded-tree invariant govern
+        // native claim admission. GitHub observation must not close claims.
+        enterNativeSafeMode(error);
+        return false;
+      } finally {
+        nativeCustodyRepairInFlight = undefined;
+      }
+    })();
+    return nativeCustodyRepairInFlight;
+  };
   runtime.setNativeClaimsEnabled?.(false, "startup custody barrier");
   const transientFailureKind = (error: unknown): "rate_limited" | "transient" | undefined => classifyGhError(error) ? "rate_limited" : isTransientGhError(error) ? "transient" : undefined;
   const recordRateMetric = (error: unknown): void => {
@@ -650,16 +672,7 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     try {
-      try {
-        await runtime.reconcileNativeTreeCustody?.();
-        if (repositories.scanStrandedReviewTreesV2(1).length > 0) throw new Error("periodic native custody repair left stranded work");
-        if (!nativeClaimsEnabled) setNativeClaimsEnabled(true);
-      } catch (error) {
-        // Only durable custody repair and its stranded-tree invariant govern
-        // native claim admission. GitHub observation must not close claims.
-        enterNativeSafeMode(error);
-        return;
-      }
+      if (!(await reconcileNativeCustody())) return;
       if (runtime.rateLimitGate?.isBlocked()) {
         reconcileExpiredLeases({ repositories });
         runtime.metrics?.githubBlockedSeconds(Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000),
@@ -767,7 +780,7 @@ export function startDaemonLifecycle(
       // Publication reconciliation is intentionally retained while claims are
       // closed: it is exact-target, GET-only observation at this stage.
       await reconcile();
-      await runtime.reconcileNativeTreeCustody?.();
+      if (!(await reconcileNativeCustody())) return;
       if (runtime.reconcileNativeTreeCustody === undefined && repositories.scanStrandedReviewTreesV2(1).length > 0) {
         throw new Error("stranded native tree requires a custody repair dispatcher");
       }
@@ -775,13 +788,14 @@ export function startDaemonLifecycle(
       // crash after BOUND must be reclaimed or terminalized before an exact
       // owner can be replaced by a new scheduler claim.
       for (let pass = 0; !stopped && repositories.scanStrandedReviewTreesV2(1).length > 0 && pass < 32; pass += 1) {
-        await runtime.reconcileNativeTreeCustody?.();
+        if (!(await reconcileNativeCustody())) return;
         if (repositories.scanStrandedReviewTreesV2(1).length > 0) await new Promise<void>((resolve) => setTimeout(resolve, 25));
       }
       if (stopped) return;
       if (repositories.scanStrandedReviewTreesV2(1).length > 0) throw new Error("native custody repair did not reach a durable terminal boundary");
       await runtime.reapControllerRuntime?.();
       await runtime.reconcileControllerWorkspaces?.();
+      startupCustodyReady = true;
       setNativeClaimsEnabled(true);
     } catch (error) {
       enterNativeSafeMode(error);
@@ -804,10 +818,14 @@ export function startDaemonLifecycle(
   const reconciliationTimer = setInterval(() => {
     if (!stopped) track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
+  const nativeCustodyTimer = setInterval(() => {
+    if (!stopped) track(reconcileNativeCustody().then(() => undefined));
+  }, runtime.reconciliationIntervalMs ?? 30_000);
   const reviewTimer = setInterval(() => { if (!stopped) review(); }, runtime.reviewPollIntervalMs ?? 1_000);
   const stop = async (): Promise<void> => {
     stopped = true;
     clearInterval(reconciliationTimer);
+    clearInterval(nativeCustodyTimer);
     clearInterval(reviewTimer);
     const webhookState = webhookRefreshStates.get(runtime as object);
     if (webhookState !== undefined) {

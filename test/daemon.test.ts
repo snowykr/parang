@@ -2869,3 +2869,39 @@ test("periodic native custody repair runs while GitHub rate-limit gate is blocke
     database.close();
   }
 });
+
+test("slow GitHub reconciliation does not block native custody repair cadence", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const remote = Promise.withResolvers<void>();
+    let refreshStarted = false;
+    let custodyPasses = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => {
+        refreshStarted = true;
+        await remote.promise;
+        return undefined;
+      },
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+      },
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING");
+    for (let attempt = 0; !refreshStarted && attempt < 20; attempt += 1) await Bun.sleep(5);
+    expect(refreshStarted).toBeTrue();
+    const passesDuringRemoteRead = custodyPasses;
+    await Bun.sleep(20);
+
+    expect(custodyPasses).toBeGreaterThan(passesDuringRemoteRead);
+    remote.resolve();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
