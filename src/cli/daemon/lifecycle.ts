@@ -1003,6 +1003,7 @@ export async function dispatchDaemonWebhook(
                 );
           }
           }
+          await new Promise<void>((resolve) => setImmediate(resolve));
         }
       }
       const review = interpretGitHubPullRequestReviewEvent(configured, webhook);

@@ -67,6 +67,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   const collect = async (reader: ReadableStreamDefaultReader<Uint8Array>, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
     const chunks: Uint8Array[] = [];
     let size = 0;
+    let bytesSinceYield = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -77,6 +78,11 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
           break;
         }
         chunks.push(value);
+        bytesSinceYield += value.byteLength;
+        if (bytesSinceYield >= 262_144) {
+          bytesSinceYield = 0;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       }
     } catch (error) {
       if (failure === undefined) throw error;

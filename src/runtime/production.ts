@@ -937,6 +937,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           abortError = error;
           return;
         }
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, bounded.length) }, () => worker()));
@@ -2962,6 +2963,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
             requestedAt: decision?.kind === "requested" ? decision.requestEpoch : undefined,
             ...(description === undefined ? {} : { description }),
           });
+          await new Promise<void>((resolve) => setImmediate(resolve));
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, pullRequests.length) }, () => worker()));
