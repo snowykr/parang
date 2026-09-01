@@ -29,7 +29,8 @@ export type ReviewFactSnapshotV1 = Readonly<{
 // 16 MiB of changed blobs plus an 8 MiB diff expand to roughly 32 MiB in base64.
 const MAX_SNAPSHOT_BYTES_V1 = 41_943_040;
 const MAX_SNAPSHOT_FILES_V1 = 1_000;
-const MAX_SNAPSHOT_FILE_BYTES_V1 = 8_388_608;
+export const MAX_REVIEW_FACT_DIFF_BYTES_V1 = 8_388_608;
+const MAX_SNAPSHOT_FILE_BYTES_V1 = MAX_REVIEW_FACT_DIFF_BYTES_V1;
 const MAX_SNAPSHOT_TOTAL_FILE_BYTES_V1 = 16_777_216;
 const MAX_SNAPSHOT_PATH_BYTES_V1 = 4_096;
 const shaPattern = /^[0-9a-f]{40,64}$/i;
@@ -65,7 +66,7 @@ function validateSnapshotPath(path: string): void {
 
 function validateSnapshotInput(input: Omit<ReviewFactSnapshotV1, "schemaVersion" | "digest">): void {
   if (typeof input.repository.owner !== "string" || !input.repository.owner || typeof input.repository.name !== "string" || !input.repository.name || !Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber < 1 ||
-    typeof input.headSha !== "string" || !shaPattern.test(input.headSha) || typeof input.baseSha !== "string" || !shaPattern.test(input.baseSha) || typeof input.generation !== "string" || !input.generation || !(input.diff instanceof Uint8Array) || input.diff.byteLength > MAX_SNAPSHOT_FILE_BYTES_V1 || !(input.files instanceof Map) || input.files.size > MAX_SNAPSHOT_FILES_V1 ||
+    typeof input.headSha !== "string" || !shaPattern.test(input.headSha) || typeof input.baseSha !== "string" || !shaPattern.test(input.baseSha) || typeof input.generation !== "string" || !input.generation || !(input.diff instanceof Uint8Array) || input.diff.byteLength > MAX_REVIEW_FACT_DIFF_BYTES_V1 || !(input.files instanceof Map) || input.files.size > MAX_SNAPSHOT_FILES_V1 ||
     (input.reviewPolicyId !== undefined && typeof input.reviewPolicyId !== "string") || (input.reviewConfigId !== undefined && typeof input.reviewConfigId !== "string")) {
     throw new TypeError("review fact snapshot exceeds authority bounds");
   }

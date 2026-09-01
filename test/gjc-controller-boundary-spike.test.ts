@@ -12,7 +12,11 @@ import { DEFAULT_GJC_PRESET, resolveGjcPreset, validateGjcPreset } from "../src/
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createGjcControllerSession } from "../src/runtime/gjc-controller-session.js";
 import { GjcLaneAdmissionError, GjcLaneAdmissionRegistry, type GjcControllerSessionId, type GjcLaneAllocationId } from "../src/runtime/gjc-lane-admission.js";
-import { createReviewFactSnapshotV1, GjcLaneReadBroker } from "../src/runtime/gjc-lane-broker.js";
+import {
+  createReviewFactSnapshotV1,
+  GjcLaneReadBroker,
+  MAX_REVIEW_FACT_DIFF_BYTES_V1,
+} from "../src/runtime/gjc-lane-broker.js";
 import { gjcLaneFactOperations } from "../src/runtime/gjc-lane-prompt.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import { parseControllerLaneResultV1 } from "../contracts/review-controller-v1/schemas.js";
@@ -254,6 +258,37 @@ describe("GJC controller/lane blocking boundary spike", () => {
     expect(proof.diffRanges).toEqual([{ offset: 0, bytesRead: 4, eof: false }, { offset: 3, bytesRead: 3, eof: true }]);
     expect(Object.isFrozen(proof)).toBeTrue();
     expect(Object.isFrozen(proof.diffRanges)).toBeTrue();
+  });
+
+  test("native fact broker admits large diffs and proves coverage across bounded reads", () => {
+    const { registry } = admitted();
+    const allocation = registry.bind(allocationId, protocolLaneNonce, protocolSessionNonce);
+    const diff = new Uint8Array(304_339);
+    diff.fill("+".charCodeAt(0));
+    const snapshot = createReviewFactSnapshotV1({
+      repository: { owner: "o", name: "r" },
+      pullRequestNumber: 1,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      generation: "g1",
+      manifest: [],
+      diff,
+      files: new Map(),
+      ciSummary: {},
+      prMetadata: {},
+    });
+    const broker = new GjcLaneReadBroker(allocation, snapshot);
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 0, operation: "manifest" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 1, operation: "pr_metadata" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 2, operation: "ci_summary" });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 3, operation: "read_diff", offset: 0, length: 200_000 });
+    broker.read({ allocationId, generation: "g1", snapshotDigest: snapshot.digest, sequence: 4, operation: "read_diff", offset: 200_000, length: 200_000 });
+
+    expect(snapshot.diff.byteLength).toBeLessThan(MAX_REVIEW_FACT_DIFF_BYTES_V1);
+    expect(broker.coverageProof()).toMatchObject({
+      diffByteLength: 304_339,
+      complete: true,
+    });
   });
 
   test("host coverage proof requires an explicit EOF read for an empty diff", () => {

@@ -67,6 +67,7 @@ import { materializeExactHeadSnapshot, verifyExactHeadCheckoutV1 } from "./gjc-e
 import {
   decodeReviewFactSnapshotV1,
   encodeReviewFactSnapshotV1,
+  MAX_REVIEW_FACT_DIFF_BYTES_V1,
   type ReviewFactSnapshotV1,
 } from "./gjc-lane-broker.js";
 import {
@@ -169,8 +170,6 @@ export function reviewTreeTerminalCompletionV2(
   if (treeFailureCode === "lane_exhausted") return { code: "controller_lanes_exhausted", kind: "lane_exhausted" };
   return { code: treeFailureCode ?? "native_tree_terminal", kind: "retryable_lane_runtime_failure" };
 }
-
-const GJC_NATIVE_TREE_MAX_REVIEWABLE_DIFF_BYTES = 200_000;
 
 export interface ProductionRuntimeOptions {
   readonly config: ParangConfig;
@@ -1626,12 +1625,12 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       await preparedWorktree.cleanup();
       throw error;
     }
-    if (snapshot.diff.byteLength > GJC_NATIVE_TREE_MAX_REVIEWABLE_DIFF_BYTES) {
+    if (snapshot.diff.byteLength > MAX_REVIEW_FACT_DIFF_BYTES_V1) {
       await preparedWorktree.cleanup();
       const detail = {
         phase: "admission",
         code: "native_evidence_oversized",
-        reason: `Exact-head diff exceeds the native semantic coverage bound (${snapshot.diff.byteLength} > ${GJC_NATIVE_TREE_MAX_REVIEWABLE_DIFF_BYTES} bytes).`,
+        reason: `Exact-head diff exceeds the native semantic coverage bound (${snapshot.diff.byteLength} > ${MAX_REVIEW_FACT_DIFF_BYTES_V1} bytes).`,
       } as const;
       return {
         verdict: "OWNER_CONFIRMATION_REQUIRED",
