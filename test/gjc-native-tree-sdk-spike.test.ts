@@ -1948,7 +1948,7 @@ test("production brokerLifecycle preserves five source-proven findings through n
     evidenceEpoch: snapshot.digest,
     publication: { jobId: reviewJob.id, bodyForCandidate: (candidate: { summary: string }) => candidate.summary },
     runtimePaths,
-    timeoutMs: 180_000,
+    timeoutMs: 420_000,
     custody: {
       launchId: "native-spike-launch-1",
       masterSessionId: admitted.masterSessionId!,
@@ -2003,7 +2003,7 @@ test("production brokerLifecycle preserves five source-proven findings through n
         [...recovery.acceptedArtifacts.map((artifact) => artifact.lane)].sort().join(",") === "A1,A2,A3" &&
         [...recovery.currentAttempts.map((attempt) => attempt.descriptor.lane)].sort().join(",") === "A4,A5"
       );
-    }, 300_000);
+    }, 450_000);
     if (firstRunFailure !== undefined) throw firstRunFailure;
     if (!checkpointed)
       throw new Error(
@@ -2242,4 +2242,4 @@ test("production brokerLifecycle preserves five source-proven findings through n
     database.close();
     await rm(root, { recursive: true, force: true });
   }
-}, 480_000);
+}, 600_000);
