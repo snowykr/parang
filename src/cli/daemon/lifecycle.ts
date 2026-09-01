@@ -679,6 +679,10 @@ export function startDaemonLifecycle(
         );
         return;
       }
+      // Remote reconciliation contains synchronous durable scans. Keep the
+      // event loop available for review heartbeats and native repair custody
+      // while any exact-owner controller remains active.
+      if (activeReviewWorkers > 0) return;
       await reconcile();
       if (runtime.rateLimitGate?.isBlocked()) {
         const blockedUntil = runtime.rateLimitGate.blockedUntil();
