@@ -10785,19 +10785,21 @@ export class RepositoryWork extends RepositoryLifecycle {
       this.database.sqlite
         .query<
           { tree_id: string; launch_id: string; reason: ReviewTreeRepairCandidateV2["reason"] },
-          [string, number]
+          [string, string, number]
         >(`SELECT material.tree_id, material.launch_id,
       CASE WHEN receipt.tree_id IS NULL THEN 'worker_exit_missing' ELSE 'lease_expired' END AS reason
       FROM review_tree_launch_materials_v1 material
       LEFT JOIN review_tree_worker_exit_receipts_v1 receipt ON receipt.tree_id = material.tree_id AND receipt.launch_id = material.launch_id
       LEFT JOIN review_agent_trees_v2 tree ON tree.id = material.tree_id
+      LEFT JOIN review_tree_job_owners_v1 owner ON owner.tree_id = material.tree_id
+      LEFT JOIN review_jobs job ON job.id = owner.job_id
       LEFT JOIN review_tree_repair_work_v2 repair ON repair.tree_id = material.tree_id AND repair.launch_id = material.launch_id
       LEFT JOIN review_tree_superseded_launches_v1 superseded ON superseded.tree_id = material.tree_id AND superseded.launch_id = material.launch_id
       WHERE tree.state NOT IN ('COMPLETED','FAILED','CANCELLED') AND superseded.launch_id IS NULL AND (
         (receipt.tree_id IS NULL AND (repair.state IS NULL OR repair.state <> 'TERMINAL') AND (tree.lease_expires_at IS NULL OR tree.lease_expires_at <= ?))
         OR repair.state IN ('PENDING','CLAIMED','BOUND'))
-      ORDER BY material.created_at LIMIT ?`)
-        .all(now(), limit)
+      ORDER BY CASE WHEN job.state = 'RUNNING' AND job.lease_expires_at > ? THEN 0 ELSE 1 END, material.created_at LIMIT ?`)
+        .all(now(), now(), limit)
         .map((row) => ({ treeId: row.tree_id, launchId: row.launch_id, reason: row.reason })),
     );
   }
