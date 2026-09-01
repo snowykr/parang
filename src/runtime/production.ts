@@ -2695,7 +2695,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         const workerPath = resolve(prepared.workerBundle.entryPath);
         const workerBundle = prepared.workerBundle;
         await verifyGjcProductionTreeWorkerBundle(workerBundle);
-        const repaired = await (options.seams?.launchTree ?? runGjcProductionTree)({
+        await (options.seams?.launchTree ?? runGjcProductionTree)({
           repositories: options.repositories,
           tree,
           snapshot: prepared.snapshot,
@@ -2740,56 +2740,6 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           },
         });
         if (heartbeatFailure !== undefined) throw heartbeatFailure;
-        if (repaired.reconciliation?.kind === "publication_fenced") {
-          const ownerJob = options.repositories.readReviewTreeOwnerJobV1(tree.id);
-          if (!ownerJob?.claimToken) throw new Error("repaired tree lost its exact owner job claim");
-          const outcome = await executeNativeReviewTree(ownerJob);
-          if (outcome.completion === undefined)
-            throw new Error("repaired tree publication did not produce a terminal controller outcome");
-          if (options.repositories.hasLiveReviewClaim(ownerJob.id, ownerJob.claimToken)) {
-            const completion = outcome.completion;
-            if (completion.kind === "completed_publication")
-              options.repositories.completeReviewJob(
-                ownerJob.id,
-                ownerJob.claimToken,
-                outcome.verdict,
-                completion.detail,
-                completion,
-              );
-            else if (
-              completion.kind === "ci_running" ||
-              completion.retry === "defer" ||
-              (completion.kind === "retryable_lane_runtime_failure" && completion.retry === "publication")
-            )
-              options.repositories.deferReviewJob(
-                ownerJob.id,
-                ownerJob.claimToken,
-                completion,
-                completion.retryNotBefore,
-              );
-            else if (
-              completion.kind === "publication_reconciliation" ||
-              completion.kind === "publication_duplicate" ||
-              completion.kind === "lane_exhausted" ||
-              completion.kind === "retryable_lane_runtime_failure"
-            )
-              options.repositories.failReviewJob(
-                ownerJob.id,
-                ownerJob.claimToken,
-                completion.code,
-                completion.detail,
-                completion,
-              );
-            else
-              options.repositories.cancelReviewJob(
-                ownerJob.id,
-                ownerJob.claimToken,
-                completion.code,
-                completion.detail,
-                completion,
-              );
-          }
-        }
       } finally {
         clearInterval(heartbeat);
       }
