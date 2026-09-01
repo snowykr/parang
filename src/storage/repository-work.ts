@@ -2180,7 +2180,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       (SELECT actions.confirmed_at FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_submitted_at,
       repositories.owner, repositories.name, repositories.github_host,
       repositories.review_config_id AS current_review_config_id,
-      COALESCE(repositories.policy_digest, repositories.review_config_id) AS current_policy_digest,
+      repositories.policy_digest AS current_policy_digest,
       repositories.require_passed_ci
       FROM review_jobs AS jobs
       JOIN repositories ON repositories.id = jobs.repository_id
@@ -2308,7 +2308,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         !sameHead(ci.head_sha, job.head_sha) ||
         job.current_review_config_id === null ||
         job.review_config_id !== job.current_review_config_id ||
-        job.policy_digest !== job.current_policy_digest ||
+        (job.current_policy_digest !== null && job.policy_digest !== job.current_policy_digest) ||
         description === undefined ||
         job.observed_description_digest === null ||
         job.projection_digest === null ||
@@ -2331,7 +2331,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         {
           baseSha: job.base_sha,
           reviewConfigId: job.current_review_config_id,
-          ...(job.current_policy_digest === null ? {} : { policyDigest: job.current_policy_digest }),
+          ...(job.policy_digest === null ? {} : { policyDigest: job.policy_digest }),
           observedDescriptionDigest: description.observed_description_digest,
           projectionDigest: description.projection_digest,
         },
@@ -2645,7 +2645,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           job.request_epoch === request.request_epoch &&
           request.review_config_id !== null &&
           job.review_config_id === request.review_config_id &&
-          job.policy_digest === request.policy_digest &&
+          (request.policy_digest === null || job.policy_digest === request.policy_digest) &&
           job.observed_description_digest !== null &&
           job.projection_digest !== null &&
           ci !== undefined &&
@@ -2667,7 +2667,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 sameHead(candidate.head_sha, currentJob.head_sha) &&
                 candidate.base_sha.toLowerCase() === currentJob.base_sha.toLowerCase() &&
                 candidate.review_config_id === currentJob.current_review_config_id &&
-                candidate.policy_digest === currentJob.current_policy_digest &&
+                candidate.policy_digest === currentJob.policy_digest &&
                 candidate.evidence_epoch === currentJob.evidence_epoch &&
                 candidate.request_epoch === currentJob.request_epoch &&
                 candidate.ci_fingerprint === ci?.authorization_fingerprint &&
@@ -3159,7 +3159,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardRequestRow,
         []
       >(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.request_epoch, requests.source,
-      repositories.owner, repositories.name, repositories.github_host, repositories.require_passed_ci, repositories.review_config_id, COALESCE(repositories.policy_digest, repositories.review_config_id) AS policy_digest,
+      repositories.owner, repositories.name, repositories.github_host, repositories.require_passed_ci, repositories.review_config_id, repositories.policy_digest,
       (SELECT snapshots.status FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_status,
       (SELECT snapshots.running FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_running
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
