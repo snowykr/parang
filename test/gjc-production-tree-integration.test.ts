@@ -4,12 +4,13 @@ import { createReviewFactSnapshotV1 } from "../src/runtime/gjc-lane-broker.js";
 import {
   boundedUtf8EvidenceChunkV1,
   exactTextEvidenceObservedInFileReadsV1,
+  GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1,
   projectHostAdjudicationRequestV1,
   runGjcProductionTree,
 } from "../src/runtime/gjc-production-tree-launcher.js";
 import {
   GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
-  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V9,
+  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V10,
   reviewTreeTerminalCompletionV2,
 } from "../src/runtime/production.js";
 import { GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3 } from "../src/runtime/gjc-review-tree-worker.js";
@@ -50,12 +51,13 @@ test("engine execution authority binds worker and durable semantic enforcement",
       }),
     ),
   );
-  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V9).toBe(
+  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V10).toBe(
     sha256Hex(
       canonicalizeJson({
         workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
         durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
         controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
+        launcherImplementationDigest: GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1,
         laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
         custodySchedulerVersion: "native-custody-scheduler-v5",
       }),

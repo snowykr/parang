@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, read, realpathSync, write } from "node:fs";
+import { existsSync, lstatSync, read, readFileSync, realpathSync, write } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import {
@@ -40,6 +41,10 @@ import {
   GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
   type LaneSemanticResultV1,
 } from "./gjc-review-tree-worker.js";
+
+export const GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
+  readFileSync(fileURLToPath(import.meta.url), "utf8"),
+);
 
 const PERMITTED_BUN_ROOTS = ["/usr/", "/bin/", "/lib/", "/lib64/", "/opt/", "/run/user/"] as const;
 const WORKER_BUNDLE_DIRECTORY = "worker-bundles";
@@ -1423,6 +1428,7 @@ export async function runGjcProductionTree(
   const permitByAttempt = new Map<string, string>();
   const evidenceCoverageByAttempt = new Map<string, NativeLaneEvidenceCoverageV1>();
   const modelAborters = new Map<string, AbortController>();
+  const modelTasks = new Set<Promise<void>>();
   const modelEventSequences = new Map<string, number>();
   const outboundSequences = new Map<string, number>();
   let sendQueue: Promise<void> = Promise.resolve();
@@ -1751,7 +1757,7 @@ export async function runGjcProductionTree(
         modelAborters.set(request.requestId, aborter);
         totalModelRequests += 1;
         const numericRequestId = requestCounter++;
-        void (async () => {
+        const modelTask = (async () => {
           try {
             let requestEvents = 0;
             let requestBytes = 0;
@@ -1835,6 +1841,11 @@ export async function runGjcProductionTree(
             modelEventSequences.delete(request.requestId);
           }
         })();
+        modelTasks.add(modelTask);
+        void modelTask.then(
+          () => modelTasks.delete(modelTask),
+          () => modelTasks.delete(modelTask),
+        );
         continue;
       }
       if (frame.type === "model_cancel") {
@@ -2568,7 +2579,14 @@ export async function runGjcProductionTree(
         input.limits?.treeLifetimeMs ?? GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2.treeLifetimeMs,
       ),
       ...(input.spawn === undefined ? {} : { spawn: input.spawn }),
-      brokerLifecycle,
+      brokerLifecycle: async (child) => {
+        try {
+          await brokerLifecycle(child);
+        } finally {
+          for (const aborter of modelAborters.values()) aborter.abort();
+          await Promise.allSettled([...modelTasks]);
+        }
+      },
     });
     const postWorker = recover();
     if (
