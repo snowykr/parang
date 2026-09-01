@@ -14,6 +14,7 @@ import {
 import {
   assertGjcReviewTreeChildIdentitySeparationV2,
   assertGjcReviewTreeCompleteCustodyV2,
+  awaitNativeLaneCustodyV2,
   GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2,
   GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2,
   GJC_REVIEW_TREE_LANE_AGENT_NAME_V2,
@@ -249,6 +250,21 @@ describe("native review tree worker", () => {
         descriptor(),
       ),
     ).not.toHaveProperty("failureClass");
+  });
+
+  test("waits for every durable checkpoint before consulting task terminal receipts", async () => {
+    const sequence: string[] = [];
+    const terminal = await awaitNativeLaneCustodyV2(
+      async () => {
+        sequence.push("checkpoints");
+      },
+      async () => {
+        sequence.push("terminal");
+        return "done";
+      },
+    );
+    expect(sequence).toEqual(["checkpoints", "terminal"]);
+    expect(terminal).toBe("done");
   });
 
   test("accepts exactly one identity-bound successful structured progress yield", () => {

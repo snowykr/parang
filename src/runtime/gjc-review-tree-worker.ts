@@ -904,6 +904,13 @@ export const GJC_REVIEW_TREE_CHILD_PROMPT_DIGEST_V2 = sha256Hex(
   canonicalizeJson(GJC_REVIEW_TREE_CHILD_PROMPT_BINDING_V2 as unknown as JsonValue),
 );
 export const GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2 = 1_800_000;
+export async function awaitNativeLaneCustodyV2<T>(
+  waitForCompleteCheckpoints: () => Promise<void>,
+  awaitTerminalTasks: () => Promise<T>,
+): Promise<T> {
+  await waitForCompleteCheckpoints();
+  return await awaitTerminalTasks();
+}
 
 function composeGjcReviewTreeLaneAssignmentV2(
   lane: ReviewTreeLaneV2,
@@ -2909,18 +2916,22 @@ export async function runGjcReviewTreeWorker(options: GjcReviewTreeWorkerOptions
           }
         : {}),
     });
-    const terminal = await subagentTool.execute("review-tree-await", {
-      action: "await",
-      condition: "all_terminal",
-      timeout_ms: GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2,
-      heartbeat_ms: 1_000,
-      verbosity: "receipt",
-    });
+    let terminal: unknown;
     try {
-      await bridge.waitForCompleteCheckpoints(lanes);
+      terminal = await awaitNativeLaneCustodyV2(
+        () => bridge.waitForCompleteCheckpoints(lanes),
+        () =>
+          subagentTool.execute("review-tree-await", {
+            action: "await",
+            condition: "all_terminal",
+            timeout_ms: GJC_REVIEW_TREE_NATIVE_COMPLETION_TIMEOUT_MS_V2,
+            heartbeat_ms: 1_000,
+            verbosity: "receipt",
+          }),
+      );
     } catch (error) {
       throw new Error(
-        `native tree typed output custody failed after task terminal receipt ${canonicalizeJson(terminal as unknown as JsonValue)}: ${error instanceof Error ? error.message : String(error)}`,
+        `native tree typed output custody failed after task launch receipt ${canonicalizeJson(launched as unknown as JsonValue)}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       );
     }
