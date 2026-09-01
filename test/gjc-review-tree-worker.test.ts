@@ -28,6 +28,7 @@ import {
   parseLaneSemanticResultV1,
   planGjcReviewTreeChildAttachmentV2,
   projectModelContextForBrokerV1,
+  projectLaneEvidenceResultV1,
   runGjcReviewTreeWorker,
   validateGjcReviewTreeNativeProgressYieldV2,
 } from "../src/runtime/gjc-review-tree-worker.js";
@@ -75,6 +76,36 @@ describe("native review tree worker", () => {
     }) as { tools: Array<{ parameters: { properties: Record<string, unknown>; required: string[] } }> };
     expect(Object.keys(context.tools[0]!.parameters.properties).sort()).toEqual(["length", "offset", "path"]);
     expect(context.tools[0]!.parameters.required.sort()).toEqual(["length", "offset", "path"]);
+  });
+
+  test("projects evidence receipts without the ambiguous transport sequence", () => {
+    const projected = projectLaneEvidenceResultV1({
+      version: 2,
+      type: "evidence_result",
+      treeAuthorityId: "tree",
+      connectionId: "connection",
+      connectionEpoch: 1,
+      streamId: "A1",
+      sequence: 64,
+      sdkMasterSessionId: "master",
+      lane: "A1",
+      attemptId: "attempt",
+      childSessionId: "child",
+      taskId: "task",
+      descriptorDigest: "a".repeat(64),
+      requestId: "request",
+      operation: "read_file",
+      resultDigest: "b".repeat(64),
+      value: { receipt: { sequence: 23, receiptDigest: "c".repeat(64) }, text: "source" },
+      offset: 0,
+      bytesRead: 6,
+      eof: true,
+      path: "src/file.ts",
+    });
+    expect(projected).not.toHaveProperty("sequence");
+    expect(projected).toMatchObject({
+      value: { receipt: { sequence: 23, receiptDigest: "c".repeat(64) } },
+    });
   });
 
   test("auto-accepts only a host-authored empty validated finding set", () => {

@@ -29,6 +29,7 @@ import {
   parseReviewTreeFrameV2,
   type ReviewTreeFrameV2,
   type ReviewTreeLaneV2,
+  type ReviewTreeEvidenceResultFrameV2,
   type ReviewTreeModelEndFrameV2,
   type ReviewTreeModelEventFrameV2,
   ReviewTreeProtocolSequencerV2,
@@ -2364,6 +2365,18 @@ function toolResult(value: unknown): { readonly content: readonly [{ readonly ty
   return { content: [{ type: "text", text: JSON.stringify(value) }] };
 }
 
+export function projectLaneEvidenceResultV1(frame: ReviewTreeEvidenceResultFrameV2): JsonValue {
+  return {
+    operation: frame.operation,
+    resultDigest: frame.resultDigest,
+    value: frame.value,
+    offset: frame.offset,
+    bytesRead: frame.bytesRead,
+    eof: frame.eof,
+    ...(frame.path === undefined ? {} : { path: frame.path }),
+  };
+}
+
 function boundLaneEvidenceTool(
   bridge: TreeWorkerBridge,
   lane: ReviewTreeLaneV2,
@@ -2396,7 +2409,8 @@ function boundLaneEvidenceTool(
           descriptorDigest: descriptor.descriptorDigest,
           operation,
         });
-        return toolResult({ phase: operation, frame });
+        if (frame.type !== "evidence_result") throw new Error("bound lane evidence response is invalid");
+        return toolResult({ phase: operation, evidence: projectLaneEvidenceResultV1(frame) });
       }
       const frame = await bridge.readLaneEvidence({
         lane,
@@ -2409,7 +2423,7 @@ function boundLaneEvidenceTool(
       if (frame.type !== "evidence_result") throw new Error("bound lane evidence response is invalid");
       diffOffset += frame.bytesRead;
       complete = frame.eof;
-      return toolResult({ phase: complete ? "complete" : "diff", frame });
+      return toolResult({ phase: complete ? "complete" : "diff", evidence: projectLaneEvidenceResultV1(frame) });
     },
   } as unknown as ToolDefinition;
 }
@@ -2428,8 +2442,7 @@ function boundLaneFactReadTool(
     parameters,
     async execute(_id: string, params: unknown) {
       const input = parameters.parse(params);
-      return toolResult(
-        await bridge.readLaneEvidence({
+      const frame = await bridge.readLaneEvidence({
           lane,
           attemptId: descriptor.attemptId,
           descriptorDigest: descriptor.descriptorDigest,
@@ -2437,8 +2450,9 @@ function boundLaneFactReadTool(
           path: input.path,
           offset: input.offset,
           length: input.length,
-        }),
-      );
+        });
+      if (frame.type !== "evidence_result") throw new Error("bound lane fact-read response is invalid");
+      return toolResult(projectLaneEvidenceResultV1(frame));
     },
   } as unknown as ToolDefinition;
 }
