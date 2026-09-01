@@ -1187,8 +1187,8 @@ export const MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2 = 8_192;
 export const MAX_REVIEW_TREE_SNAPSHOT_BYTES_V2 = 1_048_576;
 /** Maximum canonical candidate payload retained for one synthesis attempt. */
 export const MAX_REVIEW_TREE_CANDIDATE_BYTES_V2 = 262_144;
-/** Initial lane execution plus four lane-local retries. */
-export const REVIEW_TREE_LANE_MAX_ATTEMPTS_V2 = 5;
+/** Initial lane execution plus nineteen lane-local retries. */
+export const REVIEW_TREE_LANE_MAX_ATTEMPTS_V2 = 20;
 export const REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2 = 2;
 export const REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1 = 2;
 

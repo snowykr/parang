@@ -23,6 +23,7 @@ import {
 import {
   publicationActionKeyV2,
   publicationMarkerV2,
+  REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
   reviewTreeAuthorityDigestV2,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
@@ -55,6 +56,7 @@ test("engine execution authority binds worker and durable semantic enforcement",
         workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
         durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
         controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
+        laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
       }),
     ),
   );

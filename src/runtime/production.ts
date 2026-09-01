@@ -48,6 +48,7 @@ import {
   type PublicationIntentV2Identity,
   type PublicationReconciliationWorkItem,
   publicationMarkerV2,
+  REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
   type ReviewCompletion,
   type ReviewTreeExecutableLaunchMaterialV2,
   type ReviewTreeSynthesisCandidateV2,
@@ -108,6 +109,7 @@ export const GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V5 = sha256Hex(
     workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
     durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
     controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
+    laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
   }),
 );
 
