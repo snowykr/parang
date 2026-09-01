@@ -40,6 +40,7 @@ import {
   type FindingAdjudicationV1,
   type LaneArtifactV2,
   type RawFindingWireV1,
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   REVIEW_TREE_LANES_V2,
   type ReviewTreeSynthesisCandidateV2,
   type SourceEvidenceV1,
@@ -455,7 +456,7 @@ export const GJC_REVIEW_TREE_WORKER_TOOL_SCHEMA_V3 = Object.freeze({
   },
   adjudication: {
     dispositions: ["preserve", "demote", "reject", "owner_confirmation"],
-    maximumAttempts: 2,
+    maximumAttempts: REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
     dispositionPolicy: "semantic_evidence_v2",
   },
 });

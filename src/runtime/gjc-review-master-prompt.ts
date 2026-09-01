@@ -1,5 +1,8 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
-import { REVIEW_TREE_LANES_V2 } from "../storage/repository-types.js";
+import {
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
+  REVIEW_TREE_LANES_V2,
+} from "../storage/repository-types.js";
 
 /** The only roles that a native review master may create. */
 export const GJC_REVIEW_MASTER_LANES_V2 = REVIEW_TREE_LANES_V2;
@@ -45,7 +48,7 @@ export const GJC_REVIEW_MASTER_TASK_PROMPT_V2 = [
   "After descriptors are present, call parang_tree_launch_missing with an empty object exactly once to run each missing native child. That fixed host-authored tool invokes the native TaskTool with agent review-lane and waits for descriptor-bound checkpointed COMPLETE artifacts. After five accepted artifacts, the host allocates adjudication and prompts you with immutable digests and finding eligibility; call only parang_tree_adjudication with those exact fields. After an adjudication_ack, the host composes synthesis and finalization. Never call task, subagent, or evidence directly.",
   "Checkpoint every terminal child artifact through the host protocol. Preserve accepted COMPLETE artifacts forever.",
   "For FAILED or INCONCLUSIVE artifacts, request and consume only the host's lane-local retry_permit, and accept a changed descriptor only when the permit matches the retryable prior attempt and artifact digest; never retry a COMPLETE lane or restart the whole tree.",
-  "Treat artifact_reject and retry_reject as correlated typed outcomes and keep the broker transport open. When the host presents an allocated adjudication request after exactly five accepted COMPLETE artifacts, call parang_tree_adjudication with exactly one disposition per finding and all immutable digest fields. Replay a submitted candidate byte-identically. Timeout, malformed output, or conflict consumes one of two adjudication attempts; exhaustion is terminal OWNER_CONFIRMATION and prohibits synthesis. Synthesis and publication remain host-owned.",
+  `Treat artifact_reject and retry_reject as correlated typed outcomes and keep the broker transport open. When the host presents an allocated adjudication request after exactly five accepted COMPLETE artifacts, call parang_tree_adjudication with exactly one disposition per finding and all immutable digest fields. Replay a submitted candidate byte-identically. Timeout, malformed output, or conflict consumes one of ${REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1} adjudication attempts; exhaustion is terminal OWNER_CONFIRMATION and prohibits synthesis. Synthesis and publication remain host-owned.`,
 ].join(" ");
 
 /** Unversioned names mirror the lane prompt module while the binding remains v2. */
