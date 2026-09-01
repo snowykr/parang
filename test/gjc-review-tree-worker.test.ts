@@ -30,6 +30,7 @@ import {
   projectModelContextForBrokerV1,
   projectLaneEvidenceResultV1,
   runGjcReviewTreeWorker,
+  serializeLaneToolExecutorV1,
   validateGjcReviewTreeNativeProgressYieldV2,
 } from "../src/runtime/gjc-review-tree-worker.js";
 import {
@@ -106,6 +107,27 @@ describe("native review tree worker", () => {
     expect(projected).toMatchObject({
       value: { receipt: { sequence: 23, receiptDigest: "c".repeat(64) } },
     });
+  });
+
+  test("serializes parallel lane fact reads on one protocol route", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const execute = serializeLaneToolExecutorV1(async (value: string) => {
+      order.push(`start:${value}`);
+      if (value === "first") await firstGate;
+      order.push(`end:${value}`);
+      return value;
+    });
+    const first = execute("first");
+    const second = execute("second");
+    await Promise.resolve();
+    expect(order).toEqual(["start:first"]);
+    releaseFirst();
+    expect(await Promise.all([first, second])).toEqual(["first", "second"]);
+    expect(order).toEqual(["start:first", "end:first", "start:second", "end:second"]);
   });
 
   test("auto-accepts only a host-authored empty validated finding set", () => {

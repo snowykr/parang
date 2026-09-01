@@ -2377,6 +2377,20 @@ export function projectLaneEvidenceResultV1(frame: ReviewTreeEvidenceResultFrame
   };
 }
 
+export function serializeLaneToolExecutorV1<Input, Output>(
+  execute: (input: Input) => Promise<Output>,
+): (input: Input) => Promise<Output> {
+  let tail: Promise<void> = Promise.resolve();
+  return (input) => {
+    const result = tail.then(() => execute(input));
+    tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+}
+
 function boundLaneEvidenceTool(
   bridge: TreeWorkerBridge,
   lane: ReviewTreeLaneV2,
@@ -2434,6 +2448,19 @@ function boundLaneFactReadTool(
   descriptor: AttemptDescriptorV2,
 ): ToolDefinition {
   const parameters = GJC_REVIEW_TREE_LANE_FACT_READ_SCHEMA_V3;
+  const read = serializeLaneToolExecutorV1(async (input: z.infer<typeof parameters>) => {
+    const frame = await bridge.readLaneEvidence({
+      lane,
+      attemptId: descriptor.attemptId,
+      descriptorDigest: descriptor.descriptorDigest,
+      operation: "read_file",
+      path: input.path,
+      offset: input.offset,
+      length: input.length,
+    });
+    if (frame.type !== "evidence_result") throw new Error("bound lane fact-read response is invalid");
+    return toolResult(projectLaneEvidenceResultV1(frame));
+  });
   return {
     name: "parang_lane_fact_read",
     label: "Read exact-head lane file evidence",
@@ -2442,17 +2469,7 @@ function boundLaneFactReadTool(
     parameters,
     async execute(_id: string, params: unknown) {
       const input = parameters.parse(params);
-      const frame = await bridge.readLaneEvidence({
-          lane,
-          attemptId: descriptor.attemptId,
-          descriptorDigest: descriptor.descriptorDigest,
-          operation: "read_file",
-          path: input.path,
-          offset: input.offset,
-          length: input.length,
-        });
-      if (frame.type !== "evidence_result") throw new Error("bound lane fact-read response is invalid");
-      return toolResult(projectLaneEvidenceResultV1(frame));
+      return read(input);
     },
   } as unknown as ToolDefinition;
 }
