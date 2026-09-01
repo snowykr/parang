@@ -2912,7 +2912,7 @@ test("remote reconciliation yields while an exact-owner review is active", async
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
-    const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: {} }>();
+    const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: Record<string, never> }>();
     let executionStarted = false;
     let completedReviewScans = 0;
     const stop = startDaemonLifecycle(repositories, {

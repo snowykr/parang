@@ -9,7 +9,7 @@ import {
 } from "../src/runtime/gjc-production-tree-launcher.js";
 import {
   GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
-  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V7,
+  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V8,
   reviewTreeTerminalCompletionV2,
 } from "../src/runtime/production.js";
 import { GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3 } from "../src/runtime/gjc-review-tree-worker.js";
@@ -50,14 +50,14 @@ test("engine execution authority binds worker and durable semantic enforcement",
       }),
     ),
   );
-  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V7).toBe(
+  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V8).toBe(
     sha256Hex(
       canonicalizeJson({
         workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
         durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
         controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
         laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
-        custodySchedulerVersion: "native-custody-scheduler-v3",
+        custodySchedulerVersion: "native-custody-scheduler-v4",
       }),
     ),
   );

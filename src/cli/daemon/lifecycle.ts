@@ -303,9 +303,11 @@ export function startDaemonLifecycle(
     if (nativeCustodyRepairInFlight !== undefined) return nativeCustodyRepairInFlight;
     nativeCustodyRepairInFlight = (async () => {
       try {
-        await runtime.reconcileNativeTreeCustody?.();
-        if (repositories.scanStrandedReviewTreesV2(1).length > 0)
-          throw new Error("periodic native custody repair left stranded work");
+        for (let pass = 0; pass < 32; pass += 1) {
+          await runtime.reconcileNativeTreeCustody?.();
+          if (repositories.scanStrandedReviewTreesV2(1).length === 0) break;
+          if (pass === 31) throw new Error("native custody repair did not reach a durable terminal boundary");
+        }
         if (!nativeClaimsEnabled && startupCustodyReady) setNativeClaimsEnabled(true);
         return true;
       } catch (error) {
@@ -682,7 +684,10 @@ export function startDaemonLifecycle(
       // Remote reconciliation contains synchronous durable scans. Keep the
       // event loop available for review heartbeats and native repair custody
       // while any exact-owner controller remains active.
-      if (activeReviewWorkers > 0) return;
+      if (activeReviewWorkers > 0) {
+        await refreshPendingCi(refreshedExactHeads);
+        return;
+      }
       await reconcile();
       if (runtime.rateLimitGate?.isBlocked()) {
         const blockedUntil = runtime.rateLimitGate.blockedUntil();
@@ -788,15 +793,7 @@ export function startDaemonLifecycle(
       if (runtime.reconcileNativeTreeCustody === undefined && repositories.scanStrandedReviewTreesV2(1).length > 0) {
         throw new Error("stranded native tree requires a custody repair dispatcher");
       }
-      // Do not open admission between repair generations. In particular a
-      // crash after BOUND must be reclaimed or terminalized before an exact
-      // owner can be replaced by a new scheduler claim.
-      for (let pass = 0; !stopped && repositories.scanStrandedReviewTreesV2(1).length > 0 && pass < 32; pass += 1) {
-        if (!(await reconcileNativeCustody())) return;
-        if (repositories.scanStrandedReviewTreesV2(1).length > 0) await new Promise<void>((resolve) => setTimeout(resolve, 25));
-      }
       if (stopped) return;
-      if (repositories.scanStrandedReviewTreesV2(1).length > 0) throw new Error("native custody repair did not reach a durable terminal boundary");
       await runtime.reapControllerRuntime?.();
       await runtime.reconcileControllerWorkspaces?.();
       startupCustodyReady = true;
