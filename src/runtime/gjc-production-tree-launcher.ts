@@ -1006,8 +1006,13 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
 
 function withAbort<T>(operation: Promise<T>, signal: AbortSignal | undefined, message: string): Promise<T> {
   if (signal === undefined) return operation;
-  if (signal.aborted)
+  if (signal.aborted) {
+    void operation.then(
+      () => undefined,
+      () => undefined,
+    );
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error(message));
+  }
   return new Promise<T>((resolve, reject) => {
     const aborted = (): void =>
       reject(signal.reason instanceof Error ? signal.reason : new Error(message));
