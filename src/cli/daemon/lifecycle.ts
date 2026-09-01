@@ -299,17 +299,15 @@ export function startDaemonLifecycle(
   };
   let startupCustodyReady = false;
   let startupCustodyPrerequisitesReady = false;
+  let nativeCustodyAdmissionLocked = false;
   let nativeCustodyRepairInFlight: Promise<boolean> | undefined;
   const reconcileNativeCustody = (): Promise<boolean> => {
     if (nativeCustodyRepairInFlight !== undefined) return nativeCustodyRepairInFlight;
     nativeCustodyRepairInFlight = (async () => {
       try {
-        for (let pass = 0; pass < 32; pass += 1) {
-          await runtime.reconcileNativeTreeCustody?.();
-          if (repositories.scanStrandedReviewTreesV2(1).length === 0) break;
-          if (pass === 31) throw new Error("native custody repair did not reach a durable terminal boundary");
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
+        await runtime.reconcileNativeTreeCustody?.();
+        if (repositories.scanStrandedReviewTreesV2(1).length > 0)
+          throw new Error("native custody repair remains pending");
         return true;
       } catch (error) {
         // Only durable custody repair and its stranded-tree invariant govern
@@ -325,6 +323,7 @@ export function startDaemonLifecycle(
   let nativeCustodyAdmissionInFlight: Promise<boolean> | undefined;
   const completeNativeCustodyAdmission = (): Promise<boolean> => {
     if (nativeCustodyAdmissionInFlight !== undefined) return nativeCustodyAdmissionInFlight;
+    nativeCustodyAdmissionLocked = true;
     nativeCustodyAdmissionInFlight = (async () => {
       try {
         if (!(await reconcileNativeCustody())) return false;
@@ -350,6 +349,7 @@ export function startDaemonLifecycle(
         return false;
       } finally {
         nativeCustodyAdmissionInFlight = undefined;
+        nativeCustodyAdmissionLocked = false;
       }
     })();
     return nativeCustodyAdmissionInFlight;
@@ -764,12 +764,13 @@ export function startDaemonLifecycle(
     return configuredMaxConcurrentReviews;
   };
   const review = (): void => {
-    if (stopped || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
+    if (stopped || nativeCustodyAdmissionLocked || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
     while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track((async () => {
         try {
-      while (!stopped && activeReviewWorkers <= concurrencyTarget() &&
+      while (!stopped && !nativeCustodyAdmissionLocked && nativeClaimsEnabled &&
+              activeReviewWorkers <= concurrencyTarget() &&
               (await runOneReview(repositories, async (job) => {
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
@@ -791,7 +792,10 @@ export function startDaemonLifecycle(
           }
         }, runtime.reviewHeartbeatIntervalMs ?? 10_000);
         try {
-          return await runtime.executeReview(job);
+          const execution = await runtime.executeReview(job);
+          if (execution.completion?.code === "continuation_assigned")
+            setNativeClaimsEnabled(false, "native custody continuation is pending");
+          return execution;
         } finally {
           clearInterval(heartbeat);
         }

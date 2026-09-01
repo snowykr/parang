@@ -3032,24 +3032,18 @@ test("admission rechecks stranded custody when no repair dispatcher exists", asy
   }
 });
 
-test("startup native custody repair yields between stranded-tree passes", async () => {
+test("startup native custody repair does not spin on unresolved custody", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     let custodyPasses = 0;
-    let macrotaskRan = false;
-    let secondPassObservedYield = false;
-    setImmediate(() => {
-      macrotaskRan = true;
-    });
-    repositories.scanStrandedReviewTreesV2 = () => (custodyPasses < 2 ? [{} as never] : []);
+    repositories.scanStrandedReviewTreesV2 = () => [{} as never];
     const stop = startDaemonLifecycle(repositories, {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       reconcileNativeTreeCustody: async () => {
         custodyPasses += 1;
-        if (custodyPasses === 2) secondPassObservedYield = macrotaskRan;
       },
       reconciliationIntervalMs: 60_000,
       reviewPollIntervalMs: 60_000,
@@ -3057,8 +3051,7 @@ test("startup native custody repair yields between stranded-tree passes", async 
 
     await stop.startupReady;
 
-    expect(custodyPasses).toBe(2);
-    expect(secondPassObservedYield).toBeTrue();
+    expect(custodyPasses).toBe(1);
     await stop();
   } finally {
     database.close();
@@ -3204,6 +3197,47 @@ test("review polling claims queued work during slow remote reconciliation", asyn
     expect(executionStarted).toBeTrue();
     execution.resolve({ verdict: "APPROVED", detail: {} });
     releaseRemote.resolve();
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("review polling waits for an in-flight custody admission turn", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    let custodyPasses = 0;
+    let executionStarted = false;
+    const custodyStarted = Promise.withResolvers<void>();
+    const releaseCustody = Promise.withResolvers<void>();
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        executionStarted = true;
+        return { verdict: "APPROVED" as const, detail: {} };
+      },
+      reconcileNativeTreeCustody: async () => {
+        custodyPasses += 1;
+        if (custodyPasses === 2) {
+          custodyStarted.resolve();
+          await releaseCustody.promise;
+        }
+      },
+      reconciliationIntervalMs: 5,
+      reviewPollIntervalMs: 5,
+    });
+
+    await stop.startupReady;
+    await custodyStarted.promise;
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    await Bun.sleep(30);
+    expect(executionStarted).toBeFalse();
+
+    releaseCustody.resolve();
+    for (let attempt = 0; !executionStarted && attempt < 40; attempt += 1) await Bun.sleep(5);
+    expect(executionStarted).toBeTrue();
     await stop();
   } finally {
     database.close();

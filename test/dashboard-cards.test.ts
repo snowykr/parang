@@ -178,6 +178,73 @@ test("a changed exact CI fingerprint demotes a live job even when passed CI is n
   }
 });
 
+test("a live default-policy claim is projected as the single active review", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("8");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 82,
+      headSha: sha,
+      source: "poll",
+    });
+    database.sqlite
+      .query(
+        "INSERT INTO review_description_snapshots (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, '{}', ?)",
+      )
+      .run(
+        repository.id,
+        82,
+        sha,
+        baseSha,
+        identity.observedDescriptionDigest,
+        identity.projectionDigest,
+        new Date().toISOString(),
+      );
+    repositories.recordCiAndEnqueue(repository.id, 82, sha, "PASSED", undefined, identity);
+    expect(repositories.claimNextReviewJob()).not.toBeNull();
+
+    const status = repositories.dashboardStatus();
+    expect(status.cards.filter((card) => card.pullRequestNumber === 82)).toMatchObject([
+      { kind: "RUNNING", lane: "In progress" },
+    ]);
+    expect(status.concurrency.active).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("an expired durable row does not consume durable claim capacity", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    repositories.setDashboardConcurrencyTarget(1);
+    const first = repositories.recordCiAndEnqueue(
+      repository.id,
+      83,
+      head("3"),
+      "PASSED",
+      undefined,
+      identity,
+    );
+    expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(first!.id);
+
+    const second = repositories.recordCiAndEnqueue(
+      repository.id,
+      84,
+      head("4"),
+      "PASSED",
+      undefined,
+      identity,
+    );
+    expect(repositories.claimNextReviewJob()?.id).toBe(second?.id);
+  } finally {
+    database.close();
+  }
+});
+
 test("claim rejects stale or different-head CI snapshots and reopens on newer same-head completion", () => {
   const { database, repositories } = fixture();
   try {

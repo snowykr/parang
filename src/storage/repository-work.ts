@@ -2180,38 +2180,36 @@ export class RepositoryWork extends RepositoryLifecycle {
       (SELECT actions.confirmed_at FROM action_reservations AS actions WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch AND actions.state = 'CONFIRMED' ORDER BY actions.confirmed_at DESC, actions.id DESC LIMIT 1) AS completed_submitted_at,
       repositories.owner, repositories.name, repositories.github_host,
       repositories.review_config_id AS current_review_config_id,
-      repositories.policy_digest AS current_policy_digest,
+      COALESCE(repositories.policy_digest, repositories.review_config_id) AS current_policy_digest,
       repositories.require_passed_ci
       FROM review_jobs AS jobs
       JOIN repositories ON repositories.id = jobs.repository_id
       ORDER BY jobs.rowid DESC LIMIT ${DASHBOARD_JOB_LIMIT * 5}`)
       .all();
     const currentCi = this.database.sqlite
-      .query<DashboardCurrentCiRow, []>(`SELECT current.id, current.rowid, current.repository_id,
+      .query<DashboardCurrentCiRow, []>(`WITH current_ci_snapshots AS (
+        SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+        FROM ci_snapshots
+        GROUP BY repository_id, pull_request_number
+      )
+      SELECT current.id, current.rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running,
       current.authorization_fingerprint
-      FROM ci_snapshots AS current
-      WHERE NOT EXISTS (
-        SELECT 1 FROM ci_snapshots AS newer
-        WHERE newer.repository_id = current.repository_id
-          AND newer.pull_request_number = current.pull_request_number
-          AND newer.rowid > current.rowid
-      )`)
+      FROM current_ci_snapshots
+      JOIN ci_snapshots AS current ON current.rowid = current_ci_snapshots.rowid`)
       .all();
     const ciByKey = new Map(currentCi.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
     const currentDescriptions = this.database.sqlite
-      .query<DashboardDescriptionSnapshotRow, []>(`SELECT current.repository_id,
+      .query<DashboardDescriptionSnapshotRow, []>(`WITH current_description_snapshots AS (
+        SELECT repository_id, pull_request_number, head_sha, base_sha, MAX(rowid) AS rowid
+        FROM review_description_snapshots
+        GROUP BY repository_id, pull_request_number, head_sha, base_sha
+      )
+      SELECT current.repository_id,
       current.pull_request_number, current.head_sha, current.base_sha,
       current.observed_description_digest, current.projection_digest
-      FROM review_description_snapshots AS current
-      WHERE NOT EXISTS (
-        SELECT 1 FROM review_description_snapshots AS newer
-        WHERE newer.repository_id = current.repository_id
-          AND newer.pull_request_number = current.pull_request_number
-          AND lower(newer.head_sha) = lower(current.head_sha)
-          AND lower(newer.base_sha) = lower(current.base_sha)
-          AND newer.rowid > current.rowid
-      )`)
+      FROM current_description_snapshots
+      JOIN review_description_snapshots AS current ON current.rowid = current_description_snapshots.rowid`)
       .all();
     const descriptionByKey = new Map(
       currentDescriptions.map((row) => [
@@ -3051,10 +3049,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       .map((row) => mapDashboardJob(row, false))
       .concat(exactRequestedInactive.map((row) => mapDashboardJob(row, false)))
       .filter((job, index, all) => all.findIndex((candidate) => candidate.id === job.id) === index);
-    const active =
-      this.database.sqlite
-        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'")
-        .get()?.count ?? 0;
     const rawWaitingForCi = this.database.sqlite
       .query<
         {
@@ -3165,7 +3159,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardRequestRow,
         []
       >(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.request_epoch, requests.source,
-      repositories.owner, repositories.name, repositories.github_host, repositories.require_passed_ci, repositories.review_config_id, repositories.policy_digest,
+      repositories.owner, repositories.name, repositories.github_host, repositories.require_passed_ci, repositories.review_config_id, COALESCE(repositories.policy_digest, repositories.review_config_id) AS policy_digest,
       (SELECT snapshots.status FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_status,
       (SELECT snapshots.running FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_running
       FROM review_requests AS requests JOIN repositories ON repositories.id = requests.repository_id
@@ -3192,6 +3186,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         .map((row) => `${row.repository_id}:${row.pull_request_number}:${row.head_sha.toLowerCase()}`),
     );
     const cards = this.dashboardCards(requestedRows, rawCompletedReviews, terminalPullRequestKeys);
+    const active = cards.filter((card) => card.kind === "RUNNING").length;
     const cardByKey = new Map(cards.map((card) => [`${card.repositoryId}:${card.pullRequestNumber}`, card]));
     const jobs = [...new Map([...rawJobs, ...rawInactive].map((job) => [job.id, job] as const)).values()];
     const waitingForCi = rawWaitingForCi;
@@ -4659,8 +4654,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (durableTarget !== undefined) {
         const active =
           this.database.sqlite
-            .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs WHERE state = 'RUNNING'")
-            .get()?.count ?? 0;
+            .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count
+              FROM review_jobs AS jobs
+              WHERE jobs.state = 'RUNNING'
+                AND jobs.claim_token IS NOT NULL
+                AND jobs.lease_expires_at > ?
+                AND EXISTS (
+                  SELECT 1 FROM review_runs AS runs
+                  WHERE runs.job_id = jobs.id
+                    AND runs.id = jobs.claim_token
+                    AND runs.state = 'RUNNING'
+                )`)
+            .get(timestamp)?.count ?? 0;
         if (active >= durableTarget) return null;
       }
       const job = this.database.sqlite
