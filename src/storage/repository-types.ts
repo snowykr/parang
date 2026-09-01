@@ -1190,7 +1190,7 @@ export const MAX_REVIEW_TREE_CANDIDATE_BYTES_V2 = 262_144;
 /** Initial lane execution plus nineteen lane-local retries. */
 export const REVIEW_TREE_LANE_MAX_ATTEMPTS_V2 = 20;
 export const REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2 = 2;
-export const REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1 = 2;
+export const REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1 = 10;
 
 export type SeverityV1 = "P0" | "P1" | "P2" | "P3";
 export type SourceRoleV1 = ReviewTreeLaneV2;

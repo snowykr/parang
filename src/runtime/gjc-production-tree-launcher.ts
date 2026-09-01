@@ -26,6 +26,7 @@ import {
   MAX_REVIEW_TREE_LIMITATIONS_V2,
   MAX_REVIEW_TREE_TEXT_BYTES_V2,
   type PublicationDescriptionIdentityInput,
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   REVIEW_TREE_LANES_V2,
   type ReviewAgentTreeV2,
   type ReviewTreeAdjudicationRequestV1,
@@ -1523,7 +1524,8 @@ export async function runGjcProductionTree(
     const tree = input.repositories.readReviewAgentTreeV2(input.tree.id);
     const recovery = input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
     const interruptedFinalAdjudication =
-      recovery.adjudication?.state === "ALLOCATED" && recovery.adjudication.attempt >= 2;
+      recovery.adjudication?.state === "ALLOCATED" &&
+      recovery.adjudication.attempt >= REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1;
     const outcome =
       tree?.state === "COMPLETED"
         ? "completed"

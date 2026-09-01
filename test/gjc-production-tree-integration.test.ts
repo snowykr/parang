@@ -10,7 +10,7 @@ import {
 } from "../src/runtime/gjc-production-tree-launcher.js";
 import {
   GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
-  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V11,
+  GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V12,
   reviewTreeTerminalCompletionV2,
 } from "../src/runtime/production.js";
 import { GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3 } from "../src/runtime/gjc-review-tree-worker.js";
@@ -24,6 +24,7 @@ import {
 import {
   publicationActionKeyV2,
   publicationMarkerV2,
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
   reviewTreeAuthorityDigestV2,
 } from "../src/storage/repository-types.js";
@@ -51,7 +52,7 @@ test("engine execution authority binds worker and durable semantic enforcement",
       }),
     ),
   );
-  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V11).toBe(
+  expect(GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V12).toBe(
     sha256Hex(
       canonicalizeJson({
         workerAuthorityDigest: GJC_REVIEW_TREE_WORKER_AUTHORITY_DIGEST_V3,
@@ -59,6 +60,7 @@ test("engine execution authority binds worker and durable semantic enforcement",
         controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
         launcherImplementationDigest: GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1,
         laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
+        adjudicationMaxAttempts: REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
         custodySchedulerVersion: "native-custody-scheduler-v6",
       }),
     ),

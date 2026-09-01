@@ -110,6 +110,7 @@ import {
   makeDescriptionSnapshotKey,
   makeEngineBindingV1,
   publicationDescriptionIdentityIsCurrent,
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
   REVIEW_TREE_LANES_V2,
   REVIEW_TREE_SYNTHESIS_MAX_ATTEMPTS_V2,
@@ -7695,7 +7696,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         row.validated_findings_digest !== input.validatedFindingsDigest
       )
         throw new Error("adjudication rejection binds foreign or terminal work");
-      const exhausted = row.attempt >= 2;
+      const exhausted = row.attempt >= REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1;
       const timestamp = now();
       this.database.sqlite
         .query(
@@ -9298,7 +9299,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ORDER BY attempt.attempt DESC LIMIT 1`)
         .get(treeId, new Date(Date.parse(timestamp) - 300_000).toISOString());
       if (staleAdjudication != null) {
-        const exhausted = staleAdjudication.attempt >= 2;
+        const exhausted = staleAdjudication.attempt >= REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1;
         this.database.sqlite
           .query(
             "UPDATE review_adjudication_attempts_v1 SET state = 'REJECTED', rejection_code = 'timeout', finished_at = ?, updated_at = ? WHERE id = ? AND state = 'ALLOCATED'",
@@ -10667,7 +10668,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         .get(input.treeId);
       let exhausted = false;
       if (interruptedAdjudication != null) {
-        exhausted = interruptedAdjudication.attempt >= 2;
+        exhausted = interruptedAdjudication.attempt >= REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1;
         this.database.sqlite
           .query(
             "UPDATE review_adjudication_attempts_v1 SET state = 'REJECTED', rejection_code = 'timeout', finished_at = ?, updated_at = ? WHERE id = ? AND state = 'ALLOCATED'",
