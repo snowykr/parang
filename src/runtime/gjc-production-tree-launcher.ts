@@ -1844,6 +1844,10 @@ export async function runGjcProductionTree(
                 event: sanitized,
                 eventSequence,
               });
+              // Broker transports may replay buffered events with immediately
+              // resolved promises. Yield a timer turn so custody heartbeats and
+              // the repair lifetime watchdog cannot be starved by that burst.
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
             }
             await send({
               version: 2,
