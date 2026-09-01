@@ -706,7 +706,10 @@ export function startDaemonLifecycle(
       // Observation and pagination failures are independently diagnosed and
       // health-recorded by their workers; they cannot revoke native custody.
       diagnose("reconciliation", error);
-    } finally { periodicReconciliation = false; }
+    } finally {
+      periodicReconciliation = false;
+      if (!stopped) review();
+    }
   };
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
   if (!Number.isSafeInteger(configuredMaxConcurrentReviews) || configuredMaxConcurrentReviews < 1 || configuredMaxConcurrentReviews > MAX_DASHBOARD_CONCURRENCY) throw new TypeError(`maxConcurrentReviews must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
