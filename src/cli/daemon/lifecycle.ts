@@ -596,28 +596,15 @@ export function startDaemonLifecycle(
           }
           for (const entry of eligible) refreshedExactHeads.add(`${entry.pending.repositoryId}:${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
             );
-          const manualPending = eligible.some((entry) => entry.pending.requestAuthority === "manual");
-          let refreshed: ReadonlyMap<string, CiObservation | undefined>;
-          if (manualPending) {
-            const observations = new Map<string, CiObservation | undefined>();
-            for (const entry of eligible) {
-              const observation = await runtime.refreshCi(
-                entry.repository,
-                entry.pending.pullRequestNumber,
-                entry.pending.headSha,
-                entry.pending.requestAuthority === "manual",
-              );
-              observations.set(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`, observation);
-            }
-            refreshed = observations;
-          } else {
-            refreshed = await runtime.refreshCiBatch(
-              eligible[0]!.repository,
-              eligible.map((entry) => ({
-                pullRequestNumber: entry.pending.pullRequestNumber,
-                headSha: entry.pending.headSha,
-              })),
+          const refreshed = new Map<string, CiObservation | undefined>();
+          for (const entry of eligible) {
+            const observation = await runtime.refreshCi(
+              entry.repository,
+              entry.pending.pullRequestNumber,
+              entry.pending.headSha,
+              entry.pending.requestAuthority === "manual",
             );
+            refreshed.set(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`, observation);
           }
           if (stopped) break;
           for (const entry of eligible) {
