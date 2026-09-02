@@ -970,6 +970,27 @@ const streamBrokerStates = new WeakMap<
   { readonly iterator: AsyncIterator<Uint8Array>; buffered: Uint8Array }
 >();
 
+function bunStreamBroker(fd: number): StreamBrokerEndpoint {
+  const file = Bun.file(fd);
+  const stream = file.stream();
+  const sink = file.writer();
+  return {
+    [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+    write: (chunk, callback) => {
+      try {
+        sink.write(chunk);
+        void Promise.resolve(sink.flush()).then(
+          () => callback(),
+          (error) => callback(error instanceof Error ? error : new Error(String(error))),
+        );
+      } catch (error) {
+        callback(error instanceof Error ? error : new Error(String(error)));
+      }
+      return true;
+    },
+  };
+}
+
 async function streamBrokerRead(
   broker: StreamBrokerEndpoint,
   size: number,
@@ -1684,7 +1705,9 @@ export async function runGjcProductionTree(
     const brokerValue = child.stdio[GJC_REVIEW_TREE_BROKER_FD_V2] as unknown;
     brokerFd =
       typeof brokerValue === "number"
-        ? brokerValue
+        ? Number.isSafeInteger(brokerValue) && brokerValue >= GJC_REVIEW_TREE_BROKER_FD_V2
+          ? bunStreamBroker(brokerValue)
+          : undefined
         : brokerValue !== null &&
             typeof brokerValue === "object" &&
             "write" in brokerValue &&
@@ -1692,9 +1715,7 @@ export async function runGjcProductionTree(
           ? (brokerValue as StreamBrokerEndpoint)
           : undefined;
     if (
-      brokerFd === undefined ||
-      (typeof brokerFd === "number" &&
-        (!Number.isSafeInteger(brokerFd) || brokerFd < GJC_REVIEW_TREE_BROKER_FD_V2))
+      brokerFd === undefined
     )
       throw new Error("native tree sandbox did not expose the parent broker endpoint for child FD-3");
     protocol = new GjcReviewTreeProtocolV2({
