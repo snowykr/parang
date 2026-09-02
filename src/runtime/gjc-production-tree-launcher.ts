@@ -116,6 +116,7 @@ async function boundedDirectoryBytes(root: string, ceiling: number): Promise<num
     if (stats.isSymbolicLink()) throw new Error("worker bundle custody contains a symlink");
     entries += 1;
     if (entries > 50_000) throw new Error("worker bundle custody contains too many entries");
+    if (entries % 64 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     if (stats.isDirectory()) {
       for (const name of (await readdir(path)).sort()) await visit(join(path, name));
       return;
@@ -267,6 +268,8 @@ export async function digestPrivateGjcSdkState(statePath: string, expectedMaster
     )
       throw new Error("SDK state is not private");
     if (entries.length >= 10_000) throw new Error("SDK state contains too many entries");
+    if (entries.length > 0 && entries.length % 64 === 0)
+      await new Promise<void>((resolve) => setImmediate(resolve));
     if (stats.isDirectory()) {
       entries.push({ path: relativePath, kind: "directory" });
       const names = await readdir(path);
@@ -450,6 +453,7 @@ async function verifyExistingBundle(rootPath: string, digest: string): Promise<b
       const bytes = await readFile(outputPath);
       const actual = createHash("sha256").update(bytes).digest("hex");
       if (actual !== output.digest) throw new Error("content-addressed worker bundle output digest mismatch");
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (entryCount !== 1) throw new Error("content-addressed worker bundle manifest has no unique entry point");
     return true;
@@ -904,10 +908,6 @@ export interface GjcHostModelTransport {
 
 const readAsync = promisify(read);
 const writeAsync = promisify(write);
-const BROKER_FD_RETRY_DELAY_MS = 10;
-
-const waitForBrokerFd = (): Promise<void> =>
-  new Promise<void>((resolve) => setTimeout(resolve, BROKER_FD_RETRY_DELAY_MS));
 
 export interface GjcProductionTreeLauncherInput {
   readonly repositories: Repositories;
@@ -975,7 +975,7 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
         offset += result.bytesRead;
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-          await waitForBrokerFd();
+          await new Promise<void>((resolve) => setTimeout(resolve, 1));
           continue;
         }
         throw error;
@@ -998,7 +998,7 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
         offset += result.bytesRead;
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-          await waitForBrokerFd();
+          await new Promise<void>((resolve) => setTimeout(resolve, 1));
           continue;
         }
         throw error;
@@ -1047,7 +1047,7 @@ async function frameWrite(fd: number, frame: Uint8Array, signal?: AbortSignal): 
       offset += result.bytesWritten;
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-        await waitForBrokerFd();
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
         continue;
       }
       throw error;
