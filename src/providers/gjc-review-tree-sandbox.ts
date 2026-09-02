@@ -275,8 +275,9 @@ export async function runGjcReviewTreeSandbox(input: GjcReviewTreeSandboxRunOpti
     // Always await the actual subprocess. fd-3 closure, a protocol failure,
     // cancellation and timeout only request termination; none is terminal fact.
     const settled = await process;
-    if (lifecycleError !== undefined) throw new GjcReviewTreeSandboxLifecycleError(lifecycleError, settled.exitCode, settled.stderr);
-    return { exitCode: settled.exitCode, stdout: settled.stdout, stderr: settled.stderr, cancelled, observedExit: Object.freeze({ exitCode: settled.exitCode, cancelled }), artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(settled.stdout), stderrBytes: Buffer.byteLength(settled.stderr) }) };
+    const exitCode = settled.exitCode < 0 && cancelled ? 143 : settled.exitCode;
+    if (lifecycleError !== undefined) throw new GjcReviewTreeSandboxLifecycleError(lifecycleError, exitCode, settled.stderr);
+    return { exitCode, stdout: settled.stdout, stderr: settled.stderr, cancelled, observedExit: Object.freeze({ exitCode, cancelled }), artifact: Object.freeze({ stdoutBytes: Buffer.byteLength(settled.stdout), stderrBytes: Buffer.byteLength(settled.stderr) }) };
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
     input.signal?.removeEventListener("abort", cancel);
