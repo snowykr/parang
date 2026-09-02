@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync } from "node:fs";
+import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 
 const O_CLOEXEC = 0x80000;
@@ -7,13 +7,21 @@ const F_SETFL = 4;
 const WNOHANG = 1;
 const libc = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
   pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+  memfd_create: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+  lseek: { args: [FFIType.i32, FFIType.i64, FFIType.i32], returns: FFIType.i64 },
   socketpair: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
   fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   posix_spawn_file_actions_init: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawn_file_actions_adddup2: { args: [FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   posix_spawn_file_actions_addclose: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+  posix_spawn_file_actions_addchdir_np: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   posix_spawn_file_actions_destroy: { args: [FFIType.ptr], returns: FFIType.i32 },
+  posix_spawnattr_init: { args: [FFIType.ptr], returns: FFIType.i32 },
+  posix_spawnattr_setflags: { args: [FFIType.ptr, FFIType.i16], returns: FFIType.i32 },
+  posix_spawnattr_setpgroup: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+  posix_spawnattr_destroy: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawn: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  posix_spawnp: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   waitpid: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 }).symbols;
 
@@ -130,6 +138,105 @@ export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess 
     for (const fd of opened) try { closeSync(fd); } catch {}
     throw error;
   } finally {
+    if (actionsInitialized) libc.posix_spawn_file_actions_destroy(ptr(actions));
+  }
+}
+
+export interface NativeCommandProcess {
+  readonly pid: number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+  kill(signal?: NodeJS.Signals): void;
+}
+
+export function spawnNativeCommand(input: {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly cwd?: string;
+  readonly stdin?: Uint8Array;
+  readonly detached?: boolean;
+}): NativeCommandProcess {
+  if (input.argv.length === 0) throw new Error("native command argv is empty");
+  const stdoutPipe = new Int32Array(2);
+  const stderrPipe = new Int32Array(2);
+  if (libc.pipe2(ptr(stdoutPipe), O_CLOEXEC) !== 0 || libc.pipe2(ptr(stderrPipe), O_CLOEXEC) !== 0)
+    throw new Error("native command failed to create process descriptors");
+  const stdinFd =
+    input.stdin === undefined
+      ? openSync("/dev/null", "r")
+      : libc.memfd_create(ptr(Buffer.from("parang-command-stdin\0")), 1);
+  if (stdinFd < 0) throw new Error("native command failed to create stdin");
+  if (input.stdin !== undefined) {
+    for (let offset = 0; offset < input.stdin.byteLength; )
+      offset += writeSync(stdinFd, input.stdin, offset, input.stdin.byteLength - offset);
+    libc.lseek(stdinFd, 0, 0);
+  }
+  const actions = Buffer.alloc(512);
+  const attributes = Buffer.alloc(512);
+  const opened = [stdoutPipe[0]!, stdoutPipe[1]!, stderrPipe[0]!, stderrPipe[1]!, stdinFd];
+  let actionsInitialized = false;
+  let attributesInitialized = false;
+  try {
+    if (libc.posix_spawn_file_actions_init(ptr(actions)) !== 0) throw new Error("native command failed to initialize spawn actions");
+    actionsInitialized = true;
+    for (const [source, target] of [[stdinFd, 0], [stdoutPipe[1]!, 1], [stderrPipe[1]!, 2]] as const)
+      if (libc.posix_spawn_file_actions_adddup2(ptr(actions), source, target) !== 0) throw new Error("native command failed to configure process descriptors");
+    for (const fd of opened)
+      if (fd > 2 && libc.posix_spawn_file_actions_addclose(ptr(actions), fd) !== 0) throw new Error("native command failed to seal process descriptors");
+    let cwdStorage: Buffer | undefined;
+    if (input.cwd !== undefined) {
+      cwdStorage = Buffer.from(`${input.cwd}\0`);
+      if (libc.posix_spawn_file_actions_addchdir_np(ptr(actions), ptr(cwdStorage)) !== 0)
+        throw new Error("native command failed to configure cwd");
+    }
+    if (libc.posix_spawnattr_init(ptr(attributes)) !== 0) throw new Error("native command failed to initialize spawn attributes");
+    attributesInitialized = true;
+    if (input.detached === true) {
+      if (libc.posix_spawnattr_setflags(ptr(attributes), 2) !== 0 || libc.posix_spawnattr_setpgroup(ptr(attributes), 0) !== 0)
+        throw new Error("native command failed to configure its process group");
+    }
+    const args = pointerVector(input.argv);
+    const environment = pointerVector(
+      Object.entries(input.env)
+        .filter((entry): entry is [string, string] => entry[1] !== undefined)
+        .map(([key, value]) => `${key}=${value}`),
+    );
+    const pid = new Int32Array(1);
+    const result = libc.posix_spawnp(
+      ptr(pid),
+      ptr(args.storage[0]!),
+      ptr(actions),
+      ptr(attributes),
+      ptr(args.vector),
+      ptr(environment.vector),
+    );
+    if (result !== 0) throw new Error(`native command spawn failed with errno ${result}`);
+    closeSync(stdoutPipe[1]!); closeSync(stderrPipe[1]!); closeSync(stdinFd);
+    const childPid = pid[0]!;
+    const exited = (async (): Promise<number> => {
+      const status = new Int32Array(1);
+      for (;;) {
+        const waited = libc.waitpid(childPid, ptr(status), WNOHANG);
+        if (waited === childPid) return decodedExitCode(status[0]!);
+        if (waited < 0) return -1;
+        await delay(10);
+      }
+    })();
+    return {
+      pid: childPid,
+      stdout: nonblockingStream(stdoutPipe[0]!),
+      stderr: nonblockingStream(stderrPipe[0]!),
+      exited,
+      kill: (signal = "SIGTERM") => {
+        process.kill(childPid, signal);
+      },
+    };
+  } catch (error) {
+    for (const fd of opened) try { closeSync(fd); } catch {}
+    throw error;
+  } finally {
+    if (attributesInitialized) libc.posix_spawnattr_destroy(ptr(attributes));
     if (actionsInitialized) libc.posix_spawn_file_actions_destroy(ptr(actions));
   }
 }

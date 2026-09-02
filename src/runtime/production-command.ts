@@ -1,9 +1,7 @@
-import { spawn } from "node:child_process";
-import { constants } from "node:os";
-import { Readable } from "node:stream";
 import type { RepositoryConfig } from "../config/types.js";
 import type { CommandRequest, CommandResult } from "../github-user/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
+import { spawnNativeCommand } from "./native-child-process.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
@@ -30,26 +28,17 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     if (timeout === Infinity) throw new TypeError("Invalid command timeout");
     throw new CommandExecutionError("timeout");
   }
-  const child = spawn(request.command, [...request.args], {
+  const child = spawnNativeCommand({
+    argv: [request.command, ...request.args],
     env: request.env,
     ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-    stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    ...(stdin === undefined ? {} : { stdin }),
     detached: process.platform !== "win32",
   });
-  if (child.pid === undefined || child.stdout === null || child.stderr === null) {
-    child.kill();
-    throw new Error("Command failed to expose its process streams");
-  }
   const childPid = child.pid;
-  if (stdin !== undefined) child.stdin!.end(stdin);
-  const stdout = (Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>).getReader();
-  const stderr = (Readable.toWeb(child.stderr) as unknown as ReadableStream<Uint8Array>).getReader();
-  const exited = new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) =>
-      resolve(code ?? (signal === null ? -1 : 128 + constants.signals[signal])),
-    );
-  });
+  const stdout = child.stdout.getReader();
+  const stderr = child.stderr.getReader();
+  const exited = child.exited;
   let failure: CommandExecutionFailure | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;
