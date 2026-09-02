@@ -47,8 +47,9 @@ const digest = "d".repeat(64);
 
 test("deterministic native custody defects require owner confirmation", () => {
   expect(nativeLifecycleFailureRequiresOwnerConfirmation("native adjudication allocation lacks complete host authority")).toBeTrue();
+  expect(nativeLifecycleFailureRequiresOwnerConfirmation("native repair worker exceeded its bounded lifetime")).toBeTrue();
   expect(nativeLifecycleFailureRequiresOwnerConfirmation("source evidence receipt identity is missing or mismatched")).toBeTrue();
-  expect(nativeLifecycleFailureRequiresOwnerConfirmation("native repair worker exceeded its bounded lifetime")).toBeFalse();
+  expect(nativeLifecycleFailureRequiresOwnerConfirmation("temporary broker transport failure")).toBeFalse();
 });
 
 test("engine execution authority binds worker and durable semantic enforcement", () => {

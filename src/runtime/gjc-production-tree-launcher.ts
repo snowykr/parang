@@ -49,6 +49,7 @@ export const GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
 
 const TERMINAL_NATIVE_CUSTODY_FAILURES = new Set([
   "native adjudication allocation lacks complete host authority",
+  "native repair worker exceeded its bounded lifetime",
   "source evidence receipt identity is missing or mismatched",
 ]);
 
