@@ -963,6 +963,7 @@ export interface GjcProductionTreeLauncherResult {
 interface StreamBrokerEndpoint {
   write(chunk: Uint8Array, callback: (error?: Error | null) => void): boolean;
   [Symbol.asyncIterator](): AsyncIterator<Uint8Array>;
+  close?(): void;
 }
 type BrokerEndpoint = number | StreamBrokerEndpoint;
 const streamBrokerStates = new WeakMap<
@@ -974,7 +975,7 @@ function bunStreamBroker(fd: number): StreamBrokerEndpoint {
   const file = Bun.file(fd);
   const stream = file.stream();
   const sink = file.writer();
-  return {
+  const endpoint: StreamBrokerEndpoint = {
     [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
     write: (chunk, callback) => {
       try {
@@ -988,7 +989,14 @@ function bunStreamBroker(fd: number): StreamBrokerEndpoint {
       }
       return true;
     },
+    close: () => {
+      const state = streamBrokerStates.get(endpoint);
+      void state?.iterator.return?.();
+      sink.end();
+      streamBrokerStates.delete(endpoint);
+    },
   };
+  return endpoint;
 }
 
 async function streamBrokerRead(
@@ -1718,6 +1726,8 @@ export async function runGjcProductionTree(
       brokerFd === undefined
     )
       throw new Error("native tree sandbox did not expose the parent broker endpoint for child FD-3");
+    const endpoint = brokerFd;
+    try {
     protocol = new GjcReviewTreeProtocolV2({
       treeAuthorityId: input.tree.id,
       connectionId,
@@ -2700,6 +2710,10 @@ export async function runGjcProductionTree(
             current.state === "COMPLETED" ? "COMPLETED" : current.state === "FINALIZING" ? "FINALIZING" : "CANCELLED",
         });
       }
+    }
+    } finally {
+      if (typeof endpoint !== "number") endpoint.close?.();
+      brokerFd = undefined;
     }
   };
 
