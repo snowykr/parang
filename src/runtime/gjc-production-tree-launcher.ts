@@ -908,6 +908,10 @@ export interface GjcHostModelTransport {
 
 const readAsync = promisify(read);
 const writeAsync = promisify(write);
+const BROKER_FD_BACKOFF_MS = 100;
+
+const waitForBrokerFd = (): Promise<void> =>
+  new Promise<void>((resolve) => setTimeout(resolve, BROKER_FD_BACKOFF_MS));
 
 export interface GjcProductionTreeLauncherInput {
   readonly repositories: Repositories;
@@ -975,7 +979,7 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
         offset += result.bytesRead;
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-          await new Promise<void>((resolve) => setTimeout(resolve, 1));
+          await waitForBrokerFd();
           continue;
         }
         throw error;
@@ -998,7 +1002,7 @@ function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<
         offset += result.bytesRead;
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-          await new Promise<void>((resolve) => setTimeout(resolve, 1));
+          await waitForBrokerFd();
           continue;
         }
         throw error;
@@ -1047,7 +1051,7 @@ async function frameWrite(fd: number, frame: Uint8Array, signal?: AbortSignal): 
       offset += result.bytesWritten;
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+        await waitForBrokerFd();
         continue;
       }
       throw error;
