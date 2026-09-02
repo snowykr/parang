@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, read, readFileSync, realpathSync, write } from "node:fs";
+import { closeSync, existsSync, lstatSync, read, readFileSync, realpathSync, write, writeSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
@@ -980,11 +979,58 @@ const streamBrokerStates = new WeakMap<
 >();
 
 function streamBrokerEndpoint(fd: number): StreamBrokerEndpoint {
-  const socket = new Socket({ fd, readable: true, writable: true, allowHalfOpen: true });
+  const worker = new Worker(new URL("./broker-fd-worker.ts", import.meta.url).href);
+  const buffered: Uint8Array[] = [];
+  const waiting: Array<{
+    resolve(value: IteratorResult<Uint8Array>): void;
+    reject(error: Error): void;
+  }> = [];
+  let closed = false;
+  const finish = (error?: Error): void => {
+    if (closed) return;
+    closed = true;
+    for (const waiter of waiting.splice(0))
+      if (error === undefined) waiter.resolve({ done: true, value: undefined });
+      else waiter.reject(error);
+  };
+  worker.onmessage = (event: MessageEvent<{ type: "data" | "end" | "error"; value?: Uint8Array; message?: string }>) => {
+    if (event.data.type === "data" && event.data.value !== undefined) {
+      const waiter = waiting.shift();
+      if (waiter === undefined) buffered.push(event.data.value);
+      else waiter.resolve({ done: false, value: event.data.value });
+    } else {
+      finish(event.data.type === "error" ? new Error(event.data.message ?? "tree broker read failed") : undefined);
+    }
+  };
+  worker.onerror = (event) => finish(event.error ?? new Error(event.message));
+  worker.postMessage(fd);
+  const iterator: AsyncIterator<Uint8Array> = {
+    next: () => {
+      const value = buffered.shift();
+      if (value !== undefined) return Promise.resolve({ done: false, value });
+      if (closed) return Promise.resolve({ done: true, value: undefined });
+      return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    },
+  };
   return {
-    write: (chunk, callback) => socket.write(chunk, callback),
-    [Symbol.asyncIterator]: () => socket[Symbol.asyncIterator](),
-    close: () => socket.destroy(),
+    write: (chunk, callback) => {
+      try {
+        for (let offset = 0; offset < chunk.byteLength; )
+          offset += writeSync(fd, chunk, offset, chunk.byteLength - offset);
+        callback();
+      } catch (error) {
+        callback(error instanceof Error ? error : new Error(String(error)));
+      }
+      return true;
+    },
+    [Symbol.asyncIterator]: () => iterator,
+    close: () => {
+      finish();
+      void worker.terminate();
+      try {
+        closeSync(fd);
+      } catch {}
+    },
   };
 }
 
