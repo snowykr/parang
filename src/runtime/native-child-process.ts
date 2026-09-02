@@ -11,6 +11,7 @@ const libc = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
   lseek: { args: [FFIType.i32, FFIType.i64, FFIType.i32], returns: FFIType.i64 },
   socketpair: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
   fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+  flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   posix_spawn_file_actions_init: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawn_file_actions_adddup2: { args: [FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   posix_spawn_file_actions_addclose: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
@@ -37,6 +38,26 @@ export interface NativeChildProcess {
 
 const delay = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+export async function acquireNativeFileLock(path: string, timeoutMs: number): Promise<() => void> {
+  const fd = openSync(path, "a", 0o600);
+  const deadline = Date.now() + timeoutMs;
+  try {
+    for (;;) {
+      if (libc.flock(fd, 2 | 4) === 0) {
+        return () => {
+          libc.flock(fd, 8);
+          closeSync(fd);
+        };
+      }
+      if (Date.now() >= deadline) throw new Error("native file lock is unavailable");
+      await delay(25);
+    }
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
 
 function nonblockingStream(fd: number): ReadableStream<Uint8Array> {
   libc.fcntl(fd, F_SETFL, O_NONBLOCK);
