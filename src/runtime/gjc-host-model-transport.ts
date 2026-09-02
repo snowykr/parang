@@ -30,12 +30,18 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
       });
       transportTail = prior.then(() => current);
       await prior;
+      const transportAbort = new AbortController();
+      const signal = AbortSignal.any([request.signal, transportAbort.signal]);
       try {
         if (request.signal.aborted)
           throw request.signal.reason instanceof Error ? request.signal.reason : new Error("host model request aborted");
-        const events = streamSimple(model, request.context as never, { apiKey, maxTokens: request.maxTokens, signal: request.signal });
-        for await (const event of events) yield event as unknown as JsonValue;
+        const events = streamSimple(model, request.context as never, { apiKey, maxTokens: request.maxTokens, signal });
+        for await (const event of events) {
+          yield event as unknown as JsonValue;
+          if (event.type === "done" || event.type === "error") break;
+        }
       } finally {
+        transportAbort.abort(new Error("host model stream terminal event observed"));
         release();
       }
     },
