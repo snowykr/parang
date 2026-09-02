@@ -20,13 +20,17 @@ function exitCode(status: number): number {
 }
 
 /** Reaps a direct Linux child without activating Bun's busy subprocess exit watcher. */
-export async function waitForChildProcess(pid: number, fallback: () => Promise<number>): Promise<number> {
+export async function waitForChildProcess(
+  pid: number,
+  fallback: () => Promise<number>,
+  observedExitCode: () => number | null,
+): Promise<number> {
   if (waitpid === undefined) return fallback();
   const status = new Int32Array(1);
   for (;;) {
     const result = waitpid(pid, ptr(status), WAIT_NO_HANG);
     if (result === pid) return exitCode(status[0]!);
-    if (result < 0 && !existsSync(`/proc/${pid}`)) return fallback();
+    if (result < 0 && !existsSync(`/proc/${pid}`)) return observedExitCode() ?? -1;
     await new Promise<void>((resolve) => setTimeout(resolve, WAIT_POLL_MS));
   }
 }

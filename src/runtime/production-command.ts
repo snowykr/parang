@@ -38,7 +38,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   });
   const stdout = child.stdout.getReader();
   const stderr = child.stderr.getReader();
-  const exited = waitForChildProcess(child.pid, () => child.exited);
+  const exited = waitForChildProcess(child.pid, () => child.exited, () => child.exitCode);
   let failure: CommandExecutionFailure | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;

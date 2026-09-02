@@ -242,7 +242,7 @@ export function probeGjcReviewTreeSandboxNamespace(input: GjcReviewTreeSandboxBu
 
 const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv, options) => {
   const child = Bun.spawn(argv, options);
-  const exited = waitForChildProcess(child.pid, () => child.exited);
+  const exited = waitForChildProcess(child.pid, () => child.exited, () => child.exitCode);
   return new Proxy(child, {
     get: (target, property) => {
       if (property === "exited") return exited;
