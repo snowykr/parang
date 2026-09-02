@@ -1,8 +1,6 @@
-import { spawn as spawnChildProcess } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import {
   normalizeTreeProtocolLimitsV2,
   type TreeProtocolLimitsV2,
@@ -242,41 +240,32 @@ export function probeGjcReviewTreeSandboxNamespace(input: GjcReviewTreeSandboxBu
   if (result.exitCode !== 0) fail("namespace_unavailable", `bwrap namespace probe failed${result.stderr.toString().trim() ? `: ${result.stderr.toString().trim().slice(0, 2_000)}` : ""}`);
 }
 
-const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv) => {
-  const child = spawnChildProcess(argv[0]!, argv.slice(1), {
-    detached: true,
-    stdio: ["ignore", "pipe", "pipe", "pipe"],
-  });
+const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv, options) => {
+  let resolveExit!: (code: number) => void;
+  let rejectExit!: (error: Error) => void;
   const exited = new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code, signal) => {
-      if (code !== null) {
-        resolve(code);
+    resolveExit = resolve;
+    rejectExit = reject;
+  });
+  const child = Bun.spawn(argv, {
+    ...options,
+    onExit: (_subprocess, exitCode, signalCode, error) => {
+      if (error !== undefined) {
+        rejectExit(error);
         return;
       }
-      const signalNumber = signal === null ? undefined : osConstants.signals[signal];
-      resolve(signalNumber === undefined ? -1 : 128 + signalNumber);
-    });
-  });
-  const stdout = Readable.toWeb(child.stdout!) as unknown as ReadableStream<Uint8Array>;
-  const stderr = Readable.toWeb(child.stderr!) as unknown as ReadableStream<Uint8Array>;
-  return {
-    pid: child.pid!,
-    stdout,
-    stderr,
-    exited,
-    stdio: [null, stdout, stderr, child.stdio[3]],
-    kill: (signal?: NodeJS.Signals | number) => {
-      try {
-        process.kill(-child.pid!, signal ?? "SIGTERM");
-      } catch {
-        child.kill(signal);
-      }
+      const signalNumber =
+        typeof signalCode === "string" ? osConstants.signals[signalCode] : signalCode;
+      resolveExit(exitCode ?? (signalNumber === null || signalNumber === undefined ? -1 : 128 + signalNumber));
     },
-    ref: () => child.ref(),
-    unref: () => child.unref(),
-    [Symbol.dispose]: () => child.kill(),
-  } as unknown as GjcReviewTreeSandboxProcess;
+  });
+  return new Proxy(child, {
+    get: (target, property) => {
+      if (property === "exited") return exited;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 };
 
 /** Executes one tree runtime. There is deliberately no unsandboxed fallback. */
