@@ -971,34 +971,6 @@ const streamBrokerStates = new WeakMap<
   { readonly iterator: AsyncIterator<Uint8Array>; buffered: Uint8Array }
 >();
 
-function bunStreamBroker(fd: number): StreamBrokerEndpoint {
-  const file = Bun.file(fd);
-  const stream = file.stream();
-  const sink = file.writer();
-  const endpoint: StreamBrokerEndpoint = {
-    [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
-    write: (chunk, callback) => {
-      try {
-        sink.write(chunk);
-        void Promise.resolve(sink.flush()).then(
-          () => callback(),
-          (error) => callback(error instanceof Error ? error : new Error(String(error))),
-        );
-      } catch (error) {
-        callback(error instanceof Error ? error : new Error(String(error)));
-      }
-      return true;
-    },
-    close: () => {
-      const state = streamBrokerStates.get(endpoint);
-      void state?.iterator.return?.();
-      sink.end();
-      streamBrokerStates.delete(endpoint);
-    },
-  };
-  return endpoint;
-}
-
 async function streamBrokerRead(
   broker: StreamBrokerEndpoint,
   size: number,
@@ -1714,7 +1686,7 @@ export async function runGjcProductionTree(
     brokerFd =
       typeof brokerValue === "number"
         ? Number.isSafeInteger(brokerValue) && brokerValue >= GJC_REVIEW_TREE_BROKER_FD_V2
-          ? bunStreamBroker(brokerValue)
+          ? brokerValue
           : undefined
         : brokerValue !== null &&
             typeof brokerValue === "object" &&
