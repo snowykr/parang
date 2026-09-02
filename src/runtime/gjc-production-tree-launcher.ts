@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, read, readFileSync, realpathSync, write, writeSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -36,7 +37,6 @@ import {
   type TreeRecoverySnapshotV2,
 } from "../storage/repository-types.js";
 import { acceptFindingAdjudicationsV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
-import { waitForChildProcess } from "./process-wait.js";
 import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import {
   GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2,
@@ -69,25 +69,31 @@ async function acquireCustodyQuotaLock(sharedRoot: string): Promise<() => Promis
   await prior;
   const lockPath = join(sharedRoot, ".custody-quota.lock");
   let holder:
-    | { stdin: Bun.FileSink; stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): void }
+    | { stdin: { end(): void }; exited: Promise<number>; kill(): void }
     | undefined;
   try {
-    const active = Bun.spawn(["flock", "-x", "-w", "2", lockPath, "/bin/sh", "-c", "printf ready; cat >/dev/null"], {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
+    const active = spawn("flock", ["-x", "-w", "2", lockPath, "/bin/sh", "-c", "printf ready; cat >/dev/null"], {
+      stdio: ["pipe", "pipe", "pipe"],
     });
-    const activeExited = waitForChildProcess(active.pid, () => active.exited, () => active.exitCode);
+    if (active.stdin === null || active.stdout === null)
+      throw new Error("native custody quota lock did not expose its process streams");
+    const activeExited = new Promise<number>((resolve, reject) => {
+      active.once("error", reject);
+      active.once("close", (code, signal) =>
+        resolve(code ?? (signal === "SIGTERM" ? 143 : signal === "SIGKILL" ? 137 : -1)),
+      );
+    });
     holder = {
       stdin: active.stdin,
-      stdout: active.stdout,
       exited: activeExited,
       kill: () => active.kill(),
     };
-    const reader = active.stdout.getReader();
-    const ready = await reader.read();
-    reader.releaseLock();
-    if (ready.done || new TextDecoder().decode(ready.value) !== "ready") {
+    const ready = await new Promise<string>((resolve, reject) => {
+      active.stdout!.once("data", (chunk: Buffer) => resolve(chunk.toString()));
+      active.stdout!.once("error", reject);
+      active.once("close", () => resolve(""));
+    });
+    if (ready !== "ready") {
       active.stdin.end();
       await activeExited;
       throw new Error("native custody quota lock is unavailable");
