@@ -1,10 +1,10 @@
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { waitForChildProcess } from "./process-wait.js";
 
 const O_CLOEXEC = 0x80000;
 const O_NONBLOCK = 0x800;
 const F_SETFL = 4;
-const WNOHANG = 1;
 const libc = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
   pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   memfd_create: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
@@ -23,7 +23,6 @@ const libc = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
   posix_spawnattr_destroy: { args: [FFIType.ptr], returns: FFIType.i32 },
   posix_spawn: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   posix_spawnp: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
-  waitpid: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 }).symbols;
 
 export interface NativeChildProcess {
@@ -91,11 +90,6 @@ function nonblockingStream(fd: number): ReadableStream<Uint8Array> {
   });
 }
 
-function decodedExitCode(status: number): number {
-  const signal = status & 0x7f;
-  return signal === 0 ? (status >> 8) & 0xff : signal === 0x7f ? -1 : 128 + signal;
-}
-
 function pointerVector(values: readonly string[]): { vector: BigUint64Array; storage: Buffer[] } {
   const storage = values.map((value) => Buffer.from(`${value}\0`));
   const vector = new BigUint64Array(storage.length + 1);
@@ -132,18 +126,10 @@ export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess 
       throw new Error("native sandbox failed to make its host broker nonblocking");
     const childPid = pid[0]!;
     let observedExitCode: number | null = null;
-    const exited = (async (): Promise<number> => {
-      const status = new Int32Array(1);
-      for (;;) {
-        const waited = libc.waitpid(childPid, ptr(status), WNOHANG);
-        if (waited === childPid) {
-          observedExitCode = decodedExitCode(status[0]!);
-          return observedExitCode;
-        }
-        if (waited < 0) return (observedExitCode ?? -1);
-        await delay(10);
-      }
-    })();
+    const exited = waitForChildProcess(childPid, async () => -1, () => observedExitCode).then((value) => {
+      observedExitCode = value;
+      return value;
+    });
     return {
       pid: childPid,
       stdout: nonblockingStream(stdoutPipe[0]!),
@@ -235,15 +221,7 @@ export function spawnNativeCommand(input: {
     if (result !== 0) throw new Error(`native command spawn failed with errno ${result}`);
     closeSync(stdoutPipe[1]!); closeSync(stderrPipe[1]!); closeSync(stdinFd);
     const childPid = pid[0]!;
-    const exited = (async (): Promise<number> => {
-      const status = new Int32Array(1);
-      for (;;) {
-        const waited = libc.waitpid(childPid, ptr(status), WNOHANG);
-        if (waited === childPid) return decodedExitCode(status[0]!);
-        if (waited < 0) return -1;
-        await delay(10);
-      }
-    })();
+    const exited = waitForChildProcess(childPid, async () => -1, () => null);
     return {
       pid: childPid,
       stdout: nonblockingStream(stdoutPipe[0]!),
