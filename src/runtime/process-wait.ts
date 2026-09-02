@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 
 const WAIT_NO_HANG = 1;
@@ -25,7 +26,7 @@ export async function waitForChildProcess(pid: number, fallback: () => Promise<n
   for (;;) {
     const result = waitpid(pid, ptr(status), WAIT_NO_HANG);
     if (result === pid) return exitCode(status[0]!);
-    if (result < 0) return fallback();
+    if (result < 0 && !existsSync(`/proc/${pid}`)) return fallback();
     await new Promise<void>((resolve) => setTimeout(resolve, WAIT_POLL_MS));
   }
 }
