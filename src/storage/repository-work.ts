@@ -4676,11 +4676,29 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (durableTarget !== undefined) {
         const active =
           this.database.sqlite
-            .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count
+            .query<{ count: number }, [string]>(`WITH latest_ci AS (
+              SELECT current.repository_id, current.pull_request_number, current.head_sha,
+                current.running, current.status, current.authorization_fingerprint
+              FROM ci_snapshots AS current
+              JOIN (
+                SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+                FROM ci_snapshots GROUP BY repository_id, pull_request_number
+              ) AS latest ON latest.rowid = current.rowid
+            )
+              SELECT COUNT(*) AS count
               FROM review_jobs AS jobs
+              JOIN repositories ON repositories.id = jobs.repository_id
+              JOIN latest_ci ON latest_ci.repository_id = jobs.repository_id
+                AND latest_ci.pull_request_number = jobs.pull_request_number
               WHERE jobs.state = 'RUNNING'
                 AND jobs.claim_token IS NOT NULL
                 AND jobs.lease_expires_at > ?
+                AND repositories.enabled = 1
+                AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
+                AND lower(latest_ci.head_sha) = lower(jobs.head_sha)
+                AND latest_ci.running = 0
+                AND (repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
+                AND (jobs.ci_fingerprint IS NULL OR jobs.ci_fingerprint = latest_ci.authorization_fingerprint)
                 AND EXISTS (
                   SELECT 1 FROM review_runs AS runs
                   WHERE runs.job_id = jobs.id

@@ -245,6 +245,35 @@ test("an expired durable row does not consume durable claim capacity", () => {
   }
 });
 
+test("a running row with revoked CI authority does not consume durable claim capacity", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    repositories.setDashboardConcurrencyTarget(1);
+    const first = repositories.recordCiAndEnqueue(
+      repository.id,
+      85,
+      head("5"),
+      "PASSED",
+      undefined,
+      identity,
+    );
+    expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
+    repositories.recordCiSnapshot(repository.id, 85, head("5"), "FAILED");
+
+    const second = repositories.recordCiAndEnqueue(
+      repository.id,
+      86,
+      head("6"),
+      "PASSED",
+      undefined,
+      identity,
+    );
+    expect(repositories.claimNextReviewJob()?.id).toBe(second?.id);
+  } finally {
+    database.close();
+  }
+});
+
 test("claim rejects stale or different-head CI snapshots and reopens on newer same-head completion", () => {
   const { database, repositories } = fixture();
   try {
