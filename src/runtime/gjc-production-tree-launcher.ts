@@ -960,8 +960,65 @@ export interface GjcProductionTreeLauncherResult {
   readonly reconciliation?: ReturnType<Repositories["reconcileReviewTreeWorkerExitV2"]>;
 }
 
-function frameRead(fd: number, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+interface StreamBrokerEndpoint {
+  write(chunk: Uint8Array, callback: (error?: Error | null) => void): boolean;
+  [Symbol.asyncIterator](): AsyncIterator<Uint8Array>;
+}
+type BrokerEndpoint = number | StreamBrokerEndpoint;
+const streamBrokerStates = new WeakMap<
+  StreamBrokerEndpoint,
+  { readonly iterator: AsyncIterator<Uint8Array>; buffered: Uint8Array }
+>();
+
+async function streamBrokerRead(
+  broker: StreamBrokerEndpoint,
+  size: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | undefined> {
+  let state = streamBrokerStates.get(broker);
+  if (state === undefined) {
+    state = { iterator: broker[Symbol.asyncIterator](), buffered: new Uint8Array() };
+    streamBrokerStates.set(broker, state);
+  }
+  while (state.buffered.byteLength < size) {
+    let result: IteratorResult<Uint8Array>;
+    try {
+      result = await withAbort(state.iterator.next(), signal, "tree broker read aborted");
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ECONNRESET") {
+        if (state.buffered.byteLength === 0) return undefined;
+        throw new Error("tree broker closed during frame");
+      }
+      throw error;
+    }
+    if (result.done) {
+      if (state.buffered.byteLength === 0) return undefined;
+      throw new Error("tree broker closed during frame");
+    }
+    const combined = new Uint8Array(state.buffered.byteLength + result.value.byteLength);
+    combined.set(state.buffered);
+    combined.set(result.value, state.buffered.byteLength);
+    state.buffered = combined;
+  }
+  const value = state.buffered.slice(0, size);
+  state.buffered = state.buffered.slice(size);
+  return value;
+}
+
+function frameRead(fd: BrokerEndpoint, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array | undefined> {
   const operation = async (): Promise<Uint8Array | undefined> => {
+    if (typeof fd !== "number") {
+      const header = await streamBrokerRead(fd, 4, signal);
+      if (header === undefined) return undefined;
+      const size = Buffer.from(header).readUInt32BE(0);
+      if (size > maxBytes - 4) throw new Error("tree broker sent an oversized frame");
+      const payload = await streamBrokerRead(fd, size, signal);
+      if (payload === undefined) throw new Error("tree broker closed during frame");
+      const frame = new Uint8Array(size + 4);
+      frame.set(header);
+      frame.set(payload, 4);
+      return frame;
+    }
     const header = Buffer.alloc(4);
     let offset = 0;
     while (offset < header.length) {
@@ -1039,7 +1096,20 @@ function withAbort<T>(operation: Promise<T>, signal: AbortSignal | undefined, me
   });
 }
 
-async function frameWrite(fd: number, frame: Uint8Array, signal?: AbortSignal): Promise<void> {
+async function frameWrite(fd: BrokerEndpoint, frame: Uint8Array, signal?: AbortSignal): Promise<void> {
+  if (typeof fd !== "number") {
+    await withAbort(
+      new Promise<void>((resolve, reject) => {
+        fd.write(frame, (error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      }),
+      signal,
+      "tree broker write aborted",
+    );
+    return;
+  }
   for (let offset = 0; offset < frame.byteLength; ) {
     try {
       const result = await withAbort(
@@ -1464,7 +1534,7 @@ export async function runGjcProductionTree(
   await stageReviewTreeFacts(input.factsPath, input.snapshot);
   const connectionId = randomUUID();
   const connectionEpoch = input.tree.leaseEpoch;
-  let brokerFd: number | undefined;
+  let brokerFd: BrokerEndpoint | undefined;
   let protocol: GjcReviewTreeProtocolV2 | undefined;
   let masterSessionId: string | undefined;
   let candidate: ReviewTreeSynthesisCandidateV2 | undefined;
@@ -1611,8 +1681,21 @@ export async function runGjcProductionTree(
     workerPid = child.pid;
     input.onWorkerStarted?.(child.pid);
     observed("control", 0, "worker_launch", { pid: child.pid, connectionId, connectionEpoch });
-    brokerFd = Number(child.stdio[GJC_REVIEW_TREE_BROKER_FD_V2]);
-    if (!Number.isSafeInteger(brokerFd) || brokerFd < GJC_REVIEW_TREE_BROKER_FD_V2)
+    const brokerValue = child.stdio[GJC_REVIEW_TREE_BROKER_FD_V2] as unknown;
+    brokerFd =
+      typeof brokerValue === "number"
+        ? brokerValue
+        : brokerValue !== null &&
+            typeof brokerValue === "object" &&
+            "write" in brokerValue &&
+            Symbol.asyncIterator in brokerValue
+          ? (brokerValue as StreamBrokerEndpoint)
+          : undefined;
+    if (
+      brokerFd === undefined ||
+      (typeof brokerFd === "number" &&
+        (!Number.isSafeInteger(brokerFd) || brokerFd < GJC_REVIEW_TREE_BROKER_FD_V2))
+    )
       throw new Error("native tree sandbox did not expose the parent broker endpoint for child FD-3");
     protocol = new GjcReviewTreeProtocolV2({
       treeAuthorityId: input.tree.id,
