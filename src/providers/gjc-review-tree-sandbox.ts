@@ -261,7 +261,7 @@ const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv, options) => {
       returns: FFIType.i32,
     },
   }).symbols.socketpair;
-  if (socketpair(1, 1 | 0x80000, 0, ptr(descriptors)) !== 0)
+  if (socketpair(1, 1 | 0x800 | 0x80000, 0, ptr(descriptors)) !== 0)
     throw new Error("review tree sandbox failed to create its broker socket");
   let child: ReturnType<typeof spawn>;
   try {

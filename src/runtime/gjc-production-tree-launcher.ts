@@ -1,11 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, read, readFileSync, realpathSync, write } from "node:fs";
+import { closeSync, existsSync, lstatSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { Socket } from "node:net";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import {
   GJC_REVIEW_TREE_BROKER_FD_V2,
@@ -920,8 +918,6 @@ export interface GjcHostModelTransport {
   ): AsyncIterable<JsonValue>;
 }
 
-const readAsync = promisify(read);
-const writeAsync = promisify(write);
 const BROKER_FD_BACKOFF_MS = 100;
 
 const waitForBrokerFd = (): Promise<void> =>
@@ -985,15 +981,6 @@ const streamBrokerStates = new WeakMap<
   { readonly iterator: AsyncIterator<Uint8Array>; buffered: Uint8Array }
 >();
 
-function streamBrokerEndpoint(fd: number): StreamBrokerEndpoint {
-  const socket = new Socket({ fd, readable: true, writable: true, allowHalfOpen: true });
-  return {
-    write: (chunk, callback) => socket.write(chunk, callback),
-    [Symbol.asyncIterator]: () => socket[Symbol.asyncIterator](),
-    close: () => socket.destroy(),
-  };
-}
-
 async function streamBrokerRead(
   broker: StreamBrokerEndpoint,
   size: number,
@@ -1048,16 +1035,12 @@ function frameRead(fd: BrokerEndpoint, maxBytes: number, signal?: AbortSignal): 
     while (offset < header.length) {
       if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
       try {
-        const result = await withAbort(
-          readAsync(fd, header, offset, header.length - offset, null),
-          signal,
-          "tree broker read aborted",
-        );
-        if (result.bytesRead === 0) {
+        const bytesRead = readSync(fd, header, offset, header.length - offset, null);
+        if (bytesRead === 0) {
           if (offset === 0) return undefined;
           throw new Error("tree broker closed during frame header");
         }
-        offset += result.bytesRead;
+        offset += bytesRead;
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
           await waitForBrokerFd();
@@ -1074,13 +1057,9 @@ function frameRead(fd: BrokerEndpoint, maxBytes: number, signal?: AbortSignal): 
     while (offset < frame.length) {
       if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
       try {
-        const result = await withAbort(
-          readAsync(fd, frame, offset, frame.length - offset, null),
-          signal,
-          "tree broker read aborted",
-        );
-        if (result.bytesRead <= 0) throw new Error("tree broker closed during frame");
-        offset += result.bytesRead;
+        const bytesRead = readSync(fd, frame, offset, frame.length - offset, null);
+        if (bytesRead <= 0) throw new Error("tree broker closed during frame");
+        offset += bytesRead;
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
           await waitForBrokerFd();
@@ -1136,13 +1115,10 @@ async function frameWrite(fd: BrokerEndpoint, frame: Uint8Array, signal?: AbortS
   }
   for (let offset = 0; offset < frame.byteLength; ) {
     try {
-      const result = await withAbort(
-        writeAsync(fd, frame, offset, frame.byteLength - offset, null),
-        signal,
-        "tree broker write aborted",
-      );
-      if (result.bytesWritten <= 0) throw new Error("tree broker closed while writing");
-      offset += result.bytesWritten;
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("tree broker aborted");
+      const bytesWritten = writeSync(fd, frame, offset, frame.byteLength - offset);
+      if (bytesWritten <= 0) throw new Error("tree broker closed while writing");
+      offset += bytesWritten;
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
         await waitForBrokerFd();
@@ -1709,7 +1685,7 @@ export async function runGjcProductionTree(
     brokerFd =
       typeof brokerValue === "number"
         ? Number.isSafeInteger(brokerValue) && brokerValue >= GJC_REVIEW_TREE_BROKER_FD_V2
-          ? streamBrokerEndpoint(brokerValue)
+          ? brokerValue
           : undefined
         : brokerValue !== null &&
             typeof brokerValue === "object" &&
@@ -2707,7 +2683,11 @@ export async function runGjcProductionTree(
       }
     }
     } finally {
-      if (typeof endpoint !== "number") endpoint.close?.();
+      if (typeof endpoint === "number") {
+        try {
+          closeSync(endpoint);
+        } catch {}
+      } else endpoint.close?.();
       brokerFd = undefined;
     }
   };
