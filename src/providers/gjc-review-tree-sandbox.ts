@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
-import { constants as osConstants } from "node:os";
 import { join } from "node:path";
+import { waitForChildProcess } from "../runtime/process-wait.js";
 import {
   normalizeTreeProtocolLimitsV2,
   type TreeProtocolLimitsV2,
@@ -241,24 +241,8 @@ export function probeGjcReviewTreeSandboxNamespace(input: GjcReviewTreeSandboxBu
 }
 
 const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv, options) => {
-  let resolveExit!: (code: number) => void;
-  let rejectExit!: (error: Error) => void;
-  const exited = new Promise<number>((resolve, reject) => {
-    resolveExit = resolve;
-    rejectExit = reject;
-  });
-  const child = Bun.spawn(argv, {
-    ...options,
-    onExit: (_subprocess, exitCode, signalCode, error) => {
-      if (error !== undefined) {
-        rejectExit(error);
-        return;
-      }
-      const signalNumber =
-        typeof signalCode === "string" ? osConstants.signals[signalCode] : signalCode;
-      resolveExit(exitCode ?? (signalNumber === null || signalNumber === undefined ? -1 : 128 + signalNumber));
-    },
-  });
+  const child = Bun.spawn(argv, options);
+  const exited = waitForChildProcess(child.pid, () => child.exited);
   return new Proxy(child, {
     get: (target, property) => {
       if (property === "exited") return exited;

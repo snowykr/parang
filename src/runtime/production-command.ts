@@ -1,9 +1,7 @@
-import { spawn } from "node:child_process";
-import { constants as osConstants } from "node:os";
-import type { Readable } from "node:stream";
 import type { RepositoryConfig } from "../config/types.js";
 import type { CommandRequest, CommandResult } from "../github-user/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
+import { waitForChildProcess } from "./process-wait.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
@@ -30,40 +28,31 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     if (timeout === Infinity) throw new TypeError("Invalid command timeout");
     throw new CommandExecutionError("timeout");
   }
-  const child = spawn(request.command, [...request.args], {
+  const child = Bun.spawn([request.command, ...request.args], {
     env: request.env,
     ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-    stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-    detached: process.platform !== "win32",
+    stdin: stdin ?? "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(process.platform === "win32" ? {} : { detached: true }),
   });
-  if (stdin !== undefined) child.stdin!.end(stdin);
-  const stdout = child.stdout!;
-  const stderr = child.stderr!;
-  const exited = new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code, signalName) => {
-      if (code !== null) {
-        resolve(code);
-        return;
-      }
-      const signalNumber = signalName === null ? undefined : osConstants.signals[signalName];
-      resolve(signalNumber === undefined ? -1 : 128 + signalNumber);
-    });
-  });
+  const stdout = child.stdout.getReader();
+  const stderr = child.stderr.getReader();
+  const exited = waitForChildProcess(child.pid, () => child.exited);
   let failure: CommandExecutionFailure | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;
   const signal = (value: "SIGTERM" | "SIGKILL"): void => {
     try {
-      if (process.platform !== "win32") process.kill(-child.pid!, value);
+      if (process.platform !== "win32") process.kill(-child.pid, value);
       else child.kill(value);
     } catch {
       try { child.kill(value); } catch {}
     }
   };
   const cancelStreams = (): void => {
-    stdout.destroy();
-    stderr.destroy();
+    void stdout.cancel().catch(() => undefined);
+    void stderr.cancel().catch(() => undefined);
   };
   const stop = (kind: CommandExecutionFailure): void => {
     if (failure !== undefined) return;
@@ -77,13 +66,14 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }, COMMAND_TERMINATION_GRACE_MS);
     });
   };
-  const collect = async (reader: Readable, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
+  const collect = async (reader: ReadableStreamDefaultReader<Uint8Array>, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
     const chunks: Uint8Array[] = [];
     let size = 0;
     let bytesSinceYield = 0;
     try {
-      for await (const raw of reader) {
-        const value = raw instanceof Uint8Array ? raw : Buffer.from(raw);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
         size += value.byteLength;
         if (size > limit) {
           stop(kind);
@@ -98,6 +88,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }
     } catch (error) {
       if (failure === undefined) throw error;
+    } finally {
+      reader.releaseLock();
     }
     if (failure !== undefined) return new Uint8Array();
     const bytes = new Uint8Array(size);
