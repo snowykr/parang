@@ -36,6 +36,7 @@ import {
   type TreeRecoverySnapshotV2,
 } from "../storage/repository-types.js";
 import { acceptFindingAdjudicationsV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
+import { waitForChildProcess } from "./process-wait.js";
 import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
 import {
   GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2,
@@ -76,19 +77,25 @@ async function acquireCustodyQuotaLock(sharedRoot: string): Promise<() => Promis
       stdout: "pipe",
       stderr: "pipe",
     });
-    holder = active as unknown as typeof holder;
+    const activeExited = waitForChildProcess(active.pid, () => active.exited, () => active.exitCode);
+    holder = {
+      stdin: active.stdin,
+      stdout: active.stdout,
+      exited: activeExited,
+      kill: () => active.kill(),
+    };
     const reader = active.stdout.getReader();
     const ready = await reader.read();
     reader.releaseLock();
     if (ready.done || new TextDecoder().decode(ready.value) !== "ready") {
       active.stdin.end();
-      await active.exited;
+      await activeExited;
       throw new Error("native custody quota lock is unavailable");
     }
     return async () => {
       try {
         active.stdin.end();
-        await active.exited;
+        await activeExited;
       } finally {
         releaseLocal();
       }

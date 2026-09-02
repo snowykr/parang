@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { waitForChildProcess } from "../runtime/process-wait.js";
 
 export type GjcReviewSandboxViolation =
   | "unsupported_platform"
@@ -210,7 +211,17 @@ function spawnStdio(_options: GjcSandboxOptions): NonNullable<GjcReviewSandboxSp
   return stdio as NonNullable<GjcReviewSandboxSpawnOptions["stdio"]>;
 }
 
-const defaultSpawn: GjcReviewSandboxSpawner = (argv, options) => Bun.spawn(argv, options);
+const defaultSpawn: GjcReviewSandboxSpawner = (argv, options) => {
+  const child = Bun.spawn(argv, options);
+  const exited = waitForChildProcess(child.pid, () => child.exited, () => child.exitCode);
+  return new Proxy(child, {
+    get: (target, property) => {
+      if (property === "exited") return exited;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+};
 
 /** Executes only after the Linux, bwrap, fd-3, and seccomp preflight succeeds. */
 export async function runGjcReviewSandbox(
