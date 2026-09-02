@@ -99,6 +99,8 @@ export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess 
     const result = libc.posix_spawn(ptr(pid), ptr(args.storage[0]!), ptr(actions), null, ptr(args.vector), ptr(environment));
     if (result !== 0) throw new Error(`native sandbox spawn failed with errno ${result}`);
     closeSync(stdoutPipe[1]!); closeSync(stderrPipe[1]!); closeSync(brokerPair[1]!); closeSync(nullFd);
+    if (libc.fcntl(brokerPair[0]!, F_SETFL, O_NONBLOCK) !== 0)
+      throw new Error("native sandbox failed to make its host broker nonblocking");
     const childPid = pid[0]!;
     let observedExitCode: number | null = null;
     const exited = (async (): Promise<number> => {
