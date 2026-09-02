@@ -4073,7 +4073,13 @@ export class RepositoryWork extends RepositoryLifecycle {
           request_authority: "assignment" | "manual" | null;
         },
         [number]
-      >(`WITH authorities AS (
+      >(`WITH latest_ci_by_pr AS (
+      SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
+      FROM ci_snapshots GROUP BY repository_id, pull_request_number
+    ), latest_ci_by_head AS (
+      SELECT repository_id, pull_request_number, head_sha, MAX(rowid) AS rowid
+      FROM ci_snapshots GROUP BY repository_id, pull_request_number, head_sha
+    ), authorities AS (
       SELECT requests.repository_id, requests.pull_request_number, requests.head_sha,
         COALESCE(requests.requested_at, requests.observed_at) AS review_request_at, requests.request_epoch
       FROM review_requests AS requests WHERE requests.cleared_at IS NULL
@@ -4084,10 +4090,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND requests.pull_request_number = jobs.pull_request_number AND requests.cleared_at IS NULL)
       UNION
       SELECT current.repository_id, current.pull_request_number, current.head_sha, NULL, NULL
-      FROM ci_snapshots AS current
-      WHERE NOT EXISTS (SELECT 1 FROM ci_snapshots newer WHERE newer.repository_id = current.repository_id
-          AND newer.pull_request_number = current.pull_request_number AND newer.rowid > current.rowid)
-        AND NOT EXISTS (SELECT 1 FROM review_requests requests WHERE requests.repository_id = current.repository_id
+      FROM latest_ci_by_pr AS latest JOIN ci_snapshots AS current ON current.rowid = latest.rowid
+      WHERE NOT EXISTS (SELECT 1 FROM review_requests requests WHERE requests.repository_id = current.repository_id
           AND requests.pull_request_number = current.pull_request_number AND requests.cleared_at IS NULL)
     )
     SELECT current.repository_id, current.pull_request_number, current.head_sha,
@@ -4097,9 +4101,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         ORDER BY jobs.requested_at DESC LIMIT 1) AS request_authority
     FROM authorities JOIN ci_snapshots AS current ON current.repository_id = authorities.repository_id
       AND current.pull_request_number = authorities.pull_request_number AND current.head_sha = authorities.head_sha
-    WHERE NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = current.repository_id
-      AND newer.pull_request_number = current.pull_request_number AND newer.head_sha = current.head_sha AND newer.rowid > current.rowid)
-      AND current.status IN ('PENDING','FAILED','PASSED')
+      JOIN latest_ci_by_head AS latest ON latest.rowid = current.rowid
+    WHERE current.status IN ('PENDING','FAILED','PASSED')
     ORDER BY current.rowid LIMIT ?`)
       .all(Math.min(limit, REVIEW_REQUEST_RECONCILIATION_LIMIT));
     return rows.map((row) => ({
