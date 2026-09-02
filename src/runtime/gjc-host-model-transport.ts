@@ -19,11 +19,25 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
   const model = resolved.model as Model;
   const apiKey = await registry.getApiKey(model, `parang:${preset}`);
   if (apiKey === undefined) throw new Error(`GJC host credential is unavailable for ${model.provider}`);
+  let transportTail: Promise<void> = Promise.resolve();
   return {
     preset,
     async *stream(request): AsyncIterable<JsonValue> {
-      const events = streamSimple(model, request.context as never, { apiKey, maxTokens: request.maxTokens, signal: request.signal });
-      for await (const event of events) yield event as unknown as JsonValue;
+      const prior = transportTail;
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      transportTail = prior.then(() => current);
+      await prior;
+      try {
+        if (request.signal.aborted)
+          throw request.signal.reason instanceof Error ? request.signal.reason : new Error("host model request aborted");
+        const events = streamSimple(model, request.context as never, { apiKey, maxTokens: request.maxTokens, signal: request.signal });
+        for await (const event of events) yield event as unknown as JsonValue;
+      } finally {
+        release();
+      }
     },
   };
 }
