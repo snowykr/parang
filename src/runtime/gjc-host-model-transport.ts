@@ -35,7 +35,15 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
       try {
         if (request.signal.aborted)
           throw request.signal.reason instanceof Error ? request.signal.reason : new Error("host model request aborted");
-        const events = streamSimple(model, request.context as never, { apiKey, maxTokens: request.maxTokens, signal });
+        // Do not pass the signal through streamSimple: its SSE helper wraps the
+        // response in a signal-bound TransformStream, which can hot-spin Bun's
+        // event loop while the gateway stream is idle. Bind cancellation at
+        // fetch instead so the native response body remains directly readable.
+        const events = streamSimple(model, request.context as never, {
+          apiKey,
+          maxTokens: request.maxTokens,
+          fetch: (input, init) => fetch(input, { ...init, signal }),
+        });
         for await (const event of events) {
           yield event as unknown as JsonValue;
           if (event.type === "done" || event.type === "error") break;
