@@ -1,9 +1,6 @@
-import { spawn } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
-import { constants } from "node:os";
+import { existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { Readable } from "node:stream";
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { spawnNativeSandbox } from "../runtime/native-child-process.js";
 import {
   normalizeTreeProtocolLimitsV2,
   type TreeProtocolLimitsV2,
@@ -254,43 +251,15 @@ export function probeGjcReviewTreeSandboxNamespace(input: GjcReviewTreeSandboxBu
 }
 
 const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv, options) => {
-  const descriptors = new Int32Array(2);
-  const socketpair = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
-    socketpair: {
-      args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr],
-      returns: FFIType.i32,
-    },
-  }).symbols.socketpair;
-  if (socketpair(1, 1 | 0x800 | 0x80000, 0, ptr(descriptors)) !== 0)
-    throw new Error("review tree sandbox failed to create its broker socket");
-  let child: ReturnType<typeof spawn>;
-  try {
-    child = spawn(argv[0]!, argv.slice(1), {
-      stdio: [options.stdio[0]!, options.stdio[1]!, options.stdio[2]!, descriptors[1]!],
-    });
-  } catch (error) {
-    closeSync(descriptors[0]!);
-    closeSync(descriptors[1]!);
-    throw error;
-  }
-  closeSync(descriptors[1]!);
-  if (child.pid === undefined || child.stdout === null || child.stderr === null) {
-    child.kill();
-    closeSync(descriptors[0]!);
-    throw new Error("review tree sandbox failed to expose its process streams");
-  }
-  const exited = new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) =>
-      resolve(code ?? (signal === null ? -1 : 128 + constants.signals[signal])),
-    );
-  });
+  if (options.stdio.length <= IPC_FD || options.stdio[IPC_FD] !== "pipe")
+    throw new Error("review tree sandbox requires its broker descriptor");
+  const child = spawnNativeSandbox(argv);
   return {
     pid: child.pid,
-    stdout: Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
-    stderr: Readable.toWeb(child.stderr) as unknown as ReadableStream<Uint8Array>,
-    stdio: [child.stdin, child.stdout, child.stderr, descriptors[0]],
-    exited,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    stdio: [null, child.stdout, child.stderr, child.brokerFd],
+    exited: child.exited,
     get exitCode() {
       return child.exitCode;
     },
