@@ -2762,6 +2762,12 @@ export class Repositories extends RepositoryWork {
   private reconcileLeases(at: string, recoverAll: boolean): StartupReconciliation {
     const postFenceQuiescentAt = new Date(Date.parse(at) - 900_000).toISOString();
     return this.database.transaction(() => {
+      if (recoverAll)
+        this.database.sqlite
+          .query(
+            "UPDATE review_runs SET state = 'FAILED', finished_at = COALESCE(finished_at, ?), error = COALESCE(error, 'process_restarted'), outcome_kind = COALESCE(outcome_kind, 'retryable_lane_runtime_failure'), outcome_code = COALESCE(outcome_code, 'process_restarted'), phase = COALESCE(phase, 'reconciliation') WHERE state = 'RUNNING'",
+          )
+          .run(at);
       const leaseCondition = recoverAll ? "1 = 1" : "lease_expires_at IS NULL OR lease_expires_at <= ?";
       const leaseParameters = recoverAll ? [] : [at];
       const webhookLeaseCondition = recoverAll ? "1 = 1" : "claim_expires_at IS NULL OR claim_expires_at <= ?";

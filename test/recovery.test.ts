@@ -62,6 +62,13 @@ test("startup recovers active leases while periodic recovery only reclaims expir
         ?.state,
     ).toBe("QUEUED");
     expect(
+      database.sqlite
+        .query<{ state: string; outcome_code: string | null }, [string]>(
+          "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
+        )
+        .get(job.id),
+    ).toEqual({ state: "FAILED", outcome_code: "process_restarted" });
+    expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
     ).toBe("PENDING");
 
