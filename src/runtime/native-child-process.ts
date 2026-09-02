@@ -174,7 +174,11 @@ export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess 
       exited,
       get exitCode() { return observedExitCode; },
       kill: (signal = "SIGTERM") => {
-        process.kill(-childPid, signal);
+        try {
+          process.kill(-childPid, signal);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
       },
     };
   } catch (error) {
@@ -267,7 +271,11 @@ export function spawnNativeCommand(input: {
       stderr: nonblockingStream(stderrPipe[0]!),
       exited,
       kill: (signal = "SIGTERM") => {
-        process.kill(-childPid, signal);
+        try {
+          process.kill(-childPid, signal);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
       },
     };
   } catch (error) {
