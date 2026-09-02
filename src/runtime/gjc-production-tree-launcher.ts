@@ -47,6 +47,15 @@ export const GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
   readFileSync(fileURLToPath(import.meta.url), "utf8"),
 );
 
+const TERMINAL_NATIVE_CUSTODY_FAILURES = new Set([
+  "native adjudication allocation lacks complete host authority",
+  "source evidence receipt identity is missing or mismatched",
+]);
+
+export function nativeLifecycleFailureRequiresOwnerConfirmation(message: string | undefined): boolean {
+  return message !== undefined && TERMINAL_NATIVE_CUSTODY_FAILURES.has(message);
+}
+
 const PERMITTED_BUN_ROOTS = ["/usr/", "/bin/", "/lib/", "/lib64/", "/opt/", "/run/user/"] as const;
 const WORKER_BUNDLE_DIRECTORY = "worker-bundles";
 const WORKER_BUNDLE_FILENAME = "tree-worker.js";
@@ -2814,7 +2823,7 @@ export async function runGjcProductionTree(
     await reconcileExit(
       exitCode,
       { error: error instanceof Error ? error.message : String(error) },
-      lifecycleMessage === "native adjudication allocation lacks complete host authority",
+      nativeLifecycleFailureRequiresOwnerConfirmation(lifecycleMessage),
     );
     if (reconciliation?.kind === "owner_confirmation") {
       const finalTree = input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree;

@@ -5,6 +5,7 @@ import {
   boundedUtf8EvidenceChunkV1,
   exactTextEvidenceObservedInFileReadsV1,
   GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1,
+  nativeLifecycleFailureRequiresOwnerConfirmation,
   projectHostAdjudicationRequestV1,
   runGjcProductionTree,
 } from "../src/runtime/gjc-production-tree-launcher.js";
@@ -43,6 +44,12 @@ const head = "a".repeat(40);
 const base = "b".repeat(40);
 const config = "c".repeat(64);
 const digest = "d".repeat(64);
+
+test("deterministic native custody defects require owner confirmation", () => {
+  expect(nativeLifecycleFailureRequiresOwnerConfirmation("native adjudication allocation lacks complete host authority")).toBeTrue();
+  expect(nativeLifecycleFailureRequiresOwnerConfirmation("source evidence receipt identity is missing or mismatched")).toBeTrue();
+  expect(nativeLifecycleFailureRequiresOwnerConfirmation("native repair worker exceeded its bounded lifetime")).toBeFalse();
+});
 
 test("engine execution authority binds worker and durable semantic enforcement", () => {
   expect(REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1).toBe(
