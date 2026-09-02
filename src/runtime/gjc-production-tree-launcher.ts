@@ -1498,7 +1498,11 @@ export async function runGjcProductionTree(
       payloadDigest: sha256Hex(canonicalizeJson(payload as JsonValue)),
     });
   };
-  const reconcileExit = async (exitCode: number, detail: unknown): Promise<void> => {
+  const reconcileExit = async (
+    exitCode: number,
+    detail: unknown,
+    forceOwnerConfirmation = false,
+  ): Promise<void> => {
     if (reconciled || input.custody === undefined) return;
     reconciled = true;
     // The sandbox process has terminated before its promise resolves or throws.
@@ -1535,7 +1539,8 @@ export async function runGjcProductionTree(
         ? "completed"
         : tree?.state === "FINALIZING"
           ? "publication_fenced"
-          : (recovery.ownerConfirmation !== null && recovery.ownerConfirmation !== undefined) ||
+          : forceOwnerConfirmation ||
+              (recovery.ownerConfirmation !== null && recovery.ownerConfirmation !== undefined) ||
               interruptedFinalAdjudication
             ? "owner_confirmation"
             : tree?.state === "CANCELLED"
@@ -2741,9 +2746,17 @@ export async function runGjcProductionTree(
     });
   } catch (error) {
     const exitCode = error instanceof GjcReviewTreeSandboxLifecycleError ? error.exitCode : -1;
-    await reconcileExit(exitCode, {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    const lifecycleMessage =
+      error instanceof GjcReviewTreeSandboxLifecycleError
+        ? error.lifecycleError instanceof Error
+          ? error.lifecycleError.message
+          : String(error.lifecycleError)
+        : undefined;
+    await reconcileExit(
+      exitCode,
+      { error: error instanceof Error ? error.message : String(error) },
+      lifecycleMessage === "native adjudication allocation lacks complete host authority",
+    );
     if (reconciliation?.kind === "owner_confirmation") {
       const finalTree = input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree;
       return {
