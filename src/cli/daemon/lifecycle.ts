@@ -596,16 +596,19 @@ export function startDaemonLifecycle(
           }
           for (const entry of eligible) refreshedExactHeads.add(`${entry.pending.repositoryId}:${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
             );
-          const refreshed = new Map<string, CiObservation | undefined>();
-          for (const entry of eligible) {
-            const observation = await runtime.refreshCi(
-              entry.repository,
-              entry.pending.pullRequestNumber,
-              entry.pending.headSha,
-              entry.pending.requestAuthority === "manual",
-            );
-            refreshed.set(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`, observation);
-          }
+          const manualPending = eligible.some((entry) => entry.pending.requestAuthority === "manual");
+          const refreshed = manualPending
+            ? new Map(await Promise.all(eligible.map(async (entry) => {
+                const observation = await runtime.refreshCi(entry.repository, entry.pending.pullRequestNumber, entry.pending.headSha, entry.pending.requestAuthority === "manual",
+                    );
+                return [`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`, observation,
+                    ] as const;
+              }),
+                ),
+              )
+            : await runtime.refreshCiBatch(eligible[0]!.repository, eligible.map((entry) => ({ pullRequestNumber: entry.pending.pullRequestNumber, headSha: entry.pending.headSha,
+                })),
+              );
           if (stopped) break;
           for (const entry of eligible) {
             const observation = refreshed.get(`${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,

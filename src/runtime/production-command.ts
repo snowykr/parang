@@ -1,7 +1,7 @@
 import type { RepositoryConfig } from "../config/types.js";
 import type { CommandRequest, CommandResult } from "../github-user/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
-import { readNativeFd, spawnNativeCommand } from "./native-child-process.js";
+import { spawnNativeCommand } from "./native-child-process.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
@@ -36,8 +36,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     detached: process.platform !== "win32",
   });
   const childPid = child.pid;
-  const stdout = child.stdout;
-  const stderr = child.stderr;
+  const stdout = child.stdout.getReader();
+  const stderr = child.stderr.getReader();
   const exited = child.exited;
   let failure: CommandExecutionFailure | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -50,9 +50,14 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       try { child.kill(value); } catch {}
     }
   };
+  const cancelStreams = (): void => {
+    void stdout.cancel().catch(() => undefined);
+    void stderr.cancel().catch(() => undefined);
+  };
   const stop = (kind: CommandExecutionFailure): void => {
     if (failure !== undefined) return;
     failure = kind;
+    cancelStreams();
     signal("SIGTERM");
     termination = new Promise((resolve) => {
       killTimer = setTimeout(() => {
@@ -61,12 +66,14 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }, COMMAND_TERMINATION_GRACE_MS);
     });
   };
-  const collect = async (fd: number, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
+  const collect = async (reader: ReadableStreamDefaultReader<Uint8Array>, limit: number, kind: "stdout_overflow" | "stderr_overflow"): Promise<Uint8Array> => {
     const chunks: Uint8Array[] = [];
     let size = 0;
     let bytesSinceYield = 0;
     try {
-      for await (const value of readNativeFd(fd)) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
         size += value.byteLength;
         if (size > limit) {
           stop(kind);
@@ -81,6 +88,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }
     } catch (error) {
       if (failure === undefined) throw error;
+    } finally {
+      reader.releaseLock();
     }
     if (failure !== undefined) return new Uint8Array();
     const bytes = new Uint8Array(size);

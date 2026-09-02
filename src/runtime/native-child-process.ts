@@ -30,8 +30,8 @@ libc.signal(17, 1);
 
 export interface NativeChildProcess {
   readonly pid: number;
-  readonly stdout: number;
-  readonly stderr: number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
   readonly brokerFd: number;
   readonly exited: Promise<number>;
   readonly exitCode: number | null;
@@ -61,7 +61,7 @@ export async function acquireNativeFileLock(path: string, timeoutMs: number): Pr
   }
 }
 
-export async function* readNativeFd(fd: number): AsyncGenerator<Uint8Array> {
+function nonblockingStream(fd: number): ReadableStream<Uint8Array> {
   libc.fcntl(fd, F_SETFL, O_NONBLOCK);
   let closed = false;
   const close = (): void => {
@@ -69,31 +69,28 @@ export async function* readNativeFd(fd: number): AsyncGenerator<Uint8Array> {
     closed = true;
     try { closeSync(fd); } catch {}
   };
-  try {
-    for (;;) {
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
       const buffer = Buffer.allocUnsafe(64 * 1024);
-      try {
-        const bytesRead = readSync(fd, buffer, 0, buffer.byteLength, null);
-        if (bytesRead === 0) return;
-        yield buffer.slice(0, bytesRead);
-      } catch (error) {
-        if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
-          await delay(25);
-          continue;
+      for (;;) {
+        try {
+          const bytesRead = readSync(fd, buffer, 0, buffer.byteLength, null);
+          if (bytesRead === 0) { close(); controller.close(); return; }
+          controller.enqueue(buffer.slice(0, bytesRead));
+          return;
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
+            await delay(25);
+            continue;
+          }
+          close();
+          controller.error(error);
+          return;
         }
-        throw error;
       }
-    }
-  } finally {
-    close();
-  }
-}
-
-export async function readNativeFdText(fd: number): Promise<string> {
-  const decoder = new TextDecoder();
-  let output = "";
-  for await (const chunk of readNativeFd(fd)) output += decoder.decode(chunk, { stream: true });
-  return output + decoder.decode();
+    },
+    cancel: close,
+  });
 }
 
 function pointerVector(values: readonly string[]): { vector: BigUint64Array; storage: Buffer[] } {
@@ -171,8 +168,8 @@ export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess 
     });
     return {
       pid: childPid,
-      stdout: stdoutPipe[0]!,
-      stderr: stderrPipe[0]!,
+      stdout: nonblockingStream(stdoutPipe[0]!),
+      stderr: nonblockingStream(stderrPipe[0]!),
       brokerFd: brokerPair[0]!,
       exited,
       get exitCode() { return observedExitCode; },
@@ -194,8 +191,8 @@ export function spawnNativeSandbox(argv: readonly string[]): NativeChildProcess 
 
 export interface NativeCommandProcess {
   readonly pid: number;
-  readonly stdout: number;
-  readonly stderr: number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
   readonly exited: Promise<number>;
   kill(signal?: NodeJS.Signals): void;
 }
@@ -270,8 +267,8 @@ export function spawnNativeCommand(input: {
     const exited = exitStatusFromPipe(statusPipe[0]!, initialStatus);
     return {
       pid: childPid,
-      stdout: stdoutPipe[0]!,
-      stderr: stderrPipe[0]!,
+      stdout: nonblockingStream(stdoutPipe[0]!),
+      stderr: nonblockingStream(stderrPipe[0]!),
       exited,
       kill: (signal = "SIGTERM") => {
         try {

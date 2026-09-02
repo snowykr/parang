@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { readNativeFdText, spawnNativeSandbox } from "../runtime/native-child-process.js";
+import { spawnNativeSandbox } from "../runtime/native-child-process.js";
 import {
   normalizeTreeProtocolLimitsV2,
   type TreeProtocolLimitsV2,
@@ -75,8 +75,8 @@ export interface GjcReviewTreeSandboxSpawnOptions {
 }
 export interface GjcReviewTreeSandboxProcess {
   readonly pid: number;
-  readonly stdout: ReadableStream<Uint8Array> | number;
-  readonly stderr: ReadableStream<Uint8Array> | number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
   readonly stdio: readonly unknown[];
   readonly exited: Promise<number>;
   readonly exitCode: number | null;
@@ -276,9 +276,7 @@ export async function runGjcReviewTreeSandbox(input: GjcReviewTreeSandboxRunOpti
   let cancelled = input.signal?.aborted === true;
   const cancel = () => { cancelled = true; child.kill(); };
   input.signal?.addEventListener("abort", cancel, { once: true });
-  const readOutput = (output: ReadableStream<Uint8Array> | number): Promise<string> =>
-    typeof output === "number" ? readNativeFdText(output) : new Response(output).text();
-  const process = Promise.all([readOutput(child.stdout), readOutput(child.stderr), child.exited]).then(([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode }));
+  const process = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]).then(([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode }));
   const timeout = input.timeoutMs === undefined ? undefined : setTimeout(() => { cancelled = true; child.kill(); }, input.timeoutMs);
   try {
     let lifecycleError: unknown;
