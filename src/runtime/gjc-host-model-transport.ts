@@ -2,8 +2,23 @@ import { discoverAuthStorage } from "@gajae-code/coding-agent/sdk";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resolveModelChainWithAuth } from "@gajae-code/coding-agent/config/model-resolver";
 import { streamSimple, type Model } from "@gajae-code/ai";
+import { readSseJson } from "@gajae-code/utils";
 import type { JsonValue } from "../contracts/canonical.js";
+import { spawnNativeCommand } from "./native-child-process.js";
 import type { GjcHostModelTransport } from "./gjc-production-tree-launcher.js";
+
+const PYTHON_SSE_CLIENT = `
+import json, os, sys, urllib.request
+headers = json.loads(os.environ["PARANG_MODEL_HEADERS"])
+request = urllib.request.Request(os.environ["PARANG_MODEL_URL"], data=sys.stdin.buffer.read(), headers=headers, method="POST")
+with urllib.request.urlopen(request) as response:
+    while True:
+        line = response.readline()
+        if not line:
+            break
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+`;
 
 /** Resolves the configured SDK profile and host-only credential before the daemon opens storage. */
 export async function createGjcHostModelTransport(preset: string, agentDir: string): Promise<GjcHostModelTransport> {
@@ -32,24 +47,52 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
       await prior;
       const transportAbort = new AbortController();
       const signal = AbortSignal.any([request.signal, transportAbort.signal]);
+      let nativeProcess: ReturnType<typeof spawnNativeCommand> | undefined;
+      const stopNativeProcess = (): void => nativeProcess?.kill();
+      signal.addEventListener("abort", stopNativeProcess, { once: true });
       try {
         if (request.signal.aborted)
           throw request.signal.reason instanceof Error ? request.signal.reason : new Error("host model request aborted");
-        // Do not pass the signal through streamSimple: its SSE helper wraps the
-        // response in a signal-bound TransformStream, which can hot-spin Bun's
-        // event loop while the gateway stream is idle. Bind cancellation at
-        // fetch instead so the native response body remains directly readable.
-        const events = streamSimple(model, request.context as never, {
-          apiKey,
-          maxTokens: request.maxTokens,
-          fetch: (input, init) => fetch(input, { ...init, signal }),
-        });
+        let events: AsyncIterable<JsonValue>;
+        if (model.transport === "pi-native" && model.baseUrl) {
+          nativeProcess = spawnNativeCommand({
+                  argv: ["/usr/bin/python3", "-c", PYTHON_SSE_CLIENT],
+                  env: {
+                    PARANG_MODEL_URL: `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`,
+                    PARANG_MODEL_HEADERS: JSON.stringify({
+                      "Content-Type": "application/json",
+                      Accept: "text/event-stream",
+                      ...model.headers,
+                      Authorization: model.headers?.Authorization ?? `Bearer ${apiKey}`,
+                    }),
+                  },
+                  stdin: Buffer.from(
+                    JSON.stringify({
+                      modelId: model.id,
+                      context: request.context,
+                      options: { maxTokens: request.maxTokens },
+                      stream: true,
+                    }),
+                  ),
+                });
+          void new Response(nativeProcess.stderr).text();
+          events = readSseJson<JsonValue>(nativeProcess.stdout);
+        } else {
+          events = streamSimple(model, request.context as never, {
+            apiKey,
+            maxTokens: request.maxTokens,
+            signal,
+          }) as unknown as AsyncIterable<JsonValue>;
+        }
         for await (const event of events) {
-          yield event as unknown as JsonValue;
-          if (event.type === "done" || event.type === "error") break;
+          yield event;
+          if ((event as { type?: unknown }).type === "done" || (event as { type?: unknown }).type === "error") break;
         }
       } finally {
         transportAbort.abort(new Error("host model stream terminal event observed"));
+        signal.removeEventListener("abort", stopNativeProcess);
+        stopNativeProcess();
+        await nativeProcess?.exited;
         release();
       }
     },
