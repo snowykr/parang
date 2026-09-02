@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
+import { constants } from "node:os";
 import { join } from "node:path";
-import { waitForChildProcess } from "../runtime/process-wait.js";
+import { Readable } from "node:stream";
 import {
   normalizeTreeProtocolLimitsV2,
   type TreeProtocolLimitsV2,
@@ -70,8 +72,18 @@ export interface GjcReviewTreeSandboxBuildOptions extends GjcReviewTreeSandboxIn
   readonly runtimePaths: readonly string[];
 }
 
-export type GjcReviewTreeSandboxSpawnOptions = Bun.SpawnOptions.OptionsObject<"ignore", "pipe", "pipe">;
-export type GjcReviewTreeSandboxProcess = Bun.Subprocess<"ignore", "pipe", "pipe">;
+export interface GjcReviewTreeSandboxSpawnOptions {
+  readonly stdio: readonly ("ignore" | "pipe")[];
+}
+export interface GjcReviewTreeSandboxProcess {
+  readonly pid: number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly stdio: readonly unknown[];
+  readonly exited: Promise<number>;
+  readonly exitCode: number | null;
+  kill(): void;
+}
 export type GjcReviewTreeSandboxSpawner = (argv: string[], options: GjcReviewTreeSandboxSpawnOptions) => GjcReviewTreeSandboxProcess;
 
 export interface GjcReviewTreeSandboxRunOptions extends GjcReviewTreeSandboxBuildOptions {
@@ -190,11 +202,11 @@ function normalizedBuildOptions(input: GjcReviewTreeSandboxBuildOptions): { read
   }
   return { limits, bwrapPath, runtimePaths: validateRuntimePaths(input.runtimePaths) };
 }
-function spawnStdio(): NonNullable<GjcReviewTreeSandboxSpawnOptions["stdio"]> {
-  const stdio: Array<Bun.SpawnOptions.Readable | Bun.SpawnOptions.Writable> = ["ignore", "pipe", "pipe"];
+function spawnStdio(): GjcReviewTreeSandboxSpawnOptions["stdio"] {
+  const stdio: Array<"ignore" | "pipe"> = ["ignore", "pipe", "pipe"];
   while (stdio.length <= IPC_FD) stdio.push("ignore");
   stdio[IPC_FD] = "pipe";
-  return stdio as NonNullable<GjcReviewTreeSandboxSpawnOptions["stdio"]>;
+  return stdio;
 }
 
 /** Builds bwrap argv with isolated runtime/worktree/facts/state/bundle mounts and one host control fd. */
@@ -241,15 +253,30 @@ export function probeGjcReviewTreeSandboxNamespace(input: GjcReviewTreeSandboxBu
 }
 
 const defaultSpawn: GjcReviewTreeSandboxSpawner = (argv, options) => {
-  const child = Bun.spawn(argv, options);
-  const exited = waitForChildProcess(child.pid, () => child.exited, () => child.exitCode);
-  return new Proxy(child, {
-    get: (target, property) => {
-      if (property === "exited") return exited;
-      const value = Reflect.get(target, property, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
+  const child = spawn(argv[0]!, argv.slice(1), { stdio: [...options.stdio] });
+  if (child.pid === undefined || child.stdout === null || child.stderr === null) {
+    child.kill();
+    throw new Error("review tree sandbox failed to expose its process streams");
+  }
+  const exited = new Promise<number>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) =>
+      resolve(code ?? (signal === null ? -1 : 128 + constants.signals[signal])),
+    );
   });
+  return {
+    pid: child.pid,
+    stdout: Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
+    stderr: Readable.toWeb(child.stderr) as unknown as ReadableStream<Uint8Array>,
+    stdio: child.stdio,
+    exited,
+    get exitCode() {
+      return child.exitCode;
+    },
+    kill: () => {
+      child.kill();
+    },
+  };
 };
 
 /** Executes one tree runtime. There is deliberately no unsandboxed fallback. */
