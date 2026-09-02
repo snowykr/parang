@@ -2,9 +2,8 @@ import { discoverAuthStorage } from "@gajae-code/coding-agent/sdk";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resolveModelChainWithAuth } from "@gajae-code/coding-agent/config/model-resolver";
 import { streamSimple, type Model } from "@gajae-code/ai";
-import { readSseJson } from "@gajae-code/utils";
 import type { JsonValue } from "../contracts/canonical.js";
-import { spawnNativeCommand } from "./native-child-process.js";
+import { readNativeFd, readNativeFdText, spawnNativeCommand } from "./native-child-process.js";
 import type { GjcHostModelTransport } from "./gjc-production-tree-launcher.js";
 
 const PYTHON_SSE_CLIENT = `
@@ -19,6 +18,26 @@ with urllib.request.urlopen(request) as response:
         sys.stdout.buffer.write(line)
         sys.stdout.buffer.flush()
 `;
+
+async function* readNativeSse(fd: number): AsyncGenerator<JsonValue> {
+  const decoder = new TextDecoder();
+  let buffered = "";
+  for await (const chunk of readNativeFd(fd)) {
+    buffered += decoder.decode(chunk, { stream: true });
+    for (;;) {
+      const boundary = /\r?\n\r?\n/.exec(buffered);
+      if (boundary?.index === undefined) break;
+      const block = buffered.slice(0, boundary.index);
+      buffered = buffered.slice(boundary.index + boundary[0].length);
+      const data = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      if (data && data !== "[DONE]") yield JSON.parse(data) as JsonValue;
+    }
+  }
+}
 
 /** Resolves the configured SDK profile and host-only credential before the daemon opens storage. */
 export async function createGjcHostModelTransport(preset: string, agentDir: string): Promise<GjcHostModelTransport> {
@@ -75,8 +94,8 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
                     }),
                   ),
                 });
-          void new Response(nativeProcess.stderr).text();
-          events = readSseJson<JsonValue>(nativeProcess.stdout);
+          void readNativeFdText(nativeProcess.stderr);
+          events = readNativeSse(nativeProcess.stdout);
         } else {
           events = streamSimple(model, request.context as never, {
             apiKey,
