@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, read, readFileSync, realpathSync, write } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
@@ -978,6 +979,15 @@ const streamBrokerStates = new WeakMap<
   { readonly iterator: AsyncIterator<Uint8Array>; buffered: Uint8Array }
 >();
 
+function streamBrokerEndpoint(fd: number): StreamBrokerEndpoint {
+  const socket = new Socket({ fd, readable: true, writable: true, allowHalfOpen: true });
+  return {
+    write: (chunk, callback) => socket.write(chunk, callback),
+    [Symbol.asyncIterator]: () => socket[Symbol.asyncIterator](),
+    close: () => socket.destroy(),
+  };
+}
+
 async function streamBrokerRead(
   broker: StreamBrokerEndpoint,
   size: number,
@@ -1693,7 +1703,7 @@ export async function runGjcProductionTree(
     brokerFd =
       typeof brokerValue === "number"
         ? Number.isSafeInteger(brokerValue) && brokerValue >= GJC_REVIEW_TREE_BROKER_FD_V2
-          ? brokerValue
+          ? streamBrokerEndpoint(brokerValue)
           : undefined
         : brokerValue !== null &&
             typeof brokerValue === "object" &&
