@@ -7,9 +7,18 @@ const waitpid = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
   },
 }).symbols.waitpid;
 
+const pending = new Set<number>();
+
 self.onmessage = (event: MessageEvent<number>) => {
-  const status = new Int32Array(1);
-  const result = waitpid(event.data, ptr(status), 0);
-  self.postMessage({ result, status: status[0] });
-  self.close();
+  pending.add(event.data);
 };
+
+setInterval(() => {
+  for (const pid of pending) {
+    const status = new Int32Array(1);
+    const result = waitpid(pid, ptr(status), 1);
+    if (result === 0) continue;
+    pending.delete(pid);
+    self.postMessage({ pid, result, status: status[0] });
+  }
+}, 10);

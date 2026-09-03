@@ -299,7 +299,12 @@ export async function publishReview(
     ...(dependencies.ciFingerprint === undefined ? {} : { ciFingerprint: dependencies.ciFingerprint }),
   };
   const store = dependencies.repositories;
-  let action: { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
+  let action: {
+    readonly intentId: string;
+    readonly actionId: string;
+    readonly identityDigest: string;
+    readonly body?: string;
+  };
   try {
     action = store.materializePublicationIntentV2({
       ...identity,
@@ -353,7 +358,8 @@ export async function publishReview(
     };
   }
   const actionKey = publicationActionKeyV2(identity);
-  const bodyDigest = publicationBodyDigestV2(dependencies.body);
+  const effectiveBody = action.body ?? dependencies.body;
+  const bodyDigest = publicationBodyDigestV2(effectiveBody);
   let fencedTarget: PublicationTarget | undefined;
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
@@ -377,7 +383,7 @@ export async function publishReview(
       dependencies.gateway,
       verdict,
       dependencies.pr,
-      dependencies.body,
+      effectiveBody,
       dependencies.allowCommentTarget ?? false,
       verifyMutationTarget,
       beforePost,

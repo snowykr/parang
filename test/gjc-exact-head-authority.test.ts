@@ -245,7 +245,7 @@ test("native admission rejects durable epoch divergence before materializing a w
     expect(legacyResult.completion?.code).not.toBe("request_not_active");
     expect(legacyResult).toMatchObject({ completion: { code: "native_tree_runtime_failure" } });
     expect(await runtime.executeReview(claimed!)).toMatchObject({
-      completion: { code: "request_not_active", phase: "admission" },
+      completion: { code: "request_not_active", phase: "controller" },
     });
     expect(worktrees).toBe(0);
     await runtime.publishCiFailure!({

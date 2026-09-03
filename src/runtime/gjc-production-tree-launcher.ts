@@ -1,57 +1,60 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, lstatSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import { StructuredLogger } from "../observability/logger.js";
 import {
-  GJC_REVIEW_TREE_BROKER_FD_V2,
   GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2,
-  GjcReviewTreeProtocolV2,
-  parseReviewTreeFrameV2,
-  type ReviewTreeFrameV2,
-  type ReviewTreeModelCancelFrameV2,
-  type ReviewTreeModelRequestFrameV2,
+  REVIEW_SESSION_BROKER_FD,
+  REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES,
+  REVIEW_SESSION_MAX_FRAME_BYTES,
+  type ReviewSessionChallengeFrame,
+  type ReviewSessionEvidenceReadFrame,
+  type ReviewSessionFrame,
+  type ReviewSessionModelRequestFrame,
+  ReviewSessionProtocol,
+  type ReviewSessionRole,
   type TreeProtocolLimitsV2,
+  type WrapUpPhase,
 } from "../providers/gjc-review-tree-protocol.js";
 import type { Repositories } from "../storage/repositories.js";
 import {
-  type AttemptDescriptorV2,
-  type FindingAdjudicationV1,
-  type HostLaneArtifactV3,
-  MAX_REVIEW_TREE_CANDIDATE_BYTES_V2,
-  MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2,
-  MAX_REVIEW_TREE_FINDINGS_V2,
-  MAX_REVIEW_TREE_LIMITATIONS_V2,
-  MAX_REVIEW_TREE_TEXT_BYTES_V2,
+  decodeLaneReviewDocument,
+  decodeNormalizedReviewDocument,
+  decodePullRequestSummaryDocument,
+  encodeLaneReviewDocument,
+  encodeNormalizedReviewDocument,
+  encodePullRequestSummaryDocument,
+  REVIEW_TREE_LANES_V2 as INDEPENDENT_LANES,
+  type ReviewTreeLaneV2 as IndependentLane,
+  type LaneReviewDocument,
+  laneReviewDocumentDigest,
+  type NormalizedReviewDocument,
+  normalizedReviewDocumentDigest,
   type PublicationDescriptionIdentityInput,
-  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
+  type PullRequestSummaryDocument,
+  pullRequestSummaryDocumentDigest,
   REVIEW_TREE_LANES_V2,
   type ReviewAgentTreeV2,
-  type ReviewTreeAdjudicationRequestV1,
+  type ReviewSessionBinding,
   type ReviewTreeLaneV2,
-  type ReviewTreeSynthesisCandidateV2,
-  type SourceEvidenceV1,
   type TreeRecoverySnapshotV2,
 } from "../storage/repository-types.js";
-import { acceptFindingAdjudicationsV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
+import { deriveFinalVerdictV1, hostRawFindingIdV1, reviewFinalEvidenceDigestV2 } from "../storage/repository-work.js";
+import { ContentAddressedArtifactStore } from "../storage/review-artifacts.js";
+import { encodeReviewFactSnapshotV1, type ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
+import { LANE_REVIEW_PROMPT_DIGEST } from "./gjc-lane-prompt.js";
+import { WRAP_UP_PROMPT_DIGEST } from "./gjc-review-master-prompt.js";
+import type { ReviewSessionWorkerInput } from "./gjc-review-tree-worker.js";
 import { acquireNativeFileLock } from "./native-child-process.js";
-import type { ReviewFactSnapshotV1 } from "./gjc-lane-broker.js";
-import {
-  GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2,
-  GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2,
-  type LaneSemanticResultV1,
-} from "./gjc-review-tree-worker.js";
 
 export const GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
   readFileSync(fileURLToPath(import.meta.url), "utf8"),
 );
 
-const TERMINAL_NATIVE_CUSTODY_FAILURES = new Set([
-  "native adjudication allocation lacks complete host authority",
-  "native repair worker exceeded its bounded lifetime",
-  "source evidence receipt identity is missing or mismatched",
-]);
+const TERMINAL_NATIVE_CUSTODY_FAILURES = new Set(["native adjudication allocation lacks complete host authority"]);
 
 export function nativeLifecycleFailureRequiresOwnerConfirmation(message: string | undefined): boolean {
   return message !== undefined && TERMINAL_NATIVE_CUSTODY_FAILURES.has(message);
@@ -62,6 +65,7 @@ const WORKER_BUNDLE_DIRECTORY = "worker-bundles";
 const WORKER_BUNDLE_FILENAME = "tree-worker.js";
 const MAX_WORKER_BUNDLE_BYTES = 128 * 1024 * 1024;
 const MAX_WORKER_BUNDLE_AGGREGATE_BYTES = 512 * 1024 * 1024;
+const WORKER_BUNDLE_STALE_AGE_MS = 1_800_000;
 const MAX_SDK_STATE_BYTES = 64 * 1024 * 1024;
 const MAX_SHARED_NATIVE_CUSTODY_BYTES = 1024 * 1024 * 1024;
 const CUSTODY_RESERVATION_DIRECTORY = ".custody-reservations";
@@ -135,6 +139,11 @@ async function projectedSharedCustodyBytes(sharedRoot: string): Promise<number> 
       value.bytes !== MAX_SDK_STATE_BYTES
     )
       throw new Error("shared custody reservation payload is invalid");
+    if (reservation.mtimeMs < Date.now() - WORKER_BUNDLE_STALE_AGE_MS) {
+      await rm(join(sharedRoot, value.stateDirectory), { recursive: true, force: true });
+      await rm(reservationPath, { force: true });
+      continue;
+    }
     let stateBytes = 0;
     try {
       stateBytes = await boundedDirectoryBytes(join(sharedRoot, value.stateDirectory), MAX_SDK_STATE_BYTES);
@@ -172,17 +181,6 @@ async function reserveSharedSdkStateCapacity(sharedRoot: string, statePath: stri
     throw error;
   }
   return created;
-}
-
-async function releaseSharedSdkStateCapacity(statePath: string): Promise<void> {
-  const root = resolve(statePath);
-  const sharedRoot = dirname(root);
-  const releaseQuotaLock = await acquireCustodyQuotaLock(sharedRoot);
-  try {
-    await rm(join(sharedRoot, CUSTODY_RESERVATION_DIRECTORY, sha256Hex(root)), { force: true });
-  } finally {
-    await releaseQuotaLock();
-  }
 }
 
 export async function reclaimTerminalGjcSdkState(statePath: string): Promise<void> {
@@ -235,55 +233,6 @@ export interface GjcProductionTreeWorkerBundleReclamationReceipt {
   readonly aggregateBytesBefore: number;
   readonly aggregateBytesAfter: number;
   readonly availableAggregateBytes: number;
-}
-
-/** Hashes the complete private SDK state tree without following symlinks. */
-export async function digestPrivateGjcSdkState(statePath: string, expectedMasterSessionId: string): Promise<string> {
-  const root = resolve(statePath);
-  const uid = process.getuid?.();
-  const entries: Array<Readonly<{ path: string; kind: "file" | "directory"; digest?: string }>> = [];
-  let totalBytes = 0;
-  const visit = async (path: string, relativePath: string): Promise<void> => {
-    const stats = await lstat(path);
-    if (
-      stats.isSymbolicLink() ||
-      (uid !== undefined && stats.uid !== uid) ||
-      (relativePath.length === 0 && (stats.mode & 0o077) !== 0)
-    )
-      throw new Error("SDK state is not private");
-    if (entries.length >= 10_000) throw new Error("SDK state contains too many entries");
-    if (entries.length > 0 && entries.length % 64 === 0)
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    if (stats.isDirectory()) {
-      entries.push({ path: relativePath, kind: "directory" });
-      const names = await readdir(path);
-      for (const name of names.sort()) {
-        if (relativePath.length === 0 && name === WORKER_BUNDLE_DIRECTORY) continue;
-        await visit(join(path, name), relativePath.length === 0 ? name : `${relativePath}/${name}`);
-      }
-      return;
-    }
-    if (!stats.isFile()) throw new Error("SDK state contains a non-regular file");
-    totalBytes += stats.size;
-    if (totalBytes > 67_108_864) throw new Error("SDK state exceeds the custody byte bound");
-    entries.push({
-      path: relativePath,
-      kind: "file",
-      digest: createHash("sha256")
-        .update(await readFile(path))
-        .digest("hex"),
-    });
-  };
-  await visit(root, "");
-  const session = await readFile(join(root, "master-session.jsonl"), "utf8");
-  const firstLine = session.split("\n", 1)[0];
-  const record =
-    firstLine === undefined
-      ? undefined
-      : (JSON.parse(firstLine) as { id?: unknown; type?: unknown; version?: unknown });
-  if (record?.type !== "session" || record.version !== 5 || record.id !== expectedMasterSessionId)
-    throw new Error("SDK master session is incompatible");
-  return sha256Hex(canonicalizeJson({ schemaVersion: 1, entries } as unknown as JsonValue));
 }
 
 /** Revalidates the immutable bundle immediately before it is mounted. */
@@ -687,9 +636,32 @@ export async function buildGjcProductionTreeWorkerBundle(
         bytes: totalBytes,
       });
     }
-    const aggregateBytes = await boundedDirectoryBytes(bundleRoot, MAX_WORKER_BUNDLE_AGGREGATE_BYTES);
-    const sharedBytes = await projectedSharedCustodyBytes(sharedCustodyRoot);
     const addedBytes = totalBytes + Buffer.byteLength(manifestText, "utf8");
+    let aggregateBytes = await boundedDirectoryBytes(bundleRoot, MAX_WORKER_BUNDLE_AGGREGATE_BYTES);
+    let sharedBytes = await projectedSharedCustodyBytes(sharedCustodyRoot);
+    if (
+      aggregateBytes + addedBytes > MAX_WORKER_BUNDLE_AGGREGATE_BYTES ||
+      sharedBytes + addedBytes > MAX_SHARED_NATIVE_CUSTODY_BYTES
+    ) {
+      const staleBefore = Date.now() - WORKER_BUNDLE_STALE_AGE_MS;
+      const candidates = (await readdir(bundleRoot)).sort();
+      for (const candidate of candidates) {
+        if (candidate === digest || !/^[0-9a-f]{64}$/.test(candidate)) continue;
+        const candidatePath = join(bundleRoot, candidate);
+        const stats = await lstat(candidatePath);
+        if (stats.isSymbolicLink() || !stats.isDirectory() || stats.mtimeMs >= staleBefore) continue;
+        if (!(await verifyExistingBundle(candidatePath, candidate)))
+          throw new Error("worker bundle changed during quota reclamation");
+        await rm(candidatePath, { recursive: true });
+        aggregateBytes = await boundedDirectoryBytes(bundleRoot, MAX_WORKER_BUNDLE_AGGREGATE_BYTES);
+        sharedBytes = await projectedSharedCustodyBytes(sharedCustodyRoot);
+        if (
+          aggregateBytes + addedBytes <= MAX_WORKER_BUNDLE_AGGREGATE_BYTES &&
+          sharedBytes + addedBytes <= MAX_SHARED_NATIVE_CUSTODY_BYTES
+        )
+          break;
+      }
+    }
     if (
       aggregateBytes + addedBytes > MAX_WORKER_BUNDLE_AGGREGATE_BYTES ||
       sharedBytes + addedBytes > MAX_SHARED_NATIVE_CUSTODY_BYTES
@@ -730,109 +702,6 @@ export async function buildGjcProductionTreeWorkerBundle(
   });
 }
 
-/**
- * Install the only agent definition that the isolated SDK may discover.
- *
- * The exact-head worktree is a read-only mount.  Agent discovery therefore
- * lives below the dedicated writable SDK state root instead of creating (or
- * validating) a project `.gjc` directory in the source tree.
- */
-async function provisionReviewLaneAgentDefinition(sdkStatePath: string): Promise<void> {
-  const serviceAgentRoot = resolve(sdkStatePath, "service-agent");
-  const sdkAgentRoot = resolve(serviceAgentRoot, "agent");
-  const agentsDir = resolve(sdkAgentRoot, "agents");
-  const definitionPath = resolve(agentsDir, "review-lane.md");
-  for (const directory of [serviceAgentRoot, sdkAgentRoot, agentsDir]) {
-    try {
-      const stats = await lstat(directory);
-      const uid = process.getuid?.();
-      if (
-        stats.isSymbolicLink() ||
-        !stats.isDirectory() ||
-        (uid !== undefined && stats.uid !== uid) ||
-        (stats.mode & 0o077) !== 0
-      )
-        throw new Error("review-lane service agent root is not a private directory");
-    } catch (error) {
-      if (!(error instanceof Error) || !((error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-    }
-  }
-  try {
-    const stats = await lstat(definitionPath);
-    const uid = process.getuid?.();
-    if (stats.isSymbolicLink() || !stats.isFile() || (uid !== undefined && stats.uid !== uid))
-      throw new Error("review-lane agent definition is not a private regular file");
-    const existing = await readFile(definitionPath, "utf8");
-    if (existing !== GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2) {
-      const replacement = resolve(agentsDir, `.review-lane-${randomUUID()}.tmp`);
-      await writeFile(replacement, GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2, {
-        encoding: "utf8",
-        mode: 0o400,
-        flag: "wx",
-      });
-      await rename(replacement, definitionPath);
-    }
-  } catch (error) {
-    if (!(error instanceof Error) || !((error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
-    try {
-      await writeFile(definitionPath, GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2, {
-        encoding: "utf8",
-        mode: 0o444,
-        flag: "wx",
-      });
-    } catch (writeError) {
-      if (!(writeError instanceof Error) || !((writeError as NodeJS.ErrnoException).code === "EEXIST"))
-        throw writeError;
-      const existing = await readFile(definitionPath, "utf8");
-      if (existing !== GJC_REVIEW_TREE_LANE_AGENT_DEFINITION_V2)
-        throw new Error("review-lane agent definition conflicts with the service-owned catalog");
-    }
-  }
-  await chmod(definitionPath, 0o444);
-}
-
-/** Establishes the complete private initial SDK state before custody admission. */
-export async function prepareGjcProductionTreeSdkState(statePath: string, masterSessionId: string): Promise<void> {
-  const root = resolve(statePath);
-  const sharedCustodyRoot = dirname(root);
-  const existed = existsSync(root);
-  const releaseQuotaLock = await acquireCustodyQuotaLock(sharedCustodyRoot);
-  let reservationCreated = false;
-  try {
-    reservationCreated = await reserveSharedSdkStateCapacity(sharedCustodyRoot, root);
-    createGjcReviewTreeStateRoot(root);
-    const masterSessionFile = resolve(root, "master-session.jsonl");
-    if (!existsSync(masterSessionFile)) {
-      await writeFile(
-        masterSessionFile,
-        `${JSON.stringify({ type: "session", version: 5, id: masterSessionId, timestamp: new Date().toISOString(), cwd: "/workspace" })}\n`,
-        { encoding: "utf8", mode: 0o600, flag: "wx" },
-      );
-    }
-    await provisionReviewLaneAgentDefinition(root);
-    await digestPrivateGjcSdkState(root, masterSessionId);
-    await projectedSharedCustodyBytes(sharedCustodyRoot);
-  } catch (error) {
-    if (!existed) await rm(root, { recursive: true, force: true });
-    if (reservationCreated)
-      await rm(join(sharedCustodyRoot, CUSTODY_RESERVATION_DIRECTORY, sha256Hex(root)), { force: true });
-    throw error;
-  } finally {
-    await releaseQuotaLock();
-  }
-}
-
-async function verifySharedGjcCustodyBound(statePath: string): Promise<void> {
-  const sharedCustodyRoot = dirname(resolve(statePath));
-  const releaseQuotaLock = await acquireCustodyQuotaLock(sharedCustodyRoot);
-  try {
-    await projectedSharedCustodyBytes(sharedCustodyRoot);
-  } finally {
-    await releaseQuotaLock();
-  }
-}
-
 export function sanitizeHostModelEvent(value: unknown, path = "event"): JsonValue {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") return value.replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, 64_000);
@@ -866,7 +735,6 @@ export function sanitizeHostModelEvent(value: unknown, path = "event"): JsonValu
 
 import {
   createGjcReviewTreeStateRoot,
-  GjcReviewTreeSandboxLifecycleError,
   type GjcReviewTreeSandboxProcess,
   type GjcReviewTreeSandboxSpawner,
   runGjcReviewTreeSandbox,
@@ -892,8 +760,7 @@ export interface GjcHostModelTransport {
 
 const BROKER_FD_BACKOFF_MS = 100;
 
-const waitForBrokerFd = (): Promise<void> =>
-  new Promise<void>((resolve) => setTimeout(resolve, BROKER_FD_BACKOFF_MS));
+const waitForBrokerFd = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, BROKER_FD_BACKOFF_MS));
 
 export interface GjcProductionTreeLauncherInput {
   readonly repositories: Repositories;
@@ -917,29 +784,17 @@ export interface GjcProductionTreeLauncherInput {
   readonly spawn?: GjcReviewTreeSandboxSpawner;
   readonly onWorkerStarted?: (pid: number) => void;
   readonly onWorkerExited?: (pid: number) => void;
-  /** Immutable owner/launch fence registered by production before spawn. */
-  readonly custody?: Readonly<{
-    readonly launchId: string;
-    readonly masterSessionId: string;
-    readonly ownerJobId: string;
-    readonly ownerClaimToken: string;
-    readonly ownerClaimEpoch: string;
-    readonly evidenceEpoch: string;
-    /** Present only for repair: forbids initialization and seals state at spawn. */
-    readonly expectedStateDigest?: string;
-  }>;
 }
 
 export interface GjcProductionTreeLauncherResult {
   readonly tree: ReviewAgentTreeV2;
   readonly recovery: TreeRecoverySnapshotV2;
-  readonly masterSessionId?: string;
-  readonly masterSessionFile: string;
-  readonly candidate?: ReviewTreeSynthesisCandidateV2;
+  readonly independentSessions: readonly IndependentSessionOutcome[];
+  readonly normalizedDocument?: NormalizedReviewDocument;
+  readonly finalFindings?: readonly import("../storage/repository-types.js").FinalFindingV1[];
+  readonly verdict?: "APPROVED" | "CHANGES_REQUESTED";
   readonly acceptedSynthesisDigest?: string;
-  readonly publicationIntentId?: string;
   readonly exitCode: number;
-  readonly reconciliation?: ReturnType<Repositories["reconcileReviewTreeWorkerExitV2"]>;
 }
 
 interface StreamBrokerEndpoint {
@@ -1055,8 +910,7 @@ function withAbort<T>(operation: Promise<T>, signal: AbortSignal | undefined, me
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error(message));
   }
   return new Promise<T>((resolve, reject) => {
-    const aborted = (): void =>
-      reject(signal.reason instanceof Error ? signal.reason : new Error(message));
+    const aborted = (): void => reject(signal.reason instanceof Error ? signal.reason : new Error(message));
     signal.addEventListener("abort", aborted, { once: true });
     void operation.then(
       (value) => {
@@ -1101,68 +955,6 @@ async function frameWrite(fd: BrokerEndpoint, frame: Uint8Array, signal?: AbortS
   }
 }
 
-class SynthesisCandidateError extends Error {}
-
-function boundedCandidate(value: unknown): ReviewTreeSynthesisCandidateV2 {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    throw new SynthesisCandidateError("native synthesis candidate must be an object");
-  const candidate = value as Record<string, unknown>;
-  if (
-    Object.keys(candidate).sort().join(",") !==
-    "acceptedAdjudicationDigest,axisVerdicts,coverage,engineBindingDigest,evidenceDigest,finalEvidenceDigest,findings,limitations,summary"
-  )
-    throw new SynthesisCandidateError("native synthesis candidate is malformed");
-  if (
-    typeof candidate.summary !== "string" ||
-    candidate.summary.length === 0 ||
-    Buffer.byteLength(candidate.summary, "utf8") > MAX_REVIEW_TREE_TEXT_BYTES_V2 ||
-    !Array.isArray(candidate.findings) ||
-    candidate.findings.length > MAX_REVIEW_TREE_FINDINGS_V2 ||
-    !Array.isArray(candidate.limitations) ||
-    candidate.limitations.length > MAX_REVIEW_TREE_LIMITATIONS_V2 ||
-    typeof candidate.coverage !== "object" ||
-    candidate.coverage === null ||
-    Array.isArray(candidate.coverage) ||
-    typeof candidate.axisVerdicts !== "object" ||
-    candidate.axisVerdicts === null ||
-    Array.isArray(candidate.axisVerdicts) ||
-    [
-      candidate.evidenceDigest,
-      candidate.acceptedAdjudicationDigest,
-      candidate.finalEvidenceDigest,
-      candidate.engineBindingDigest,
-    ].some((digest) => typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))
-  )
-    throw new SynthesisCandidateError("native synthesis candidate is malformed");
-  if (
-    Buffer.byteLength(canonicalizeJson(candidate as unknown as JsonValue), "utf8") >
-      MAX_REVIEW_TREE_CANDIDATE_BYTES_V2 ||
-    Buffer.byteLength(canonicalizeJson(candidate.findings as unknown as JsonValue[]), "utf8") >
-      MAX_REVIEW_TREE_DIAGNOSTIC_BYTES_V2 * 4
-  )
-    throw new SynthesisCandidateError("native synthesis candidate is too large");
-  const coverage = candidate.coverage as Record<string, unknown>;
-  const axisVerdicts = candidate.axisVerdicts as Record<string, unknown>;
-  if (
-    Object.keys(coverage).sort().join(",") !== REVIEW_TREE_LANES_V2.join(",") ||
-    Object.keys(axisVerdicts).sort().join(",") !== REVIEW_TREE_LANES_V2.join(",")
-  )
-    throw new SynthesisCandidateError("native synthesis candidate lane maps are malformed");
-  for (const lane of REVIEW_TREE_LANES_V2) {
-    if (
-      typeof coverage[lane] !== "string" ||
-      coverage[lane].length === 0 ||
-      Buffer.byteLength(coverage[lane], "utf8") > 2_000 ||
-      (axisVerdicts[lane] !== "APPROVED" && axisVerdicts[lane] !== "CHANGES_REQUESTED")
-    )
-      throw new SynthesisCandidateError("native synthesis candidate lane maps are malformed");
-  }
-  for (const limitation of candidate.limitations)
-    if (typeof limitation !== "string" || limitation.length === 0 || Buffer.byteLength(limitation, "utf8") > 1_000)
-      throw new SynthesisCandidateError("native synthesis candidate limitations are malformed");
-  return candidate as unknown as ReviewTreeSynthesisCandidateV2;
-}
-
 export function boundedUtf8EvidenceChunkV1(
   bytes: Uint8Array,
   offset: number,
@@ -1191,155 +983,6 @@ export function boundedUtf8EvidenceChunkV1(
     }
   }
   throw new Error("native evidence bytes are not valid boundary-aligned UTF-8");
-}
-
-function snapshotValue(
-  snapshot: ReviewFactSnapshotV1,
-  lane: ReviewTreeLaneV2,
-  operation: string,
-  path: string | undefined,
-  offset: number | undefined,
-  length: number | undefined,
-): JsonValue {
-  if (operation === "manifest") return snapshot.manifest;
-  if (operation === "ci_summary") return snapshot.ciSummary;
-  if (operation === "pr_metadata") return snapshot.prMetadata;
-  if (operation === "intent_projection") {
-    if (lane !== "A1" || snapshot.intentProjection === undefined)
-      throw new Error("intent projection is restricted to A1");
-    return snapshot.intentProjection as unknown as JsonValue;
-  }
-  if (
-    !Number.isSafeInteger(offset) ||
-    !Number.isSafeInteger(length) ||
-    offset! < 0 ||
-    length! < 1 ||
-    length! > 1_000_000
-  )
-    throw new Error("native evidence read requires a bounded range");
-  const bytes = operation === "read_diff" ? snapshot.diff : snapshot.files.get(path ?? "");
-  if (bytes === undefined)
-    return { available: false, path: path ?? "", encoding: "utf8", offset: offset!, bytesRead: 0, eof: true, text: "" };
-  const chunk = boundedUtf8EvidenceChunkV1(bytes, offset!, length!);
-  return {
-    available: true,
-    ...(path === undefined ? {} : { path }),
-    encoding: "utf8",
-    offset: offset!,
-    ...chunk,
-  };
-}
-
-type NativeLaneEvidenceCoverageV1 = {
-  manifestRead: boolean;
-  metadataRead: boolean;
-  ciRead: boolean;
-  intentRead: boolean;
-  nextDiffOffset: number;
-  diffComplete: boolean;
-  fileReads: Array<{ path: string; offset: number; end: number }>;
-};
-
-function newNativeLaneEvidenceCoverageV1(): NativeLaneEvidenceCoverageV1 {
-  return {
-    manifestRead: false,
-    metadataRead: false,
-    ciRead: false,
-    intentRead: false,
-    nextDiffOffset: 0,
-    diffComplete: false,
-    fileReads: [],
-  };
-}
-
-function observeNativeLaneEvidenceReadV1(
-  state: NativeLaneEvidenceCoverageV1,
-  operation: string,
-  value: JsonValue,
-): void {
-  if (operation === "manifest") state.manifestRead = true;
-  else if (operation === "pr_metadata") state.metadataRead = true;
-  else if (operation === "ci_summary") state.ciRead = true;
-  else if (operation === "intent_projection") state.intentRead = true;
-  else if (operation === "read_diff" && value !== null && typeof value === "object" && !Array.isArray(value)) {
-    const result = value as Record<string, JsonValue>;
-    if (
-      result.available === true &&
-      result.offset === state.nextDiffOffset &&
-      typeof result.bytesRead === "number" &&
-      Number.isSafeInteger(result.bytesRead) &&
-      result.bytesRead >= 0
-    ) {
-      state.nextDiffOffset += result.bytesRead;
-      if (result.eof === true) state.diffComplete = true;
-    }
-  } else if (operation === "read_file" && value !== null && typeof value === "object" && !Array.isArray(value)) {
-    const result = value as Record<string, JsonValue>;
-    if (
-      result.available === true &&
-      typeof result.path === "string" &&
-      typeof result.offset === "number" &&
-      Number.isSafeInteger(result.offset) &&
-      result.offset >= 0 &&
-      typeof result.bytesRead === "number" &&
-      Number.isSafeInteger(result.bytesRead) &&
-      result.bytesRead > 0
-    )
-      state.fileReads.push({
-        path: result.path,
-        offset: result.offset,
-        end: result.offset + result.bytesRead,
-      });
-  }
-}
-
-export function exactTextEvidenceObservedInFileReadsV1(
-  fileReads: readonly { readonly path: string; readonly offset: number; readonly end: number }[],
-  evidence: Readonly<{ readonly path: string; readonly startByte: number; readonly endByte: number }>,
-): boolean {
-  return fileReads.some(
-    (read) =>
-      read.path === evidence.path &&
-      read.offset <= evidence.startByte &&
-      read.end >= evidence.endByte &&
-      evidence.endByte > evidence.startByte,
-  );
-}
-
-function nativeLaneFindingFileReadsObservedV1(
-  state: NativeLaneEvidenceCoverageV1 | undefined,
-  semantic: LaneSemanticResultV1,
-): boolean {
-  const exactTextEvidence = (
-    evidence: SourceEvidenceV1,
-  ): readonly Extract<SourceEvidenceV1, { type: "exact_text" }>[] => {
-    if (evidence.type === "exact_text") return [evidence];
-    if (evidence.type === "repository_plus_policy") return exactTextEvidence(evidence.repository);
-    if (evidence.type === "intent_plus_implementation" && evidence.implementation.type !== "host_policy")
-      return exactTextEvidence(evidence.implementation);
-    return [];
-  };
-  return [...semantic.findings.map((finding) => finding.evidence), semantic.conclusion.evidence]
-    .flatMap(exactTextEvidence)
-    .every((evidence) => {
-      if (evidence.type !== "exact_text") return true;
-      return state !== undefined && exactTextEvidenceObservedInFileReadsV1(state.fileReads, evidence);
-    });
-}
-
-function nativeLaneEvidenceCoverageCompleteV1(
-  state: NativeLaneEvidenceCoverageV1 | undefined,
-  lane: ReviewTreeLaneV2,
-  snapshot: ReviewFactSnapshotV1,
-): boolean {
-  return (
-    state?.manifestRead === true &&
-    state.metadataRead &&
-    state.ciRead &&
-    state.diffComplete &&
-    state.nextDiffOffset === snapshot.diff.byteLength &&
-    (lane !== "A1" || snapshot.intentProjection === undefined || state.intentRead)
-  );
 }
 
 async function stageReviewTreeFacts(root: string, snapshot: ReviewFactSnapshotV1): Promise<void> {
@@ -1428,1447 +1071,961 @@ function hostReceiptLedger(snapshot: ReviewFactSnapshotV1, lane: ReviewTreeLaneV
   return Object.freeze({ schemaVersion: 1, receipts: Object.freeze(receipts) }) as unknown as JsonValue;
 }
 
-function childIdentity(frame: ReviewTreeFrameV2): {
-  readonly treeId: string;
-  readonly attemptId: string;
-  readonly descriptorDigest: string;
-  readonly childSessionId: string;
-  readonly taskId: string;
-} {
-  if (frame.type !== "child_lifecycle") throw new Error("native tree frame is not child-scoped");
-  if (frame.event === "allocated") throw new Error("allocated lifecycle has no child identity");
-  if (frame.childSessionId === undefined || frame.taskId === undefined)
-    throw new Error("native child lifecycle identity is incomplete");
+function wrapUpReceiptLedger(snapshot: ReviewFactSnapshotV1, phase: WrapUpPhase, repositories: Repositories, treeId: string): JsonValue {
+  if (phase === "SUMMARY") {
+    const laneLedger = hostReceiptLedger(snapshot, "A2") as { readonly receipts: readonly JsonValue[] };
+    return { schemaVersion: 1, receipts: laneLedger.receipts.slice(0, 4) } as unknown as JsonValue;
+  }
   return {
-    treeId: frame.treeAuthorityId,
-    attemptId: frame.attemptId,
-    descriptorDigest: frame.descriptorDigest,
-    childSessionId: frame.childSessionId,
-    taskId: frame.taskId,
-  };
-}
-
-function adjudicationsJson(adjudications: readonly FindingAdjudicationV1[]): JsonValue {
-  return adjudications.map((adjudication) => ({
-    schemaVersion: adjudication.schemaVersion,
-    findingId: adjudication.findingId,
-    disposition: adjudication.disposition,
-    ...(adjudication.finalSeverity === undefined ? {} : { finalSeverity: adjudication.finalSeverity }),
-    reasonCode: adjudication.reasonCode,
-    rationale: adjudication.rationale,
-  }));
-}
-
-export function projectHostAdjudicationRequestV1(request: ReviewTreeAdjudicationRequestV1): JsonValue {
-  return {
-    laneConclusions: request.laneConclusions,
-    validatedFindings: request.validatedFindings,
-    limitations: request.limitations,
-    excerpts: request.excerpts,
+    schemaVersion: 1,
+    laneArtifactDigests: Object.fromEntries(
+      INDEPENDENT_LANES.map((lane) => {
+        const document = repositories.getAcceptedLaneReviewDocument(treeId, lane);
+        if (document === undefined) throw new Error(`accepted lane document ${lane} is unavailable`);
+        return [lane, laneReviewDocumentDigest(document)];
+      }),
+    ),
+    summaryArtifactDigest: (() => {
+      const document = repositories.getAcceptedWrapUpDocument(treeId, "SUMMARY");
+      if (document === undefined || document.phase !== "SUMMARY") throw new Error("accepted summary document is unavailable");
+      return pullRequestSummaryDocumentDigest(document);
+    })(),
   } as unknown as JsonValue;
 }
 
-/**
- * Launches one PR-scoped native master tree. All allocation, recovery,
- * checkpoint, synthesis and publication-intent authority remains in the host
- * repository; the sandbox only exchanges authenticated v2 frames.
- */
-export async function runGjcProductionTree(
+type IndependentDocument = LaneReviewDocument | PullRequestSummaryDocument | NormalizedReviewDocument;
+type IndependentSessionOutcome = Readonly<{
+  readonly treeId: string;
+  readonly sessionBindingId: string;
+  readonly attemptId: string;
+  readonly role: ReviewSessionRole;
+  readonly lane?: IndependentLane;
+  readonly phase?: WrapUpPhase;
+  readonly sdkSessionId: string;
+  readonly sdkSessionPath: string;
+  readonly artifactDigest?: string;
+  readonly document?: IndependentDocument;
+  readonly exitCode: number;
+  readonly cancelled: boolean;
+  readonly failureClass?: string;
+}>;
+
+function independentDigest(value: JsonValue): string {
+  return sha256Hex(canonicalizeJson(value));
+}
+
+function independentHeader(
+  protocol: ReviewSessionProtocol,
+  type: string,
+  sdkSessionId?: string,
+): Record<string, unknown> {
+  return { ...protocol.frameHeader(type, sdkSessionId), type };
+}
+
+async function independentEvidence(
+  repositories: Repositories,
+  treeId: string,
+  snapshot: ReviewFactSnapshotV1,
+  frame: ReviewSessionEvidenceReadFrame,
+  lane: IndependentLane | undefined,
+  documentIndex: { value: number },
+): Promise<Readonly<{ value: JsonValue; offset: number; bytesRead: number; eof: boolean; path?: string }>> {
+  const metadata = (value: JsonValue) => ({
+    value,
+    offset: 0,
+    bytesRead: Buffer.byteLength(canonicalizeJson(value), "utf8"),
+    eof: true,
+  });
+  if (frame.operation === "manifest") return metadata(snapshot.manifest);
+  if (frame.operation === "ci_summary") return metadata(snapshot.ciSummary);
+  if (frame.operation === "pr_metadata") return metadata(snapshot.prMetadata);
+  if (frame.operation === "intent_projection") {
+    if (lane !== "A1" || snapshot.intentProjection === undefined)
+      throw new Error("intent projection is restricted to lane A1");
+    return metadata(snapshot.intentProjection as unknown as JsonValue);
+  }
+  if (frame.operation === "lane_documents") {
+    const index = documentIndex.value++;
+    if (index < INDEPENDENT_LANES.length) {
+      const selected = repositories.getAcceptedLaneReviewDocument(treeId, INDEPENDENT_LANES[index]!);
+      if (selected === undefined) throw new Error(`accepted lane document ${INDEPENDENT_LANES[index]} is unavailable`);
+      const value = {
+        kind: "LANE",
+        lane: INDEPENDENT_LANES[index],
+        document: selected,
+        artifactDigest: laneReviewDocumentDigest(selected),
+      } as unknown as JsonValue;
+      return { value, offset: index, bytesRead: Buffer.byteLength(canonicalizeJson(value), "utf8"), eof: false };
+    }
+    if (index === INDEPENDENT_LANES.length) {
+      const selected = repositories.getAcceptedWrapUpDocument(treeId, "SUMMARY");
+      if (selected === undefined || selected.phase !== "SUMMARY")
+        throw new Error("accepted summary document is unavailable");
+      const value = {
+        kind: "SUMMARY",
+        document: selected,
+        artifactDigest: pullRequestSummaryDocumentDigest(selected),
+      } as unknown as JsonValue;
+      return { value, offset: index, bytesRead: Buffer.byteLength(canonicalizeJson(value), "utf8"), eof: true };
+    }
+    return { value: { kind: "COMPLETE" }, offset: index, bytesRead: 0, eof: true };
+  }
+  if (frame.operation === "summary_document") {
+    const selected = repositories.getAcceptedWrapUpDocument(treeId, "SUMMARY");
+    if (selected === undefined || selected.phase !== "SUMMARY")
+      throw new Error("accepted summary document is unavailable");
+    return metadata({
+      document: selected,
+      artifactDigest: pullRequestSummaryDocumentDigest(selected),
+    } as unknown as JsonValue);
+  }
+  const source =
+    frame.operation === "read_diff"
+      ? snapshot.diff
+      : (() => {
+          if (frame.path === undefined) throw new Error("file evidence path is missing");
+          const bytes = snapshot.files.get(frame.path);
+          if (bytes === undefined) throw new Error(`file evidence path is unavailable: ${frame.path}`);
+          return bytes;
+        })();
+  const offset = frame.offset ?? 0;
+  const requested = Math.min(
+    frame.length ?? REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES,
+    frame.operation === "read_file"
+      ? REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES - 8_192
+      : REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES,
+  );
+  if (offset >= source.byteLength)
+    return {
+      value: frame.operation === "read_file" ? ({ content: "", eof: true } as unknown as JsonValue) : "",
+      offset: source.byteLength,
+      bytesRead: 0,
+      eof: true,
+      ...(frame.path === undefined ? {} : { path: frame.path }),
+    };
+  const chunk = boundedUtf8EvidenceChunkV1(source, offset, requested);
+  if (frame.operation === "read_file") {
+    const path = frame.path!;
+    const files = [...snapshot.files.entries()].sort(([left], [right]) => left.localeCompare(right));
+    const fileIndex = files.findIndex(([candidate]) => candidate === path);
+    if (fileIndex < 0) throw new Error(`file evidence path is unavailable: ${path}`);
+    const ledger = hostReceiptLedger(snapshot, lane ?? "A2") as {
+      readonly receipts: readonly { readonly receiptDigest: string }[];
+    };
+    if (chunk.bytesRead === 0)
+      return {
+        value: { content: "", eof: true } as unknown as JsonValue,
+        offset,
+        bytesRead: 0,
+        eof: true,
+        path,
+      };
+    const startLine = new TextDecoder().decode(source.subarray(0, offset)).split("\n").length;
+    const endLine = startLine + Math.max(0, chunk.text.split("\n").length - 1);
+    return {
+      value: {
+        content: chunk.text,
+        sourceEvidence: {
+          type: "exact_text",
+          snapshotDigest: snapshot.digest,
+          path,
+          startByte: offset,
+          endByte: offset + chunk.bytesRead,
+          startLine,
+          endLine,
+          receiptSequence: fileIndex + 5,
+          receiptDigest: ledger.receipts[fileIndex + 4]!.receiptDigest,
+        },
+      } as unknown as JsonValue,
+      offset,
+      bytesRead: chunk.bytesRead,
+      eof: chunk.eof,
+      path,
+    };
+  }
+  return {
+    value: chunk.text,
+    offset,
+    bytesRead: chunk.bytesRead,
+    eof: chunk.eof,
+    ...(frame.path === undefined ? {} : { path: frame.path }),
+  };
+}
+
+async function runIndependentProductionTree(
   input: GjcProductionTreeLauncherInput,
 ): Promise<GjcProductionTreeLauncherResult> {
   if (input.tree.schemaVersion !== 2 || input.snapshot.digest !== input.tree.snapshotDigest)
-    throw new Error("native tree launcher exact-head identity mismatch");
-  if (!input.tree.leaseToken) throw new Error("native tree launcher requires a live tree lease");
-  const statePath = resolve(input.tree.statePath ?? input.statePath);
-  const masterSessionFile = resolve(statePath, "master-session.jsonl");
-  let leaseToken = input.tree.leaseToken;
-  let leaseEpoch = input.tree.leaseEpoch;
-  const launchLease = input.repositories.renewReviewAgentTreeLeaseV2(input.tree.id, leaseToken, leaseEpoch, 300_000);
-  if (!launchLease.leaseToken) throw new Error("native tree launcher initial lease renewal failed");
-  leaseToken = launchLease.leaseToken;
-  leaseEpoch = launchLease.leaseEpoch;
-  if (input.tree.masterSessionId !== undefined) {
-    if (input.custody?.expectedStateDigest === undefined)
-      await prepareGjcProductionTreeSdkState(statePath, input.tree.masterSessionId);
-    else {
-      await ensureSharedSdkStateCapacity(statePath);
-      if ((await digestPrivateGjcSdkState(statePath, input.tree.masterSessionId)) !== input.custody.expectedStateDigest)
-        throw new Error("repair SDK state changed after custody preflight");
-    }
-  }
-  const productionBunPath = resolveGjcProductionBunPath();
-  const workerBundle = input.workerBundle ?? (await buildGjcProductionTreeWorkerBundle(input.workerPath, statePath));
-  await verifyGjcProductionTreeWorkerBundle(workerBundle);
-  const renewedTree = input.repositories.renewReviewAgentTreeLeaseV2(input.tree.id, leaseToken, leaseEpoch, 300_000);
-  if (!renewedTree.leaseToken) throw new Error("native tree launcher lease renewal failed");
-  leaseToken = renewedTree.leaseToken;
-  leaseEpoch = renewedTree.leaseEpoch;
+    throw new Error("independent review tree exact-head identity mismatch");
+  encodeReviewFactSnapshotV1(input.snapshot);
+  if (!input.tree.leaseToken) throw new Error("independent review tree requires a live tree lease");
+  const treeLeaseToken = input.tree.leaseToken;
+  const treeLeaseEpoch = input.tree.leaseEpoch;
+  const stateRoot = resolve(input.statePath);
+  await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+  await ensureSharedSdkStateCapacity(stateRoot);
+  await mkdir(resolve(input.factsPath), { recursive: true, mode: 0o700 });
   await stageReviewTreeFacts(input.factsPath, input.snapshot);
-  const connectionId = randomUUID();
-  const connectionEpoch = input.tree.leaseEpoch;
-  let brokerFd: BrokerEndpoint | undefined;
-  let protocol: GjcReviewTreeProtocolV2 | undefined;
-  let masterSessionId: string | undefined;
-  let candidate: ReviewTreeSynthesisCandidateV2 | undefined;
-  let acceptedSynthesisDigest: string | undefined;
-  let publicationIntentId: string | undefined;
-  const descriptors = new Map<ReviewTreeLaneV2, AttemptDescriptorV2>();
-  const terminalObservations = new Map<string, Extract<ReviewTreeFrameV2, { readonly type: "terminal_observation" }>>();
-  const permitByAttempt = new Map<string, string>();
-  const evidenceCoverageByAttempt = new Map<string, NativeLaneEvidenceCoverageV1>();
-  const modelAborters = new Map<string, AbortController>();
-  const modelTasks = new Set<Promise<void>>();
-  const modelEventSequences = new Map<string, number>();
-  const outboundSequences = new Map<string, number>();
-  let sendQueue: Promise<void> = Promise.resolve();
-  let requestCounter = 0;
-  let totalModelRequests = 0;
-  let totalModelEvents = 0;
-  let totalModelBytes = 0;
-  let workerPid: number | undefined;
-  let reconciliation: ReturnType<Repositories["reconcileReviewTreeWorkerExitV2"]> | undefined;
-  let reconciled = false;
-  const observed = (
-    streamId: string,
-    sequence: number,
-    kind: "protocol" | "irc" | "worker_launch" | "worker_exit",
-    payload: unknown,
-  ): void => {
-    if (input.custody === undefined) return;
-    input.repositories.appendReviewTreeObservedEventV2({
+  const engineBindingDigest = input.tree.engineDigest;
+  if (engineBindingDigest === undefined) throw new Error("independent review tree has no engine binding");
+  const authorityDigest = input.tree.authorityDigest;
+  const artifactStore = new ContentAddressedArtifactStore(
+    process.env.PARANG_REVIEW_ARTIFACT_ROOT ?? join(dirname(stateRoot), "artifacts"),
+  );
+  const repositoryDigest = sha256Hex(input.tree.repositoryId);
+  const launchSignal = input.signal;
+  let requestSequence = 0;
+  const independentState = input.repositories.getIndependentReviewTreeState(input.tree.id);
+  if (independentState === "ADMITTED")
+    input.repositories.transitionIndependentReviewTree({
       treeId: input.tree.id,
-      launchId: input.custody.launchId,
-      streamId,
-      sequence,
-      kind,
-      payloadDigest: sha256Hex(canonicalizeJson(payload as JsonValue)),
+      treeLeaseToken,
+      treeLeaseEpoch,
+      from: "ADMITTED",
+      to: "SNAPSHOT_READY",
     });
-  };
-  const reconcileExit = async (
-    exitCode: number,
-    detail: unknown,
-    forceOwnerConfirmation = false,
-  ): Promise<void> => {
-    if (reconciled || input.custody === undefined) return;
-    reconciled = true;
-    // The sandbox process has terminated before its promise resolves or throws.
-    // Seal the exact resulting private state before durable exit reconciliation.
-    await verifySharedGjcCustodyBound(statePath);
-    const stateDigest = await digestPrivateGjcSdkState(statePath, input.custody.masterSessionId);
-    const receiptDigest = sha256Hex(
-      canonicalizeJson({
-        schemaVersion: 1,
-        treeId: input.tree.id,
-        launchId: input.custody.launchId,
-        statePath,
-        masterSessionId: input.custody.masterSessionId,
-        custodyVersion: 1,
-        stateDigest,
-      }),
-    );
-    input.repositories.recordReviewTreeStateCustodyReceiptV1({
+  const snapshotState = input.repositories.getIndependentReviewTreeState(input.tree.id);
+  if (snapshotState === "SNAPSHOT_READY")
+    input.repositories.transitionIndependentReviewTree({
       treeId: input.tree.id,
-      launchId: input.custody.launchId,
-      statePath,
-      masterSessionId: input.custody.masterSessionId,
-      custodyVersion: 1,
-      stateDigest,
-      receiptDigest,
+      treeLeaseToken,
+      treeLeaseEpoch,
+      from: "SNAPSHOT_READY",
+      to: "REVIEWING",
     });
-    const tree = input.repositories.readReviewAgentTreeV2(input.tree.id);
-    const recovery = input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
-    const interruptedFinalAdjudication =
-      recovery.adjudication?.state === "ALLOCATED" &&
-      recovery.adjudication.attempt >= REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1;
-    const outcome =
-      tree?.state === "COMPLETED"
-        ? "completed"
-        : tree?.state === "FINALIZING"
-          ? "publication_fenced"
-          : forceOwnerConfirmation ||
-              (recovery.ownerConfirmation !== null && recovery.ownerConfirmation !== undefined) ||
-              interruptedFinalAdjudication
-            ? "owner_confirmation"
-            : tree?.state === "CANCELLED"
-              ? "owner_confirmation"
-              : exitCode === 0
-                ? "failed"
-                : input.signal?.aborted === true
-                  ? "aborted"
-                  : "failed";
-    reconciliation = input.repositories.reconcileReviewTreeWorkerExitV2({
+
+  const persistArtifact = (binding: ReviewSessionBinding, document: IndependentDocument): string => {
+    const canonical =
+      "phase" in document
+        ? document.phase === "SUMMARY"
+          ? encodePullRequestSummaryDocument(document)
+          : encodeNormalizedReviewDocument(document)
+        : encodeLaneReviewDocument(document);
+    const digest =
+      "phase" in document
+        ? document.phase === "SUMMARY"
+          ? pullRequestSummaryDocumentDigest(document)
+          : normalizedReviewDocumentDigest(document)
+        : laneReviewDocumentDigest(document);
+    const group = binding.role === "LANE" ? "lanes" : "wrapup";
+    const key = binding.role === "LANE" ? `${binding.lane}-${binding.attempt}` : `${binding.phase}-${binding.attempt}`;
+    const receipt = artifactStore.putScoped(repositoryDigest, input.tree.id, group, key, canonical, digest);
+    input.repositories.registerReviewArtifactFileReceipt({
+      artifactDigest: digest,
       treeId: input.tree.id,
-      launchId: input.custody.launchId,
-      masterSessionId: input.custody.masterSessionId,
-      ownerJobId: input.custody.ownerJobId,
-      ownerClaimToken: input.custody.ownerClaimToken,
-      ownerClaimEpoch: input.custody.ownerClaimEpoch,
-      evidenceEpoch: input.custody.evidenceEpoch,
-      leaseToken,
-      leaseEpoch,
-      outcome,
-      exitCode,
-      detailDigest: sha256Hex(canonicalizeJson(detail as JsonValue)),
-      idempotencyKey: `worker-exit:${input.tree.id}:${input.custody.launchId}`,
+      repositoryId: input.tree.repositoryId,
+      artifactKind: binding.role === "LANE" ? "LANE" : binding.phase!,
+      relativePath: receipt.path.startsWith(artifactStore.root)
+        ? receipt.path.slice(artifactStore.root.length + 1)
+        : key,
+      byteLength: receipt.bytes,
+      createdAt: new Date().toISOString(),
+      verifiedAt: new Date().toISOString(),
     });
-    if (["terminal_completed", "owner_confirmation", "failed"].includes(reconciliation.kind))
-      await reclaimTerminalGjcSdkState(statePath);
-    else if (reconciliation.kind !== "continuation_assigned" && reconciliation.kind !== "stale_exit")
-      await releaseSharedSdkStateCapacity(statePath);
+    return digest;
   };
 
-  const hostFrame = (frame: Record<string, unknown>): Uint8Array => {
-    if (!protocol) throw new Error("native tree protocol is not initialized");
-    const streamId = String(frame.streamId);
-    const type = String(frame.type);
-    const fixed =
-      type === "challenge" ||
-      type === "challenge_response" ||
-      type === "session_ready" ||
-      type === "session_ready_ack" ||
-      type === "recovery_snapshot";
-    const sequence = fixed ? Number(frame.sequence) : (outboundSequences.get(streamId) ?? 0);
-    const encoded = protocol.encode({ ...frame, sequence } as ReviewTreeFrameV2);
-    if (!fixed) outboundSequences.set(streamId, sequence + 1);
-    else outboundSequences.set(streamId, Math.max(outboundSequences.get(streamId) ?? 0, sequence + 1));
-    return encoded;
-  };
-  const send = async (frame: Record<string, unknown>): Promise<void> => {
-    const operation = sendQueue.then(async () => {
-      if (brokerFd === undefined) throw new Error("native tree broker is closed");
-      const streamId = String(frame.streamId);
-      const encoded = hostFrame(frame);
-      try {
-        await frameWrite(brokerFd, encoded, input.signal);
-      } finally {
-        protocol?.sequencer.release(streamId, encoded.byteLength);
-      }
-    });
-    sendQueue = operation.catch(() => {});
-    return await operation;
-  };
-  const recover = (): TreeRecoverySnapshotV2 => input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
-
-  const brokerLifecycle = async (child: GjcReviewTreeSandboxProcess): Promise<void> => {
-    workerPid = child.pid;
-    input.onWorkerStarted?.(child.pid);
-    observed("control", 0, "worker_launch", { pid: child.pid, connectionId, connectionEpoch });
-    const brokerValue = child.stdio[GJC_REVIEW_TREE_BROKER_FD_V2] as unknown;
-    brokerFd =
-      typeof brokerValue === "number"
-        ? Number.isSafeInteger(brokerValue) && brokerValue >= GJC_REVIEW_TREE_BROKER_FD_V2
-          ? brokerValue
-          : undefined
-        : brokerValue !== null &&
-            typeof brokerValue === "object" &&
-            "write" in brokerValue &&
-            Symbol.asyncIterator in brokerValue
-          ? (brokerValue as StreamBrokerEndpoint)
-          : undefined;
-    if (
-      brokerFd === undefined
-    )
-      throw new Error("native tree sandbox did not expose the parent broker endpoint for child FD-3");
-    const endpoint = brokerFd;
-    try {
-    protocol = new GjcReviewTreeProtocolV2({
-      treeAuthorityId: input.tree.id,
-      connectionId,
-      connectionEpoch,
-      ...(input.limits === undefined ? {} : { limits: input.limits }),
-    });
-    const challenge = GjcReviewTreeProtocolV2.challenge({
-      treeAuthorityId: input.tree.id,
-      connectionId,
-      connectionEpoch,
-      authorityDigest: input.tree.authorityDigest,
-      snapshotDigest: input.tree.snapshotDigest,
-      ...(input.limits === undefined ? {} : { limits: input.limits }),
-    });
-    const encodedChallenge = protocol.encode(challenge);
-    try {
-      await frameWrite(brokerFd, encodedChallenge, input.signal);
-    } finally {
-      protocol.sequencer.release("control", encodedChallenge.byteLength);
+  const runSessionAttempt = async (binding: ReviewSessionBinding): Promise<IndependentSessionOutcome> => {
+    if (!binding.leaseToken) throw new Error("independent binding did not return a lease token");
+    const sessionRoot = resolve(stateRoot, "sessions", `${binding.sessionBindingId}-${binding.attempt}`);
+    createGjcReviewTreeStateRoot(sessionRoot);
+    const sdkSessionPath = resolve(sessionRoot, "session.jsonl");
+    if (!existsSync(sdkSessionPath)) {
+      await writeFile(
+        sdkSessionPath,
+        `${JSON.stringify({
+          type: "session",
+          version: 5,
+          id: binding.sdkSessionId,
+          timestamp: new Date().toISOString(),
+          cwd: "/state/workspace",
+        })}\n`,
+        { encoding: "utf8", mode: 0o600, flag: "wx" },
+      );
     }
-    const responseBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes, input.signal);
-    if (!responseBytes) throw new Error("native tree worker closed before challenge response");
-    const response = protocol.decode(responseBytes);
-    protocol.sequencer.release(response.streamId, responseBytes.byteLength);
-    if (response.type !== "challenge_response")
-      throw new Error("native tree worker returned an invalid challenge response");
-    GjcReviewTreeProtocolV2.verifyChallengeResponse(challenge, response);
-    const readyBytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes, input.signal);
-    if (!readyBytes) throw new Error("native tree worker closed before session binding");
-    const ready = protocol.decode(readyBytes);
-    protocol.sequencer.release(ready.streamId, readyBytes.byteLength);
-    if (ready.type !== "session_ready") throw new Error("native tree worker did not bind a master session");
-    masterSessionId = ready.sdkMasterSessionId;
-    const bound =
-      input.tree.masterSessionId === undefined
-        ? input.repositories.bindReviewAgentTreeMasterV2({
-            treeId: input.tree.id,
-            masterSessionId,
-            statePath,
-            leaseToken,
-            leaseEpoch,
-          })
-        : input.tree.masterSessionId === masterSessionId
-          ? input.tree
-          : input.repositories.recoverExpiredReviewAgentTreeMasterV2({
-              treeId: input.tree.id,
-              masterSessionId,
-              statePath,
-              leaseToken,
-              leaseEpoch,
-            });
-    if (!bound.leaseToken) throw new Error("native tree master recovery did not return a lease token");
-    leaseToken = bound.leaseToken;
-    leaseEpoch = bound.leaseEpoch;
-    await send({
-      version: 2,
-      type: "session_ready_ack",
-      treeAuthorityId: input.tree.id,
-      connectionId,
-      connectionEpoch,
-      streamId: "control",
-      sequence: 3,
-      sdkMasterSessionId: masterSessionId,
-      authorityDigest: bound.authorityDigest,
-      snapshotDigest: bound.snapshotDigest,
-      limitsDigest: sha256Hex(canonicalizeJson(protocol.limits as unknown as JsonValue)),
+    const role = binding.role;
+    const lane = binding.lane;
+    const phase = binding.phase;
+    const promptDigest = role === "LANE" ? LANE_REVIEW_PROMPT_DIGEST : WRAP_UP_PROMPT_DIGEST;
+    const descriptorDigest = independentDigest({
+      schemaVersion: 1,
+      treeId: input.tree.id,
+      sessionBindingId: binding.sessionBindingId,
+      attemptId: binding.attemptId,
+      role,
+      ...(lane === undefined ? { phase: phase! } : { lane }),
+      snapshotDigest: input.snapshot.digest,
+      authorityDigest,
     });
-    const recovery = recover();
-    // Seed the host-side descriptor fence before a resumed master relaunches
-    // recovered lanes. A durable SDK task may replay without another batch
-    // request; only descriptors in this authoritative snapshot are admitted.
-    for (const attempt of recovery.currentAttempts) descriptors.set(attempt.descriptor.lane, attempt.descriptor);
-    const sandboxRecovery = JSON.parse(
-      JSON.stringify(recovery, (key, value) => (key === "leaseToken" || key === "statePath" ? undefined : value)),
-    ) as TreeRecoverySnapshotV2;
-    await send({
-      version: 2,
-      type: "recovery_snapshot",
-      treeAuthorityId: input.tree.id,
-      connectionId,
-      connectionEpoch,
-      streamId: "control",
-      sequence: 4,
-      sdkMasterSessionId: masterSessionId,
-      priorConnectionEpoch: input.tree.leaseEpoch,
-      snapshot: sandboxRecovery,
-    });
-
-    for (;;) {
-      const bytes = await frameRead(brokerFd, protocol.limits.maxFrameBytes, input.signal);
-      if (!bytes) return;
-      const incoming = parseReviewTreeFrameV2(bytes);
-      if (
-        (incoming.type === "model_request" && incoming.role !== "master") ||
-        (incoming.type === "child_lifecycle" && incoming.event !== "allocated")
-      ) {
-        if (
-          incoming.lane === undefined ||
-          incoming.attemptId === undefined ||
-          incoming.childSessionId === undefined ||
-          incoming.taskId === undefined ||
-          incoming.descriptorDigest === undefined
-        )
-          throw new Error("native child frame is missing its route identity");
-        const descriptor = descriptors.get(incoming.lane);
-        if (
-          !descriptor ||
-          descriptor.attemptId !== incoming.attemptId ||
-          descriptor.descriptorDigest !== incoming.descriptorDigest
-        )
-          throw new Error("native child frame does not match its host descriptor");
-        const route = {
-          lane: incoming.lane,
-          attemptId: incoming.attemptId,
-          childSessionId: incoming.childSessionId,
-          taskId: incoming.taskId,
-          descriptorDigest: incoming.descriptorDigest,
-        };
-        try {
-          protocol.registerStreamRoute(route);
-        } catch (error) {
-          if (descriptor.attempt <= 1) throw error;
-          protocol.replaceStreamRoute(route);
-        }
-      }
-      const frame = protocol.decode(bytes);
-      protocol.sequencer.release(frame.streamId, bytes.byteLength);
-      observed(frame.streamId, frame.sequence, "protocol", frame);
-      if (frame.type === "heartbeat") {
-        const heartbeatTree = input.repositories.readReviewAgentTreeV2(input.tree.id);
-        if (heartbeatTree === undefined) throw new Error("native tree disappeared during heartbeat");
-        if (
-          heartbeatTree.state === "ADMITTED" ||
-          heartbeatTree.state === "RUNNING" ||
-          heartbeatTree.state === "SYNTHESIS_READY" ||
-          heartbeatTree.state === "SYNTHESIZING"
-        ) {
-          input.repositories.renewReviewAgentTreeLeaseV2(input.tree.id, leaseToken, leaseEpoch);
-        } else if (heartbeatTree.state !== "FINALIZING" && heartbeatTree.state !== "COMPLETED") {
-          throw new Error("native tree heartbeat reached a terminal failed authority");
-        }
-        await send({
-          version: 2,
-          type: "heartbeat_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: frame.streamId,
-          sequence: frame.sequence,
-          sdkMasterSessionId: masterSessionId,
-          leaseEpoch,
-          counter: frame.counter,
-        });
-        continue;
-      }
-      if (frame.type === "recovery_snapshot") {
-        await send({
-          version: 2,
-          type: "recovery_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "control",
-          sequence: 5,
-          sdkMasterSessionId: masterSessionId,
-          priorConnectionEpoch: frame.priorConnectionEpoch,
-          lastDurableSequences: recover().lastDurableSequences,
-        });
-        continue;
-      }
-      if (frame.type === "model_request") {
-        const request = frame as ReviewTreeModelRequestFrameV2;
-        if (modelAborters.has(request.requestId))
-          throw new Error("native model request replayed an active request identity");
-        if (
-          modelAborters.size >= protocol.limits.maxConcurrentModelRequests ||
-          totalModelRequests >= protocol.limits.maxModelRequestsPerTree
-        ) {
-          await send({
-            version: 2,
-            type: "model_end",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: request.streamId,
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            requestId: request.requestId,
-            reason: "error",
-          });
-          continue;
-        }
-        const aborter = new AbortController();
-        modelAborters.set(request.requestId, aborter);
-        totalModelRequests += 1;
-        const numericRequestId = requestCounter++;
-        const modelTask = (async () => {
-          try {
-            let requestEvents = 0;
-            let requestBytes = 0;
-            for await (const event of input.modelTransport.stream({
-              allocationId: request.attemptId ?? input.tree.id,
-              generation: input.tree.id,
-              snapshotDigest: input.tree.snapshotDigest,
-              protocolSessionId: connectionId,
-              protocolTaskId: request.taskId ?? masterSessionId!,
-              requestId: numericRequestId,
-              context: request.context,
-              maxTokens: request.maxTokens,
-              signal: AbortSignal.any([
-                input.signal ?? new AbortController().signal,
-                aborter.signal,
-                AbortSignal.timeout(protocol.limits.modelRequestTimeoutMs),
-              ]),
-            })) {
-              const sanitized = sanitizeHostModelEvent(event);
-              const eventBytes = Buffer.byteLength(canonicalizeJson(sanitized as JsonValue));
-              requestEvents += 1;
-              requestBytes += eventBytes;
-              totalModelEvents += 1;
-              totalModelBytes += eventBytes;
-              if (
-                requestEvents > protocol.limits.maxModelEventsPerRequest ||
-                requestBytes > protocol.limits.maxModelBytesPerRequest ||
-                totalModelEvents > protocol.limits.maxModelEventsPerTree ||
-                totalModelBytes > protocol.limits.maxModelBytesPerTree
-              ) {
-                aborter.abort();
-                throw new Error("native model event budget exceeded");
-              }
-              const eventSequence = modelEventSequences.get(request.requestId) ?? 0;
-              modelEventSequences.set(request.requestId, eventSequence + 1);
-              await send({
-                version: 2,
-                type: "model_event",
-                treeAuthorityId: input.tree.id,
-                connectionId,
-                connectionEpoch,
-                streamId: request.streamId,
-                sequence: 0,
-                sdkMasterSessionId: masterSessionId,
-                requestId: request.requestId,
-                event: sanitized,
-                eventSequence,
-              });
-              // Broker transports may replay buffered events with immediately
-              // resolved promises. Yield a timer turn so custody heartbeats and
-              // the repair lifetime watchdog cannot be starved by that burst.
-              await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            }
-            await send({
-              version: 2,
-              type: "model_end",
-              treeAuthorityId: input.tree.id,
-              connectionId,
-              connectionEpoch,
-              streamId: request.streamId,
-              sequence: 0,
-              sdkMasterSessionId: masterSessionId,
-              requestId: request.requestId,
-              reason: "stop",
-            });
-          } catch {
-            try {
-              await send({
-                version: 2,
-                type: "model_end",
-                treeAuthorityId: input.tree.id,
-                connectionId,
-                connectionEpoch,
-                streamId: request.streamId,
-                sequence: 0,
-                sdkMasterSessionId: masterSessionId,
-                requestId: request.requestId,
-                reason: "error",
-              });
-            } catch {
-              /* child teardown owns the terminal error */
-            }
-          } finally {
-            modelAborters.delete(request.requestId);
-            modelEventSequences.delete(request.requestId);
-          }
-        })();
-        modelTasks.add(modelTask);
-        void modelTask.then(
-          () => modelTasks.delete(modelTask),
-          () => modelTasks.delete(modelTask),
-        );
-        continue;
-      }
-      if (frame.type === "model_cancel") {
-        const cancel = frame as ReviewTreeModelCancelFrameV2;
-        modelAborters.get(cancel.requestId)?.abort();
-        await send({
-          version: 2,
-          type: "model_cancelled",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: cancel.streamId,
-          sequence: cancel.sequence,
-          sdkMasterSessionId: masterSessionId,
-          requestId: cancel.requestId,
-          cause: cancel.cause,
-        });
-        continue;
-      }
-      if (frame.type === "attempt_batch_request") {
-        if (frame.snapshotDigest !== input.tree.snapshotDigest)
-          throw new Error("native tree attempt batch has a stale snapshot");
-        const granted = input.repositories.allocateReviewTreeAttemptBatchV2({
-          treeId: input.tree.id,
-          lanes: REVIEW_TREE_LANES_V2,
-          snapshotDigest: input.tree.snapshotDigest,
-          leaseToken,
-          leaseEpoch,
-          idempotencyKey: `batch:${input.tree.id}:${leaseEpoch}`,
-        });
-        for (const descriptor of granted) descriptors.set(descriptor.lane, descriptor);
-        await send({
-          version: 2,
-          type: "attempt_batch_grant",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          descriptors: granted,
-        });
-        continue;
-      }
-      if (frame.type === "evidence_read") {
-        const descriptor = descriptors.get(frame.lane);
-        if (
-          !descriptor ||
-          descriptor.attemptId !== frame.attemptId ||
-          descriptor.descriptorDigest !== frame.descriptorDigest
-        )
-          throw new Error("native evidence read does not match its host descriptor");
-        const value = snapshotValue(
-          input.snapshot,
-          frame.lane,
-          frame.operation,
-          frame.path,
-          frame.offset,
-          frame.length,
-        );
-        const coverage = evidenceCoverageByAttempt.get(frame.attemptId) ?? newNativeLaneEvidenceCoverageV1();
-        evidenceCoverageByAttempt.set(frame.attemptId, coverage);
-        observeNativeLaneEvidenceReadV1(coverage, frame.operation, value);
-        const ranged =
-          value !== null && typeof value === "object" && !Array.isArray(value)
-            ? (value as Record<string, JsonValue>)
-            : undefined;
-        await send({
-          version: 2,
-          type: "evidence_result",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: frame.streamId,
-          sequence: frame.sequence,
-          sdkMasterSessionId: masterSessionId,
-          lane: frame.lane,
-          attemptId: frame.attemptId,
-          childSessionId: frame.childSessionId,
-          taskId: frame.taskId,
-          descriptorDigest: frame.descriptorDigest,
-          requestId: frame.requestId,
-          operation: frame.operation,
-          resultDigest: sha256Hex(canonicalizeJson(value)),
-          value,
-          offset: typeof ranged?.offset === "number" ? ranged.offset : (frame.offset ?? 0),
-          bytesRead:
-            typeof ranged?.bytesRead === "number" ? ranged.bytesRead : Buffer.byteLength(canonicalizeJson(value)),
-          eof: ranged?.eof === true,
-          ...(frame.path === undefined ? {} : { path: frame.path }),
-        });
-        continue;
-      }
-      if (frame.type === "child_lifecycle") {
-        if (frame.event === "allocated") {
-          const descriptor = descriptors.get(frame.lane);
-          if (
-            !descriptor ||
-            descriptor.attemptId !== frame.attemptId ||
-            descriptor.descriptorDigest !== frame.descriptorDigest ||
-            descriptor.launchNonce !== frame.launchNonce
-          )
-            throw new Error("native allocated lifecycle is foreign");
-        } else {
-          const identity = childIdentity(frame);
-          const permitId = permitByAttempt.get(identity.attemptId);
-          if (frame.event === "bound")
-            input.repositories.bindReviewTreeAttemptV2({
-              treeId: input.tree.id,
-              attemptId: identity.attemptId,
-              descriptorDigest: identity.descriptorDigest,
-              launchNonce: descriptors.get(frame.lane)?.launchNonce ?? "",
-              childSessionId: identity.childSessionId,
-              taskId: identity.taskId,
-              leaseToken,
-              leaseEpoch,
-              ...(permitId === undefined ? {} : { permitId }),
-            });
-          else {
-            if (frame.event === "terminal" && frame.status === undefined)
-              throw new Error("native terminal lifecycle is missing status");
-            input.repositories.transitionReviewTreeAttemptV2({
-              treeId: input.tree.id,
-              attemptId: identity.attemptId,
-              descriptorDigest: identity.descriptorDigest,
-              childSessionId: identity.childSessionId,
-              taskId: identity.taskId,
-              leaseToken,
-              leaseEpoch,
-              ...(frame.event === "terminal"
-                ? {
-                    status: frame.status!,
-                    ...(frame.failureClass === undefined ? {} : { failureClass: frame.failureClass }),
-                  }
-                : {}),
-            });
-          }
-        }
-        continue;
-      }
-      if (frame.type === "terminal_observation") {
-        const descriptor = descriptors.get(frame.lane);
-        if (
-          !descriptor ||
-          descriptor.attemptId !== frame.attemptId ||
-          descriptor.descriptorDigest !== frame.descriptorDigest
-        )
-          throw new Error("native terminal observation does not match its host descriptor");
-        if (frame.terminalClass === "valid" && (frame.semantic === undefined || frame.semanticDigest === undefined))
-          throw new Error("valid native terminal observation lacks semantic output");
-        if (frame.terminalClass !== "valid" && (frame.semantic !== undefined || frame.semanticDigest !== undefined))
-          throw new Error("invalid native terminal observation carries semantic output");
-        const disposition = frame.terminalClass === "valid" ? "accepted" : frame.terminalClass;
-        const status =
-          frame.terminalClass === "valid"
-            ? frame.semantic!.status
-            : frame.terminalClass === "aborted"
-              ? "CANCELLED"
-              : frame.terminalClass === "failed"
-                ? "FAILED"
-                : "INCONCLUSIVE";
-        const failureClass =
-          frame.terminalClass === "valid"
-            ? frame.semantic!.failureClass
-            : frame.terminalClass === "aborted"
-              ? "aborted"
-              : frame.terminalClass;
-        input.repositories.transitionReviewTreeAttemptV2({
-          treeId: input.tree.id,
-          attemptId: frame.attemptId,
-          descriptorDigest: frame.descriptorDigest,
-          childSessionId: frame.childSessionId,
-          taskId: frame.taskId,
-          leaseToken,
-          leaseEpoch,
-          status,
-          ...(failureClass === undefined ? {} : { failureClass }),
-        });
-        const hostArtifact: HostLaneArtifactV3 = {
-          schemaVersion: 3,
-          treeId: input.tree.id,
-          lane: frame.lane,
-          attempt: descriptor.attempt,
-          descriptorDigest: frame.descriptorDigest,
-          disposition,
-          detailDigest: frame.detailDigest,
-        };
-        input.repositories.recordReviewTreeChildTerminalOutcomeV2({
-          treeId: hostArtifact.treeId,
-          launchId: input.custody?.launchId ?? `unfenced:${connectionId}`,
-          attemptId: frame.attemptId,
-          descriptorDigest: hostArtifact.descriptorDigest,
-          childSessionId: frame.childSessionId,
-          taskId: frame.taskId,
-          disposition: hostArtifact.disposition,
-          detailDigest: hostArtifact.detailDigest,
-        });
-        terminalObservations.set(frame.attemptId, frame);
-        await send({
-          version: 2,
-          type: "terminal_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          lane: frame.lane,
-          attemptId: frame.attemptId,
-          descriptorDigest: frame.descriptorDigest,
-          childSessionId: frame.childSessionId,
-          taskId: frame.taskId,
-          terminalClass: frame.terminalClass,
-          detailDigest: frame.detailDigest,
-        });
-        continue;
-      }
-      if (frame.type === "artifact_checkpoint") {
-        const descriptor = descriptors.get(frame.lane);
-        const terminal = terminalObservations.get(frame.attemptId);
-        if (
-          !descriptor ||
-          descriptor.attemptId !== frame.attemptId ||
-          descriptor.descriptorDigest !== frame.descriptorDigest ||
-          terminal === undefined ||
-          terminal.terminalClass !== "valid" ||
-          terminal.semantic === undefined ||
-          terminal.semanticDigest === undefined ||
-          terminal.semanticDigest !== frame.semanticDigest
-        )
-          throw new Error("native semantic checkpoint is not bound to a valid terminal observation");
-        if (
-          !nativeLaneEvidenceCoverageCompleteV1(
-            evidenceCoverageByAttempt.get(frame.attemptId),
-            frame.lane,
-            input.snapshot,
-          )
-        )
-          throw new Error("native semantic checkpoint lacks observed full-diff evidence coverage");
-        if (!nativeLaneFindingFileReadsObservedV1(evidenceCoverageByAttempt.get(frame.attemptId), frame.semantic))
-          throw new Error(
-            "native semantic checkpoint cites file evidence that was not observed on its exact child route",
-          );
-        const expectedCoverage = stagedCoverageAuthority(input.snapshot, frame.lane);
-        const receiptLedger = hostReceiptLedger(input.snapshot, frame.lane);
-        input.repositories.recordReviewTreeReceiptLedgerV1({
-          treeId: input.tree.id,
-          lane: frame.lane,
-          attempt: descriptor.attempt,
-          ledger: receiptLedger,
-          ledgerDigest: expectedCoverage.receiptsDigest,
-        });
-        const ircDigest = sha256Hex(
-          canonicalizeJson(
-            input.repositories
-              .readReviewTreeObservedEventsV2(input.tree.id, input.custody?.launchId ?? `unfenced:${connectionId}`)
-              .filter((event) => event.kind === "irc") as unknown as JsonValue,
+    const receiptLedger =
+      role === "LANE"
+        ? hostReceiptLedger(input.snapshot, lane!)
+        : wrapUpReceiptLedger(input.snapshot, phase!, input.repositories, input.tree.id);
+    const receiptLedgerDigest = independentDigest(receiptLedger);
+    if (role === "LANE")
+      input.repositories.recordReviewTreeReceiptLedgerV1({
+        treeId: input.tree.id,
+        lane: lane!,
+        attempt: binding.attempt,
+        ledger: receiptLedger,
+        ledgerDigest: receiptLedgerDigest,
+      });
+    const normalizationAuthority = (() => {
+      if (phase !== "NORMALIZE") return undefined;
+      const laneDocuments = Object.fromEntries(
+        INDEPENDENT_LANES.map((selectedLane) => {
+          const document = input.repositories.getAcceptedLaneReviewDocument(input.tree.id, selectedLane);
+          if (document === undefined) throw new Error(`accepted lane document ${selectedLane} is unavailable`);
+          return [selectedLane, document];
+        }),
+      ) as Record<IndependentLane, LaneReviewDocument>;
+      const summaryDocument = input.repositories.getAcceptedWrapUpDocument(input.tree.id, "SUMMARY");
+      if (summaryDocument === undefined || summaryDocument.phase !== "SUMMARY")
+        throw new Error("accepted summary document is unavailable");
+      const laneArtifactDigests = Object.fromEntries(
+        INDEPENDENT_LANES.map((selectedLane) => [selectedLane, laneReviewDocumentDigest(laneDocuments[selectedLane])]),
+      ) as Record<IndependentLane, string>;
+      const summaryArtifactDigest = pullRequestSummaryDocumentDigest(summaryDocument);
+      const rawFindings = INDEPENDENT_LANES.flatMap((selectedLane) =>
+        laneDocuments[selectedLane].findings.map((finding, index) => ({
+          lane: selectedLane,
+          rawFindingId: hostRawFindingIdV1(
+            input.tree.id,
+            input.snapshot.digest,
+            selectedLane,
+            index,
+            finding,
           ),
-        );
-        const artifact = {
-          ...frame.semantic,
-          schemaVersion: 2 as const,
-          treeId: input.tree.id,
-          lane: frame.lane,
-          attempt: descriptor.attempt,
-          snapshotDigest: input.tree.snapshotDigest,
-          outputDigest: frame.semanticDigest,
-          coverageProof: expectedCoverage,
-          coverageProofDigest: sha256Hex(canonicalizeJson(expectedCoverage as unknown as JsonValue)),
-          ircDigest,
-          terminalSdkSessionId: terminal.childSessionId,
-          terminalTaskId: terminal.taskId,
-        };
-        const artifactDigest = sha256Hex(canonicalizeJson(artifact as unknown as JsonValue));
-        input.repositories.checkpointReviewTreeArtifactV2({
-          treeId: input.tree.id,
-          attemptId: frame.attemptId,
-          descriptorDigest: frame.descriptorDigest,
-          checkpointKey: frame.checkpointKey,
-          artifactDigest,
-          artifact,
-          leaseToken,
-          leaseEpoch,
-        });
-        const checkpointRecovery = input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id);
-        const aggregateDigests =
-          checkpointRecovery.rawEvidenceDigest !== undefined &&
-          checkpointRecovery.receiptLedgerDigest !== undefined &&
-          checkpointRecovery.validatedFindingsDigest !== undefined
-            ? {
-                rawEvidenceDigest: checkpointRecovery.rawEvidenceDigest,
-                receiptLedgerDigest: checkpointRecovery.receiptLedgerDigest,
-                validatedFindingsDigest: checkpointRecovery.validatedFindingsDigest,
+          finding,
+        })),
+      );
+      const normalizedFindings = rawFindings.map(({ lane: sourceRole, rawFindingId, finding }) => ({
+        schemaVersion: 1 as const,
+        findingId: independentDigest({ treeId: input.tree.id, rawFindingId } as unknown as JsonValue),
+        originRawFindingIds: [rawFindingId],
+        targetId: finding.targetId,
+        action: finding.action,
+        severity: finding.severity,
+        title: finding.title,
+        explanation: finding.explanation,
+        evidence: finding.evidence,
+        evidenceDigest: independentDigest(finding.evidence as unknown as JsonValue),
+        sourceRoles: [sourceRole],
+        adjudicationReasonCode: "host_evidence_preserved",
+      }));
+      const dispositions = rawFindings.map(({ rawFindingId }) => ({
+        rawFindingId,
+        disposition: "preserve" as const,
+        reason: "Host preserved the evidence-bound lane finding.",
+      }));
+      const limitations = INDEPENDENT_LANES.flatMap((selectedLane) => laneDocuments[selectedLane].limitations);
+      return {
+        summaryArtifactDigest,
+        laneArtifactDigests,
+        dispositions,
+        limitations,
+        normalizedFindings,
+        rawEvidenceDigest: independentDigest(rawFindings as unknown as JsonValue),
+        laneSetDigest: independentDigest(laneArtifactDigests as unknown as JsonValue),
+        summaryDigest: summaryArtifactDigest,
+        finalEvidenceDigest: reviewFinalEvidenceDigestV2(input.tree.id, engineBindingDigest, normalizedFindings),
+      };
+    })();
+    const connectionId = randomUUID();
+    const connectionEpoch = binding.leaseEpoch;
+    const sessionInput: ReviewSessionWorkerInput = {
+      treeId: input.tree.id,
+      sessionBindingId: binding.sessionBindingId,
+      role,
+      ...(lane === undefined ? { phase: phase! } : { lane }),
+      repositoryId: input.tree.repositoryId,
+      pullRequestNumber: input.tree.pullRequestNumber,
+      headSha: input.tree.headSha,
+      baseSha: input.tree.baseSha,
+      snapshotDigest: input.snapshot.digest,
+      authorityDigest,
+      attemptId: binding.attemptId,
+      descriptorDigest,
+      promptDigest,
+      engineBindingDigest,
+      inputSetDigest: binding.inputSetDigest,
+      receiptLedgerDigest,
+      ...(normalizationAuthority === undefined ? {} : { normalizationAuthority }),
+      leaseEpoch: binding.leaseEpoch,
+      sdkSessionPath: "/state/session.jsonl",
+      sdkSessionId: binding.sdkSessionId,
+      brokerFd: REVIEW_SESSION_BROKER_FD,
+      connectionId,
+      connectionEpoch,
+      worktreePath: "/state/workspace",
+    };
+    let acceptedDocument: IndependentDocument | undefined;
+    let acceptedArtifactDigest: string | undefined;
+    let childPid: number | undefined;
+    let sdkSessionIdObserved = binding.sdkSessionId;
+    const documentIndex = { value: 0 };
+    const brokerLifecycle = async (child: GjcReviewTreeSandboxProcess): Promise<void> => {
+      childPid = child.pid;
+      input.onWorkerStarted?.(child.pid);
+      const endpoint = child.stdio[REVIEW_SESSION_BROKER_FD] as BrokerEndpoint | undefined;
+      if (endpoint === undefined) throw new Error("independent session has no authenticated fd-3 endpoint");
+      const protocol = new ReviewSessionProtocol({
+        treeId: input.tree.id,
+        sessionBindingId: binding.sessionBindingId,
+        attemptId: binding.attemptId,
+        descriptorDigest,
+        role,
+        ...(lane === undefined ? { phase: phase! } : { lane }),
+        connectionId,
+        connectionEpoch,
+      });
+      const challenge = {
+        ...independentHeader(protocol, "challenge"),
+        sequence: 0,
+        snapshotDigest: input.snapshot.digest,
+        authorityDigest,
+        nonce: sha256Hex(randomUUID()),
+      } as unknown as ReviewSessionChallengeFrame;
+      await frameWrite(endpoint, protocol.encode(challenge), launchSignal);
+      const responseBytes = await frameRead(endpoint, REVIEW_SESSION_MAX_FRAME_BYTES, launchSignal);
+      if (responseBytes === undefined) throw new Error("independent session closed during challenge");
+      const response = protocol.accept(responseBytes);
+      if (response.type !== "challenge_response") throw new Error("independent session challenge response is invalid");
+      if (response.nonce !== challenge.nonce) throw new Error("independent session challenge nonce is invalid");
+      const readyBytes = await frameRead(endpoint, REVIEW_SESSION_MAX_FRAME_BYTES, launchSignal);
+      if (readyBytes === undefined) throw new Error("independent session closed before SDK binding");
+      const ready = protocol.accept(readyBytes);
+      if (ready.type !== "session_ready") throw new Error("independent session did not bind its SDK identity");
+      sdkSessionIdObserved = ready.sdkSessionId;
+      const authenticated = new ReviewSessionProtocol({
+        treeId: input.tree.id,
+        sessionBindingId: binding.sessionBindingId,
+        attemptId: binding.attemptId,
+        descriptorDigest,
+        role,
+        ...(lane === undefined ? { phase: phase! } : { lane }),
+        connectionId,
+        connectionEpoch,
+        sdkSessionId: ready.sdkSessionId,
+      });
+      await frameWrite(
+        endpoint,
+        authenticated.encode({
+          ...independentHeader(authenticated, "session_ready_ack", ready.sdkSessionId),
+          sequence: 3,
+          sdkSessionId: ready.sdkSessionId,
+          snapshotDigest: input.snapshot.digest,
+          authorityDigest,
+          limitsDigest: independentDigest(authenticated.limits as unknown as JsonValue),
+        } as unknown as ReviewSessionFrame),
+        launchSignal,
+      );
+      for (;;) {
+        const bytes = await frameRead(endpoint, authenticated.limits.maxFrameBytes, launchSignal);
+        if (bytes === undefined) {
+          if (acceptedDocument !== undefined) return;
+          throw new Error("independent session closed without a document");
+        }
+        const frame = authenticated.accept(bytes);
+        authenticated.release(bytes.byteLength);
+        if (frame.type === "heartbeat") {
+          const renewal = input.repositories.renewIndependentReviewLease({
+            treeId: input.tree.id,
+            treeLeaseToken,
+            treeLeaseEpoch,
+          });
+          if (renewal.outcome !== "renewed") throw new Error(`independent review lease ${renewal.outcome}`);
+          await frameWrite(
+            endpoint,
+            authenticated.encode({
+              ...independentHeader(authenticated, "heartbeat_ack", ready.sdkSessionId),
+              leaseEpoch: frame.leaseEpoch,
+              counter: frame.counter,
+            } as unknown as ReviewSessionFrame),
+            launchSignal,
+          );
+          continue;
+        }
+        if (frame.type === "heartbeat_ack") continue;
+        if (frame.type === "session_cancel") throw new Error(`independent session cancelled: ${frame.cause}`);
+        if (frame.type === "model_request") {
+          const model = frame as ReviewSessionModelRequestFrame;
+          const modelRequestId = ++requestSequence;
+          let eventSequence = 0;
+          let reason: "stop" | "length" | "tool_use" | "error" | "cancelled" = "stop";
+          try {
+            for await (const event of input.modelTransport.stream({
+              allocationId: binding.sessionBindingId,
+              generation: input.tree.id,
+              snapshotDigest: input.snapshot.digest,
+              protocolSessionId: ready.sdkSessionId,
+              protocolTaskId: binding.attemptId,
+              requestId: modelRequestId,
+              context: model.context,
+              maxTokens: model.maxTokens,
+              signal: launchSignal ?? new AbortController().signal,
+            })) {
+              const safeEvent = sanitizeHostModelEvent(event);
+              await frameWrite(
+                endpoint,
+                authenticated.encode({
+                  ...independentHeader(authenticated, "model_event", ready.sdkSessionId),
+                  requestId: model.requestId,
+                  event: safeEvent,
+                  eventSequence: eventSequence++,
+                } as unknown as ReviewSessionFrame),
+                launchSignal,
+              );
+              if (
+                safeEvent !== null &&
+                typeof safeEvent === "object" &&
+                !Array.isArray(safeEvent) &&
+                (safeEvent as Record<string, unknown>).type === "error"
+              ) {
+                reason = "error";
+                break;
               }
-            : {};
-        await send({
-          version: 2,
-          type: "artifact_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          lane: frame.lane,
-          attemptId: frame.attemptId,
-          checkpointKey: frame.checkpointKey,
-          artifactDigest,
-          ...aggregateDigests,
-        });
-        continue;
+            }
+          } catch (error) {
+            new StructuredLogger().error("independent model transport failed", {
+              component: "independent_model_transport",
+              error,
+              treeId: input.tree.id,
+              sessionBindingId: binding.sessionBindingId,
+            });
+            reason = "error";
+          }
+          await frameWrite(
+            endpoint,
+            authenticated.encode({
+              ...independentHeader(authenticated, "model_end", ready.sdkSessionId),
+              requestId: model.requestId,
+              reason,
+            } as unknown as ReviewSessionFrame),
+            launchSignal,
+          );
+          continue;
+        }
+        if (frame.type === "evidence_read") {
+          const evidence = await independentEvidence(
+            input.repositories,
+            input.tree.id,
+            input.snapshot,
+            frame as ReviewSessionEvidenceReadFrame,
+            lane,
+            documentIndex,
+          );
+          await frameWrite(
+            endpoint,
+            authenticated.encode({
+              ...independentHeader(authenticated, "evidence_result", ready.sdkSessionId),
+              requestId: frame.requestId,
+              operation: frame.operation,
+              resultDigest: independentDigest(evidence.value),
+              value: evidence.value,
+              offset: evidence.offset,
+              bytesRead: evidence.bytesRead,
+              eof: evidence.eof,
+              ...(evidence.path === undefined ? {} : { path: evidence.path }),
+            } as unknown as ReviewSessionFrame),
+            launchSignal,
+          );
+          continue;
+        }
+        if (frame.type === "document_submit") {
+          const submitted = frame.document;
+          const canonical = canonicalizeJson(submitted);
+          const document =
+            role === "LANE"
+              ? decodeLaneReviewDocument(canonical)
+              : phase === "SUMMARY"
+                ? decodePullRequestSummaryDocument(canonical)
+                : decodeNormalizedReviewDocument(canonical);
+          const artifactDigest = persistArtifact(binding, document as IndependentDocument);
+          if (role === "LANE") {
+            input.repositories.checkpointLaneReviewDocument({
+              treeId: input.tree.id,
+              sessionBindingId: binding.sessionBindingId,
+              treeLeaseToken,
+              treeLeaseEpoch,
+              leaseToken: binding.leaseToken,
+              leaseEpoch: binding.leaseEpoch,
+              document: document as LaneReviewDocument,
+              artifactDigest,
+            });
+          } else {
+            input.repositories.checkpointWrapUpArtifact({
+              treeId: input.tree.id,
+              sessionBindingId: binding.sessionBindingId,
+              treeLeaseToken,
+              treeLeaseEpoch,
+              leaseToken: binding.leaseToken,
+              leaseEpoch: binding.leaseEpoch,
+              phase: phase!,
+              document: document as PullRequestSummaryDocument | NormalizedReviewDocument,
+              artifactDigest,
+            });
+          }
+          acceptedDocument = document as IndependentDocument;
+          acceptedArtifactDigest = artifactDigest;
+          await frameWrite(
+            endpoint,
+            authenticated.encode({
+              ...independentHeader(authenticated, "document_ack", ready.sdkSessionId),
+              requestId: frame.requestId,
+              documentDigest: frame.documentDigest,
+              artifactDigest: acceptedArtifactDigest,
+            } as unknown as ReviewSessionFrame),
+            launchSignal,
+          );
+          continue;
+        }
+        throw new Error(`unexpected independent session frame ${frame.type}`);
       }
-      if (frame.type === "retry_request") {
-        const permit = input.repositories.issueReviewTreeRetryPermitV2({
+    };
+    try {
+      if (input.workerBundle !== undefined) await verifyGjcProductionTreeWorkerBundle(input.workerBundle);
+      const workerRootPath = input.workerBundle?.rootPath;
+      const result = await runGjcReviewTreeSandbox(
+        {
           treeId: input.tree.id,
-          lane: frame.lane,
-          priorAttemptId: frame.priorAttemptId,
-          priorArtifactDigest: frame.priorArtifactDigest,
-          failureClass: frame.failureClass,
-          leaseToken,
-          leaseEpoch,
-          permitId: `retry:${input.tree.id}:${frame.lane}:${frame.priorAttemptId}:${frame.priorArtifactDigest}`,
-        });
-        if (!permit) {
-          await send({
-            version: 2,
-            type: "retry_reject",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            lane: frame.lane,
-            priorAttemptId: frame.priorAttemptId,
-            rejectCode: "exhausted",
-          });
-        } else {
-          descriptors.set(permit.descriptor.lane, permit.descriptor);
-          permitByAttempt.set(permit.descriptor.attemptId, permit.permitId);
-          await send({
-            version: 2,
-            type: "retry_permit",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            lane: permit.lane,
-            permitId: permit.permitId,
-            priorAttemptId: permit.priorAttemptId,
-            priorArtifactDigest: permit.priorArtifactDigest,
-            descriptor: permit.descriptor,
-            failureClass: permit.failureClass,
-          });
-        }
-        continue;
-      }
-      if (frame.type === "adjudication_allocate") {
-        const authority = recover();
-        if (
-          !authority.engineBindingDigest ||
-          !authority.rawEvidenceDigest ||
-          !authority.receiptLedgerDigest ||
-          !authority.validatedFindingsDigest
-        )
-          throw new Error("native adjudication allocation lacks complete host authority");
-        const attempt = input.repositories.allocateReviewTreeAdjudicationV1({
-          treeId: input.tree.id,
-          leaseToken,
-          leaseEpoch,
-          engineBindingDigest: authority.engineBindingDigest,
-          rawEvidenceDigest: authority.rawEvidenceDigest,
-          receiptLedgerDigest: authority.receiptLedgerDigest,
-          validatedFindingsDigest: authority.validatedFindingsDigest,
-        });
-        const request = input.repositories.readReviewTreeAdjudicationRequestV1(input.tree.id, attempt.id);
-        await send({
-          version: 2,
-          type: "adjudication_request",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          adjudicationAttemptId: attempt.id,
-          attempt: attempt.attempt,
-          engineBindingDigest: attempt.engineBindingDigest,
-          rawEvidenceDigest: attempt.rawEvidenceDigest,
-          receiptLedgerDigest: attempt.receiptLedgerDigest,
-          validatedFindingsDigest: attempt.validatedFindingsDigest,
-          request: projectHostAdjudicationRequestV1(request),
-        });
-        continue;
-      }
-      if (frame.type === "adjudication_submit") {
-        const currentAdjudication = recover();
-        if (
-          currentAdjudication.acceptedAdjudicationDigest !== undefined &&
-          currentAdjudication.finalEvidenceDigest !== undefined &&
-          currentAdjudication.adjudication?.id === frame.adjudicationAttemptId &&
-          currentAdjudication.adjudication.candidateDigest !== undefined
-        ) {
-          await send({
-            version: 2,
-            type: "adjudication_ack",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            adjudicationAttemptId: frame.adjudicationAttemptId,
-            candidateDigest: currentAdjudication.adjudication.candidateDigest,
-            acceptedAdjudicationDigest: currentAdjudication.acceptedAdjudicationDigest,
-            finalEvidenceDigest: currentAdjudication.finalEvidenceDigest,
-          });
-          continue;
-        }
-        const request = input.repositories.readReviewTreeAdjudicationRequestV1(
-          input.tree.id,
-          frame.adjudicationAttemptId,
-        );
-        let adjudications: readonly FindingAdjudicationV1[];
-        let candidateJson: JsonValue;
-        let candidateDigest: string;
-        let accepted: ReturnType<typeof acceptFindingAdjudicationsV1>;
-        try {
-          if (!Array.isArray(frame.candidate)) throw new TypeError("adjudication candidate must be an array");
-          adjudications = frame.candidate as readonly FindingAdjudicationV1[];
-          candidateJson = adjudicationsJson(adjudications);
-          candidateDigest = sha256Hex(canonicalizeJson(candidateJson));
-          if (candidateDigest !== frame.candidateDigest) throw new TypeError("adjudication candidate digest mismatch");
-          accepted = acceptFindingAdjudicationsV1(request.validatedFindings, adjudications);
-        } catch (error) {
-          if (!(error instanceof TypeError)) throw error;
-          const rejected = input.repositories.rejectReviewTreeAdjudicationV1({
-            treeId: input.tree.id,
-            leaseToken,
-            leaseEpoch,
-            adjudicationAttemptId: frame.adjudicationAttemptId,
-            engineBindingDigest: frame.engineBindingDigest,
-            rawEvidenceDigest: frame.rawEvidenceDigest,
-            receiptLedgerDigest: frame.receiptLedgerDigest,
-            validatedFindingsDigest: frame.validatedFindingsDigest,
-            rejectionCode: "schema_invalid",
-          });
-          await send({
-            version: 2,
-            type: "adjudication_reject",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            adjudicationAttemptId: frame.adjudicationAttemptId,
-            candidateDigest: frame.candidateDigest,
-            rejectCode: rejected.state === "OWNER_CONFIRMATION" ? "exhausted" : "schema_invalid",
-          });
-          continue;
-        }
-        const acceptedAdjudicationDigest = sha256Hex(
-          canonicalizeJson({
-            schemaVersion: 1,
-            treeId: input.tree.id,
-            engineBindingDigest: frame.engineBindingDigest,
-            rawEvidenceDigest: frame.rawEvidenceDigest,
-            receiptLedgerDigest: frame.receiptLedgerDigest,
-            validatedFindingsDigest: frame.validatedFindingsDigest,
-            candidateDigest,
-            adjudications: candidateJson,
-          }),
-        );
-        if (accepted.ownerConfirmation) {
-          input.repositories.requireReviewTreeOwnerConfirmationV1({
-            treeId: input.tree.id,
-            leaseToken,
-            leaseEpoch,
-            adjudicationAttemptId: frame.adjudicationAttemptId,
-            engineBindingDigest: frame.engineBindingDigest,
-            rawEvidenceDigest: frame.rawEvidenceDigest,
-            receiptLedgerDigest: frame.receiptLedgerDigest,
-            validatedFindingsDigest: frame.validatedFindingsDigest,
-            adjudications,
-            candidateDigest,
-          });
-          await send({
-            version: 2,
-            type: "owner_confirmation",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            reasonCode: "semantic_disagreement",
-          });
-          continue;
-        }
-        const finalEvidenceDigest = reviewFinalEvidenceDigestV2(
-          input.tree.id,
-          frame.engineBindingDigest,
-          accepted.finalFindings,
-        );
-        input.repositories.acceptReviewTreeAdjudicationV1({
-          treeId: input.tree.id,
-          leaseToken,
-          leaseEpoch,
-          adjudicationAttemptId: frame.adjudicationAttemptId,
-          engineBindingDigest: frame.engineBindingDigest,
-          rawEvidenceDigest: frame.rawEvidenceDigest,
-          receiptLedgerDigest: frame.receiptLedgerDigest,
-          validatedFindingsDigest: frame.validatedFindingsDigest,
-          adjudications,
-          candidateDigest,
-          finalFindings: accepted.finalFindings,
-          finalEvidenceDigest,
-          acceptedAdjudicationDigest,
-        });
-        await send({
-          version: 2,
-          type: "adjudication_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          adjudicationAttemptId: frame.adjudicationAttemptId,
-          candidateDigest,
-          acceptedAdjudicationDigest,
-          finalEvidenceDigest,
-        });
-        continue;
-      }
-      if (frame.type === "synthesis_request") {
-        const adjudication = recover();
-        if (
-          (adjudication.ownerConfirmation !== undefined && adjudication.ownerConfirmation !== null) ||
-          adjudication.acceptedAdjudicationDigest === undefined ||
-          adjudication.finalEvidenceDigest === undefined ||
-          adjudication.engineBindingDigest === undefined ||
-          input.tree.engineDigest === undefined ||
-          adjudication.engineBindingDigest !== input.tree.engineDigest
-        ) {
-          await send({
-            version: 2,
-            type: "synthesis_reject",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            synthesisAttemptId: frame.synthesisAttemptId,
-            candidateDigest: frame.candidateDigest,
-            rejectCode: "stale_authority",
-          });
-          continue;
-        }
-        let suppliedCandidate: ReviewTreeSynthesisCandidateV2;
-        try {
-          suppliedCandidate = boundedCandidate(frame.candidate);
-        } catch (error) {
-          if (!(error instanceof SynthesisCandidateError)) throw error;
-          await send({
-            version: 2,
-            type: "synthesis_reject",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            synthesisAttemptId: frame.synthesisAttemptId,
-            candidateDigest: frame.candidateDigest,
-            rejectCode: "schema_invalid",
-          });
-          continue;
-        }
-        const suppliedCandidateDigest = sha256Hex(canonicalizeJson(suppliedCandidate as unknown as JsonValue));
-        const hostCompositionRequest: ReviewTreeSynthesisCandidateV2 = {
-          ...GJC_REVIEW_TREE_HOST_SYNTHESIS_REQUEST_V2,
-          evidenceDigest: adjudication.finalEvidenceDigest,
-          acceptedAdjudicationDigest: adjudication.acceptedAdjudicationDigest,
-          finalEvidenceDigest: adjudication.finalEvidenceDigest,
-          engineBindingDigest: adjudication.engineBindingDigest,
-        };
-        const hostCompositionRequested =
-          canonicalizeJson(suppliedCandidate as unknown as JsonValue) ===
-            canonicalizeJson(hostCompositionRequest as unknown as JsonValue) &&
-          suppliedCandidateDigest === frame.candidateDigest;
-        if (!hostCompositionRequested) {
-          await send({
-            version: 2,
-            type: "synthesis_reject",
-            treeAuthorityId: input.tree.id,
-            connectionId,
-            connectionEpoch,
-            streamId: "master",
-            sequence: 0,
-            sdkMasterSessionId: masterSessionId,
-            synthesisAttemptId: frame.synthesisAttemptId,
-            candidateDigest: frame.candidateDigest,
-            rejectCode: "schema_invalid",
-          });
-          continue;
-        }
-        const recoveredSynthesis = recover().synthesis;
-        const synthesis =
-          recoveredSynthesis?.state === "SUBMITTED"
-            ? { id: recoveredSynthesis.id }
-            : input.repositories.allocateReviewTreeSynthesisV2(input.tree.id, leaseToken, leaseEpoch);
-        const hostCandidate = input.repositories.reviewTreeSynthesisCandidateV2(input.tree.id);
-        const hostCandidateCanonical = canonicalizeJson(hostCandidate as unknown as JsonValue);
-        const hostCandidateDigest = sha256Hex(hostCandidateCanonical);
-        const submitted = input.repositories.submitReviewTreeSynthesisV2({
-          treeId: input.tree.id,
-          synthesisAttemptId: synthesis.id,
-          candidate: hostCandidate,
-          candidateDigest: hostCandidateDigest,
-          leaseToken,
-          leaseEpoch,
-        });
-        candidate = hostCandidate;
-        const accepted = input.repositories.acceptReviewTreeSynthesisV2({
-          treeId: input.tree.id,
-          synthesisAttemptId: submitted.id,
-          candidate,
-          candidateDigest: hostCandidateDigest,
-          acceptedSynthesisDigest: hostCandidateDigest,
-          evidenceEpoch: input.evidenceEpoch,
-          ...(input.requestEpoch === undefined ? {} : { requestEpoch: input.requestEpoch }),
-          ...(input.ciFingerprint === undefined ? {} : { ciFingerprint: input.ciFingerprint }),
-          ...(input.descriptionIdentity === undefined
-            ? {}
-            : { descriptionIdentity: input.descriptionIdentity as unknown as JsonValue }),
-          actionKey: `tree-seal:v2:${input.tree.id}:${hostCandidateDigest}`,
-          leaseToken,
-          leaseEpoch,
-        });
-        acceptedSynthesisDigest = accepted.acceptedSynthesisDigest;
-        publicationIntentId = accepted.publicationIntentId;
-        await send({
-          version: 2,
-          type: "synthesis_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          synthesisAttemptId: frame.synthesisAttemptId,
-          candidateDigest: hostCandidateDigest,
-          acceptedSynthesisDigest: acceptedSynthesisDigest!,
-          publicationIntentId: publicationIntentId!,
-        });
-        continue;
-      }
-      if (frame.type === "finalization_request") {
-        const current = input.repositories.readReviewAgentTreeV2(input.tree.id);
-        if (!current || current.acceptedSynthesisDigest !== frame.acceptedSynthesisDigest)
-          throw new Error("native finalization request is foreign");
-        if (
-          current.publicationIntentId === undefined ||
-          frame.publicationIdentityDigest !==
-            sha256Hex(
-              canonicalizeJson({
-                treeId: input.tree.id,
-                publicationIntentId: current.publicationIntentId,
-                acceptedSynthesisDigest: current.acceptedSynthesisDigest,
-              }),
-            )
-        )
-          throw new Error("native finalization provenance is foreign");
-        await send({
-          version: 2,
-          type: "finalization_ack",
-          treeAuthorityId: input.tree.id,
-          connectionId,
-          connectionEpoch,
-          streamId: "master",
-          sequence: 0,
-          sdkMasterSessionId: masterSessionId,
-          acceptedSynthesisDigest: frame.acceptedSynthesisDigest,
-          publicationIdentityDigest: frame.publicationIdentityDigest,
-          state:
-            current.state === "COMPLETED" ? "COMPLETED" : current.state === "FINALIZING" ? "FINALIZING" : "CANCELLED",
-        });
-      }
-    }
+          authorityTuple: {
+            authorityDigest,
+            repositoryId: input.tree.repositoryId,
+            pullRequestNumber: input.tree.pullRequestNumber,
+            headSha: input.tree.headSha,
+            baseSha: input.tree.baseSha,
+            presetId: input.tree.presetId,
+            reviewConfigId: input.tree.reviewConfigId,
+            ...(input.tree.policyDigest === undefined ? {} : { policyDigest: input.tree.policyDigest }),
+          },
+          snapshotDigest: input.snapshot.digest,
+          readOnlyWorktreePath: input.worktreePath,
+          readOnlyFactsPath: input.factsPath,
+          writableSdkStatePath: sessionRoot,
+          brokerFd: REVIEW_SESSION_BROKER_FD,
+          limits: input.limits ?? GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2,
+          ...(input.bwrapPath === undefined ? {} : { bwrapPath: input.bwrapPath }),
+          workerPath: input.workerBundle?.entryPath ?? input.workerPath,
+          ...(workerRootPath === undefined ? {} : { workerRootPath }),
+          runtimePaths: [resolveGjcProductionBunPath(), "/usr", "/bin", "/lib", "/lib64"],
+          workerArgs: [JSON.stringify(sessionInput)],
+          ...(input.spawn === undefined ? {} : { spawn: input.spawn }),
+          brokerLifecycle,
+          ...(launchSignal === undefined ? {} : { signal: launchSignal }),
+          timeoutMs: input.timeoutMs ?? GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2.treeLifetimeMs,
+        },
+        input.spawn,
+      );
+      return {
+        treeId: input.tree.id,
+        sessionBindingId: binding.sessionBindingId,
+        attemptId: binding.attemptId,
+        role,
+        ...(lane === undefined ? { phase: phase! } : { lane }),
+        sdkSessionId: sdkSessionIdObserved,
+        sdkSessionPath,
+        ...(acceptedArtifactDigest === undefined ? {} : { artifactDigest: acceptedArtifactDigest }),
+        ...(acceptedDocument === undefined ? {} : { document: acceptedDocument }),
+        exitCode: result.exitCode,
+        cancelled: result.cancelled,
+      };
     } finally {
-      if (typeof endpoint === "number") {
-        try {
-          closeSync(endpoint);
-        } catch {}
-      } else endpoint.close?.();
-      brokerFd = undefined;
+      if (childPid !== undefined) input.onWorkerExited?.(childPid);
     }
   };
 
-  let result: Awaited<ReturnType<typeof runGjcReviewTreeSandbox>>;
-  try {
-    // Fact staging is writable host work; verify again at the execution fence.
-    await verifyGjcProductionTreeWorkerBundle(workerBundle);
-    if (
-      input.custody?.expectedStateDigest !== undefined &&
-      (await digestPrivateGjcSdkState(statePath, input.custody.masterSessionId)) !== input.custody.expectedStateDigest
-    )
-      throw new Error("repair SDK state changed at the execution fence");
-    result = await runGjcReviewTreeSandbox({
-      treeId: input.tree.id,
-      authorityTuple: {
-        authorityDigest: input.tree.authorityDigest,
-        repositoryId: input.tree.repositoryId,
-        pullRequestNumber: input.tree.pullRequestNumber,
-        headSha: input.tree.headSha,
-        baseSha: input.tree.baseSha,
-        presetId: input.tree.presetId,
-        reviewConfigId: input.tree.reviewConfigId,
-        ...(input.tree.policyDigest === undefined ? {} : { policyDigest: input.tree.policyDigest }),
-      },
-      snapshotDigest: input.tree.snapshotDigest,
-      readOnlyWorktreePath: input.worktreePath,
-      readOnlyFactsPath: input.factsPath,
-      writableSdkStatePath: statePath,
-      brokerFd: 3,
-      limits: input.limits ?? {},
-      workerPath: workerBundle.entryPath,
-      workerRootPath: workerBundle.rootPath,
-      bwrapPath: input.bwrapPath,
-      runtimePaths: [productionBunPath, "/usr", "/bin", "/lib", "/lib64"],
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-      timeoutMs: Math.min(
-        input.timeoutMs ?? input.limits?.treeLifetimeMs ?? GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2.treeLifetimeMs,
-        input.limits?.treeLifetimeMs ?? GJC_REVIEW_TREE_PROTOCOL_HARD_LIMITS_V2.treeLifetimeMs,
-      ),
-      ...(input.spawn === undefined ? {} : { spawn: input.spawn }),
-      brokerLifecycle: async (child) => {
-        try {
-          await brokerLifecycle(child);
-        } finally {
-          for (const aborter of modelAborters.values()) aborter.abort();
-          await Promise.allSettled([...modelTasks]);
-        }
-      },
-    });
-    const postWorker = recover();
-    if (
-      postWorker.acceptedArtifacts.length === REVIEW_TREE_LANES_V2.length &&
-      postWorker.acceptedAdjudicationDigest === undefined &&
-      postWorker.engineBindingDigest !== undefined &&
-      postWorker.rawEvidenceDigest !== undefined &&
-      postWorker.receiptLedgerDigest !== undefined &&
-      postWorker.validatedFindingsDigest !== undefined
-    ) {
-      const adjudication = input.repositories.allocateReviewTreeAdjudicationV1({
-        treeId: input.tree.id,
-        leaseToken,
-        leaseEpoch,
-        engineBindingDigest: postWorker.engineBindingDigest,
-        rawEvidenceDigest: postWorker.rawEvidenceDigest,
-        receiptLedgerDigest: postWorker.receiptLedgerDigest,
-        validatedFindingsDigest: postWorker.validatedFindingsDigest,
-      });
-      const request = input.repositories.readReviewTreeAdjudicationRequestV1(input.tree.id, adjudication.id);
-      if (request.validatedFindings.length === 0) {
-        const adjudications: readonly FindingAdjudicationV1[] = [];
-        const candidateJson = adjudicationsJson(adjudications);
-        const candidateDigest = sha256Hex(canonicalizeJson(candidateJson));
-        const accepted = acceptFindingAdjudicationsV1(request.validatedFindings, adjudications);
-        const acceptedAdjudicationDigest = sha256Hex(
-          canonicalizeJson({
-            schemaVersion: 1,
-            treeId: input.tree.id,
-            engineBindingDigest: adjudication.engineBindingDigest,
-            rawEvidenceDigest: adjudication.rawEvidenceDigest,
-            receiptLedgerDigest: adjudication.receiptLedgerDigest,
-            validatedFindingsDigest: adjudication.validatedFindingsDigest,
-            candidateDigest,
-            adjudications: candidateJson,
-          }),
-        );
-        const finalEvidenceDigest = reviewFinalEvidenceDigestV2(
-          input.tree.id,
-          adjudication.engineBindingDigest,
-          accepted.finalFindings,
-        );
-        input.repositories.acceptReviewTreeAdjudicationV1({
+  const runSession = async (
+    request: Parameters<Repositories["allocateReviewSessionBinding"]>[0],
+  ): Promise<IndependentSessionOutcome> => {
+    let binding = input.repositories.allocateReviewSessionBinding(request);
+    for (;;) {
+      if (binding.state === "FAILED") {
+        const replacement = input.repositories.retryReviewSessionBinding({
           treeId: input.tree.id,
-          leaseToken,
-          leaseEpoch,
-          adjudicationAttemptId: adjudication.id,
-          engineBindingDigest: adjudication.engineBindingDigest,
-          rawEvidenceDigest: adjudication.rawEvidenceDigest,
-          receiptLedgerDigest: adjudication.receiptLedgerDigest,
-          validatedFindingsDigest: adjudication.validatedFindingsDigest,
-          adjudications,
-          candidateDigest,
-          finalFindings: accepted.finalFindings,
-          finalEvidenceDigest,
-          acceptedAdjudicationDigest,
+          sessionBindingId: binding.sessionBindingId,
+          treeLeaseToken,
+          treeLeaseEpoch,
+          leaseToken: binding.leaseToken,
+          leaseEpoch: binding.leaseEpoch,
         });
+        if (replacement === undefined)
+          return {
+            treeId: input.tree.id,
+            sessionBindingId: binding.sessionBindingId,
+            attemptId: binding.attemptId,
+            role: binding.role,
+            ...(binding.lane === undefined ? { phase: binding.phase! } : { lane: binding.lane }),
+            sdkSessionId: binding.sdkSessionId,
+            sdkSessionPath: resolve(stateRoot, "sessions", `${binding.sessionBindingId}-${binding.attempt}`),
+            exitCode: 1,
+            cancelled: false,
+            ...(binding.failureClass === undefined ? {} : { failureClass: binding.failureClass }),
+          };
+        binding = replacement;
+        continue;
+      }
+      if (binding.state === "SUCCEEDED" && binding.artifactDigest !== undefined) {
+        const document =
+          binding.role === "LANE"
+            ? input.repositories.getAcceptedLaneReviewDocument(input.tree.id, binding.lane!)
+            : input.repositories.getAcceptedWrapUpDocument(input.tree.id, binding.phase!);
+        if (document === undefined) throw new Error("successful review session binding has no accepted document");
+        return {
+          treeId: input.tree.id,
+          sessionBindingId: binding.sessionBindingId,
+          attemptId: binding.attemptId,
+          role: binding.role,
+          ...(binding.lane === undefined ? { phase: binding.phase! } : { lane: binding.lane }),
+          sdkSessionId: binding.sdkSessionId,
+          sdkSessionPath: resolve(stateRoot, "sessions", `${binding.sessionBindingId}-${binding.attempt}`),
+          artifactDigest: binding.artifactDigest,
+          document,
+          exitCode: 0,
+          cancelled: false,
+        };
+      }
+      try {
+        binding = input.repositories.startReviewSessionBinding({
+          treeId: input.tree.id,
+          sessionBindingId: binding.sessionBindingId,
+          treeLeaseToken,
+          treeLeaseEpoch,
+          leaseToken: binding.leaseToken,
+          leaseEpoch: binding.leaseEpoch,
+        });
+      } catch (error) {
+        const raced = input.repositories.getReviewSessionBinding(binding.sessionBindingId);
+        if (raced?.state !== "SUCCEEDED" || raced.artifactDigest === undefined) throw error;
+        binding = raced;
+        continue;
+      }
+      input.repositories.appendAudit(
+        input.tree.repositoryId,
+        "review.independent.session_started",
+        binding.sessionBindingId,
+        {
+          treeId: input.tree.id,
+          role: binding.role,
+          ...(binding.lane === undefined ? { phase: binding.phase! } : { lane: binding.lane }),
+          attempt: binding.attempt,
+        },
+      );
+      try {
+        const outcome = await runSessionAttempt(binding);
+        input.repositories.appendAudit(
+          input.tree.repositoryId,
+          "review.independent.session_finished",
+          binding.sessionBindingId,
+          {
+            treeId: input.tree.id,
+            role: binding.role,
+            status: outcome.exitCode === 0 && !outcome.cancelled ? "SUCCEEDED" : "FAILED",
+            ...(outcome.artifactDigest === undefined ? {} : { artifactDigest: outcome.artifactDigest }),
+          },
+        );
+        return outcome;
+      } catch (error) {
+        const checkpointed = input.repositories.getReviewSessionBinding(binding.sessionBindingId);
+        if (checkpointed?.state === "SUCCEEDED" && checkpointed.artifactDigest !== undefined) {
+          const document =
+            checkpointed.role === "LANE"
+              ? input.repositories.getAcceptedLaneReviewDocument(input.tree.id, checkpointed.lane!)
+              : input.repositories.getAcceptedWrapUpDocument(input.tree.id, checkpointed.phase!);
+          if (document !== undefined)
+            return {
+              treeId: input.tree.id,
+              sessionBindingId: checkpointed.sessionBindingId,
+              attemptId: checkpointed.attemptId,
+              role: checkpointed.role,
+              ...(checkpointed.lane === undefined ? { phase: checkpointed.phase! } : { lane: checkpointed.lane }),
+              sdkSessionId: checkpointed.sdkSessionId,
+              sdkSessionPath: resolve(
+                stateRoot,
+                "sessions",
+                `${checkpointed.sessionBindingId}-${checkpointed.attempt}`,
+              ),
+              artifactDigest: checkpointed.artifactDigest,
+              document,
+              exitCode: 0,
+              cancelled: false,
+            };
+        }
+        const failureMessage = error instanceof Error ? error.message : "independent_session_failed";
+        let failed: ReviewSessionBinding;
+        try {
+          failed = input.repositories.failReviewSessionBinding({
+            treeId: input.tree.id,
+            sessionBindingId: binding.sessionBindingId,
+            treeLeaseToken,
+            treeLeaseEpoch,
+            leaseToken: binding.leaseToken,
+            leaseEpoch: binding.leaseEpoch,
+            status: "FAILED",
+            failureClass: failureMessage.slice(0, 256),
+          });
+        } catch (failureError) {
+          const raced = input.repositories.getReviewSessionBinding(binding.sessionBindingId);
+          if (raced?.state !== "SUCCEEDED" || raced.artifactDigest === undefined) throw failureError;
+          const document =
+            raced.role === "LANE"
+              ? input.repositories.getAcceptedLaneReviewDocument(input.tree.id, raced.lane!)
+              : input.repositories.getAcceptedWrapUpDocument(input.tree.id, raced.phase!);
+          if (document === undefined) throw failureError;
+          return {
+            treeId: input.tree.id,
+            sessionBindingId: raced.sessionBindingId,
+            attemptId: raced.attemptId,
+            role: raced.role,
+            ...(raced.lane === undefined ? { phase: raced.phase! } : { lane: raced.lane }),
+            sdkSessionId: raced.sdkSessionId,
+            sdkSessionPath: resolve(stateRoot, "sessions", `${raced.sessionBindingId}-${raced.attempt}`),
+            artifactDigest: raced.artifactDigest,
+            document,
+            exitCode: 0,
+            cancelled: false,
+          };
+        }
+        const retryable = /(?:process_lost|timed? out|timeout|ECONNRESET|connection reset|lease_expired|ended without one accepted review document|worker arguments are invalid|not valid JSON|review document proposal|normalized finding|normalization must|must be a SHA-256 digest|source evidence|receipt digest must|fact path|path (?:is )?unavailable)/i.test(
+          failureMessage,
+        );
+        const replacement =
+          failed.state === "FAILED" && retryable
+            ? input.repositories.retryReviewSessionBinding({
+                treeId: input.tree.id,
+                sessionBindingId: failed.sessionBindingId,
+                treeLeaseToken,
+                treeLeaseEpoch,
+                leaseToken: binding.leaseToken,
+                leaseEpoch: binding.leaseEpoch,
+              })
+            : undefined;
+        if (replacement === undefined)
+          return {
+            treeId: input.tree.id,
+            sessionBindingId: failed.sessionBindingId,
+            attemptId: failed.attemptId,
+            role: failed.role,
+            ...(failed.lane === undefined ? { phase: failed.phase! } : { lane: failed.lane }),
+            sdkSessionId: failed.sdkSessionId,
+            sdkSessionPath: resolve(stateRoot, "sessions", `${failed.sessionBindingId}-${failed.attempt}`),
+            exitCode: 1,
+            cancelled: false,
+            ...(failed.failureClass === undefined ? {} : { failureClass: failed.failureClass }),
+          };
+        binding = replacement;
       }
     }
-    const acceptedAuthority = recover();
-    if (
-      acceptedAuthority.acceptedAdjudicationDigest !== undefined &&
-      acceptedAuthority.finalEvidenceDigest !== undefined &&
-      (acceptedAuthority.tree.state === "SYNTHESIS_READY" || acceptedAuthority.tree.state === "SYNTHESIZING")
-    ) {
-      const synthesis =
-        acceptedAuthority.synthesis?.state === "SUBMITTED"
-          ? { id: acceptedAuthority.synthesis.id }
-          : input.repositories.allocateReviewTreeSynthesisV2(input.tree.id, leaseToken, leaseEpoch);
-      const hostCandidate = input.repositories.reviewTreeSynthesisCandidateV2(input.tree.id);
-      const hostCandidateDigest = sha256Hex(canonicalizeJson(hostCandidate as unknown as JsonValue));
-      input.repositories.submitReviewTreeSynthesisV2({
-        treeId: input.tree.id,
-        synthesisAttemptId: synthesis.id,
-        candidate: hostCandidate,
-        candidateDigest: hostCandidateDigest,
-        leaseToken,
-        leaseEpoch,
-      });
-      const sealed = input.repositories.acceptReviewTreeSynthesisV2({
-        treeId: input.tree.id,
-        synthesisAttemptId: synthesis.id,
-        candidate: hostCandidate,
-        candidateDigest: hostCandidateDigest,
-        acceptedSynthesisDigest: hostCandidateDigest,
-        evidenceEpoch: input.evidenceEpoch,
-        ...(input.requestEpoch === undefined ? {} : { requestEpoch: input.requestEpoch }),
-        ...(input.ciFingerprint === undefined ? {} : { ciFingerprint: input.ciFingerprint }),
-        ...(input.descriptionIdentity === undefined
-          ? {}
-          : { descriptionIdentity: input.descriptionIdentity as unknown as JsonValue }),
-        actionKey: `tree-seal:v2:${input.tree.id}:${hostCandidateDigest}`,
-        leaseToken,
-        leaseEpoch,
-      });
-      candidate = hostCandidate;
-      acceptedSynthesisDigest = sealed.acceptedSynthesisDigest;
-      publicationIntentId = sealed.publicationIntentId;
-    }
-    await reconcileExit(result.exitCode, {
-      exitCode: result.exitCode,
-      cancelled: result.cancelled,
-      observedExit: result.observedExit,
-    });
-  } catch (error) {
-    const exitCode = error instanceof GjcReviewTreeSandboxLifecycleError ? error.exitCode : -1;
-    const lifecycleMessage =
-      error instanceof GjcReviewTreeSandboxLifecycleError
-        ? error.lifecycleError instanceof Error
-          ? error.lifecycleError.message
-          : String(error.lifecycleError)
-        : undefined;
-    await reconcileExit(
-      exitCode,
-      { error: error instanceof Error ? error.message : String(error) },
-      nativeLifecycleFailureRequiresOwnerConfirmation(lifecycleMessage),
-    );
-    if (reconciliation?.kind === "owner_confirmation") {
-      const finalTree = input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree;
-      return {
-        tree: finalTree,
-        recovery: input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id),
-        ...(masterSessionId === undefined ? {} : { masterSessionId }),
-        masterSessionFile,
-        ...(reconciliation === undefined ? {} : { reconciliation }),
-        exitCode,
-      };
-    }
-    throw error;
-  } finally {
-    observed("control", 1, "worker_exit", {
-      ...(workerPid === undefined ? {} : { pid: workerPid }),
-      reconciled: reconciliation?.kind ?? "unfenced",
-    });
-    if (workerPid !== undefined) input.onWorkerExited?.(workerPid);
-  }
-  if (result.exitCode !== 0 && reconciliation?.kind !== "owner_confirmation")
-    throw new Error(`native review tree worker exited with code ${result.exitCode}: ${result.stderr}`);
-  if (
-    input.custody !== undefined &&
-    (reconciliation === undefined ||
-      !["terminal_completed", "publication_fenced", "continuation_assigned", "owner_confirmation"].includes(
-        reconciliation.kind,
-      ))
-  )
-    throw new Error(
-      `native review tree worker exited without a durable terminal reconciliation: ${reconciliation?.kind ?? "missing"}`,
-    );
-  const finalTree = input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree;
-  return {
-    tree: finalTree,
-    recovery: input.repositories.readReviewTreeRecoverySnapshotV2(input.tree.id),
-    ...(masterSessionId === undefined ? {} : { masterSessionId }),
-    masterSessionFile,
-    ...(candidate === undefined ? {} : { candidate }),
-    ...(acceptedSynthesisDigest === undefined ? {} : { acceptedSynthesisDigest }),
-    ...(publicationIntentId === undefined ? {} : { publicationIntentId }),
-    ...(reconciliation === undefined ? {} : { reconciliation }),
-    exitCode: result.exitCode,
   };
+
+  const baseRequest = {
+    treeId: input.tree.id,
+    treeLeaseToken,
+    treeLeaseEpoch,
+    repositoryId: input.tree.repositoryId,
+    pullRequestNumber: input.tree.pullRequestNumber,
+    headSha: input.tree.headSha,
+    baseSha: input.tree.baseSha,
+    snapshotDigest: input.snapshot.digest,
+    engineBindingDigest,
+    ...(input.timeoutMs === undefined ? {} : { leaseMs: input.timeoutMs }),
+  } as const;
+  const laneRequests = INDEPENDENT_LANES.map((lane) => ({
+    ...baseRequest,
+    role: "LANE" as const,
+    lane,
+    statePathDigest: independentDigest({ treeId: input.tree.id, role: "LANE", lane }),
+    promptDigest: LANE_REVIEW_PROMPT_DIGEST,
+    inputSetDigest: independentDigest({ treeId: input.tree.id, snapshotDigest: input.snapshot.digest, lane }),
+  }));
+  const summaryRequest = {
+    ...baseRequest,
+    role: "WRAPUP" as const,
+    phase: "SUMMARY" as const,
+    statePathDigest: independentDigest({ treeId: input.tree.id, role: "WRAPUP", phase: "SUMMARY" }),
+    promptDigest: WRAP_UP_PROMPT_DIGEST,
+    inputSetDigest: independentDigest({
+      treeId: input.tree.id,
+      snapshotDigest: input.snapshot.digest,
+      phase: "SUMMARY",
+    }),
+  };
+  const sessions = await Promise.all([
+    ...laneRequests.map((request) => runSession(request)),
+    runSession(summaryRequest),
+  ]);
+  const lanes = sessions.filter(
+    (session): session is IndependentSessionOutcome & { readonly role: "LANE"; readonly lane: IndependentLane } =>
+      session.role === "LANE" && session.lane !== undefined,
+  );
+  const summary = sessions.find((session) => session.role === "WRAPUP" && session.phase === "SUMMARY");
+  if (
+    lanes.length !== INDEPENDENT_LANES.length ||
+    lanes.some((lane) => lane.document === undefined) ||
+    summary?.document === undefined
+  ) {
+    throw new Error("independent review tree lacks five accepted lanes and a summary");
+  }
+  const normalizeInputSet = independentDigest({
+    summaryArtifactDigest: summary.artifactDigest!,
+    laneArtifactDigests: Object.fromEntries(
+      lanes.map((lane) => [lane.lane, lane.artifactDigest]),
+    ) as unknown as JsonValue,
+  });
+  const normalizeRequest = {
+    ...baseRequest,
+    role: "WRAPUP" as const,
+    phase: "NORMALIZE" as const,
+    statePathDigest: independentDigest({ treeId: input.tree.id, role: "WRAPUP", phase: "NORMALIZE" }),
+    promptDigest: WRAP_UP_PROMPT_DIGEST,
+    inputSetDigest: normalizeInputSet,
+  };
+  const normalized = await runSession(normalizeRequest);
+  if (
+    normalized.document === undefined ||
+    !("phase" in normalized.document) ||
+    normalized.document.phase !== "NORMALIZE" ||
+    normalized.artifactDigest === undefined
+  )
+    throw new Error("independent normalization did not produce a document");
+  const normalizedDocument = normalized.document as NormalizedReviewDocument;
+  const finalEvidenceDigest = reviewFinalEvidenceDigestV2(
+    input.tree.id,
+    engineBindingDigest,
+    normalizedDocument.normalizedFindings,
+  );
+  if (finalEvidenceDigest !== normalizedDocument.finalEvidenceDigest)
+    throw new Error("host final evidence digest does not match normalized document");
+  const verdict = deriveFinalVerdictV1(normalizedDocument.normalizedFindings);
+  const recovery = {
+    schemaVersion: 2,
+    tree: input.tree,
+    acceptedArtifacts: [],
+    currentAttempts: [],
+    remainingAttempts: { A1: 0, A2: 0, A3: 0, A4: 0, A5: 0 },
+    synthesis: null,
+    publication: null,
+    lastDurableSequences: [],
+    engineBindingDigest,
+    finalEvidenceDigest,
+  } as unknown as TreeRecoverySnapshotV2;
+  return {
+    tree: input.repositories.readReviewAgentTreeV2(input.tree.id) ?? input.tree,
+    recovery,
+    independentSessions: Object.freeze([...sessions, normalized]),
+    normalizedDocument,
+    finalFindings: normalizedDocument.normalizedFindings,
+    verdict: verdict.overall,
+    acceptedSynthesisDigest: normalized.artifactDigest,
+    exitCode: 0,
+  };
+}
+
+/** Launches independently bound lane and wrap-up sessions for one exact-head tree. */
+export async function runGjcProductionTree(
+  input: GjcProductionTreeLauncherInput,
+): Promise<GjcProductionTreeLauncherResult> {
+  return runIndependentProductionTree(input);
 }
 
 export const createGjcProductionTreeLauncher = runGjcProductionTree;

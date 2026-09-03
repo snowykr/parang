@@ -1,393 +1,216 @@
 import { describe, expect, test } from "bun:test";
-import { canonicalizeJson } from "../src/contracts/canonical.js";
+
 import {
-  ATTEMPT_DESCRIPTOR_MAX_BYTES_V2,
-  encodeAttemptDescriptorV2,
-  encodeReviewTreeFrameV2,
-  GJC_REVIEW_TREE_PROTOCOL_BINDING_V2,
-  GjcReviewTreeProtocolError,
-  GjcReviewTreeProtocolV2,
-  parseReviewTreeFrameV2,
-  type ReviewTreeModelRequestFrameV2,
-  ReviewTreeProtocolSequencerV2,
+  encodeReviewSessionFrame,
+  parseReviewSessionFrame,
+  REVIEW_SESSION_FRAME_HEADER_BYTES,
+  REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES,
+  REVIEW_SESSION_MAX_FRAME_BYTES,
+  REVIEW_SESSION_PROTOCOL_BINDING,
+  REVIEW_SESSION_PROTOCOL_LIMITS,
+  type ReviewSessionChallengeFrame,
+  type ReviewSessionModelEventFrame,
+  ReviewSessionProtocol,
+  ReviewSessionProtocolError,
+  type ReviewSessionProtocolOptions,
 } from "../src/providers/gjc-review-tree-protocol.js";
-import { type AttemptDescriptorV2, withAttemptDescriptorV2Digest } from "../src/storage/repository-types.js";
 
-const treeId = "tree-1";
-const connectionId = "connection-1";
-const authorityDigest = "a".repeat(64);
-const snapshotDigest = "b".repeat(64);
-const masterSessionId = "master-session";
+const DIGEST = "a".repeat(64);
+const SNAPSHOT = "b".repeat(64);
+const AUTHORITY = "c".repeat(64);
 
-function descriptor(lane: AttemptDescriptorV2["lane"] = "A1"): AttemptDescriptorV2 {
-  return withAttemptDescriptorV2Digest({
-    schemaVersion: 2,
-    treeAuthorityId: treeId,
-    lane,
-    attemptId: `${lane}-attempt`,
-    attempt: 1,
-    maxAttempts: 2,
-    launchNonce: `${lane}-launch`,
-    checkpointKey: `${lane}-checkpoint`,
-    leaseEpoch: 1,
-    snapshotDigest,
-    expiresAt: "2026-08-27T00:00:00.000Z",
-  });
-}
-function childModel(sequence = 0, lane: "A1" | "A2" | "A3" | "A4" | "A5" = "A1"): ReviewTreeModelRequestFrameV2 {
+function options(overrides: Partial<ReviewSessionProtocolOptions> = {}): ReviewSessionProtocolOptions {
   return {
-    version: 2,
-    type: "model_request",
-    treeAuthorityId: treeId,
-    connectionId,
+    treeId: "tree-1",
+    sessionBindingId: "binding-1",
+    attemptId: "attempt-1",
+    descriptorDigest: DIGEST,
+    role: "LANE",
+    lane: "A1",
+    connectionId: "connection-1",
     connectionEpoch: 1,
-    streamId: lane,
-    sequence,
-    sdkMasterSessionId: masterSessionId,
-    requestId: `${lane}-request`,
-    role: lane,
-    lane,
-    attemptId: `${lane}-attempt`,
-    childSessionId: `${lane}-session`,
-    taskId: `${lane}-task`,
-    descriptorDigest: descriptor(lane).descriptorDigest,
-    context: { exactHead: snapshotDigest },
-    maxTokens: 128,
+    sdkSessionId: "sdk-1",
+    ...overrides,
   };
 }
 
-describe("review tree protocol v2", () => {
-  test("binds the executable frame parser and route sequencer implementation", () => {
-    expect(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2.implementationDigest).toMatch(/^[0-9a-f]{64}$/);
+function event(protocol: ReviewSessionProtocol, sequence = 0): ReviewSessionModelEventFrame {
+  return {
+    ...protocol.frameHeader("model_event"),
+    type: "model_event",
+    sequence,
+    requestId: `request-${sequence}`,
+    event: { type: "text_delta", text: "evidence" },
+    eventSequence: sequence,
+  } as ReviewSessionModelEventFrame;
+}
+
+function challenge(protocol: ReviewSessionProtocol): ReviewSessionChallengeFrame {
+  return {
+    ...protocol.frameHeader("challenge", undefined),
+    type: "challenge",
+    sequence: 0,
+    snapshotDigest: SNAPSHOT,
+    authorityDigest: AUTHORITY,
+    nonce: DIGEST,
+  };
+}
+
+describe("ReviewSessionProtocol", () => {
+  test("publishes one canonical independent-session binding with the current frame limits", () => {
+    expect(REVIEW_SESSION_PROTOCOL_BINDING).toMatchObject({
+      schemaVersion: 1,
+      frameVersion: 1,
+      roles: ["LANE", "WRAPUP"],
+      phases: ["SUMMARY", "NORMALIZE"],
+      fd: 3,
+    });
+    expect(REVIEW_SESSION_PROTOCOL_BINDING.implementationDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(REVIEW_SESSION_PROTOCOL_LIMITS.maxFrameBytes).toBe(REVIEW_SESSION_MAX_FRAME_BYTES);
+    expect(REVIEW_SESSION_FRAME_HEADER_BYTES).toBe(4);
   });
 
-  test("keeps storage descriptor bytes canonical and enforces the 4 KiB cap", () => {
-    const value = descriptor();
-    const bytes = encodeAttemptDescriptorV2(value);
-    expect(bytes.byteLength).toBeLessThanOrEqual(ATTEMPT_DESCRIPTOR_MAX_BYTES_V2);
-    expect(new TextDecoder().decode(bytes)).toBe(
-      canonicalizeJson({
-        schemaVersion: 2,
-        treeAuthorityId: treeId,
-        lane: "A1",
-        attemptId: "A1-attempt",
-        attempt: 1,
-        maxAttempts: 2,
-        launchNonce: "A1-launch",
-        checkpointKey: "A1-checkpoint",
-        leaseEpoch: 1,
-        snapshotDigest,
-        expiresAt: "2026-08-27T00:00:00.000Z",
-      }),
+  test("round-trips a lane application frame with immutable identity and sequence", () => {
+    const protocol = new ReviewSessionProtocol(options());
+    const encoded = protocol.encode(event(protocol));
+    expect(new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getUint32(0)).toBe(
+      encoded.byteLength - REVIEW_SESSION_FRAME_HEADER_BYTES,
     );
-  });
-
-  test("round-trips a mixed A1-A5 multiplex with independent stream sequence", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    for (const [index, lane] of (["A1", "A2", "A3", "A4", "A5"] as const).entries()) {
-      const frame = childModel(0, lane);
-      sequencer.registerStreamRoute({
-        lane,
-        attemptId: `${lane}-attempt`,
-        childSessionId: `${lane}-session`,
-        taskId: `${lane}-task`,
-        descriptorDigest: descriptor(lane).descriptorDigest,
-      });
-      const encoded = encodeReviewTreeFrameV2(frame);
-      expect(parseReviewTreeFrameV2(encoded).streamId).toBe(lane);
-      expect(sequencer.send(frame).byteLength).toBeGreaterThan(4);
-      expect(sequencer.accept(encoded).sequence).toBe(0);
-      expect(index).toBeGreaterThanOrEqual(0);
-    }
-  });
-
-  test("keeps child model responses on the descriptor-bound lane stream", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    sequencer.registerStreamRoute({
-      lane: "A1",
-      attemptId: "A1-attempt",
-      childSessionId: "A1-session",
-      taskId: "A1-task",
-      descriptorDigest: descriptor("A1").descriptorDigest,
-    });
-    const event = {
-      version: 2,
+    expect(parseReviewSessionFrame(encoded)).toEqual(event(protocol));
+    expect(protocol.accept(encoded)).toMatchObject({
       type: "model_event",
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      streamId: "A1",
+      treeId: "tree-1",
+      sessionBindingId: "binding-1",
+      attemptId: "attempt-1",
+      descriptorDigest: DIGEST,
+      lane: "A1",
+      sdkSessionId: "sdk-1",
       sequence: 0,
-      sdkMasterSessionId: masterSessionId,
-      requestId: "A1-request",
-      event: { type: "start" },
-      eventSequence: 0,
-    } as const;
-    const end = {
-      version: 2,
-      type: "model_end",
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      streamId: "A1",
+    });
+  });
+
+  test("binds challenge and exact nonce response before SDK identity is known", () => {
+    const { sdkSessionId: _sdkSessionId, ...withoutSdkIdentity } = options();
+    const protocol = new ReviewSessionProtocol(withoutSdkIdentity);
+    const challengeBytes = protocol.encode(challenge(protocol));
+    const parsed = parseReviewSessionFrame(challengeBytes);
+    expect(parsed).toMatchObject({ type: "challenge", snapshotDigest: SNAPSHOT, authorityDigest: AUTHORITY });
+    if (parsed.type !== "challenge") throw new Error("challenge did not parse");
+    const response = ReviewSessionProtocol.challengeResponse(parsed);
+    expect(response).toMatchObject({
+      type: "challenge_response",
       sequence: 1,
-      sdkMasterSessionId: masterSessionId,
-      requestId: "A1-request",
-      reason: "stop",
-    } as const;
-    expect(sequencer.accept(encodeReviewTreeFrameV2(event))).toMatchObject({ type: "model_event", streamId: "A1" });
-    expect(sequencer.accept(encodeReviewTreeFrameV2(end))).toMatchObject({ type: "model_end", streamId: "A1" });
-  });
-
-  test("rejects child-stream response traffic before route registration", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    const event = {
-      version: 2,
-      type: "model_event",
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      streamId: "A1",
-      sequence: 0,
-      sdkMasterSessionId: masterSessionId,
-      requestId: "A1-request",
-      event: { type: "start" },
-      eventSequence: 0,
-    } as const;
-    expect(() => sequencer.accept(encodeReviewTreeFrameV2(event))).toThrow(/no registered route/);
-  });
-
-  test("replaces one lane route only for a new attempt descriptor", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    const first = descriptor("A1");
-    sequencer.registerStreamRoute({
+      nonce: DIGEST,
+      treeId: "tree-1",
+      sessionBindingId: "binding-1",
       lane: "A1",
-      attemptId: first.attemptId,
-      childSessionId: "sdk:0-A1",
-      taskId: "0-A1",
-      descriptorDigest: first.descriptorDigest,
     });
-    expect(() =>
-      sequencer.replaceStreamRoute({
-        lane: "A1",
-        attemptId: first.attemptId,
-        childSessionId: "sdk:5-A1",
-        taskId: "5-A1",
-        descriptorDigest: first.descriptorDigest,
-      }),
-    ).toThrow(/new attempt descriptor/);
-    const replacement = withAttemptDescriptorV2Digest({
-      schemaVersion: 2,
-      treeAuthorityId: treeId,
-      lane: "A1",
-      attemptId: "A1-attempt-2",
-      attempt: 2,
-      maxAttempts: 2,
-      launchNonce: "A1-launch-2",
-      checkpointKey: "A1-checkpoint-2",
-      leaseEpoch: 1,
-      snapshotDigest,
-      expiresAt: "2026-08-27T00:05:00.000Z",
-    });
-    expect(() =>
-      sequencer.replaceStreamRoute({
-        lane: "A1",
-        attemptId: replacement.attemptId,
-        childSessionId: "sdk:5-A1",
-        taskId: "5-A1",
-        descriptorDigest: replacement.descriptorDigest,
-      }),
-    ).not.toThrow();
+    expect(parseReviewSessionFrame(encodeReviewSessionFrame(response))).toEqual(response);
   });
 
-  test("accepts opaque canonical SDK session identities but rejects identity conflation", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    const opaqueSessionId = '["subagent-canonical","production-master","3-A4"]';
-    expect(() =>
-      sequencer.registerStreamRoute({
-        lane: "A4",
-        attemptId: "A4-attempt",
-        childSessionId: opaqueSessionId,
-        taskId: "3-A4",
-        descriptorDigest: descriptor("A4").descriptorDigest,
-      }),
-    ).not.toThrow();
-    expect(() =>
-      new ReviewTreeProtocolSequencerV2({
-        treeAuthorityId: treeId,
-        connectionId,
-        connectionEpoch: 1,
-      }).registerStreamRoute({
-        lane: "A1",
-        attemptId: "A1-attempt",
-        childSessionId: "same-id",
-        taskId: "same-id",
-        descriptorDigest: descriptor("A1").descriptorDigest,
-      }),
-    ).toThrow(/must differ/);
+  test("rejects foreign identity, replay, and closed protocol traffic", () => {
+    const protocol = new ReviewSessionProtocol(options());
+    expect(() => protocol.encode(event(protocol, 1))).toThrow(/outbound sequence/);
+    const first = protocol.encode(event(protocol));
+    protocol.accept(first);
+    expect(() => protocol.accept(first)).toThrow(ReviewSessionProtocolError);
+    expect(() => protocol.accept(encodeReviewSessionFrame({ ...event(protocol, 1), treeId: "foreign" }))).toThrow(
+      /foreign independent session/,
+    );
+    expect(() => encodeReviewSessionFrame({ ...event(protocol), unexpected: true } as never)).toThrow(/not closed/);
+    protocol.close();
+    expect(() => protocol.accept(first)).toThrow(/closed/);
+    expect(() => protocol.encode(event(protocol, 1))).toThrow(/closed/);
   });
 
-  test("rejects child-scoped evidence frames from a foreign registered identity", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    sequencer.registerStreamRoute({
-      lane: "A1",
-      attemptId: "A1-attempt",
-      childSessionId: "sdk:A1",
-      taskId: "1-A1",
-      descriptorDigest: descriptor("A1").descriptorDigest,
-    });
-    const foreignEvidence = {
-      version: 2,
+  test("requires role discriminators and prevents lane/phase conflation", () => {
+    expect(() => new ReviewSessionProtocol({ ...options(), role: "LANE", lane: undefined } as never)).toThrow(/LANE/);
+    expect(() => new ReviewSessionProtocol({ ...options(), role: "LANE", phase: "SUMMARY" })).toThrow(/LANE/);
+    expect(
+      () => new ReviewSessionProtocol({ ...options(), role: "WRAPUP", lane: undefined, phase: undefined } as never),
+    ).toThrow(/WRAPUP/);
+    expect(() =>
+      parseReviewSessionFrame(
+        encodeReviewSessionFrame({
+          ...event(new ReviewSessionProtocol(options())),
+          role: "WRAPUP",
+          phase: "SUMMARY",
+          lane: undefined,
+        } as never),
+      ),
+    ).toThrow(/phase discriminator/);
+    const wrap = new ReviewSessionProtocol({
+      ...options(),
+      role: "WRAPUP",
+      lane: undefined,
+      phase: "SUMMARY",
+    } as never);
+    expect(wrap.frameHeader("model_event")).toMatchObject({ role: "WRAPUP", phase: "SUMMARY" });
+  });
+
+  test("rejects SDK identity mismatches and credential or host-path payloads", () => {
+    const protocol = new ReviewSessionProtocol(options());
+    expect(() =>
+      protocol.accept(encodeReviewSessionFrame({ ...event(protocol), sdkSessionId: "sdk-foreign" })),
+    ).toThrow(/foreign SDK session/);
+    expect(() => encodeReviewSessionFrame({ ...event(protocol), context: { token: "secret" } } as never)).toThrow(
+      /closed/,
+    );
+    expect(() =>
+      encodeReviewSessionFrame({ ...event(protocol), context: { worktreePath: "/host/worktree" } } as never),
+    ).toThrow(/closed/);
+  });
+
+  test("enforces bounded evidence requests and exact diff chunk limits", () => {
+    const protocol = new ReviewSessionProtocol(options());
+    const readDiff = {
+      ...protocol.frameHeader("evidence_read"),
       type: "evidence_read",
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      streamId: "A1",
       sequence: 0,
-      sdkMasterSessionId: masterSessionId,
-      lane: "A1",
-      attemptId: "A1-attempt",
-      childSessionId: "sdk:foreign",
-      taskId: "1-A1",
-      descriptorDigest: descriptor("A1").descriptorDigest,
       requestId: "read-1",
-      operation: "manifest",
+      operation: "read_diff",
+      offset: 0,
+      length: REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES,
     } as const;
-    expect(() => sequencer.accept(encodeReviewTreeFrameV2(foreignEvidence))).toThrow(/registered attempt/);
+    expect(protocol.encode(readDiff as never).byteLength).toBeGreaterThan(REVIEW_SESSION_FRAME_HEADER_BYTES);
+    expect(() =>
+      encodeReviewSessionFrame({ ...readDiff, length: REVIEW_SESSION_MAX_DIFF_CHUNK_BYTES + 1 } as never),
+    ).toThrow(/diff chunk exceeds bound/);
+    expect(() => encodeReviewSessionFrame({ ...readDiff, path: "src/index.ts" } as never)).toThrow(/only read_file/);
+    expect(() => encodeReviewSessionFrame({ ...readDiff, length: 0 } as never)).toThrow(/positive/);
   });
 
-  test("accepts artifact aggregate digests only as an all-or-none acknowledgement triple", () => {
-    const acknowledgement = {
-      version: 2,
-      type: "artifact_ack",
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      streamId: "master",
-      sequence: 0,
-      sdkMasterSessionId: masterSessionId,
-      lane: "A1",
-      attemptId: "A1-attempt",
-      checkpointKey: "A1-checkpoint",
-      artifactDigest: "c".repeat(64),
-    } as const;
-    expect(() => encodeReviewTreeFrameV2(acknowledgement)).not.toThrow();
-    expect(() =>
-      encodeReviewTreeFrameV2({
-        ...acknowledgement,
-        rawEvidenceDigest: "d".repeat(64),
-        receiptLedgerDigest: "e".repeat(64),
-        validatedFindingsDigest: "f".repeat(64),
-      }),
-    ).not.toThrow();
-    expect(() => encodeReviewTreeFrameV2({ ...acknowledgement, rawEvidenceDigest: "d".repeat(64) } as never)).toThrow(
-      /all present or all absent/,
+  test("rejects malformed UTF-8, duplicate JSON keys, and oversized frames", () => {
+    const protocol = new ReviewSessionProtocol(options());
+    const valid = protocol.encode(event(protocol));
+    const duplicate = new TextEncoder().encode(
+      `{"connectionEpoch":1,"connectionId":"connection-1","descriptorDigest":"${DIGEST}","event":{"type":"text_delta","text":"evidence"},"event":{"type":"text_delta","text":"evidence"},"eventSequence":0,"requestId":"request-0","role":"LANE","sdkSessionId":"sdk-1","sequence":0,"sessionBindingId":"binding-1","lane":"A1","attemptId":"attempt-1","treeId":"tree-1","type":"model_event","version":1}`,
     );
+    const framed = new Uint8Array(REVIEW_SESSION_FRAME_HEADER_BYTES + duplicate.byteLength);
+    new DataView(framed.buffer).setUint32(0, duplicate.byteLength);
+    framed.set(duplicate, REVIEW_SESSION_FRAME_HEADER_BYTES);
+    expect(() => parseReviewSessionFrame(framed)).toThrow(/duplicate/);
+    const invalidUtf8 = new Uint8Array(REVIEW_SESSION_FRAME_HEADER_BYTES + 1);
+    new DataView(invalidUtf8.buffer).setUint32(0, 1);
+    invalidUtf8[REVIEW_SESSION_FRAME_HEADER_BYTES] = 0xff;
+    expect(() => parseReviewSessionFrame(invalidUtf8)).toThrow(/UTF-8/);
+    expect(valid.byteLength).toBeGreaterThan(REVIEW_SESSION_FRAME_HEADER_BYTES);
+    const tiny = new ReviewSessionProtocol({ ...options(), limits: { maxFrameBytes: 64 } });
+    expect(() => tiny.encode(event(tiny))).toThrow(/exceeds protocol bound/);
   });
 
-  test("rejects replay, out-of-order, foreign connection and stale epoch frames", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-    });
-    sequencer.registerStreamRoute({
-      lane: "A1",
-      attemptId: "A1-attempt",
-      childSessionId: "A1-session",
-      taskId: "A1-task",
-      descriptorDigest: descriptor("A1").descriptorDigest,
-    });
-    const first = encodeReviewTreeFrameV2(childModel());
-    sequencer.accept(first);
-    expect(() => sequencer.accept(first)).toThrow(GjcReviewTreeProtocolError);
-    expect(() => sequencer.accept(encodeReviewTreeFrameV2(childModel(2)))).toThrow(/sequence/);
-    expect(() =>
-      parseReviewTreeFrameV2(encodeReviewTreeFrameV2({ ...childModel(), connectionId: "foreign" }), {
-        treeAuthorityId: treeId,
-        connectionId,
-      }),
-    ).toThrow(/foreign connection/);
-    expect(() =>
-      parseReviewTreeFrameV2(encodeReviewTreeFrameV2({ ...childModel(), connectionEpoch: 0 }), { connectionEpoch: 1 }),
-    ).toThrow(/stale/);
-  });
-
-  test("challenge binds authority, nonce and limits before SDK master identity", () => {
-    const challenge = GjcReviewTreeProtocolV2.challenge({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      authorityDigest,
-      snapshotDigest,
-    });
-    const parsed = parseReviewTreeFrameV2(encodeReviewTreeFrameV2(challenge));
-    if (parsed.type !== "challenge") throw new Error("challenge did not parse as challenge");
-    const response = GjcReviewTreeProtocolV2.challengeResponse(parsed);
-    GjcReviewTreeProtocolV2.verifyChallengeResponse(parsed, response);
-    expect(response.sequence).toBe(1);
-    expect(() =>
-      GjcReviewTreeProtocolV2.verifyChallengeResponse(parsed, { ...response, nonce: "c".repeat(64) }),
-    ).toThrow(/nonce/);
-  });
-
-  test("closed key and credential/path payload checks fail before routing", () => {
-    expect(() => encodeReviewTreeFrameV2({ ...childModel(), extra: true } as never)).toThrow(/closed/);
-    expect(() => encodeReviewTreeFrameV2({ ...childModel(), context: { token: "secret" } })).toThrow(/credential/);
-    expect(() => encodeReviewTreeFrameV2({ ...childModel(), context: { statePath: "/host/state" } })).toThrow(
-      /host path/,
-    );
-  });
-
-  test("bounded request and event backpressure closes an overflowing stream", () => {
-    const sequencer = new ReviewTreeProtocolSequencerV2({
-      treeAuthorityId: treeId,
-      connectionId,
-      connectionEpoch: 1,
-      sdkMasterSessionId: masterSessionId,
-      limits: { maxFrameBytes: 5_000, maxStreamBufferedBytes: 5_000, maxTreeBufferedBytes: 5_000 },
-    });
-    sequencer.registerStreamRoute({
-      lane: "A1",
-      attemptId: "A1-attempt",
-      childSessionId: "A1-session",
-      taskId: "A1-task",
-      descriptorDigest: descriptor("A1").descriptorDigest,
-    });
-    const frame = encodeReviewTreeFrameV2(childModel());
-    expect(() => sequencer.accept(frame)).not.toThrow();
-    expect(() => sequencer.reserve("A1", 5_000)).toThrow(/buffered/);
-    expect(sequencer.isClosed).toBeTrue();
+  test("closes a session when accepted frames exceed the bounded buffer", () => {
+    const protocol = new ReviewSessionProtocol({ ...options(), limits: { maxFrameBytes: 1_024 } });
+    for (let sequence = 0; sequence < 64; sequence += 1) {
+      const bytes = encodeReviewSessionFrame(event(protocol, sequence), protocol.limits);
+      try {
+        protocol.accept(bytes);
+      } catch (error) {
+        expect(error).toBeInstanceOf(ReviewSessionProtocolError);
+        expect(String(error)).toMatch(/buffered/);
+        return;
+      }
+    }
+    throw new Error("session did not close at the bounded buffer limit");
   });
 });

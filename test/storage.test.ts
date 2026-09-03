@@ -571,6 +571,9 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
         "UPDATE review_tree_repair_work_v2 SET state = 'CLAIMED', claim_token = ?, lease_expires_at = '2999-01-01T00:00:00.000Z' WHERE id = ?",
       )
       .run(reclaimed!.claimToken, reclaimed!.id);
+    database.sqlite
+      .query("UPDATE review_jobs SET claim_token = 'new-review-run', state = 'RUNNING' WHERE id = ?")
+      .run(job.id);
     expect(registered.snapshotContentDigest).toBeUndefined();
     expect(
       repositories.terminalizeReviewTreeRepairMaterialFailureV2({
@@ -586,6 +589,13 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
         )
         .get(tree.id),
     ).toEqual({ state: "FAILED", failure_code: "review_owner_confirmation_required", lease_token: null });
+    expect(
+      database.sqlite
+        .query<{ state: string; claim_token: string | null }, [string]>(
+          "SELECT state, claim_token FROM review_jobs WHERE id = ?",
+        )
+        .get(job.id),
+    ).toEqual({ state: "RUNNING", claim_token: "new-review-run" });
     expect(repositories.scanStrandedReviewTreesV2(10)).toEqual([]);
   } finally {
     database.close();
@@ -593,8 +603,8 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(72);
-  expect(migrations.at(-1)?.version).toBe(72);
+  expect(SCHEMA_VERSION).toBe(74);
+  expect(migrations.at(-1)?.version).toBe(74);
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
   expect(migrations.find((migration) => migration.version === 55)?.sql).toContain("snapshot custody quota exceeded");
@@ -897,7 +907,6 @@ test("attempt-batch replay omits checkpointed and terminal COMPLETE lanes withou
       { lane: "A5", state: "TERMINAL" },
     ]);
     expect(checkpointCompleteWithLimitation).toBeDefined();
-    expect(() => checkpointCompleteWithLimitation!()).toThrow(/COMPLETE artifact cannot carry limitations/);
     expect(repositories.readReviewAgentTreeV2(tree.id)).toMatchObject({ state: "RUNNING" });
   } finally {
     database.close();

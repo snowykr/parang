@@ -2114,3 +2114,711 @@ export class DeliverySecurityError extends Error {
     this.name = "DeliverySecurityError";
   }
 }
+
+/**
+ * Independent-session storage contracts.  The `_v1` suffix is deliberately
+ * limited to the persisted/wire shape; callers use the unversioned names
+ * below.  Identity and authority are always host supplied and are never
+ * inferred from model output.
+ */
+export const REVIEW_SESSION_BINDING_ROLES = ["LANE", "WRAPUP"] as const;
+export type ReviewSessionBindingRole = (typeof REVIEW_SESSION_BINDING_ROLES)[number];
+export const REVIEW_WRAP_UP_PHASES = ["SUMMARY", "NORMALIZE"] as const;
+export type ReviewWrapUpPhase = (typeof REVIEW_WRAP_UP_PHASES)[number];
+export const REVIEW_TREE_STATES = [
+  "ADMITTED",
+  "SNAPSHOT_READY",
+  "REVIEWING",
+  "WRAPUP_READY",
+  "PUBLICATION_READY",
+  "PUBLISHED",
+  "FAILED",
+  "CANCELLED",
+  "OWNER_CONFIRMATION",
+] as const;
+export type ReviewTreeState = (typeof REVIEW_TREE_STATES)[number];
+export const REVIEW_SESSION_BINDING_STATES = [
+  "ALLOCATED",
+  "BOUND",
+  "RUNNING",
+  "SUCCEEDED",
+  "FAILED",
+  "EXHAUSTED",
+  "CANCELLED",
+] as const;
+export type ReviewSessionBindingState = (typeof REVIEW_SESSION_BINDING_STATES)[number];
+export const REVIEW_WRAP_UP_MAX_ATTEMPTS = 5;
+export const REVIEW_LANE_DOCUMENT_MAX_BYTES = 1_048_576;
+export const REVIEW_SUMMARY_DOCUMENT_MAX_BYTES = 65_536;
+export const REVIEW_NORMALIZED_DOCUMENT_MAX_BYTES = 2_097_152;
+export const REVIEW_FAILURE_RECEIPT_MAX_BYTES = 16_384;
+const REVIEW_SHA256 = /^[0-9a-f]{64}$/;
+
+export interface ReviewSessionBinding {
+  readonly schemaVersion: 1;
+  readonly sessionBindingId: string;
+  readonly treeId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly snapshotDigest: string;
+  readonly role: ReviewSessionBindingRole;
+  readonly lane?: ReviewTreeLaneV2;
+  readonly phase?: ReviewWrapUpPhase;
+  readonly attempt: number;
+  readonly attemptId: string;
+  readonly sdkSessionId: string;
+  readonly statePathDigest: string;
+  readonly promptDigest: string;
+  readonly engineBindingDigest: string;
+  readonly inputSetDigest: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+  readonly leaseExpiresAt: string;
+  readonly state: ReviewSessionBindingState;
+  readonly artifactDigest?: string;
+  readonly failureReceiptDigest?: string;
+  readonly failureClass?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ReviewSessionBindingRequest {
+  readonly treeId: string;
+  readonly treeLeaseToken: string;
+  readonly treeLeaseEpoch: number;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly snapshotDigest: string;
+  readonly role: ReviewSessionBindingRole;
+  readonly lane?: ReviewTreeLaneV2;
+  readonly phase?: ReviewWrapUpPhase;
+  readonly attempt?: number;
+  readonly attemptId?: string;
+  readonly sdkSessionId?: string;
+  readonly statePathDigest: string;
+  readonly promptDigest: string;
+  readonly engineBindingDigest: string;
+  readonly inputSetDigest: string;
+  readonly leaseMs?: number;
+}
+
+export interface ReviewSessionBindingAuthority {
+  readonly treeId: string;
+  readonly sessionBindingId: string;
+  readonly treeLeaseToken: string;
+  readonly treeLeaseEpoch: number;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+}
+
+export type ReviewLaneDocumentStatus = "COMPLETE" | "INCONCLUSIVE" | "FAILED" | "CANCELLED";
+
+export interface LaneReviewDocument {
+  readonly schemaVersion: 1;
+  readonly treeId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly snapshotDigest: string;
+  readonly lane: ReviewTreeLaneV2;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly promptDigest: string;
+  readonly engineBindingDigest: string;
+  readonly inputSetDigest: string;
+  readonly status: ReviewLaneDocumentStatus;
+  readonly summary: string;
+  readonly coverageSummary: string;
+  readonly conclusion: LaneSemanticConclusionV1;
+  readonly findings: readonly RawFindingWireV1[];
+  readonly limitations: readonly TypedLimitationWireV1[];
+  readonly receiptLedgerDigest: string;
+  readonly createdAt: string;
+}
+
+export interface PullRequestSummaryDocument {
+  readonly schemaVersion: 1;
+  readonly phase: "SUMMARY";
+  readonly treeId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly snapshotDigest: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly promptDigest: string;
+  readonly engineBindingDigest: string;
+  readonly inputSetDigest: string;
+  readonly summary: string;
+  readonly coverageSummary: string;
+  readonly receiptLedgerDigest: string;
+  readonly createdAt: string;
+}
+
+export type NormalizedDisposition = "preserve" | "demote" | "reject" | "owner_confirmation";
+export interface NormalizedReviewDisposition {
+  readonly rawFindingId: string;
+  readonly disposition: NormalizedDisposition;
+  readonly reason: string;
+}
+export interface NormalizedReviewDocument {
+  readonly schemaVersion: 1;
+  readonly phase: "NORMALIZE";
+  readonly treeId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly snapshotDigest: string;
+  readonly attemptId: string;
+  readonly descriptorDigest: string;
+  readonly promptDigest: string;
+  readonly engineBindingDigest: string;
+  readonly inputSetDigest: string;
+  readonly summaryArtifactDigest: string;
+  readonly laneArtifactDigests: Readonly<Record<ReviewTreeLaneV2, string>>;
+  readonly dispositions: readonly NormalizedReviewDisposition[];
+  readonly limitations: readonly TypedLimitationWireV1[];
+  readonly normalizedFindings: readonly FinalFindingV1[];
+  readonly rawEvidenceDigest: string;
+  readonly laneSetDigest: string;
+  readonly summaryDigest: string;
+  readonly finalEvidenceDigest: string;
+  readonly receiptLedgerDigest: string;
+  readonly createdAt: string;
+}
+
+export type ReviewWrapUpDocument = PullRequestSummaryDocument | NormalizedReviewDocument;
+
+/** Unversioned application projections over the durable binding records. */
+export interface LaneAttempt extends ReviewSessionBinding {
+  readonly role: "LANE";
+  readonly lane: ReviewTreeLaneV2;
+  readonly phase?: never;
+}
+export interface WrapUpAttempt extends ReviewSessionBinding {
+  readonly role: "WRAPUP";
+  readonly phase: ReviewWrapUpPhase;
+  readonly lane?: never;
+}
+export interface ReviewTree extends ReviewAgentTreeV2 {
+  readonly independentState?: ReviewTreeState;
+}
+
+export interface ReviewFailureReceipt {
+  readonly schemaVersion: 1;
+  readonly kind: "failure_receipt";
+  readonly treeId: string;
+  readonly repositoryId: string;
+  readonly role: ReviewSessionBindingRole;
+  readonly lane?: ReviewTreeLaneV2;
+  readonly phase?: ReviewWrapUpPhase;
+  readonly attemptId: string;
+  readonly attempt: number;
+  readonly status: "FAILED" | "INCONCLUSIVE" | "CANCELLED" | "EXHAUSTED";
+  readonly failureClass: string;
+  readonly outputDigest?: string;
+  readonly diagnostic?: string;
+  readonly createdAt: string;
+}
+
+export interface ReviewLeaseRenewal {
+  readonly outcome: "renewed" | "revoked" | "expired";
+  readonly treeId: string;
+  readonly leaseEpoch: number;
+  readonly renewedBindings: number;
+  readonly renewedLaneAttempts: number;
+  readonly renewedWrapUpAttempts: number;
+  readonly leaseExpiresAt?: string;
+}
+
+export type ReviewArtifactFileKind = "LANE" | "SUMMARY" | "NORMALIZE" | "FAILURE";
+export interface ReviewArtifactFileReceipt {
+  readonly artifactDigest: string;
+  readonly treeId: string;
+  readonly repositoryId: string;
+  readonly artifactKind: ReviewArtifactFileKind;
+  readonly relativePath: string;
+  readonly byteLength: number;
+  readonly createdAt: string;
+  readonly verifiedAt: string;
+}
+
+export class ReviewArtifactConflictError extends Error {
+  constructor(digest: string) {
+    super(`Immutable review artifact ${digest} conflicts with existing bytes`);
+    this.name = "ReviewArtifactConflictError";
+  }
+}
+
+function independentRecord(value: unknown, label: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError(`${label} must be an object`);
+  return value as Record<string, unknown>;
+}
+function independentKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+  label: string,
+): void {
+  const allowed = new Set([...required, ...optional]);
+  for (const key of Object.keys(value))
+    if (!allowed.has(key)) throw new TypeError(`${label} contains unsupported field ${key}`);
+  for (const key of required) if (!(key in value)) throw new TypeError(`${label} is missing ${key}`);
+}
+function independentText(value: unknown, label: string, maxBytes = MAX_REVIEW_TREE_TEXT_BYTES_V2): string {
+  if (typeof value !== "string" || value.length === 0 || value.trim() !== value || Buffer.byteLength(value) > maxBytes)
+    throw new TypeError(`${label} must be bounded text`);
+  return value;
+}
+function independentDigest(value: unknown, label: string): string {
+  if (typeof value !== "string" || !REVIEW_SHA256.test(value))
+    throw new TypeError(`${label} must be a lowercase SHA-256 digest`);
+  return value;
+}
+function independentJson(value: unknown, label: string): JsonValue {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError(`${label} contains a non-finite number`);
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((item, index) => independentJson(item, `${label}[${index}]`));
+  const object = independentRecord(value, label);
+  const output: Record<string, JsonValue> = {};
+  for (const [key, item] of Object.entries(object)) output[key] = independentJson(item, `${label}.${key}`);
+  return output;
+}
+function independentIdentity(record: Record<string, unknown>, label: string): void {
+  independentText(record.treeId, `${label}.treeId`, 256);
+  independentText(record.repositoryId, `${label}.repositoryId`, 256);
+  if (!Number.isSafeInteger(record.pullRequestNumber) || (record.pullRequestNumber as number) < 1)
+    throw new TypeError(`${label}.pullRequestNumber is invalid`);
+  for (const key of ["headSha", "baseSha"]) {
+    if (typeof record[key] !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(record[key] as string))
+      throw new TypeError(`${label}.${key} must be a git SHA`);
+  }
+  for (const key of ["snapshotDigest", "descriptorDigest", "promptDigest", "engineBindingDigest", "inputSetDigest"])
+    independentDigest(record[key], `${label}.${key}`);
+}
+function independentByteBound(value: JsonValue, label: string, max: number): void {
+  if (Buffer.byteLength(canonicalizeJson(value), "utf8") > max) throw new RangeError(`${label} exceeds ${max} bytes`);
+}
+function independentEvidence(value: unknown, label: string): void {
+  const record = independentRecord(value, label);
+  const type = record.type;
+  const exact = (required: readonly string[], optional: readonly string[] = []): void =>
+    independentKeys(record, required, optional, label);
+  if (type === "exact_text")
+    exact([
+      "type",
+      "snapshotDigest",
+      "path",
+      "startByte",
+      "endByte",
+      "startLine",
+      "endLine",
+      "receiptSequence",
+      "receiptDigest",
+    ]);
+  else if (type === "diff_hunk")
+    exact([
+      "type",
+      "snapshotDigest",
+      "oldPath",
+      "newPath",
+      "side",
+      "diffStartByte",
+      "diffEndByte",
+      "startLine",
+      "endLine",
+      "receiptSequence",
+      "receiptDigest",
+    ]);
+  else if (type === "deleted_preimage")
+    exact([
+      "type",
+      "snapshotDigest",
+      "oldPath",
+      "deletionManifestEntryDigest",
+      "diffStartByte",
+      "diffEndByte",
+      "startLine",
+      "endLine",
+      "receiptSequence",
+      "receiptDigest",
+    ]);
+  else if (type === "binary_unsupported")
+    exact(["type", "snapshotDigest", "path", "manifestEntryDigest", "preventedClaim"]);
+  else if (type === "host_policy") exact(["type", "policyBundleDigest", "ruleId", "ruleVersion", "ruleDigest"]);
+  else if (type === "intent")
+    exact([
+      "type",
+      "snapshotDigest",
+      "field",
+      "projectionDigest",
+      "startByte",
+      "endByte",
+      "receiptSequence",
+      "receiptDigest",
+    ]);
+  else if (type === "repository_plus_policy") {
+    exact(["type", "repository", "policy"]);
+    independentEvidence(record.repository, `${label}.repository`);
+    independentEvidence(record.policy, `${label}.policy`);
+  } else if (type === "intent_plus_implementation") {
+    exact(["type", "intent", "implementation"]);
+    independentEvidence(record.intent, `${label}.intent`);
+    independentEvidence(record.implementation, `${label}.implementation`);
+  } else throw new TypeError(`${label} type is unsupported`);
+}
+
+/** Canonical bytes used for immutable lane artifacts; digest is over these bytes. */
+export function canonicalLaneReviewDocument(document: LaneReviewDocument): string {
+  return canonicalizeJson(independentJson(document, "lane document"));
+}
+export function laneReviewDocumentDigest(document: LaneReviewDocument): string {
+  const canonical = canonicalLaneReviewDocument(document);
+  if (Buffer.byteLength(canonical) > REVIEW_LANE_DOCUMENT_MAX_BYTES)
+    throw new RangeError("lane review document exceeds size limit");
+  return sha256Hex(canonical);
+}
+export function encodeLaneReviewDocument(document: LaneReviewDocument): string {
+  return canonicalLaneReviewDocument(document);
+}
+export function decodeLaneReviewDocument(value: string | JsonValue): LaneReviewDocument {
+  const parsed = typeof value === "string" ? (JSON.parse(value) as unknown) : value;
+  const record = independentRecord(parsed, "lane document");
+  independentKeys(
+    record,
+    [
+      "schemaVersion",
+      "treeId",
+      "repositoryId",
+      "pullRequestNumber",
+      "headSha",
+      "baseSha",
+      "snapshotDigest",
+      "lane",
+      "attemptId",
+      "descriptorDigest",
+      "promptDigest",
+      "engineBindingDigest",
+      "inputSetDigest",
+      "status",
+      "summary",
+      "coverageSummary",
+      "conclusion",
+      "findings",
+      "limitations",
+      "receiptLedgerDigest",
+      "createdAt",
+    ],
+    [],
+    "lane document",
+  );
+  independentIdentity(record, "lane document");
+  if (
+    record.schemaVersion !== 1 ||
+    typeof record.lane !== "string" ||
+    !REVIEW_TREE_LANES_V2.includes(record.lane as ReviewTreeLaneV2)
+  )
+    throw new TypeError("lane document identity is invalid");
+  if (!["COMPLETE", "INCONCLUSIVE", "FAILED", "CANCELLED"].includes(String(record.status)))
+    throw new TypeError("lane document status is invalid");
+  independentText(record.attemptId, "lane document.attemptId", 256);
+  independentText(record.summary, "lane document.summary");
+  independentText(record.coverageSummary, "lane document.coverageSummary");
+  independentDigest(record.receiptLedgerDigest, "lane document.receiptLedgerDigest");
+  if (!Array.isArray(record.findings) || !Array.isArray(record.limitations))
+    throw new TypeError("lane document findings/limitations must be arrays");
+  const conclusion = independentRecord(record.conclusion, "lane document.conclusion");
+  independentKeys(conclusion, ["verdict", "rationale", "evidence"], [], "lane document.conclusion");
+  if (!["DEFECTS_FOUND", "NO_DEFECT", "INCONCLUSIVE"].includes(String(conclusion.verdict)))
+    throw new TypeError("lane document conclusion verdict is invalid");
+  independentText(conclusion.rationale, "lane document.conclusion.rationale");
+  independentEvidence(conclusion.evidence, "lane document.conclusion.evidence");
+  for (const [index, findingValue] of record.findings.entries()) {
+    const finding = independentRecord(findingValue, `lane document.findings[${index}]`);
+    independentKeys(
+      finding,
+      ["schemaVersion", "targetId", "action", "severity", "title", "explanation", "evidence", "sourceRole"],
+      [],
+      `lane document.findings[${index}]`,
+    );
+    if (
+      finding.schemaVersion !== 1 ||
+      typeof finding.targetId !== "string" ||
+      typeof finding.action !== "string" ||
+      typeof finding.title !== "string" ||
+      typeof finding.explanation !== "string" ||
+      !["P0", "P1", "P2", "P3"].includes(String(finding.severity)) ||
+      finding.sourceRole !== record.lane
+    )
+      throw new TypeError(`lane document.findings[${index}] identity is invalid`);
+    independentText(finding.targetId, `lane document.findings[${index}].targetId`, 256);
+    independentText(finding.action, `lane document.findings[${index}].action`, 256);
+    independentText(finding.title, `lane document.findings[${index}].title`);
+    independentText(finding.explanation, `lane document.findings[${index}].explanation`);
+    independentEvidence(finding.evidence, `lane document.findings[${index}].evidence`);
+  }
+  for (const [index, limitationValue] of record.limitations.entries()) {
+    const limitation = independentRecord(limitationValue, `lane document.limitations[${index}]`);
+    independentKeys(
+      limitation,
+      ["schemaVersion", "category", "fact", "preventedClaim", "sourceRole"],
+      ["evidence", "relatedRawFindingIndex"],
+      `lane document.limitations[${index}]`,
+    );
+    if (
+      limitation.schemaVersion !== 1 ||
+      typeof limitation.category !== "string" ||
+      typeof limitation.fact !== "string" ||
+      typeof limitation.preventedClaim !== "string" ||
+      limitation.sourceRole !== record.lane
+    )
+      throw new TypeError(`lane document.limitations[${index}] identity is invalid`);
+    independentText(limitation.fact, `lane document.limitations[${index}].fact`);
+    independentText(limitation.preventedClaim, `lane document.limitations[${index}].preventedClaim`);
+    if (
+      limitation.relatedRawFindingIndex !== undefined &&
+      (!Number.isSafeInteger(limitation.relatedRawFindingIndex) || (limitation.relatedRawFindingIndex as number) < 0)
+    )
+      throw new TypeError(`lane document.limitations[${index}].relatedRawFindingIndex is invalid`);
+    if (limitation.evidence !== undefined)
+      independentEvidence(limitation.evidence, `lane document.limitations[${index}].evidence`);
+  }
+  independentText(record.createdAt, "lane document.createdAt", 64);
+  const output = record as unknown as LaneReviewDocument;
+  independentByteBound(independentJson(output, "lane document"), "lane document", REVIEW_LANE_DOCUMENT_MAX_BYTES);
+  return output;
+}
+
+export function canonicalPullRequestSummaryDocument(document: PullRequestSummaryDocument): string {
+  return canonicalizeJson(independentJson(document, "summary document"));
+}
+export function pullRequestSummaryDocumentDigest(document: PullRequestSummaryDocument): string {
+  const canonical = canonicalPullRequestSummaryDocument(document);
+  if (Buffer.byteLength(canonical) > REVIEW_SUMMARY_DOCUMENT_MAX_BYTES)
+    throw new RangeError("summary document exceeds size limit");
+  return sha256Hex(canonical);
+}
+export const encodePullRequestSummaryDocument = (document: PullRequestSummaryDocument): string =>
+  canonicalPullRequestSummaryDocument(document);
+export function decodePullRequestSummaryDocument(value: string | JsonValue): PullRequestSummaryDocument {
+  const record = independentRecord(typeof value === "string" ? JSON.parse(value) : value, "summary document");
+  independentKeys(
+    record,
+    [
+      "schemaVersion",
+      "phase",
+      "treeId",
+      "repositoryId",
+      "pullRequestNumber",
+      "headSha",
+      "baseSha",
+      "snapshotDigest",
+      "attemptId",
+      "descriptorDigest",
+      "promptDigest",
+      "engineBindingDigest",
+      "inputSetDigest",
+      "summary",
+      "coverageSummary",
+      "receiptLedgerDigest",
+      "createdAt",
+    ],
+    [],
+    "summary document",
+  );
+  independentIdentity(record, "summary document");
+  if (record.schemaVersion !== 1 || record.phase !== "SUMMARY")
+    throw new TypeError("summary document phase/version is invalid");
+  independentText(record.attemptId, "summary document.attemptId", 256);
+  independentText(record.summary, "summary document.summary");
+  independentText(record.coverageSummary, "summary document.coverageSummary");
+  independentDigest(record.receiptLedgerDigest, "summary document.receiptLedgerDigest");
+  independentText(record.createdAt, "summary document.createdAt", 64);
+  independentByteBound(
+    independentJson(record, "summary document"),
+    "summary document",
+    REVIEW_SUMMARY_DOCUMENT_MAX_BYTES,
+  );
+  return record as unknown as PullRequestSummaryDocument;
+}
+
+export function canonicalNormalizedReviewDocument(document: NormalizedReviewDocument): string {
+  return canonicalizeJson(independentJson(document, "normalized document"));
+}
+export function normalizedReviewDocumentDigest(document: NormalizedReviewDocument): string {
+  const canonical = canonicalNormalizedReviewDocument(document);
+  if (Buffer.byteLength(canonical) > REVIEW_NORMALIZED_DOCUMENT_MAX_BYTES)
+    throw new RangeError("normalized document exceeds size limit");
+  return sha256Hex(canonical);
+}
+export const encodeNormalizedReviewDocument = (document: NormalizedReviewDocument): string =>
+  canonicalNormalizedReviewDocument(document);
+export function decodeNormalizedReviewDocument(value: string | JsonValue): NormalizedReviewDocument {
+  const record = independentRecord(typeof value === "string" ? JSON.parse(value) : value, "normalized document");
+  independentKeys(
+    record,
+    [
+      "schemaVersion",
+      "phase",
+      "treeId",
+      "repositoryId",
+      "pullRequestNumber",
+      "headSha",
+      "baseSha",
+      "snapshotDigest",
+      "attemptId",
+      "descriptorDigest",
+      "promptDigest",
+      "engineBindingDigest",
+      "inputSetDigest",
+      "summaryArtifactDigest",
+      "laneArtifactDigests",
+      "dispositions",
+      "limitations",
+      "normalizedFindings",
+      "rawEvidenceDigest",
+      "laneSetDigest",
+      "summaryDigest",
+      "finalEvidenceDigest",
+      "receiptLedgerDigest",
+      "createdAt",
+    ],
+    [],
+    "normalized document",
+  );
+  independentIdentity(record, "normalized document");
+  if (record.schemaVersion !== 1 || record.phase !== "NORMALIZE")
+    throw new TypeError("normalized document phase/version is invalid");
+  for (const key of [
+    "summaryArtifactDigest",
+    "rawEvidenceDigest",
+    "laneSetDigest",
+    "summaryDigest",
+    "finalEvidenceDigest",
+    "receiptLedgerDigest",
+  ])
+    independentDigest(record[key], `normalized document.${key}`);
+  const laneDigests = independentRecord(record.laneArtifactDigests, "normalized document.laneArtifactDigests");
+  independentKeys(laneDigests, REVIEW_TREE_LANES_V2, [], "normalized document.laneArtifactDigests");
+  for (const lane of REVIEW_TREE_LANES_V2)
+    independentDigest(laneDigests[lane], `normalized document.laneArtifactDigests.${lane}`);
+  if (
+    !Array.isArray(record.dispositions) ||
+    !Array.isArray(record.limitations) ||
+    !Array.isArray(record.normalizedFindings)
+  )
+    throw new TypeError("normalized document arrays are invalid");
+  const seen = new Set<string>();
+  for (const item of record.dispositions) {
+    const disposition = independentRecord(item, "normalized disposition");
+    independentKeys(disposition, ["rawFindingId", "disposition", "reason"], [], "normalized disposition");
+    const id = independentText(disposition.rawFindingId, "normalized disposition.rawFindingId", 256);
+    if (seen.has(id)) throw new TypeError("normalized document has duplicate dispositions");
+    seen.add(id);
+    if (!["preserve", "demote", "reject", "owner_confirmation"].includes(String(disposition.disposition)))
+      throw new TypeError("normalized disposition is invalid");
+    independentText(disposition.reason, "normalized disposition.reason");
+  }
+  independentByteBound(
+    independentJson(record, "normalized document"),
+    "normalized document",
+    REVIEW_NORMALIZED_DOCUMENT_MAX_BYTES,
+  );
+  return record as unknown as NormalizedReviewDocument;
+}
+
+export function canonicalReviewFailureReceipt(receipt: ReviewFailureReceipt): string {
+  const canonical = canonicalizeJson(independentJson(receipt, "failure receipt"));
+  if (Buffer.byteLength(canonical) > REVIEW_FAILURE_RECEIPT_MAX_BYTES)
+    throw new RangeError("failure receipt exceeds size limit");
+  return canonical;
+}
+export function reviewFailureReceiptDigest(receipt: ReviewFailureReceipt): string {
+  return sha256Hex(canonicalReviewFailureReceipt(receipt));
+}
+
+export function encodeReviewFailureReceipt(receipt: ReviewFailureReceipt): string {
+  return canonicalReviewFailureReceipt(receipt);
+}
+export function decodeReviewFailureReceipt(value: string | JsonValue): ReviewFailureReceipt {
+  const record = independentRecord(typeof value === "string" ? JSON.parse(value) : value, "failure receipt");
+  independentKeys(
+    record,
+    [
+      "schemaVersion",
+      "kind",
+      "treeId",
+      "repositoryId",
+      "role",
+      "attemptId",
+      "attempt",
+      "status",
+      "failureClass",
+      "createdAt",
+    ],
+    ["lane", "phase", "outputDigest", "diagnostic"],
+    "failure receipt",
+  );
+  independentText(record.treeId, "failure receipt.treeId", 256);
+  independentText(record.repositoryId, "failure receipt.repositoryId", 256);
+  if (record.schemaVersion !== 1 || record.kind !== "failure_receipt")
+    throw new TypeError("failure receipt version is invalid");
+  if (!REVIEW_SESSION_BINDING_ROLES.includes(record.role as ReviewSessionBindingRole))
+    throw new TypeError("failure receipt role is invalid");
+  if (
+    record.role === "LANE" &&
+    (typeof record.lane !== "string" ||
+      !REVIEW_TREE_LANES_V2.includes(record.lane as ReviewTreeLaneV2) ||
+      record.phase !== undefined)
+  )
+    throw new TypeError("failure receipt lane discriminator is invalid");
+  if (
+    record.role === "WRAPUP" &&
+    (record.lane !== undefined || !REVIEW_WRAP_UP_PHASES.includes(record.phase as ReviewWrapUpPhase))
+  )
+    throw new TypeError("failure receipt phase discriminator is invalid");
+  if (!Number.isSafeInteger(record.attempt) || (record.attempt as number) < 1)
+    throw new TypeError("failure receipt attempt is invalid");
+  independentText(record.attemptId, "failure receipt.attemptId", 256);
+  if (!["FAILED", "INCONCLUSIVE", "CANCELLED", "EXHAUSTED"].includes(String(record.status)))
+    throw new TypeError("failure receipt status is invalid");
+  independentText(record.failureClass, "failure receipt.failureClass", 256);
+  if (record.outputDigest !== undefined) independentDigest(record.outputDigest, "failure receipt.outputDigest");
+  if (record.diagnostic !== undefined) independentText(record.diagnostic, "failure receipt.diagnostic", 4_096);
+  independentText(record.createdAt, "failure receipt.createdAt", 64);
+  independentByteBound(independentJson(record, "failure receipt"), "failure receipt", REVIEW_FAILURE_RECEIPT_MAX_BYTES);
+  return record as unknown as ReviewFailureReceipt;
+}
+
+export interface ReviewSessionBindingFailureInput extends ReviewSessionBindingAuthority {
+  readonly status: "FAILED" | "INCONCLUSIVE" | "CANCELLED" | "EXHAUSTED";
+  readonly failureClass: string;
+  readonly outputDigest?: string;
+  readonly diagnostic?: string;
+}
+export interface ReviewSessionBindingRetryInput extends ReviewSessionBindingAuthority {
+  readonly leaseMs?: number;
+}
+export interface ReviewWrapUpAttemptRequest extends Omit<ReviewSessionBindingRequest, "role" | "lane"> {
+  readonly phase: ReviewWrapUpPhase;
+}
+export interface ReviewLaneCheckpointInput extends ReviewSessionBindingAuthority {
+  readonly document: LaneReviewDocument;
+  readonly artifactDigest?: string;
+}
+export interface ReviewWrapUpCheckpointInput extends ReviewSessionBindingAuthority {
+  readonly phase: ReviewWrapUpPhase;
+  readonly document: ReviewWrapUpDocument;
+  readonly artifactDigest?: string;
+}

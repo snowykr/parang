@@ -251,6 +251,34 @@ test("CI polling refreshes pending heads and active PASSED heads without duplica
     database.close();
   }
 });
+
+test("CI polling prioritizes active review requests over orphaned historical heads", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiSnapshot(repository.id, 1, "1".repeat(40), "PENDING");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 2,
+      headSha: "2".repeat(40),
+      source: "poll",
+      requestedAt: "2026-09-02T00:00:00.000Z",
+    });
+    repositories.recordCiSnapshot(repository.id, 2, "2".repeat(40), "PENDING");
+
+    expect(repositories.listPendingCiObservations(1)).toEqual([
+      {
+        repositoryId: repository.id,
+        pullRequestNumber: 2,
+        headSha: "2".repeat(40),
+        reviewRequestAt: "2026-09-02T00:00:00.000Z",
+      },
+    ]);
+  } finally {
+    database.close();
+  }
+});
 test("ambiguous CI publication proven absent remains durably distinct across PASSED replay", () => {
   const database = new ParangDatabase(":memory:");
   try {

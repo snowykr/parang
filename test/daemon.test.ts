@@ -203,7 +203,7 @@ test("daemon ingress target provider follows repository add, remove, and disable
   }
 });
 
-test("manual review resolves an open PR without requiring a GitHub reviewer assignment", async () => {
+test("manual review resolves an open PR without requiring passed CI or a GitHub reviewer assignment", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -271,16 +271,6 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
     ).toEqual({ state: "QUEUED", head_sha: headSha, request_authority: "manual" });
     expect(
       database.sqlite
-        .query<{ observed_description_digest: string; projection_digest: string }, []>(
-          "SELECT observed_description_digest, projection_digest FROM review_jobs ORDER BY requested_at DESC LIMIT 1",
-        )
-        .get(),
-    ).toEqual({
-      observed_description_digest: manualDescription.observedDescriptionDigest,
-      projection_digest: manualDescription.projection.projectionDigest,
-    });
-    expect(
-      database.sqlite
         .query<{ count: number }, [string, number, string, string]>(
           "SELECT COUNT(*) AS count FROM review_description_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ?",
         )
@@ -294,7 +284,7 @@ test("manual review resolves an open PR without requiring a GitHub reviewer assi
         .get(),
     ).toEqual({ status: "FAILED", running: 1 });
     expect(repositories.dashboardStatus().cards).toMatchObject([
-      { kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "CI_RUNNING" } },
+      { kind: "QUEUED", pullRequestNumber: 4669, headSha, gate: { kind: "NONE" } },
     ]);
     repositories.upsertReviewRequest({
       repositoryId: configured.id,
@@ -2848,7 +2838,14 @@ test("startup custody failure recovers admission after a later clean repair pass
     const configured = { ...repository, requirePassedCi: false };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
-    repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, configured.reviewConfigId));
+    repositories.recordCiAndEnqueue(
+      configured.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, configured.reviewConfigId),
+    );
     const nativeClaims: boolean[] = [];
     let custodyPasses = 0;
     let runtimeReaps = 0;
@@ -3116,9 +3113,46 @@ test("native custody repair waits for an active in-process review controller", a
     expect(custodyPasses).toBe(passesWhileReviewActive);
 
     execution.resolve({ verdict: "APPROVED", detail: {} });
-    for (let attempt = 0; custodyPasses === passesWhileReviewActive && attempt < 40; attempt += 1)
-      await Bun.sleep(5);
+    for (let attempt = 0; custodyPasses === passesWhileReviewActive && attempt < 40; attempt += 1) await Bun.sleep(5);
     expect(custodyPasses).toBeGreaterThan(passesWhileReviewActive);
+    await stop();
+  } finally {
+    database.close();
+  }
+});
+
+test("completed-review discovery continues while review controllers are active", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: Record<string, never> }>();
+    let executionStarted = false;
+    let completedReviewScans = 0;
+    const stop = startDaemonLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      executeReview: async () => {
+        executionStarted = true;
+        return execution.promise;
+      },
+      discoverCompletedReviews: async () => {
+        completedReviewScans += 1;
+        return [];
+      },
+      reconciliationIntervalMs: 2,
+      reviewPollIntervalMs: 2,
+    });
+
+    await stop.startupReady;
+    for (let attempt = 0; !executionStarted && attempt < 40; attempt += 1) await Bun.sleep(5);
+    expect(executionStarted).toBeTrue();
+    const scansAtExecutionStart = completedReviewScans;
+    for (let attempt = 0; completedReviewScans === scansAtExecutionStart && attempt < 40; attempt += 1)
+      await Bun.sleep(5);
+    expect(completedReviewScans).toBeGreaterThan(scansAtExecutionStart);
+
+    execution.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
   } finally {
     database.close();

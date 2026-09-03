@@ -62,7 +62,27 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     if (!normalized) return "None.";
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };
-  const findings = input.findings.slice(0, 50).map((finding, index) => renderFinding(finding, index + 1, clean));
+  const severityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
+  const orderedFindings = [...input.findings].sort(
+    (left, right) =>
+      severityOrder[left.severity] - severityOrder[right.severity] ||
+      left.targetId.localeCompare(right.targetId) ||
+      left.title.localeCompare(right.title) ||
+      left.findingId.localeCompare(right.findingId),
+  );
+  const findings: string[] = [];
+  let findingsBytes = 0;
+  for (const finding of orderedFindings) {
+    const rendered = renderFinding(finding, findings.length + 1, clean);
+    const bytes = Buffer.byteLength(rendered, "utf8");
+    if (findingsBytes + bytes > 48_000) break;
+    findings.push(rendered);
+    findingsBytes += bytes;
+  }
+  if (findings.length < orderedFindings.length)
+    findings.push(
+      `_${orderedFindings.length - findings.length} additional lower-priority findings were retained in the immutable review artifact but omitted because the publication body reached its byte budget._`,
+    );
   const verification = input.verification.slice(0, 25).map((item) => `- ${clean(item, 512)}`);
   const checks = renderCiSummary(input.ciChecks ?? [], clean);
   const limitationFacts = new Map<string, string>();
@@ -77,7 +97,7 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     ...(checks.length ? checks : []),
     ...(verification.length ? verification : ["- No additional verification evidence."]), "",
     "## Axis Coverage", "", "| Axis | Verdict | Coverage |", "|---|---|---|",
-    ...(["A1", "A2", "A3", "A4", "A5"] as const).map((axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 320)} |`),
+    ...(["A1", "A2", "A3", "A4", "A5"] as const).map((axis) => `| ${axisLabel(axis)} | ${input.axisVerdicts[axis]} | ${clean(input.axisCoverage[axis], 1_000)} |`),
     "", "## Limitations", "", ...(limitations.length ? limitations : ["None."]),
     "", input.marker.startsWith("<!-- parang:pub.v2:") ? input.marker : `<!-- parang:${input.marker} -->`,
   ].join("\n");

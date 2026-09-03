@@ -19,17 +19,9 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
   const model = resolved.model as Model;
   const apiKey = await registry.getApiKey(model, `parang:${preset}`);
   if (apiKey === undefined) throw new Error(`GJC host credential is unavailable for ${model.provider}`);
-  let transportTail: Promise<void> = Promise.resolve();
   return {
     preset,
     async *stream(request): AsyncIterable<JsonValue> {
-      const prior = transportTail;
-      let release!: () => void;
-      const current = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      transportTail = prior.then(() => current);
-      await prior;
       const transportAbort = new AbortController();
       const signal = AbortSignal.any([request.signal, transportAbort.signal]);
       try {
@@ -42,7 +34,6 @@ export async function createGjcHostModelTransport(preset: string, agentDir: stri
         }
       } finally {
         transportAbort.abort(new Error("host model stream terminal event observed"));
-        release();
       }
     },
   };

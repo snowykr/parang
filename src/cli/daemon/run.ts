@@ -392,7 +392,7 @@ export function createDashboardControls(
     },
     repositories: {
       list: () => repositoryLifecycle.list(),
-      status: (id?: string) => repositoryLifecycle.status(id),
+      status: (id?: string) => ({ repositories: repositories.repositoryStatus(id) }),
       add: async (input: RepositoryConfig) => {
         const parsed = parseRepository(input);
         await repositoryLifecycle.add(parsed);
@@ -520,7 +520,10 @@ export function createReviewIngress(
         observation?.intentProjection ?? explicit?.intentProjection ?? discovered?.intentProjection;
       if (
         !observation ||
-        (requiresPassedCi(repository) && !observation.running && observation.status !== "PASSED") ||
+        (intent.source !== "manual" &&
+          requiresPassedCi(repository) &&
+          !observation.running &&
+          observation.status !== "PASSED") ||
         observation.baseSha === undefined ||
         observation.reviewConfigId !== repository.reviewConfigId ||
         (explicit !== undefined && observation.baseSha.toLowerCase() !== explicit.baseSha.toLowerCase()) ||

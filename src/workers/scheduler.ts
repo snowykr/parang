@@ -1,6 +1,6 @@
-import type { OutboxMessage, ReviewJob } from "../storage/repositories.js";
-import type { Repositories } from "../storage/repositories.js";
-import { assertReviewCompletion, type NativeReviewTreeExecution, type ReviewCompletion } from "../storage/repository-types.js";
+import type { OutboxMessage, Repositories, ReviewJob } from "../storage/repositories.js";
+import { assertReviewCompletion, type ReviewCompletion } from "../storage/repository-types.js";
+
 export type { ReviewCompletion as ReviewExecutionOutcome } from "../storage/repository-types.js";
 
 export interface ScheduledWork {
@@ -11,8 +11,6 @@ export interface ReviewExecution {
   readonly detail: import("../contracts/canonical.js").JsonValue;
   /** Explicit durable disposition; no caller reason is collapsed to generic stale text. */
   readonly completion?: ReviewCompletion;
-  /** Native tree custody, when execution was admitted to the v2 tree. */
-  readonly nativeTree?: NativeReviewTreeExecution;
 }
 
 function isCancellation(error: unknown): boolean {
@@ -37,7 +35,13 @@ export async function runOneReview(
   if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
   if (!repositories.getEnabledRepository(job.repositoryId)) {
     const detail = { phase: "operator", code: "operator_stopped", reason: "Repository disabled" } as const;
-    repositories.failReviewJob(job.id, job.claimToken, "operator_stopped", detail, { kind: "operator_stopped", code: "operator_stopped", detail, retry: "none", phase: "operator" });
+    repositories.failReviewJob(job.id, job.claimToken, "operator_stopped", detail, {
+      kind: "operator_stopped",
+      code: "operator_stopped",
+      detail,
+      retry: "none",
+      phase: "operator",
+    });
     return true;
   }
   try {
@@ -46,7 +50,8 @@ export async function runOneReview(
       if (result.completion !== undefined) assertReviewCompletion(result.completion);
       const durableDetail = result.completion?.detail ?? result.detail;
       if (result.completion === undefined) {
-        if (result.verdict === "OWNER_CONFIRMATION_REQUIRED") repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
+        if (result.verdict === "OWNER_CONFIRMATION_REQUIRED")
+          repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
         else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail);
       } else if (result.completion.kind === "completed_publication") {
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
@@ -57,13 +62,27 @@ export async function runOneReview(
         return true;
       } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
-      } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.retry === "controller") {
-        // Native lane permits are the only retry authority. A scheduler turn
-        // must never restart an entire review tree.
-        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
-      } else if (result.completion.kind === "retryable_lane_runtime_failure" && result.completion.retry === "publication") {
+      } else if (
+        result.completion.kind === "retryable_lane_runtime_failure" &&
+        result.completion.retry === "controller"
+      ) {
+        repositories.retryReviewJob(
+          job.id,
+          job.claimToken,
+          result.completion.code,
+          3,
+          durableDetail,
+          result.completion,
+        );
+      } else if (
+        result.completion.kind === "retryable_lane_runtime_failure" &&
+        result.completion.retry === "publication"
+      ) {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
-      } else if (result.completion.kind === "publication_reconciliation" || result.completion.kind === "publication_duplicate") {
+      } else if (
+        result.completion.kind === "publication_reconciliation" ||
+        result.completion.kind === "publication_duplicate"
+      ) {
         // A possibly-mutating publication is terminal for tree
         // execution. Reconciliation owns the durable intent and must not
         // consume another tree attempt.
@@ -78,17 +97,26 @@ export async function runOneReview(
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {
-      const code = message.toLowerCase().includes("dashboard") || message.toLowerCase().includes("operator") ? "operator_stopped" : "claim_cancelled";
-      repositories.cancelReviewJob(job.id, job.claimToken, code, { phase: "operator", code, reason: message || "Review tree execution cancelled" }, {
-        kind: code === "operator_stopped" ? "operator_stopped" : "claim_cancelled",
+      const code =
+        message.toLowerCase().includes("dashboard") || message.toLowerCase().includes("operator")
+          ? "operator_stopped"
+          : "claim_cancelled";
+      repositories.cancelReviewJob(
+        job.id,
+        job.claimToken,
         code,
-        detail: { phase: "operator", code, reason: message || "Review tree execution cancelled" },
-        retry: "none",
-        phase: "operator",
-        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
-        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
-        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
-      });
+        { phase: "operator", code, reason: message || "Review tree execution cancelled" },
+        {
+          kind: code === "operator_stopped" ? "operator_stopped" : "claim_cancelled",
+          code,
+          detail: { phase: "operator", code, reason: message || "Review tree execution cancelled" },
+          retry: "none",
+          phase: "operator",
+          ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+          ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+          ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        },
+      );
       return true;
     }
     const detail = { phase: "controller", code: "runtime_failure", error: message } as const;

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 72;
+export const SCHEMA_VERSION = 74;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2482,6 +2482,198 @@ WHEN NEW.id <> OLD.id OR NEW.tree_id <> OLD.tree_id OR NEW.attempt <> OLD.attemp
   OR (OLD.accepted_adjudication_digest IS NOT NULL AND NEW.accepted_adjudication_digest IS NOT OLD.accepted_adjudication_digest)
   OR NOT (NEW.state = OLD.state OR (OLD.state = 'ALLOCATED' AND NEW.state IN ('SUBMITTED','REJECTED','EXHAUSTED')) OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('ACCEPTED','REJECTED','EXHAUSTED')))
 BEGIN SELECT RAISE(ABORT, 'adjudication attempt is immutable or non-monotonic'); END;
+`,
+  },
+  {
+    version: 73,
+    sql: `
+-- Independent lane and wrap-up session custody.  This migration is additive:
+-- the historical v2 controller tables remain readable and their identifiers
+-- are never reinterpreted as independent-session records.
+CREATE TABLE IF NOT EXISTS review_independent_trees_v1 (
+  tree_id TEXT PRIMARY KEY REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('ADMITTED','SNAPSHOT_READY','REVIEWING','WRAPUP_READY','PUBLICATION_READY','PUBLISHED','FAILED','CANCELLED','OWNER_CONFIRMATION')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_independent_trees_v1_live
+  ON review_independent_trees_v1(state, updated_at)
+  WHERE state NOT IN ('PUBLISHED','FAILED','CANCELLED','OWNER_CONFIRMATION');
+
+CREATE TABLE IF NOT EXISTS review_session_bindings_v1 (
+  session_binding_id TEXT PRIMARY KEY CHECK (length(CAST(session_binding_id AS BLOB)) BETWEEN 1 AND 256),
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL CHECK (length(CAST(repository_id AS BLOB)) BETWEEN 1 AND 256),
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL CHECK (length(head_sha) IN (40,64) AND head_sha NOT GLOB '*[^0-9a-f]*' AND head_sha = lower(head_sha)),
+  base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64) AND base_sha NOT GLOB '*[^0-9a-f]*' AND base_sha = lower(base_sha)),
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  role TEXT NOT NULL CHECK (role IN ('LANE','WRAPUP')),
+  lane TEXT CHECK (lane IS NULL OR lane IN ('A1','A2','A3','A4','A5')),
+  phase TEXT CHECK (phase IS NULL OR phase IN ('SUMMARY','NORMALIZE')),
+  attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 20),
+  attempt_id TEXT NOT NULL CHECK (length(CAST(attempt_id AS BLOB)) BETWEEN 1 AND 256),
+  sdk_session_id TEXT NOT NULL CHECK (length(CAST(sdk_session_id AS BLOB)) BETWEEN 1 AND 256),
+  state_path_digest TEXT NOT NULL CHECK (length(state_path_digest) = 64 AND state_path_digest NOT GLOB '*[^0-9a-f]*' AND state_path_digest = lower(state_path_digest)),
+  prompt_digest TEXT NOT NULL CHECK (length(prompt_digest) = 64 AND prompt_digest NOT GLOB '*[^0-9a-f]*' AND prompt_digest = lower(prompt_digest)),
+  engine_binding_digest TEXT NOT NULL CHECK (length(engine_binding_digest) = 64 AND engine_binding_digest NOT GLOB '*[^0-9a-f]*' AND engine_binding_digest = lower(engine_binding_digest)),
+  input_set_digest TEXT NOT NULL CHECK (length(input_set_digest) = 64 AND input_set_digest NOT GLOB '*[^0-9a-f]*' AND input_set_digest = lower(input_set_digest)),
+  lease_token_hash TEXT NOT NULL CHECK (length(lease_token_hash) = 64 AND lease_token_hash NOT GLOB '*[^0-9a-f]*' AND lease_token_hash = lower(lease_token_hash)),
+  lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0),
+  lease_expires_at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('ALLOCATED','BOUND','RUNNING','SUCCEEDED','FAILED','EXHAUSTED','CANCELLED')),
+  artifact_digest TEXT CHECK (artifact_digest IS NULL OR (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest))),
+  failure_receipt_digest TEXT CHECK (failure_receipt_digest IS NULL OR (length(failure_receipt_digest) = 64 AND failure_receipt_digest NOT GLOB '*[^0-9a-f]*' AND failure_receipt_digest = lower(failure_receipt_digest))),
+  failure_class TEXT CHECK (failure_class IS NULL OR length(CAST(failure_class AS BLOB)) <= 256),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK ((role = 'LANE' AND lane IS NOT NULL AND phase IS NULL) OR (role = 'WRAPUP' AND lane IS NULL AND phase IS NOT NULL)),
+  CHECK (state = 'SUCCEEDED' OR artifact_digest IS NULL),
+  CHECK (state NOT IN ('FAILED','EXHAUSTED','CANCELLED') OR failure_receipt_digest IS NOT NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS review_session_bindings_v1_active_role
+  ON review_session_bindings_v1(tree_id, role, COALESCE(lane, ''), COALESCE(phase, ''))
+  WHERE state IN ('ALLOCATED','BOUND','RUNNING');
+CREATE UNIQUE INDEX IF NOT EXISTS review_session_bindings_v1_attempt
+  ON review_session_bindings_v1(tree_id, role, COALESCE(lane, ''), COALESCE(phase, ''), attempt);
+CREATE INDEX IF NOT EXISTS review_session_bindings_v1_recovery
+  ON review_session_bindings_v1(tree_id, state, lease_expires_at, updated_at);
+
+CREATE TABLE IF NOT EXISTS review_lane_documents_v1 (
+  artifact_digest TEXT PRIMARY KEY CHECK (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest)),
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  lane TEXT NOT NULL CHECK (lane IN ('A1','A2','A3','A4','A5')),
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  attempt_id TEXT NOT NULL,
+  descriptor_digest TEXT NOT NULL CHECK (length(descriptor_digest) = 64 AND descriptor_digest NOT GLOB '*[^0-9a-f]*' AND descriptor_digest = lower(descriptor_digest)),
+  repository_id TEXT NOT NULL,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  snapshot_digest TEXT NOT NULL CHECK (length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*' AND snapshot_digest = lower(snapshot_digest)),
+  prompt_digest TEXT NOT NULL CHECK (length(prompt_digest) = 64 AND prompt_digest NOT GLOB '*[^0-9a-f]*' AND prompt_digest = lower(prompt_digest)),
+  engine_binding_digest TEXT NOT NULL CHECK (length(engine_binding_digest) = 64 AND engine_binding_digest NOT GLOB '*[^0-9a-f]*' AND engine_binding_digest = lower(engine_binding_digest)),
+  input_set_digest TEXT NOT NULL CHECK (length(input_set_digest) = 64 AND input_set_digest NOT GLOB '*[^0-9a-f]*' AND input_set_digest = lower(input_set_digest)),
+  receipt_ledger_digest TEXT NOT NULL CHECK (length(receipt_ledger_digest) = 64 AND receipt_ledger_digest NOT GLOB '*[^0-9a-f]*' AND receipt_ledger_digest = lower(receipt_ledger_digest)),
+  canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json) = 1 AND length(CAST(canonical_json AS BLOB)) <= 1048576),
+  created_at TEXT NOT NULL,
+  UNIQUE(tree_id, lane, attempt_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS review_lane_documents_v1_complete
+  ON review_lane_documents_v1(tree_id, lane);
+CREATE TRIGGER IF NOT EXISTS review_lane_documents_v1_immutable
+  BEFORE UPDATE ON review_lane_documents_v1
+BEGIN SELECT RAISE(ABORT, 'independent lane artifact is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS review_lane_documents_v1_no_delete
+  BEFORE DELETE ON review_lane_documents_v1
+BEGIN SELECT RAISE(ABORT, 'independent lane artifact is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS review_wrapup_attempts_v1 (
+  id TEXT PRIMARY KEY CHECK (length(CAST(id AS BLOB)) BETWEEN 1 AND 256),
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  phase TEXT NOT NULL CHECK (phase IN ('SUMMARY','NORMALIZE')),
+  attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 5),
+  max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts = 5),
+  session_binding_id TEXT NOT NULL REFERENCES review_session_bindings_v1(session_binding_id) ON DELETE RESTRICT,
+  checkpoint_key TEXT NOT NULL CHECK (length(CAST(checkpoint_key AS BLOB)) BETWEEN 1 AND 256),
+  input_set_digest TEXT NOT NULL CHECK (length(input_set_digest) = 64 AND input_set_digest NOT GLOB '*[^0-9a-f]*' AND input_set_digest = lower(input_set_digest)),
+  prompt_digest TEXT NOT NULL CHECK (length(prompt_digest) = 64 AND prompt_digest NOT GLOB '*[^0-9a-f]*' AND prompt_digest = lower(prompt_digest)),
+  engine_binding_digest TEXT NOT NULL CHECK (length(engine_binding_digest) = 64 AND engine_binding_digest NOT GLOB '*[^0-9a-f]*' AND engine_binding_digest = lower(engine_binding_digest)),
+  lease_token_hash TEXT NOT NULL CHECK (length(lease_token_hash) = 64 AND lease_token_hash NOT GLOB '*[^0-9a-f]*' AND lease_token_hash = lower(lease_token_hash)),
+  lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0),
+  lease_expires_at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('ALLOCATED','BOUND','RUNNING','SUCCEEDED','FAILED','EXHAUSTED','CANCELLED')),
+  artifact_digest TEXT CHECK (artifact_digest IS NULL OR (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest))),
+  failure_receipt_digest TEXT CHECK (failure_receipt_digest IS NULL OR (length(failure_receipt_digest) = 64 AND failure_receipt_digest NOT GLOB '*[^0-9a-f]*' AND failure_receipt_digest = lower(failure_receipt_digest))),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tree_id, phase, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS review_wrapup_attempts_v1_live
+  ON review_wrapup_attempts_v1(tree_id, phase)
+  WHERE state IN ('ALLOCATED','BOUND','RUNNING');
+CREATE INDEX IF NOT EXISTS review_wrapup_attempts_v1_recovery
+  ON review_wrapup_attempts_v1(tree_id, phase, state, updated_at);
+
+CREATE TABLE IF NOT EXISTS review_wrapup_artifacts_v1 (
+  artifact_digest TEXT PRIMARY KEY CHECK (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest)),
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  phase TEXT NOT NULL CHECK (phase IN ('SUMMARY','NORMALIZE')),
+  attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 5),
+  attempt_id TEXT NOT NULL,
+  input_set_digest TEXT NOT NULL CHECK (length(input_set_digest) = 64 AND input_set_digest NOT GLOB '*[^0-9a-f]*' AND input_set_digest = lower(input_set_digest)),
+  canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json) = 1 AND length(CAST(canonical_json AS BLOB)) <= 2097152),
+  created_at TEXT NOT NULL,
+  UNIQUE(tree_id, phase, attempt_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS review_wrapup_artifacts_v1_accepted
+  ON review_wrapup_artifacts_v1(tree_id, phase);
+CREATE TRIGGER IF NOT EXISTS review_wrapup_artifacts_v1_immutable
+  BEFORE UPDATE ON review_wrapup_artifacts_v1
+BEGIN SELECT RAISE(ABORT, 'independent wrap-up artifact is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS review_wrapup_artifacts_v1_no_delete
+  BEFORE DELETE ON review_wrapup_artifacts_v1
+BEGIN SELECT RAISE(ABORT, 'independent wrap-up artifact is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS review_failure_receipts_v1 (
+  receipt_digest TEXT PRIMARY KEY CHECK (length(receipt_digest) = 64 AND receipt_digest NOT GLOB '*[^0-9a-f]*' AND receipt_digest = lower(receipt_digest)),
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  session_binding_id TEXT NOT NULL REFERENCES review_session_bindings_v1(session_binding_id) ON DELETE RESTRICT,
+  status TEXT NOT NULL CHECK (status IN ('FAILED','INCONCLUSIVE','CANCELLED','EXHAUSTED')),
+  failure_class TEXT NOT NULL CHECK (length(CAST(failure_class AS BLOB)) BETWEEN 1 AND 256),
+  output_digest TEXT CHECK (output_digest IS NULL OR (length(output_digest) = 64 AND output_digest NOT GLOB '*[^0-9a-f]*' AND output_digest = lower(output_digest))),
+  diagnostic TEXT CHECK (diagnostic IS NULL OR length(CAST(diagnostic AS BLOB)) <= 4096),
+  canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json) = 1 AND length(CAST(canonical_json AS BLOB)) <= 16384),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS review_failure_receipts_v1_immutable
+  BEFORE UPDATE ON review_failure_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'failure receipt is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS review_failure_receipts_v1_no_delete
+  BEFORE DELETE ON review_failure_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'failure receipt is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS review_artifact_file_receipts_v1 (
+  artifact_digest TEXT PRIMARY KEY CHECK (length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*' AND artifact_digest = lower(artifact_digest)),
+  tree_id TEXT NOT NULL REFERENCES review_agent_trees_v2(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL,
+  artifact_kind TEXT NOT NULL CHECK (artifact_kind IN ('LANE','SUMMARY','NORMALIZE','FAILURE')),
+  relative_path TEXT NOT NULL CHECK (length(CAST(relative_path AS BLOB)) BETWEEN 1 AND 4096),
+  byte_length INTEGER NOT NULL CHECK (byte_length > 0 AND byte_length <= 2097152),
+  created_at TEXT NOT NULL,
+  verified_at TEXT NOT NULL,
+  UNIQUE(tree_id, relative_path)
+);
+CREATE TRIGGER IF NOT EXISTS review_artifact_file_receipts_v1_immutable
+  BEFORE UPDATE ON review_artifact_file_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'artifact file receipt is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS review_artifact_file_receipts_v1_no_delete
+  BEFORE DELETE ON review_artifact_file_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'artifact file receipt is append-only'); END;
+`,
+  },
+  {
+    version: 74,
+    sql: `
+CREATE TABLE review_independent_publication_provenance_v1 (
+  publication_intent_id TEXT PRIMARY KEY REFERENCES review_publication_intents(id) ON DELETE RESTRICT,
+  publication_identity_digest TEXT NOT NULL CHECK (length(publication_identity_digest) = 64 AND publication_identity_digest NOT GLOB '*[^0-9a-f]*'),
+  source_tree_id TEXT NOT NULL REFERENCES review_independent_trees_v1(tree_id) ON DELETE RESTRICT,
+  source_snapshot_digest TEXT NOT NULL CHECK (length(source_snapshot_digest) = 64 AND source_snapshot_digest NOT GLOB '*[^0-9a-f]*'),
+  engine_binding_digest TEXT NOT NULL REFERENCES review_engine_bindings_v1(digest) ON DELETE RESTRICT,
+  raw_evidence_digest TEXT NOT NULL, receipt_ledger_digest TEXT NOT NULL, validated_findings_digest TEXT NOT NULL,
+  accepted_adjudication_digest TEXT NOT NULL, final_evidence_digest TEXT NOT NULL, accepted_synthesis_digest TEXT NOT NULL,
+  provenance_json TEXT NOT NULL CHECK (json_valid(provenance_json) = 1), created_at TEXT NOT NULL
+);
+CREATE TRIGGER review_independent_publication_provenance_v1_no_update BEFORE UPDATE ON review_independent_publication_provenance_v1 BEGIN SELECT RAISE(ABORT, 'independent publication provenance is immutable'); END;
+CREATE TRIGGER review_independent_publication_provenance_v1_no_delete BEFORE DELETE ON review_independent_publication_provenance_v1 BEGIN SELECT RAISE(ABORT, 'independent publication provenance is immutable'); END;
+DROP TRIGGER action_reservations_v51_require_native_provenance;
+CREATE TRIGGER action_reservations_v51_require_native_provenance BEFORE UPDATE OF state ON action_reservations
+WHEN NEW.state IN ('RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
+  AND EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.publication_intent_id AND i.channel = 'review')
+  AND NOT EXISTS (SELECT 1 FROM review_publication_source_provenance_v1 p WHERE p.publication_intent_id = NEW.publication_intent_id AND p.publication_identity_digest = NEW.identity_digest)
+  AND NOT EXISTS (SELECT 1 FROM review_independent_publication_provenance_v1 p WHERE p.publication_intent_id = NEW.publication_intent_id AND p.publication_identity_digest = NEW.identity_digest)
+BEGIN SELECT RAISE(ABORT, 'native publication requires immutable source provenance'); END;
 `,
   },
 ];

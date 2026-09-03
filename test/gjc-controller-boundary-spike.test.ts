@@ -17,7 +17,7 @@ import {
   GjcLaneReadBroker,
   MAX_REVIEW_FACT_DIFF_BYTES_V1,
 } from "../src/runtime/gjc-lane-broker.js";
-import { gjcLaneFactOperations } from "../src/runtime/gjc-lane-prompt.js";
+import { laneEvidenceOperations } from "../src/runtime/gjc-lane-prompt.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import { parseControllerLaneResultV1 } from "../contracts/review-controller-v1/schemas.js";
 
@@ -26,8 +26,9 @@ const allocationId = "allocation-1" as GjcLaneAllocationId;
 const protocolLaneNonce = "lane-nonce-1";
 
 test("only A1 advertises the intent projection fact operation", () => {
-  expect(gjcLaneFactOperations("A1")).toContain("intent_projection");
-  for (const lane of ["A2", "A3", "A4", "A5"] as const) expect(gjcLaneFactOperations(lane)).not.toContain("intent_projection");
+  expect(laneEvidenceOperations("A1")).toContain("intent_projection");
+  for (const lane of ["A2", "A3", "A4", "A5"] as const)
+    expect(laneEvidenceOperations(lane)).not.toContain("intent_projection");
 });
 const protocolSessionNonce = "session-nonce-1";
 

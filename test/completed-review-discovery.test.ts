@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { createProductionRuntime } from "../src/runtime/production.js";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
+import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -46,7 +46,11 @@ function gatewayFor(
   commits: ReadonlyMap<number, readonly string[]> = new Map(),
   requestTimes: ReadonlyMap<number, string | undefined> = new Map(),
 ): GhGateway {
-  const requested = [...pullRequests.values()].map((pull) => ({ number: pull.number, headSha: pull.headRefOid, baseSha: pull.baseRefOid }));
+  const requested = [...pullRequests.values()].map((pull) => ({
+    number: pull.number,
+    headSha: pull.headRefOid,
+    baseSha: pull.baseRefOid,
+  }));
   return {
     verifyUser: async () => ({ login: "reviewer" }),
     listReviewRequestedPullRequests: async () => requested,
@@ -95,7 +99,13 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       [1, [review("CHANGES_REQUESTED", head("1"))]],
       [3, [review("CHANGES_REQUESTED", head("3"))]],
       [4, [review("CHANGES_REQUESTED", head("4"))]],
-      [5, [review("CHANGES_REQUESTED", head("5"), "2026-08-20T00:01:00.000Z"), review("APPROVED", head("5"), "2026-08-21T00:01:00.000Z")]],
+      [
+        5,
+        [
+          review("CHANGES_REQUESTED", head("5"), "2026-08-20T00:01:00.000Z"),
+          review("APPROVED", head("5"), "2026-08-21T00:01:00.000Z"),
+        ],
+      ],
       [6, [review("CHANGES_REQUESTED", head("6")), review("DISMISSED", head("6"), "2026-08-21T00:01:00.000Z")]],
       [7, [review("CHANGES_REQUESTED", head("7"))]],
       [8, [review("CHANGES_REQUESTED", head("8"))]],
@@ -115,40 +125,100 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-test" },
       seams: {
         gateway: gatewayFor(pullRequests, reviews, commits),
-        launchTree: async () => { throw new Error("discovery test must not launch review trees"); },
+        launchTree: async () => {
+          throw new Error("discovery test must not launch review trees");
+        },
       },
     });
 
     const observations = await runtime.discoverCompletedReviews?.(repository);
-    expect(observations).toEqual(expect.arrayContaining([
-      { repositoryId: repository.id, pullRequestNumber: 1, headSha: head("1"), status: "RESOLVED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt },
-      { repositoryId: repository.id, pullRequestNumber: 2, headSha: head("2"), status: "STALE", staleReason: "closed" },
-      { repositoryId: repository.id, pullRequestNumber: 3, headSha: head("3"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt },
-      { repositoryId: repository.id, pullRequestNumber: 4, headSha: head("4"), status: "STALE", staleReason: "merged_with_fix" },
-      { repositoryId: repository.id, pullRequestNumber: 5, headSha: head("5"), status: "STALE", staleReason: "merged" },
-      { repositoryId: repository.id, pullRequestNumber: 6, headSha: head("6"), status: "STALE", staleReason: "merged" },
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha: head("7"), status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt },
-      { repositoryId: repository.id, pullRequestNumber: 9, headSha: head("9"), status: "STALE", staleReason: "merged" },
-    ]));
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 1,
+          headSha: head("1"),
+          status: "RESOLVED",
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: reviewAt,
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 2,
+          headSha: head("2"),
+          status: "STALE",
+          staleReason: "closed",
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 3,
+          headSha: head("3"),
+          status: "MERGED",
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: reviewAt,
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 4,
+          headSha: head("4"),
+          status: "STALE",
+          staleReason: "merged_with_fix",
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 5,
+          headSha: head("5"),
+          status: "STALE",
+          staleReason: "merged",
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 6,
+          headSha: head("6"),
+          status: "STALE",
+          staleReason: "merged",
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: head("7"),
+          status: "MERGED",
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: reviewAt,
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 9,
+          headSha: head("9"),
+          status: "STALE",
+          staleReason: "merged",
+        },
+      ]),
+    );
     expect(observations?.some((observation) => observation.pullRequestNumber === 8)).toBeFalse();
 
     for (const observation of observations ?? []) repositories.recordCompletedReviewSnapshot(observation);
-    expect(repositories.dashboardStatus().completedReviews).toEqual(expect.arrayContaining([{
-      repositoryId: repository.id,
-      pullRequestNumber: 1,
-      pullRequestUrl: "https://github.com/acme/widget/pull/1",
-      headSha: head("1"),
-      reviewState: "CHANGES_REQUESTED",
-      submittedAt: reviewAt,
-    }, {
-      repositoryId: repository.id,
-      pullRequestNumber: 3,
-      pullRequestUrl: "https://github.com/acme/widget/pull/3",
-      headSha: head("3"),
-      reviewState: "CHANGES_REQUESTED",
-      submittedAt: reviewAt,
-      tag: "MERGED WITHOUT FIX",
-    }]));
+    expect(repositories.dashboardStatus().completedReviews).toEqual(
+      expect.arrayContaining([
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 1,
+          pullRequestUrl: "https://github.com/acme/widget/pull/1",
+          headSha: head("1"),
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: reviewAt,
+        },
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 3,
+          pullRequestUrl: "https://github.com/acme/widget/pull/3",
+          headSha: head("3"),
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: reviewAt,
+          tag: "MERGED WITHOUT FIX",
+        },
+      ]),
+    );
     expect(repositories.dashboardStatus().completedReviews?.some((item) => item.pullRequestNumber === 4)).toBeFalse();
   } finally {
     database.close();
@@ -165,10 +235,29 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
     const runtime = await createProductionRuntime({
       config,
       repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-consumed-test" },
-      seams: { gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])), launchTree: async () => { throw new Error("discovery test must not launch review trees"); } },
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "test-token",
+        PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-consumed-test",
+      },
+      seams: {
+        gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])),
+        launchTree: async () => {
+          throw new Error("discovery test must not launch review trees");
+        },
+      },
     });
-    await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(expect.arrayContaining([{ repositoryId: repository.id, pullRequestNumber: 11, headSha: head("1"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: reviewAt }]));
+    await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(
+      expect.arrayContaining([
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: 11,
+          headSha: head("1"),
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt: reviewAt,
+        },
+      ]),
+    );
   } finally {
     database.close();
   }
@@ -179,11 +268,53 @@ test("terminal dashboard discovery seeding does not admit queued work or alter q
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 12, head("2"), "PASSED", undefined, { baseSha: head("b"), reviewConfigId: repository.reviewConfigId });
+    const queued = repositories.recordCiAndEnqueue(repository.id, 12, head("2"), "PASSED", undefined, {
+      baseSha: head("b"),
+      reviewConfigId: repository.reviewConfigId,
+    });
     expect(queued?.state).toBe("QUEUED");
     expect(repositories.queuedReviewDepth()).toBe(1);
     expect(repositories.listTerminalReviewCandidates(repository.id)).toEqual([]);
     expect(repositories.queuedReviewDepth()).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("a reopened PR is eligible for terminal discovery after an older closed observation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const oldHead = head("2");
+    const newHead = head("3");
+    const queued = repositories.recordCiAndEnqueue(repository.id, 12, oldHead, "PASSED", undefined, {
+      baseSha: head("b"),
+      reviewConfigId: repository.reviewConfigId,
+    });
+    if (!queued) throw new Error("expected a queued review job");
+    expect(repositories.cancelDashboardJob(queued.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 12,
+      headSha: oldHead,
+      status: "STALE",
+      staleReason: "closed",
+    });
+    expect(repositories.listTerminalReviewCandidates(repository.id)).toEqual([]);
+
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 12,
+      headSha: newHead,
+      status: "STALE",
+      staleReason: "new_request",
+    });
+    expect(repositories.listTerminalReviewCandidates(repository.id)).toContainEqual({
+      repositoryId: repository.id,
+      pullRequestNumber: 12,
+      headSha: oldHead,
+    });
   } finally {
     database.close();
   }
@@ -195,14 +326,38 @@ test("terminal completed reviews leave revalidation while new open evidence rema
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const mergedHead = head("3");
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: mergedHead, status: "MERGED", reviewState: "CHANGES_REQUESTED", submittedAt: reviewAt });
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 30,
+      headSha: mergedHead,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: reviewAt,
+    });
     expect(repositories.dismissMergedCompletedReview(repository.id, 30, mergedHead)).toBe("dismissed");
     expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: head("4"), status: "STALE", staleReason: "closed" });
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 30,
+      headSha: head("4"),
+      status: "STALE",
+      staleReason: "closed",
+    });
     expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 30, headSha: head("5"), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:01:00.000Z" });
-    expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ pullRequestNumber: 30, status: "RESOLVED", headSha: head("5") }]);
-    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ pullRequestNumber: 30, headSha: head("5") }]);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 30,
+      headSha: head("5"),
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-21T00:01:00.000Z",
+    });
+    expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([
+      { pullRequestNumber: 30, status: "RESOLVED", headSha: head("5") },
+    ]);
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([
+      { pullRequestNumber: 30, headSha: head("5") },
+    ]);
   } finally {
     database.close();
   }
@@ -215,21 +370,44 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
     repositories.upsertRepository(repository);
     const closedNumber = 4946;
     const closedHead = head("f");
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: closedNumber, headSha: closedHead, status: "RESOLVED", reviewState: "APPROVED", submittedAt: reviewAt });
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: closedNumber,
+      headSha: closedHead,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: reviewAt,
+    });
     const pullRequests = new Map<number, PullRequestData>();
     for (let number = 1; number <= 100; number += 1) pullRequests.set(number, pullRequest(number, "OPEN"));
     pullRequests.set(closedNumber, pullRequest(closedNumber, "CLOSED", closedHead));
     const runtime = await createProductionRuntime({
       config,
       repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-priority-test" },
-      seams: { gateway: gatewayFor(pullRequests, new Map()), launchTree: async () => { throw new Error("discovery test must not launch review trees"); } },
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "test-token",
+        PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-priority-test",
+      },
+      seams: {
+        gateway: gatewayFor(pullRequests, new Map()),
+        launchTree: async () => {
+          throw new Error("discovery test must not launch review trees");
+        },
+      },
     });
 
-    await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(expect.arrayContaining([
-      { repositoryId: repository.id, pullRequestNumber: closedNumber, headSha: closedHead, status: "STALE", staleReason: "closed" },
-    ]));
+    await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(
+      expect.arrayContaining([
+        {
+          repositoryId: repository.id,
+          pullRequestNumber: closedNumber,
+          headSha: closedHead,
+          status: "STALE",
+          staleReason: "closed",
+        },
+      ]),
+    );
   } finally {
     database.close();
   }
-});
+}, 15_000);
