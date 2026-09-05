@@ -8,16 +8,17 @@ Create the dedicated `parang` account and install the unit and environment file:
 sudo install -d -m 0750 -o parang -g parang /etc/parang
 sudo install -m 0640 -o root -g parang systemd/parang.env.example /etc/parang/parang.env
 sudo install -m 0644 systemd/parang.service /etc/systemd/system/parang.service
+sudo install -m 0644 systemd/parang-review-worker.service /etc/systemd/system/parang-review-worker.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now parang
-sudo systemctl status parang
+sudo systemctl enable --now parang parang-review-worker
+sudo systemctl status parang parang-review-worker
 ```
 
 Set repository policy in `/etc/parang/config.toml`. Omit `[gjc]` for the built-in
 default preset. An explicit `gjc.preset` must name a valid profile in the
 service-owned GJC state directory.
 
-The daemon rereads its original configuration file at the start of each review
+The review worker rereads its original configuration file at the start of each review
 execution and captures `gjc.preset` for that run. Changing it requires no restart:
 queued reviews use the new value when they execute, while running reviews retain
 their captured value. Replace the file atomically to avoid partial reads.
@@ -32,6 +33,61 @@ Its admission identity no longer includes the execution preset; startup applies
 the new policy identity through normal repository reconciliation, not by accepting
 old policy digests.
 
+### Separate process ownership
+
+`daemon` is the control plane: dashboard/HTTP, ingress, PR/request/CI/completed
+review observation, durable admission and notification delivery. `review-worker`
+alone claims queued jobs, runs GJC, renews exact claims and cleans its workspaces.
+Both use the same SQLite database and configuration, but have independent
+process lifetimes and service cgroups. Neither service depends on the other
+through `PartOf` or `BindsTo`.
+
+Stopping only the worker leaves the web UI and GitHub monitoring running. New
+requests remain queued, so independent manual review outside Parang is possible
+while the worker is down; the control plane still observes formal review results.
+Starting the worker claims eligible queued work again. Stopping the worker aborts
+its current GJC processes and does not create PR-wide operator-stop records or
+automatically retry failed executions. Existing explicit Stop/Retry state is
+preserved. Restarting the control plane must not revoke healthy worker leases.
+Durable dashboard cancellations reach worker children on the next claim heartbeat
+(10 seconds by default), rather than through an in-process callback.
+
+The control-plane `/metrics` endpoint covers observation/ingress. Worker execution
+metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with
+`PARANG_WORKER_METRICS_PORT`. Scrape both processes to retain execution counters.
+The worker metrics listener does not serve the dashboard or accept webhook traffic.
+
+### User-service installation
+
+For the user-service deployment, install the templates under `systemd/user` only
+after the old unified daemon's reviews have drained (or interruption is authorized):
+
+```sh
+install -m 0755 systemd/user/parang-stage-runtime ~/.local/bin/parang-stage-runtime
+install -m 0644 systemd/user/parang.service ~/.config/systemd/user/parang.service
+install -m 0644 systemd/user/parang-review-worker.service ~/.config/systemd/user/parang-review-worker.service
+systemctl --user daemon-reload
+systemctl --user enable --now parang.service
+systemctl --user enable --now parang-review-worker.service
+```
+
+Stop the old unified service before this installation; `enable --now` does not
+restart an already-running process. The stager uses separate disk-backed
+`~/.local/share/parang/runtime/control/current` and `worker/current` roots.
+Restarting one role replaces only its own files, never the sibling's runtime.
+Do not reuse the former shared tmpfs staging root: it cannot safely be replaced
+while the other role runs, and holding two bundles can exhaust the user tmpfs.
+
+```sh
+systemctl --user stop parang-review-worker.service     # Keep web and monitoring
+systemctl --user start parang-review-worker.service    # Resume eligible queue
+systemctl --user restart parang-review-worker.service  # Restart execution only
+systemctl --user restart parang.service                # Restart web/monitoring only
+```
+
+Run only one control plane and one worker per database. A kernel file lock rejects
+a second worker before it can claim jobs, including direct CLI invocations.
+
 ## Credentials
 
 Set `PARANG_GITHUB_USER_TOKEN` and `PARANG_GITHUB_WEBHOOK_SECRET` in
@@ -39,8 +95,8 @@ Set `PARANG_GITHUB_USER_TOKEN` and `PARANG_GITHUB_WEBHOOK_SECRET` in
 credential in the service-owned registry at `/var/lib/parang/gjc-agent`, as the
 `parang` service user. The registry supports either an OAuth session or a
 provider API key; do not put either credential in the environment file or an
-operator home directory. `ExecStartPre` refreshes that registry and verifies the
-selected profile can resolve its credential before the daemon starts.
+operator home directory. The worker uses that registry when launching GJC; the
+control plane does not require a GJC installation or workspace directory.
 For Slack ingress set both `PARANG_SLACK_SIGNING_SECRET` and
 `PARANG_SLACK_BOT_TOKEN`. Discord requires `PARANG_DISCORD_PUBLIC_KEY`.
 The optional review dashboard is enabled only when both
@@ -81,41 +137,18 @@ an explicit operator action, not automatic retry of failed model executions.
 
 ## Recovery and rollback
 
-Inspect failures with `systemctl status parang` and `journalctl -u parang`.
-Restart with `sudo systemctl restart parang`; startup first closes native claims,
-runs the exact-target GET-only publication reconciler, and awaits the native-tree
-custody repair barrier until no repair claim remains unresolved. It enables native
-claims only after authenticated snapshot, checkout, engine, owner, private
-SDK-state, and content-addressed worker-bundle preflight succeeds. A normal
-worker loss retains its exact owner for same-tree continuation; only terminal
-repair finalization releases that owner. Do
-not run two daemons against one database.
+Inspect each role separately with `systemctl status` and `journalctl -u` for
+`parang` or `parang-review-worker` (add `--user` for user services). Independent
+starts reconcile expired leases only, not healthy claims held by the sibling.
+After a crash, an unexpired claim remains protected until its lease expires;
+process exit alone does not prove a formal review was absent. GitHub completion
+observation remains authoritative, and runtime failures are not automatically
+retried. Do not delete stop records, claims or publication evidence to force a run.
 
-Schema 54 classifies an incomplete pre-custody tree with no authenticated launch
-material as `legacy_custody_unknown`. That outcome is terminal and must not be
-used as synthetic review evidence. Inspect custody before enabling traffic:
-
-```sh
-sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database("/var/lib/parang/parang.sqlite", { readonly: true }); console.log(db.query("SELECT MAX(version) AS version FROM schema_migrations").get()); console.log(db.query("SELECT id,state,failure_code FROM review_agent_trees_v2 WHERE state NOT IN (\"COMPLETED\",\"FAILED\",\"CANCELLED\") ORDER BY updated_at").all()); console.log(db.query("SELECT state,reason,COUNT(*) AS count FROM review_tree_repair_work_v2 GROUP BY state,reason ORDER BY state,reason").all()); db.close();'
-```
-
-Rollback is forward-fix safe mode, not an old-binary restart after a custody
-migration. Stop the service, retain the database and service-owned GJC directory,
-deploy a compatible forward fix, and start one daemon:
-
-```sh
-sudo systemctl stop parang
-sudo systemctl start parang
-```
-
-While safe mode is active, native admission, repair model launches, and new POST
-invocations remain disabled. Diagnostics and exact post-fence GET-only
-reconciliation remain available. Never remove a custody fence, re-arm a sealed
-publication action, replace a preserved SDK session, or recreate incomplete SDK
-state by hand.
-
-Parang never merges pull requests and never posts ordinary PR comments. Its only
-GitHub mutation is the exact-commit formal review through the publisher gate.
+For a code rollback or shared database/schema change, first stop the worker,
+then stop the control plane, retain the database and GJC state, and deploy a
+compatible build of both roles. Start the control plane first, then the worker.
+GJC remains the sole formal-review publisher; neither role merges pull requests.
 
 ## Exact-head review-request authority rollout
 

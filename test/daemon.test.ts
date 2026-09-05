@@ -8,8 +8,10 @@ import {
   dispatchDaemonWebhook,
   interpretGitHubPullRequestEvent,
   seedRepositoryPolicies,
-  startDaemonLifecycle,
+  startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
+import type { DaemonRuntime, DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
@@ -17,9 +19,34 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
-import { createProductionRuntime } from "../src/runtime/production.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
+
+// Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
+function startDaemonLifecycle(
+  repositories: Repositories,
+  runtime: DaemonRuntime,
+  dispatchPassedReview?: Parameters<typeof startControlPlaneLifecycle>[2],
+): DaemonLifecycleStop {
+  const control = startControlPlaneLifecycle(repositories, runtime, dispatchPassedReview);
+  let worker: DaemonLifecycleStop | undefined;
+  let stopped = false;
+  const startupReady = control.startupReady.then(async () => {
+    if (stopped) return;
+    worker = startReviewWorkerLifecycle(repositories, runtime);
+    await worker.startupReady;
+  });
+  return Object.assign(
+    async () => {
+      stopped = true;
+      await control();
+      await startupReady;
+      await worker?.();
+    },
+    { startupReady },
+  );
+}
 
 const repository = {
   id: "repo-1",
@@ -1036,9 +1063,8 @@ test("startup preserves completed-first ordering and periodic discovery publishe
       requestedAt: "2026-08-21T00:00:00.000Z",
     });
     const order: string[] = [];
-    const stop = startDaemonLifecycle(repositories, {
+    const stop = startControlPlaneLifecycle(repositories, {
       refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       discoverCompletedReviews: async () => {
         order.push("completed");
         return [
@@ -2161,7 +2187,7 @@ test("production refresh persists a closed exact head without querying checks", 
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     let checkQueries = 0;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionControlRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
       environment: {
@@ -2169,7 +2195,7 @@ test("production refresh persists a closed exact head without querying checks", 
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
         PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
-      runner: async ({ args }) => {
+      runner: async ({ args }: { readonly args: readonly string[] }) => {
         if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
         if (args[1] === "checks") {
           checkQueries += 1;
@@ -2715,7 +2741,7 @@ test("review polling claims queued work during slow remote reconciliation", asyn
   }
 });
 
-test("remote reconciliation yields while an exact-owner review is active", async () => {
+test("remote reconciliation stays responsive while an exact-owner review is active", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -2741,9 +2767,9 @@ test("remote reconciliation yields while an exact-owner review is active", async
     for (let attempt = 0; !executionStarted && attempt < 20; attempt += 1) await Bun.sleep(5);
     expect(executionStarted).toBeTrue();
     completedReviewScans = 0;
-    await Bun.sleep(20);
+    for (let attempt = 0; completedReviewScans === 0 && attempt < 40; attempt += 1) await Bun.sleep(5);
 
-    expect(completedReviewScans).toBe(0);
+    expect(completedReviewScans).toBeGreaterThan(0);
     execution.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
   } finally {

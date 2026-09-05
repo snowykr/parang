@@ -39,7 +39,7 @@ const descriptionIdentity = {
 };
 const at = "2026-01-01T00:00:00.000Z";
 
-test("startup recovers active leases while periodic recovery only reclaims expired and NULL legacy rows", () => {
+test("recovery terminalizes interrupted reviews while preserving healthy sibling leases", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -59,7 +59,7 @@ test("startup recovers active leases while periodic recovery only reclaims expir
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
         ?.state,
-    ).toBe("QUEUED");
+    ).toBe("FAILED");
     expect(
       database.sqlite
         .query<{ state: string; outcome_code: string | null }, [string]>(
@@ -71,6 +71,8 @@ test("startup recovers active leases while periodic recovery only reclaims expir
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM outbox WHERE id = ?").get(outbox)?.state,
     ).toBe("PENDING");
 
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    repositories.recordCiAndEnqueue(repository.id, 8, head, "PASSED", undefined, reviewIdentity);
     const activeJob = repositories.claimNextReviewJob(1)!;
     repositories.claimNextOutboxMessage(1)!;
     expect(reconcileExpiredLeases({ repositories, at })).toEqual({
@@ -92,8 +94,10 @@ test("startup recovers active leases while periodic recovery only reclaims expir
     });
     expect(repositories.heartbeatReviewJob(activeJob.id, activeJob.claimToken!)).toBe("revoked");
     expect(() => repositories.completeReviewJob(activeJob.id, activeJob.claimToken!, "APPROVED", {})).toThrow();
-    expect(repositories.claimNextReviewJob()?.id).toBe(activeJob.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(activeJob.id),
+    ).toMatchObject({ state: "FAILED", completion_code: "runtime_recovery" });
   } finally {
     database.close();
   }
@@ -359,6 +363,7 @@ test("completed review detail retains the publication body for reconciliation", 
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
+  const worker = await Bun.file("systemd/parang-review-worker.service").text();
   const packageManifest = (await Bun.file("package.json").json()) as {
     readonly dependencies?: Readonly<Record<string, string>>;
   };
@@ -369,8 +374,9 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GJC_CLI=");
   expect(environment).toContain("one `gjc");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(service).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
-  expect(service).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
+  expect(service).not.toContain("GJC_CODING_AGENT_DIR");
+  expect(worker).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
+  expect(worker).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
   expect(service).not.toContain("createGjcHostModelTransport");
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
@@ -382,6 +388,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_GJC_AGENT_DIR",
     "PARANG_GJC_CLI",
+    "PARANG_WORKER_METRICS_PORT",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
@@ -395,20 +402,24 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   ]);
 });
 
-test("systemd starts the daemon without a separate review-session preflight", async () => {
+test("systemd separates control from review-worker startup", async () => {
   const service = await Bun.file("systemd/parang.service").text();
+  const worker = await Bun.file("systemd/parang-review-worker.service").text();
   expect(service).not.toContain("createGjcHostModelTransport");
-  expect(service.match(/^ExecStartPre=/gm)).toHaveLength(1);
+  expect(service.match(/^ExecStartPre=/gm)).toBeNull();
+  expect(worker.match(/^ExecStartPre=/gm)).toHaveLength(1);
+  expect(service).toContain("src/cli/bin.ts daemon");
+  expect(worker).toContain("src/cli/bin.ts review-worker");
 });
 
-test("systemd keeps process hardening for the direct GJC runtime", async () => {
-  const service = await Bun.file("systemd/parang.service").text();
-  expect(service).not.toContain("RestrictNamespaces=yes");
-  expect(service).not.toMatch(/^PrivateTmp=(?:yes|true)$/m);
-  expect(service).not.toMatch(/^PrivateDevices=(?:yes|true)$/m);
-  expect(service).not.toMatch(/^Protect(?:System|Home|Proc|ControlGroups|Kernel|Clock|Hostname)=/m);
-  expect(service).not.toMatch(/^ReadWritePaths=/m);
-  expect(service).toContain("NoNewPrivileges=yes");
-  expect(service).toContain("SystemCallFilter=@system-service");
-  expect(service).toContain("SystemCallFilter=clone clone3 unshare mount umount2");
+test("systemd keeps process hardening for the review worker", async () => {
+  const worker = await Bun.file("systemd/parang-review-worker.service").text();
+  expect(worker).not.toContain("RestrictNamespaces=yes");
+  expect(worker).not.toMatch(/^PrivateTmp=(?:yes|true)$/m);
+  expect(worker).not.toMatch(/^PrivateDevices=(?:yes|true)$/m);
+  expect(worker).not.toMatch(/^Protect(?:System|Home|Proc|ControlGroups|Kernel|Clock|Hostname)=/m);
+  expect(worker).not.toMatch(/^ReadWritePaths=/m);
+  expect(worker).toContain("NoNewPrivileges=yes");
+  expect(worker).toContain("SystemCallFilter=@system-service");
+  expect(worker).toContain("SystemCallFilter=clone clone3 unshare mount umount2");
 });

@@ -1,0 +1,19 @@
+[Unit]
+Description=Parang PR monitoring and web control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=%h/.config/parang/parang.env
+ExecStartPre=%h/.local/bin/parang-stage-runtime control
+ExecStart=%h/.local/share/parang/runtime/control/current/bin/bun run --cwd %h/.local/share/parang/runtime/control/current/app src/cli/bin.ts daemon
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

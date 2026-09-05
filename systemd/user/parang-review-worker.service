@@ -1,0 +1,20 @@
+[Unit]
+Description=Parang GJC review execution worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=%h/.config/parang/parang.env
+ExecStartPre=%h/.local/bin/parang-stage-runtime worker
+ExecStart=%h/.local/share/parang/runtime/worker/current/bin/bun run --cwd %h/.local/share/parang/runtime/worker/current/app src/cli/bin.ts review-worker
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=90
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

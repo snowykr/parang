@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import {
-  createProductionRuntime,
+  createProductionReviewWorkerRuntime,
   resolveReviewRequestAuthority,
   reviewRequestEpochsConverge,
 } from "../src/runtime/production.js";
@@ -170,7 +170,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
       source: "poll",
     });
     let worktrees = 0;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
       environment: {
@@ -248,10 +248,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
         };
       },
     });
-    expect(await runtime.isReviewRequested!(repository, 7, head)).toEqual({
-      requested: true,
-      requestEpoch: staleEpoch,
-    });
+
     const { requestEpoch: _sealedEpoch, ...legacyBase } = claimed!;
     const legacy = { ...legacyBase, id: "legacy-authority-probe", observedDescriptionDigest: "0".repeat(64) };
     const legacyResult = await runtime.executeReview(legacy);

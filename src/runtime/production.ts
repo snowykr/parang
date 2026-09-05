@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 
 import { resolve } from "node:path";
-import type { DaemonRuntime } from "../cli/main.js";
+import type { ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
+import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
 import { resolveGjcPreset } from "../config/gjc-preset.js";
 import { loadConfigFile } from "../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../config/types.js";
@@ -184,8 +185,23 @@ function newestReviewOccurrence(reviews: readonly PullRequestReview[]): PullRequ
   })[0];
 }
 
-/** Creates the production daemon runtime with authenticated GitHub and one GJC review turn per job. */
-export async function createProductionRuntime(options: ProductionRuntimeOptions): Promise<DaemonRuntime> {
+export function createProductionControlRuntime(options: ProductionRuntimeOptions): Promise<ControlPlaneRuntime> {
+  return createProductionRoleRuntime(options, "control");
+}
+
+export function createProductionReviewWorkerRuntime(options: ProductionRuntimeOptions): Promise<ReviewWorkerRuntime> {
+  return createProductionRoleRuntime(options, "review-worker");
+}
+
+function createProductionRoleRuntime(options: ProductionRuntimeOptions, role: "control"): Promise<ControlPlaneRuntime>;
+function createProductionRoleRuntime(
+  options: ProductionRuntimeOptions,
+  role: "review-worker",
+): Promise<ReviewWorkerRuntime>;
+async function createProductionRoleRuntime(
+  options: ProductionRuntimeOptions,
+  role: "control" | "review-worker",
+): Promise<ControlPlaneRuntime | ReviewWorkerRuntime> {
   const environment = options.environment ?? process.env;
   const policyDigest = gjcReviewPolicyDigest();
   const host = githubHost(options.config.providers.github?.apiUrl);
@@ -285,13 +301,6 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     });
     viewer = { login: cachedLogin };
   }
-  const activeJobAborters = new Map<string, AbortController>();
-  const activeReviewJobs = new Map<
-    string,
-    { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }
-  >();
-  const activeWorktreeNames = new Set<string>();
-  const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
   const reviewRequestDecision = async (
     repository: Pick<RepositoryConfig, "owner" | "name">,
     pullRequestNumber: number,
@@ -785,249 +794,280 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
   const reconcileClosedPullRequest = async (
     repository: RepositoryConfig,
     pullRequestNumber: number,
-    _status: "MERGED" | "STALE",
-    headSha: string,
+    status: "MERGED" | "STALE",
   ): Promise<void> => {
-    for (const [jobId, job] of activeReviewJobs) {
-      if (
-        job.repositoryId !== repository.id ||
-        job.pullRequestNumber !== pullRequestNumber ||
-        job.headSha.toLowerCase() !== headSha.toLowerCase()
-      )
-        continue;
-      activeJobAborters.get(jobId)?.abort(new DOMException("pull request closed", "AbortError"));
-    }
+    for (const jobId of options.repositories.reviewJobIdsForPullRequest(repository.id, pullRequestNumber))
+      options.repositories.cancelReviewJobById(jobId, "pull_request_closed");
+    options.repositories.clearReviewRequest(
+      repository.id,
+      pullRequestNumber,
+      status === "MERGED" ? "Pull request was merged" : "Pull request was closed",
+    );
   };
-  const executeGjcReview = async (
-    job: import("../storage/repositories.js").ReviewJob,
-  ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
-    const executionConfig =
-      options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-    const preset = resolveGjcPreset(executionConfig.gjc?.preset);
-    const repository = options.repositories.getEnabledRepository(job.repositoryId);
-    const detailFailure = (code: string, reason: string, kind: ReviewCompletion["kind"]) => {
-      return {
-        verdict: "OWNER_CONFIRMATION_REQUIRED" as const,
-        detail: { phase: "controller", code, reason, preset } as const,
-        completion: executionCompletion(
-          job,
-          kind,
-          code,
-          { phase: "controller", code, reason, preset },
-          kind === "ci_running" ? "defer" : "none",
-          "controller",
-        ),
-      };
-    };
-    if (!repository || repository.reviewConfigId !== job.reviewConfigId)
-      return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
-    if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
-      return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
-    const pr = await gateway.getPullRequest({
-      owner: repository.owner,
-      repo: repository.name,
-      number: job.pullRequestNumber,
-    });
-    if (
-      pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
-      pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
-      pr.state !== "OPEN" ||
-      (pr.isDraft && job.requestAuthority !== "manual")
-    )
-      return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
-    if (
-      job.requestAuthority !== "manual" &&
-      !(await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch))
-    )
-      return detailFailure(
-        "request_not_active",
-        "Review request is no longer active for this exact head.",
-        "review_request_removed",
-      );
-    const coherent = await observeCoherentPullRequest(repository, job.pullRequestNumber, job.headSha);
-    if (
-      (job.observedDescriptionDigest !== undefined &&
-        job.observedDescriptionDigest !== coherent.description.observedDescriptionDigest) ||
-      (job.projectionDigest !== undefined && job.projectionDigest !== coherent.description.projection.projectionDigest)
-    )
-      return detailFailure("description_changed", "Pull request description changed after admission.", "stale_request");
-    const checks = coherent.checks;
-    if (job.requestAuthority !== "manual" && checks.some((check) => check.running === true))
-      return detailFailure("ci_running", "CI is still running for this exact head.", "ci_running");
-    if (job.requestAuthority !== "manual" && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
-      return detailFailure(
-        "ci_not_authorized",
-        "CI authorization is not satisfied for this exact head.",
-        "stale_request",
-      );
-    const reviewRef = {
-      owner: repository.owner,
-      repo: repository.name,
-      number: job.pullRequestNumber,
-    };
-    const getReviews = gateway.getPullRequestReviews;
-    const baselineReviewIds =
-      getReviews === undefined ? undefined : new Set((await getReviews(reviewRef)).map((review) => review.id));
-    const findSubmittedReview = async (): Promise<PullRequestReview | undefined> => {
-      if (getReviews === undefined || baselineReviewIds === undefined) return undefined;
-      return (await getReviews(reviewRef)).find(
-        (review) =>
-          !baselineReviewIds.has(review.id) &&
-          review.login.toLowerCase() === viewer.login.toLowerCase() &&
-          review.commitId.toLowerCase() === job.headSha.toLowerCase() &&
-          (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"),
-      );
-    };
-    const worktreeGeneration = new Date(job.requestedAt).getTime();
-    if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
-      throw new Error("review job requestedAt cannot bind a worktree generation");
-    const worktreeName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${worktreeGeneration}`;
-    const durableWorktreePath = resolve(workspaceRoot, worktreeName);
-    if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
-      const reclaimed = await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
-      if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
-    }
-    const worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
-      workspaceRoot,
-      repository: { owner: repository.owner, name: repository.name },
-      pullRequestNumber: job.pullRequestNumber,
-      generation: worktreeGeneration,
-      headSha: job.headSha,
-      baseSha: job.baseSha,
-      runner,
-      credential,
-    });
-    const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
-    const submittedExecution = (review: PullRequestReview): import("../workers/scheduler.js").ReviewExecution => {
-      if (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED")
-        throw new Error("Expected a formal GitHub review");
-      options.repositories.recordCompletedReviewSnapshot({
-        repositoryId: repository.id,
-        pullRequestNumber: job.pullRequestNumber,
-        headSha: review.commitId,
-        status: "RESOLVED",
-        reviewState: review.state,
-        submittedAt: review.submittedAt,
-      });
-      const detail = {
-        phase: "agent",
-        code: "gjc_formal_review_submitted",
-        preset,
-        pullRequestUrl,
-        reviewId: review.id,
-        reviewState: review.state,
-        submittedAt: review.submittedAt,
-      } as const;
-      return { detail, completion: executionCompletion(job, "review_submitted", detail.code, detail, "none", "agent") };
-    };
-    activeWorktreeNames.add(worktreeName);
-    try {
-      const reviewAborter = new AbortController();
-      const jobSignal = activeJobAborters.get(job.id)?.signal;
-      const abortReview = (): void =>
-        reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
-      if (jobSignal?.aborted) abortReview();
-      else jobSignal?.addEventListener("abort", abortReview, { once: true });
-      const pollingAborter = new AbortController();
-      const waitForRemoteTerminalState = async (): Promise<
-        { readonly kind: "submitted"; readonly review: PullRequestReview } | undefined
-      > => {
-        while (!pollingAborter.signal.aborted) {
-          const observation = await findSubmittedReview()
-            .then((review) => (review === undefined ? undefined : { kind: "submitted" as const, review }))
-            .catch(() => undefined);
-          if (observation !== undefined) return observation;
-          await new Promise<void>((resolveDelay) => {
-            const timer = setTimeout(resolveDelay, 15_000);
-            pollingAborter.signal.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(timer);
-                resolveDelay();
-              },
-              { once: true },
-            );
-          });
-        }
-        return undefined;
-      };
-      const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
-      options.metrics?.preset(preset);
-      const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
-        runner,
-        cwd: worktree.path,
-        agentDir,
-        preset,
-        pullRequestUrl,
-        githubToken: credential.token,
-        githubHost: identityHost,
-        environment,
-        ...(environment.PARANG_GJC_CLI === undefined ? {} : { command: environment.PARANG_GJC_CLI }),
-        signal: reviewAborter.signal,
-      }).then(
-        (result) => ({ kind: "ended" as const, result }),
-        (error: unknown) => ({ kind: "failed" as const, error }),
-      );
-      try {
-        const first = await Promise.race([
-          session,
-          waitForRemoteTerminalState().then((observation) =>
-            observation === undefined ? { kind: "monitor_stopped" as const } : observation,
+  const createWorker = (): ReviewWorkerRuntime => {
+    const activeJobAborters = new Map<string, AbortController>();
+    const activeWorktreeNames = new Set<string>();
+    const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
+    const executeGjcReview = async (
+      job: import("../storage/repositories.js").ReviewJob,
+    ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
+      const executionConfig =
+        options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
+      const preset = resolveGjcPreset(executionConfig.gjc?.preset);
+      const repository = options.repositories.getEnabledRepository(job.repositoryId);
+      const detailFailure = (code: string, reason: string, kind: ReviewCompletion["kind"]) => {
+        return {
+          verdict: "OWNER_CONFIRMATION_REQUIRED" as const,
+          detail: { phase: "controller", code, reason, preset } as const,
+          completion: executionCompletion(
+            job,
+            kind,
+            code,
+            { phase: "controller", code, reason, preset },
+            kind === "ci_running" ? "defer" : "none",
+            "controller",
           ),
-        ]);
-        if (first.kind === "submitted") {
-          reviewAborter.abort(new DOMException("formal review submitted", "AbortError"));
-          await session;
-          return submittedExecution(first.review);
-        }
-        pollingAborter.abort();
-        if (first.kind === "failed") {
-          const submitted = await findSubmittedReview();
-          if (submitted !== undefined) {
-            return submittedExecution(submitted);
-          }
-          throw first.error;
-        }
-        if (first.kind !== "ended") throw new Error("formal review monitor ended without a review");
-        const submitted = await findSubmittedReview();
-        if (submitted === undefined) {
-          const diagnostic = `${first.result.stdout}\n${first.result.stderr}`
-            .replace(/[\u0000-\u001F\u007F]/g, " ")
-            .trim()
-            .slice(-4_000);
-          throw new Error(
-            `GJC main turn ended before submitting a formal review${diagnostic.length === 0 ? "" : `: ${diagnostic}`}`,
-          );
-        }
-        return submittedExecution(submitted);
-      } finally {
-        pollingAborter.abort();
-        jobSignal?.removeEventListener("abort", abortReview);
-      }
-    } finally {
+        };
+      };
+      if (!repository || repository.reviewConfigId !== job.reviewConfigId)
+        return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
+      if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
+        return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
+      const pr = await gateway.getPullRequest({
+        owner: repository.owner,
+        repo: repository.name,
+        number: job.pullRequestNumber,
+      });
+      if (
+        pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
+        pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
+        pr.state !== "OPEN" ||
+        (pr.isDraft && job.requestAuthority !== "manual")
+      )
+        return detailFailure("head_changed", "Pull request is no longer the admitted exact head.", "stale_head");
+      if (
+        job.requestAuthority !== "manual" &&
+        !(await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch))
+      )
+        return detailFailure(
+          "request_not_active",
+          "Review request is no longer active for this exact head.",
+          "review_request_removed",
+        );
+      const coherent = await observeCoherentPullRequest(repository, job.pullRequestNumber, job.headSha);
+      if (
+        (job.observedDescriptionDigest !== undefined &&
+          job.observedDescriptionDigest !== coherent.description.observedDescriptionDigest) ||
+        (job.projectionDigest !== undefined &&
+          job.projectionDigest !== coherent.description.projection.projectionDigest)
+      )
+        return detailFailure(
+          "description_changed",
+          "Pull request description changed after admission.",
+          "stale_request",
+        );
+      const checks = coherent.checks;
+      if (job.requestAuthority !== "manual" && checks.some((check) => check.running === true))
+        return detailFailure("ci_running", "CI is still running for this exact head.", "ci_running");
+      if (job.requestAuthority !== "manual" && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
+        return detailFailure(
+          "ci_not_authorized",
+          "CI authorization is not satisfied for this exact head.",
+          "stale_request",
+        );
+      const reviewRef = {
+        owner: repository.owner,
+        repo: repository.name,
+        number: job.pullRequestNumber,
+      };
+      const getReviews = gateway.getPullRequestReviews;
+      const baselineReviewIds =
+        getReviews === undefined ? undefined : new Set((await getReviews(reviewRef)).map((review) => review.id));
+      const findSubmittedReview = async (): Promise<PullRequestReview | undefined> => {
+        if (getReviews === undefined || baselineReviewIds === undefined) return undefined;
+        return (await getReviews(reviewRef)).find(
+          (review) =>
+            !baselineReviewIds.has(review.id) &&
+            review.login.toLowerCase() === viewer.login.toLowerCase() &&
+            review.commitId.toLowerCase() === job.headSha.toLowerCase() &&
+            (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"),
+        );
+      };
+      const worktreeGeneration = new Date(job.requestedAt).getTime();
+      if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
+        throw new Error("review job requestedAt cannot bind a worktree generation");
+      const worktreeName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${worktreeGeneration}`;
+      activeWorktreeNames.add(worktreeName);
+      let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
       try {
-        await worktree.cleanup();
-      } catch (error) {
-        new StructuredLogger().error("review worktree cleanup failed", {
-          component: "review_worktree_cleanup",
-          error,
-          repositoryId: repository.id,
+        const durableWorktreePath = resolve(workspaceRoot, worktreeName);
+        if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
+          const reclaimed = await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
+          if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
+        }
+        worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
+          workspaceRoot,
+          repository: { owner: repository.owner, name: repository.name },
           pullRequestNumber: job.pullRequestNumber,
-          worktreeName,
+          generation: worktreeGeneration,
+          headSha: job.headSha,
+          baseSha: job.baseSha,
+          runner,
+          credential,
         });
+        const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
+        const submittedExecution = (review: PullRequestReview): import("../workers/scheduler.js").ReviewExecution => {
+          if (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED")
+            throw new Error("Expected a formal GitHub review");
+          options.repositories.recordCompletedReviewSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha: review.commitId,
+            status: "RESOLVED",
+            reviewState: review.state,
+            submittedAt: review.submittedAt,
+          });
+          const detail = {
+            phase: "agent",
+            code: "gjc_formal_review_submitted",
+            preset,
+            pullRequestUrl,
+            reviewId: review.id,
+            reviewState: review.state,
+            submittedAt: review.submittedAt,
+          } as const;
+          return {
+            detail,
+            completion: executionCompletion(job, "review_submitted", detail.code, detail, "none", "agent"),
+          };
+        };
+        const reviewAborter = new AbortController();
+        const jobSignal = activeJobAborters.get(job.id)?.signal;
+        const abortReview = (): void =>
+          reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
+        if (jobSignal?.aborted) abortReview();
+        else jobSignal?.addEventListener("abort", abortReview, { once: true });
+        const pollingAborter = new AbortController();
+        const waitForRemoteTerminalState = async (): Promise<
+          { readonly kind: "submitted"; readonly review: PullRequestReview } | undefined
+        > => {
+          while (!pollingAborter.signal.aborted) {
+            const observation = await findSubmittedReview()
+              .then((review) => (review === undefined ? undefined : { kind: "submitted" as const, review }))
+              .catch(() => undefined);
+            if (observation !== undefined) return observation;
+            await new Promise<void>((resolveDelay) => {
+              const timer = setTimeout(resolveDelay, 15_000);
+              pollingAborter.signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  resolveDelay();
+                },
+                { once: true },
+              );
+            });
+          }
+          return undefined;
+        };
+        const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
+        options.metrics?.preset(preset);
+        const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
+          runner,
+          cwd: worktree.path,
+          agentDir,
+          preset,
+          pullRequestUrl,
+          githubToken: credential.token,
+          githubHost: identityHost,
+          environment,
+          ...(environment.PARANG_GJC_CLI === undefined ? {} : { command: environment.PARANG_GJC_CLI }),
+          signal: reviewAborter.signal,
+        }).then(
+          (result) => ({ kind: "ended" as const, result }),
+          (error: unknown) => ({ kind: "failed" as const, error }),
+        );
+        try {
+          const first = await Promise.race([
+            session,
+            waitForRemoteTerminalState().then((observation) =>
+              observation === undefined ? { kind: "monitor_stopped" as const } : observation,
+            ),
+          ]);
+          if (first.kind === "submitted") {
+            reviewAborter.abort(new DOMException("formal review submitted", "AbortError"));
+            await session;
+            return submittedExecution(first.review);
+          }
+          pollingAborter.abort();
+          if (first.kind === "failed") {
+            const submitted = await findSubmittedReview();
+            if (submitted !== undefined) {
+              return submittedExecution(submitted);
+            }
+            throw first.error;
+          }
+          if (first.kind !== "ended") throw new Error("formal review monitor ended without a review");
+          const submitted = await findSubmittedReview();
+          if (submitted === undefined) {
+            const diagnostic = `${first.result.stdout}\n${first.result.stderr}`
+              .replace(/[\u0000-\u001F\u007F]/g, " ")
+              .trim()
+              .slice(-4_000);
+            throw new Error(
+              `GJC main turn ended before submitting a formal review${diagnostic.length === 0 ? "" : `: ${diagnostic}`}`,
+            );
+          }
+          return submittedExecution(submitted);
+        } finally {
+          pollingAborter.abort();
+          jobSignal?.removeEventListener("abort", abortReview);
+        }
       } finally {
-        activeWorktreeNames.delete(worktreeName);
+        try {
+          if (worktree !== undefined) await worktree.cleanup();
+          else if (options.seams?.createWorktree === undefined)
+            await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
+        } catch (error) {
+          new StructuredLogger().error("review worktree cleanup failed", {
+            component: "review_worktree_cleanup",
+            error,
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            worktreeName,
+          });
+        } finally {
+          activeWorktreeNames.delete(worktreeName);
+        }
       }
-    }
+    };
+    return {
+      rateLimitGate: startupGate,
+      isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
+      async stopReviewRuntime(): Promise<void> {
+        for (const aborter of activeJobAborters.values())
+          aborter.abort(new DOMException("review worker shutdown", "AbortError"));
+      },
+      abortReviewJob(jobId, reason): void {
+        activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
+      },
+      executeReview: async (job) => {
+        const reviewAborter = new AbortController();
+        activeJobAborters.set(job.id, reviewAborter);
+        try {
+          return await executeGjcReview(job);
+        } finally {
+          activeJobAborters.delete(job.id);
+        }
+      },
+      diagnose: ({ component, error }) =>
+        new StructuredLogger().error("production review worker failed", { component, error }),
+    };
   };
+  if (role === "review-worker") return createWorker();
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
-    isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
-    async stopReviewRuntime(): Promise<void> {
-      for (const aborter of activeJobAborters.values())
-        aborter.abort(new DOMException("daemon shutdown", "AbortError"));
-    },
     reconcileClosedPullRequest,
     isReviewRequested: reviewRequestAuthority,
     refreshCi,
@@ -1141,24 +1181,6 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
                 intentProjection: description.projection,
               }),
         }));
-    },
-    abortReviewJob(jobId, reason): void {
-      activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
-    },
-    executeReview: async (job) => {
-      const reviewAborter = new AbortController();
-      activeJobAborters.set(job.id, reviewAborter);
-      activeReviewJobs.set(job.id, {
-        repositoryId: job.repositoryId,
-        pullRequestNumber: job.pullRequestNumber,
-        headSha: job.headSha,
-      });
-      try {
-        return await executeGjcReview(job);
-      } finally {
-        activeJobAborters.delete(job.id);
-        activeReviewJobs.delete(job.id);
-      }
     },
     diagnose: ({ component, error }) =>
       new StructuredLogger().error("production daemon worker failed", { component, error }),

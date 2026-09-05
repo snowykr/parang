@@ -1674,10 +1674,14 @@ export class Repositories extends RepositoryWork {
         if (reusable.intent_state === "RELEASED" && reusable.action_state === "RELEASED") {
           const timestamp = now();
           this.database.sqlite
-            .query("UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'")
+            .query(
+              "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+            )
             .run(timestamp, reusable.intent_id);
           this.database.sqlite
-            .query("UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'")
+            .query(
+              "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+            )
             .run(timestamp, reusable.action_id);
         }
         return { intentId: reusable.intent_id, actionId: reusable.action_id, identityDigest, body: reusable.body };
@@ -1708,18 +1712,14 @@ export class Repositories extends RepositoryWork {
           throw new Error("native publication requires exact accepted adjudication authority");
         }
         const independent = this.database.sqlite
-          .query<{ state: string }, [string]>(
-            "SELECT state FROM review_independent_trees_v1 WHERE tree_id = ?",
-          )
+          .query<{ state: string }, [string]>("SELECT state FROM review_independent_trees_v1 WHERE tree_id = ?")
           .get(sourceTreeId);
         if (independent?.state === "PUBLICATION_READY") {
           const tree = this.database.sqlite
             .query<
               { authority_digest: string; snapshot_digest: string; publication_intent_id: string | null },
               [string]
-            >(
-              "SELECT authority_digest, snapshot_digest, publication_intent_id FROM review_agent_trees_v2 WHERE id = ?",
-            )
+            >("SELECT authority_digest, snapshot_digest, publication_intent_id FROM review_agent_trees_v2 WHERE id = ?")
             .get(sourceTreeId);
           if (tree === null || tree === undefined) throw new Error("independent publication tree is unavailable");
           const existingBinding = this.database.sqlite
@@ -1835,7 +1835,8 @@ export class Repositories extends RepositoryWork {
           ((independent === null || independent === undefined) &&
             source.tree_accepted_synthesis_digest !== acceptedSynthesisDigest) ||
           source.binding_accepted_synthesis_digest !== acceptedSynthesisDigest ||
-          ((independent === null || independent === undefined) && source.tree_publication_intent_id !== source.binding_id)
+          ((independent === null || independent === undefined) &&
+            source.tree_publication_intent_id !== source.binding_id)
         ) {
           throw new Error("publication tree provenance does not match its native binding");
         }
@@ -2733,8 +2734,7 @@ export class Repositories extends RepositoryWork {
                 "UPDATE review_independent_trees_v1 SET state = ?, updated_at = ? WHERE tree_id = ? AND state = 'PUBLICATION_READY'",
               )
               .run(state === "CONFIRMED" ? "PUBLISHED" : "FAILED", timestamp, authority.source_tree_id);
-            if (independent.changes !== 1)
-              throw new Error("independent publication reconciliation tree conflict");
+            if (independent.changes !== 1) throw new Error("independent publication reconciliation tree conflict");
           } else if (authority.tree_state !== "COMPLETED" && authority.independent_state !== "PUBLISHED")
             throw new Error("native publication reconciliation tree is not terminal semantic authority");
         }
@@ -2917,9 +2917,7 @@ export class Repositories extends RepositoryWork {
            )`,
         )
         .run(at);
-      // Reconcile legacy duplicate live rows before the bulk RUNNING -> QUEUED
-      // recovery update so the partial PR-liveness index cannot reject the
-      // transaction. The newest live row remains the recovery winner.
+      // Retire superseded expired owners before terminalizing abandoned work.
       const superseded = this.database.sqlite
         .query<{ id: string }, [string]>(`SELECT stale.id
         FROM review_jobs AS stale
@@ -2959,7 +2957,7 @@ export class Repositories extends RepositoryWork {
           ...leaseParameters,
         );
       const recoveredReviewJobs = this.database.sqlite
-        .query(`UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (
+        .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (
         SELECT 1 FROM review_tree_job_owners_v1 owners JOIN review_agent_trees_v2 trees ON trees.id = owners.tree_id
         WHERE owners.job_id = review_jobs.id AND owners.claim_token = review_jobs.claim_token AND (
           (trees.state NOT IN ('COMPLETED','FAILED','CANCELLED') AND EXISTS (SELECT 1 FROM review_tree_launch_materials_v1 material WHERE material.tree_id = trees.id))
@@ -2967,7 +2965,7 @@ export class Repositories extends RepositoryWork {
           (trees.state IN ('RUNNING','ADJUDICATION_READY','ADJUDICATING','ADJUDICATED','SYNTHESIS_READY','SYNTHESIZING') AND trees.lease_expires_at > ?)
           OR trees.state = 'FINALIZING'
         ))`)
-        .run(...leaseParameters, at).changes;
+        .run(at, ...leaseParameters, at).changes;
       const outboxError = "Dispatcher lease expired during recovery";
       const recoveredOutboxMessages = this.database.sqlite
         .query(

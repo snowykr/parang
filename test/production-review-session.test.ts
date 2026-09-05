@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
-import { createProductionRuntime } from "../src/runtime/production.js";
+import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
@@ -112,12 +112,14 @@ test("production detects the submitted formal review and terminates the GJC sess
     } as unknown as GhGateway;
     let sessionInput:
       | Parameters<
-          NonNullable<NonNullable<Parameters<typeof createProductionRuntime>[0]["seams"]>["runReviewSession"]>
+          NonNullable<
+            NonNullable<Parameters<typeof createProductionReviewWorkerRuntime>[0]["seams"]>["runReviewSession"]
+          >
         >[0]
       | undefined;
     let cleaned = false;
     let sessionAborted = false;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       repositories,
       environment: {
@@ -153,6 +155,11 @@ test("production detects the submitted formal review and terminates the GJC sess
     });
     const job = reviewJob(description);
 
+    expect("refreshCi" in runtime).toBeFalse();
+    expect("refreshCiBatch" in runtime).toBeFalse();
+    expect("discoverOpenPullRequests" in runtime).toBeFalse();
+    expect("discoverCompletedReviews" in runtime).toBeFalse();
+    expect(reviewReads).toBe(0);
     const execution = runtime.executeReview(job);
     expect(await execution).toMatchObject({
       completion: {
@@ -178,6 +185,109 @@ test("production detects the submitted formal review and terminates the GJC sess
   }
 });
 
+test("worker protects preparation and pending cleanup from the workspace janitor", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const job = reviewJob(description);
+    const name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    let launched = false;
+    let prepared!: () => void;
+    let cleanupStarted!: () => void;
+    let releasePreparation!: () => void;
+    let releaseCleanup!: () => void;
+    const preparing = new Promise<void>((resolve) => {
+      prepared = resolve;
+    });
+    const cleaning = new Promise<void>((resolve) => {
+      cleanupStarted = resolve;
+    });
+    const preparation = new Promise<void>((resolve) => {
+      releasePreparation = resolve;
+    });
+    const cleanup = new Promise<void>((resolve) => {
+      releaseCleanup = resolve;
+    });
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway: {
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => (launched ? [submittedReview(99)] : []),
+        } as unknown as GhGateway,
+        createWorktree: async () => {
+          prepared();
+          await preparation;
+          return {
+            path: `/reviews/${name}`,
+            cleanup: async () => {
+              cleanupStarted();
+              await cleanup;
+            },
+          };
+        },
+        runReviewSession: async () => {
+          launched = true;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    const execution = runtime.executeReview(job);
+    await preparing;
+    expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
+    releasePreparation();
+    await cleaning;
+    expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
+    releaseCleanup();
+    expect(await execution).toMatchObject({ completion: { kind: "review_submitted" } });
+    expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+test("failed worktree preparation releases janitor ownership after rejection settles", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const job = reviewJob(description);
+    const name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews" },
+      seams: {
+        gateway: {
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway,
+        createWorktree: async () => {
+          expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
+          throw new Error("preparation failed");
+        },
+      },
+    });
+    await expect(runtime.executeReview(job)).rejects.toThrow("preparation failed");
+    expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
 test("production rejects a completed GJC turn without a formal review", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -191,7 +301,7 @@ test("production rejects a completed GJC turn without a formal review", async ()
       getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       repositories,
       environment: {
@@ -237,7 +347,7 @@ test("production reloads the execution preset for each review", async () => {
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway;
     const registry = new PrometheusMetrics();
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       configPath,
       repositories,
@@ -306,7 +416,7 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
       getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       configPath,
       repositories,
@@ -376,7 +486,7 @@ test("production rejects malformed or unreadable execution config without stale 
       getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       configPath,
       repositories,
@@ -439,7 +549,7 @@ test("production keeps queued admission identity stable across a preset-only edi
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       configPath,
       repositories,
@@ -459,7 +569,13 @@ test("production keeps queued admission identity stable across a preset-only edi
         },
       },
     });
-    const observation = await runtime.refreshCi(repository, 7, headSha);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const observation = await control.refreshCi(repository, 7, headSha);
     expect(observation?.policyDigest).toBe(gjcReviewPolicyDigest());
     const queued = processCiObservation(repositories, {
       ...observation!,
@@ -510,7 +626,7 @@ test("production lets a long-running GJC review finish after admission", async (
             ];
       },
     } as unknown as GhGateway;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       repositories,
       environment: {
@@ -550,7 +666,7 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
         return { pullRequest: { ...pullRequest, number: 8 }, checks: [], description };
       },
     } as unknown as GhGateway;
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionControlRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       repositories,
       environment: {
@@ -611,7 +727,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
                 },
               ],
       } as unknown as GhGateway;
-      const runtime = await createProductionRuntime({
+      const runtime = await createProductionReviewWorkerRuntime({
         config: { providers: { github: {} }, repositories: [repository], gjc: { preset } },
         repositories,
         environment: {
@@ -629,13 +745,19 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
           },
         },
       });
-      const batch = await runtime.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} }, repositories: [repository] },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+        seams: { gateway },
+      });
+      const batch = await control.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
       const observation = batch.get(`7:${headSha}`)!;
-      const single = await runtime.refreshCi(repository, 7, headSha);
+      const single = await control.refreshCi(repository, 7, headSha);
       expect(observation.policyDigest).toBe(gjcReviewPolicyDigest());
       expect(observation.policyDigest).toBe(single?.policyDigest);
       expect(observation.policyDigest).not.toBe(reviewConfigId);
-      expect(await runtime.discoverOpenPullRequests!(repository)).toMatchObject([
+      expect(await control.discoverOpenPullRequests!(repository)).toMatchObject([
         { pullRequestNumber: 7, policyDigest: observation.policyDigest },
       ]);
 

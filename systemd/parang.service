@@ -1,5 +1,5 @@
 [Unit]
-Description=Parang GitHub pull-request review agent
+Description=Parang PR monitoring and web control plane
 Documentation=https://github.com/snowykr/parang
 Wants=network-online.target
 After=network-online.target
@@ -13,12 +13,10 @@ Group=parang
 WorkingDirectory=/opt/parang
 EnvironmentFile=/etc/parang/parang.env
 Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
-Environment=PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent
-Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent
 ExecStart=/usr/bin/bun run src/cli/bin.ts daemon
 Restart=on-failure
 RestartSec=5s
-# A graceful stop terminates the active GJC CLI review process group.
+# Stopping this service leaves the independent review worker running.
 TimeoutStopSec=90s
 MemoryHigh=2G
 MemoryMax=3G
@@ -28,7 +26,6 @@ OOMPolicy=stop
 UMask=0077
 StateDirectory=parang
 StateDirectoryMode=0700
-ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes

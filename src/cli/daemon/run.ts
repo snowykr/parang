@@ -1,4 +1,4 @@
-import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
+import { loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
 import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
@@ -23,12 +23,11 @@ import {
   TelegramTransport,
 } from "../../notifications/outbox.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
-import { createProductionRuntime } from "../../runtime/production.js";
+import { createProductionControlRuntime } from "../../runtime/production.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import type { CiObservation } from "../../workers/ci-gate.js";
-import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
   configuredGitHubHost,
@@ -36,30 +35,37 @@ import {
   policyRepository,
   type RepositoryCliApi,
 } from "../repository-api.js";
-import { type DaemonRuntime, dispatchDaemonWebhook, startDaemonLifecycle } from "./lifecycle.js";
-export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
+import { type ControlPlaneRuntime, dispatchDaemonWebhook, startDaemonLifecycle } from "./lifecycle.js";
+import {
+  boundedIntervalFromEnvironment,
+  portFromEnvironment,
+  registerProcessShutdown,
+  requiredEnvironment,
+} from "./process.js";
+export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
-  requiredEnvironment("PARANG_GJC_AGENT_DIR");
   const pollIntervalMs = boundedIntervalFromEnvironment("PARANG_POLL_INTERVAL_MS", 120_000, 30_000);
   const reconciliationIntervalMs = pollIntervalMs;
   const prometheus = new PrometheusMetrics();
   const metrics = new ControlPlaneMetrics(prometheus);
   const database = new ParangDatabase(databasePath);
+  const shutdown = registerProcessShutdown();
   let databaseClosed = false;
   try {
     const repositories = new Repositories(database);
     seedRepositoryPolicies(config, repositories);
     const createdRuntime =
       runtime ??
-      (await createProductionRuntime({
+      (await createProductionControlRuntime({
         config,
         configPath,
         repositories,
         metrics,
       }));
+    if (shutdown.signal.aborted) return;
     const repositoryDashboard = repositories as unknown as DashboardRepositoryApi;
     const durableConcurrency = repositoryDashboard.getDashboardConcurrency?.();
     const initialConcurrency = durableConcurrency ?? config.maxConcurrentReviews ?? 3;
@@ -75,13 +81,13 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
     };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
     await provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
+    if (shutdown.signal.aborted) return;
     const webhookConvergenceTimer = setInterval(() => {
       void provisionSeededRepositories(config, repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
         (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
       );
     }, pollIntervalMs);
-    const diagnose = (component: "outbox" | "cleanup", error: unknown): void =>
-      daemonRuntime.diagnose?.({ component, error });
+    const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
     const reviewPolicyDigest = gjcReviewPolicyDigest();
@@ -90,18 +96,6 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       repositories,
       daemonRuntime,
       createProductionPassedReviewDispatcher(repositories, reviewPolicyDigest),
-    );
-    // Lifecycle startup performs lease reconciliation, process reaping, and
-    // controller-workspace recovery before the periodic janitor is started.
-    const stopCleanup = startCleanupWorker(
-      {
-        workspaceRoot: requiredEnvironment("PARANG_WORKSPACE_ROOT"),
-        maxAgeMs: nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000),
-        isReclaimable: (name) => daemonRuntime.isWorktreeReclaimable?.(name) ?? false,
-        diagnose: (message) => daemonRuntime.diagnose?.({ component: "cleanup", error: new Error(message) }),
-      },
-      diagnose,
-      stopLifecycle.startupReady,
     );
     const adapters = createChatAdapters(config, repositories, ingress, daemonRuntime);
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
@@ -142,19 +136,18 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
         ...(dashboard === undefined ? {} : { dashboard }),
         metrics: prometheus,
       });
-      await waitForShutdown();
+      await shutdown.wait;
     } finally {
       clearInterval(webhookConvergenceTimer);
       server?.stop(true);
       await stopLifecycle();
       await stopWorkers();
-      await stopCleanup();
       databaseClosed = true;
       database.close();
     }
-  } catch (error) {
+  } finally {
+    shutdown.dispose();
     if (!databaseClosed) database.close();
-    throw error;
   }
 }
 
@@ -163,7 +156,7 @@ interface ReviewIngress {
   readonly targets: GitHubRepositoryTargets;
 }
 
-interface DaemonRuntimeWithConcurrency extends DaemonRuntime {
+interface DaemonRuntimeWithConcurrency extends ControlPlaneRuntime {
   readonly getConcurrencyTarget?: () => number;
   readonly setConcurrencyTarget?: (target: number) => number;
 }
@@ -202,9 +195,9 @@ interface DashboardRepositoryApi {
   ) => "dismissed" | "not_found" | "conflict";
 }
 
-export function createDashboardControls(
+export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
-  runtime: DaemonRuntime,
+  runtime: Runtime,
   defaultConcurrency: number,
   repositoryLifecycle: RepositoryCliApi,
   ingress: ReviewIngress,
@@ -341,7 +334,7 @@ export function createDashboardControls(
 
 export function cancelControllerReview(
   repositories: Repositories,
-  runtime: DaemonRuntime,
+  runtime: ControlPlaneRuntime,
   sessionId: string,
 ): "cancelled" | "not_found" | "terminal" {
   return cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_chat");
@@ -349,7 +342,7 @@ export function cancelControllerReview(
 
 function cancelSessionDurablyAndAbort(
   repositories: Repositories,
-  runtime: DaemonRuntime,
+  runtime: ControlPlaneRuntime,
   sessionId: string,
   reason: string,
 ): "cancelled" | "not_found" | "terminal" {
@@ -405,7 +398,7 @@ export function createProductionPassedReviewDispatcher(
 
 export function createReviewIngress(
   repositories: Repositories,
-  runtime: DaemonRuntime,
+  runtime: ControlPlaneRuntime,
   policyDigest?: string,
 ): ReviewIngress {
   const targets = durableGitHubTargets(repositories);
@@ -525,7 +518,7 @@ function createChatAdapters(
   config: ParangConfig,
   repositories: Repositories,
   ingress: ReviewIngress,
-  runtime: DaemonRuntime,
+  runtime: ControlPlaneRuntime,
 ): Readonly<Record<string, (request: Request) => Promise<Response>>> {
   if (config.ingress === undefined) return {};
   const commands = {
@@ -729,77 +722,4 @@ function startOutboxWorker(
     clearInterval(timer);
     await inFlight;
   };
-}
-
-function startCleanupWorker(
-  options: Parameters<typeof cleanupStaleArtifacts>[0],
-  diagnose: (component: "cleanup", error: unknown) => void,
-  ready?: Promise<void>,
-): () => Promise<void> {
-  let running = false;
-  let inFlight: Promise<void> | undefined;
-  const cleanup = async (): Promise<void> => {
-    if (running) return;
-    running = true;
-    try {
-      await ready;
-      await cleanupStaleArtifacts(options);
-    } catch (error) {
-      diagnose("cleanup", error);
-    } finally {
-      running = false;
-    }
-  };
-  const schedule = (): void => {
-    inFlight = cleanup();
-  };
-  schedule();
-  const timer = setInterval(schedule, 60 * 60 * 1_000);
-  return async () => {
-    clearInterval(timer);
-    await inFlight;
-  };
-}
-
-function requiredEnvironment(name: string): string {
-  const value = process.env[name];
-  if (value === undefined || value.length === 0) throw new ConfigError(`${name} must be set`);
-  return value;
-}
-
-function nonNegativeIntegerFromEnvironment(name: string, defaultValue: number): number {
-  const value = process.env[name];
-  if (value === undefined) return defaultValue;
-  if (!/^(?:0|[1-9][0-9]*)$/.test(value)) throw new ConfigError(`${name} must be a non-negative integer`);
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed)) throw new ConfigError(`${name} must be a non-negative integer`);
-  return parsed;
-}
-
-function boundedIntervalFromEnvironment(name: string, defaultValue: number, minimum: number): number {
-  const value = nonNegativeIntegerFromEnvironment(name, defaultValue);
-  if (value < minimum) throw new ConfigError(`${name} must be at least ${minimum} milliseconds`);
-  return value;
-}
-
-function portFromEnvironment(name: string, defaultValue: number): number {
-  const value = process.env[name];
-  if (value === undefined) return defaultValue;
-  if (!/^[1-9][0-9]*$/.test(value)) throw new ConfigError(`${name} must be an integer between 1 and 65535`);
-  const port = Number(value);
-  if (!Number.isSafeInteger(port) || port > 65_535)
-    throw new ConfigError(`${name} must be an integer between 1 and 65535`);
-  return port;
-}
-
-function waitForShutdown(): Promise<void> {
-  return new Promise((resolve) => {
-    const stop = (): void => {
-      process.off("SIGINT", stop);
-      process.off("SIGTERM", stop);
-      resolve();
-    };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
-  });
 }

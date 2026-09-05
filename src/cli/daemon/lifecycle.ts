@@ -6,15 +6,11 @@ import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
-import type {
-  CompletedReviewObservation,
-  PendingCiObservation,
-} from "../../storage/repository-types.js";
-import { MAX_DASHBOARD_CONCURRENCY, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
+import type { CompletedReviewObservation, PendingCiObservation } from "../../storage/repository-types.js";
+import { REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
-import { reconcileExpiredLeases, reconcileStartup } from "../../workers/reconciler.js";
+import { reconcileExpiredLeases } from "../../workers/reconciler.js";
 import type { ReviewExecution } from "../../workers/scheduler.js";
-import { runOneReview } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
@@ -27,6 +23,7 @@ function reviewRequestIsActive(check: ReviewRequestCheck): boolean {
   return typeof check === "boolean" ? check : check.requested;
 }
 
+/** Composite capabilities for explicit in-process embedding; production roles use narrowed runtimes. */
 export interface DaemonRuntime {
   readonly refreshCi: (
     repository: RepositoryConfig,
@@ -44,7 +41,7 @@ export interface DaemonRuntime {
   readonly reviewPollIntervalMs?: number;
   /** Maximum exact-head reviews executed concurrently; defaults to three. */
   readonly maxConcurrentReviews?: number;
-  /** Overrides the periodic review claim heartbeat interval for daemon embedding and tests. */
+  /** Overrides the periodic review claim heartbeat interval for worker embedding and tests (at most 10s). */
   readonly reviewHeartbeatIntervalMs?: number;
   readonly webhookClaimLeaseMs?: number;
   readonly webhookHeartbeatIntervalMs?: number;
@@ -72,7 +69,7 @@ export interface DaemonRuntime {
     pullRequestNumber: number,
     headSha: string,
   ) => Promise<ReviewRequestCheck>;
-  /** Stops active review commands before daemon shutdown completes. */
+  /** Stops active review commands before review-worker shutdown completes. */
   readonly stopReviewRuntime?: () => Promise<void>;
   /** Evidence-gated predicate used by the periodic workspace janitor. */
   readonly isWorktreeReclaimable?: (name: string) => boolean;
@@ -93,6 +90,8 @@ export interface DaemonRuntime {
   readonly rateLimitGate?: RateLimitGate;
   readonly webhookDebounceMs?: number;
 }
+export type ControlPlaneRuntime = Omit<DaemonRuntime, "executeReview" | "stopReviewRuntime" | "isWorktreeReclaimable">;
+
 interface WebhookRefreshState {
   readonly pending: Map<
     string,
@@ -393,9 +392,9 @@ function completedReviewWebhookSnapshot(
   }
   return undefined;
 }
-export function startDaemonLifecycle(
+export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
-  runtime: DaemonRuntime,
+  runtime: Runtime,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
 ): DaemonLifecycleStop {
   const retainedWebhookState = webhookRefreshStates.get(runtime as object);
@@ -403,7 +402,6 @@ export function startDaemonLifecycle(
   let stopped = false;
   let reconciling = false;
   let periodicReconciliation = false;
-  let activeReviewWorkers = 0;
   let refreshingCi = false;
   let discovering = false;
   let refreshingCompleted = false;
@@ -918,15 +916,6 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     try {
-      // Let active reviews finish while read-only status refreshes keep running.
-      if (activeReviewWorkers > 0) {
-        // Completed-review discovery is read-only until it observes a terminal
-        // PR, and that observation must still be allowed to retire live work.
-        // Otherwise a saturated worker pool can hide merged PRs indefinitely.
-        await refreshCompletedReviews();
-        await refreshPendingCi(refreshedExactHeads);
-        return;
-      }
       if (runtime.rateLimitGate?.isBlocked()) {
         reconcileExpiredLeases({ repositories });
         runtime.metrics?.githubBlockedSeconds(
@@ -954,97 +943,8 @@ export function startDaemonLifecycle(
       diagnose("reconciliation", error);
     } finally {
       periodicReconciliation = false;
-      if (!stopped) review();
     }
   };
-  const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
-  if (
-    !Number.isSafeInteger(configuredMaxConcurrentReviews) ||
-    configuredMaxConcurrentReviews < 1 ||
-    configuredMaxConcurrentReviews > MAX_DASHBOARD_CONCURRENCY
-  )
-    throw new TypeError(`maxConcurrentReviews must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
-  // The durable dashboard target is read at every scheduling turn. Lowering it
-  // therefore lets active workers finish naturally while preventing new claims.
-  const concurrencyTarget = (): number => {
-    if (stopped) return 0;
-    let durable: number | undefined;
-    try {
-      durable = repositories.getDashboardConcurrencyTarget();
-    } catch {
-      // A queued timer can outlive the test/runtime owner that closed its
-      // database. It must not create an unhandled rejection or new work.
-      return 0;
-    }
-    if (durable !== undefined) {
-      if (!Number.isSafeInteger(durable) || durable < 1 || durable > MAX_DASHBOARD_CONCURRENCY)
-        return configuredMaxConcurrentReviews;
-      return durable;
-    }
-    return configuredMaxConcurrentReviews;
-  };
-  const review = (): void => {
-    if (stopped || runtime.rateLimitGate?.isBlocked()) return;
-    while (!stopped && activeReviewWorkers < concurrencyTarget()) {
-      activeReviewWorkers += 1;
-      track(
-        (async () => {
-          try {
-            while (
-              !stopped &&
-              activeReviewWorkers <= concurrencyTarget() &&
-              (await runOneReview(repositories, async (job) => {
-                if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
-                if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
-                  runtime.abortReviewJob?.(job.id, "review claim revoked");
-                  throw new Error(`Review job ${job.id} could not start with a live claim`);
-                }
-                const heartbeat = setInterval(() => {
-                  try {
-                    const outcome = repositories.heartbeatReviewJob(job.id, job.claimToken!);
-                    if (outcome === "renewed") return;
-                    clearInterval(heartbeat);
-                    const reason = outcome === "expired" ? "review lease expired" : "review claim revoked";
-                    runtime.abortReviewJob?.(job.id, reason);
-                    if (outcome === "expired")
-                      diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
-                  } catch (error) {
-                    clearInterval(heartbeat);
-                    runtime.abortReviewJob?.(job.id, "review lease lost");
-                    diagnose("review-worker", error);
-                  }
-                }, runtime.reviewHeartbeatIntervalMs ?? 10_000);
-                try {
-                  return await runtime.executeReview(job);
-                } finally {
-                  clearInterval(heartbeat);
-                }
-              }))
-            ) {
-              // Keep dashboard, webhook, and lease callbacks responsive while this
-              // worker drains immediately-terminal durable jobs.
-              await new Promise<void>((resolve) => setImmediate(resolve));
-            }
-          } catch (error) {
-            diagnose("review-worker", error);
-          } finally {
-            activeReviewWorkers -= 1;
-          }
-        })(),
-      );
-    }
-  };
-  let recovered: ReturnType<typeof reconcileStartup> | undefined;
-  try {
-    recovered = reconcileStartup({ repositories });
-    runtime.metrics?.reconcile("startup", "success");
-  } catch (error) {
-    runtime.metrics?.reconcile("startup", "failure");
-    diagnose("reconciliation", error);
-  }
-  for (let index = 0; index < (recovered?.reapedLaneAllocations ?? 0); index += 1)
-    runtime.metrics?.allocation("reaped");
-  for (let index = 0; index < (recovered?.cancelledReviewSessions ?? 0); index += 1) runtime.metrics?.session("reaped");
   const startupReady = (async () => {
     const refreshedExactHeads = new Set<string>();
     await reconcile();
@@ -1055,19 +955,14 @@ export function startDaemonLifecycle(
     if (stopped) return;
     await refreshPendingCi(refreshedExactHeads);
     if (stopped) return;
-    review();
   })();
   track(startupReady);
   const reconciliationTimer = setInterval(() => {
     if (!stopped) track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
-  const reviewTimer = setInterval(() => {
-    if (!stopped) review();
-  }, runtime.reviewPollIntervalMs ?? 1_000);
   const stop = async (): Promise<void> => {
     stopped = true;
     clearInterval(reconciliationTimer);
-    clearInterval(reviewTimer);
     const webhookState = webhookRefreshStates.get(runtime as object);
     if (webhookState !== undefined) {
       webhookState.stopped = true;
@@ -1079,12 +974,6 @@ export function startDaemonLifecycle(
     // clearInterval. Yield one macrotask so it observes `stopped` before the
     // owner closes its database.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    // Abort active review commands before waiting for their promises.
-    try {
-      await runtime.stopReviewRuntime?.();
-    } catch (error) {
-      diagnose("reconciliation", error);
-    }
     await Promise.allSettled([startupReady]);
     // An interval callback may already be queued when the timers are cleared,
     // and startup/reconciliation work can add awaits after stop begins. Drain
@@ -1103,10 +992,10 @@ export function startDaemonLifecycle(
   return Object.assign(stop, { startupReady });
 }
 
-export async function dispatchDaemonWebhook(
+export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
   _config: ParangConfig,
-  runtime: DaemonRuntime,
+  runtime: Runtime,
   webhook: VerifiedGitHubWebhook,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
 ): Promise<void> {

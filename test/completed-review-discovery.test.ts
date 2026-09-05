@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
-import { createProductionRuntime } from "../src/runtime/production.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -119,7 +119,7 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       [7, [head("7")]],
       [9, [head("9")]],
     ]);
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionControlRuntime({
       config,
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-test" },
@@ -232,7 +232,7 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
     repositories.upsertRepository(repository);
     const pullRequests = new Map<number, PullRequestData>([[11, pullRequest(11, "OPEN", head("1"))]]);
     const reviews = new Map<number, readonly PullRequestReview[]>([[11, [review("APPROVED", head("1"))]]]);
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionControlRuntime({
       config,
       repositories,
       environment: {
@@ -381,7 +381,7 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
     const pullRequests = new Map<number, PullRequestData>();
     for (let number = 1; number <= 100; number += 1) pullRequests.set(number, pullRequest(number, "OPEN"));
     pullRequests.set(closedNumber, pullRequest(closedNumber, "CLOSED", closedHead));
-    const runtime = await createProductionRuntime({
+    const runtime = await createProductionControlRuntime({
       config,
       repositories,
       environment: {
