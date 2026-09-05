@@ -5,7 +5,6 @@ export {
 } from "./contracts/canonical.js";
 export type { JsonValue } from "./contracts/canonical.js";
 
-export * from "./providers/index.js";
 export * from "./config/load.js";
 export type * from "./config/types.js";
 export * from "./cli/main.js";
@@ -33,5 +32,3 @@ export * as schedulerWorker from "./workers/scheduler.js";
 export * as reconcilerWorker from "./workers/reconciler.js";
 export * as workspaceCleanup from "./workspace/cleanup.js";
 export * as productionRuntime from "./runtime/production.js";
-export * as gjcControllerEvents from "./runtime/gjc-controller-events.js";
-export * as reviewControllerContract from "./runtime/review-controller-contract.js";

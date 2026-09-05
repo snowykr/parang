@@ -15,8 +15,22 @@ sudo systemctl status parang
 
 Set repository policy in `/etc/parang/config.toml`. Omit `[gjc]` for the built-in
 default preset. An explicit `gjc.preset` must name a valid profile in the
-service-owned GJC state directory; blank and unknown values fail before database,
-webhook, or claim work.
+service-owned GJC state directory.
+
+The daemon rereads its original configuration file at the start of each review
+execution and captures `gjc.preset` for that run. Changing it requires no restart:
+queued reviews use the new value when they execute, while running reviews retain
+their captured value. Replace the file atomically to avoid partial reads.
+Unreadable or invalid configuration fails the execution before worktree creation
+or GJC launch; it does not fall back to the startup preset. GJC rejects unavailable
+profile names. Preset-only changes neither invalidate admission identities nor
+reopen completed reviews. Repository, CI, prompt, and protocol policy checks remain
+in force. Other daemon configuration is not hot-reloaded.
+
+Deploying the hot-reload implementation itself still requires one restart.
+Its admission identity no longer includes the execution preset; startup applies
+the new policy identity through normal repository reconciliation, not by accepting
+old policy digests.
 
 ## Credentials
 

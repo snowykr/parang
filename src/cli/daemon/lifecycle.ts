@@ -8,13 +8,7 @@ import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import type {
   CompletedReviewObservation,
-  LegacyPublicationStaleCandidate,
-  LegacyPublicationStaleLocalClassification,
-  LegacyPublicationStaleRemoteDecision,
   PendingCiObservation,
-  PublicationReconciliationWorkItem,
-  RetryableFailedJob,
-  RetryReviewOutcome,
 } from "../../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY, REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
@@ -78,34 +72,8 @@ export interface DaemonRuntime {
     pullRequestNumber: number,
     headSha: string,
   ) => Promise<ReviewRequestCheck>;
-  /** Revalidates a failed exact-head job for an operator-triggered retry. */
-  readonly retryReviewJobRequest?: (
-    job: RetryableFailedJob,
-    repository: RepositoryConfig,
-  ) => Promise<RetryReviewRequestResult>;
-  /** Revalidates a narrowly matched pre-state-machine publication-stale row. */
-  readonly migrateLegacyPublicationStale?: (
-    candidate: LegacyPublicationStaleCandidate,
-    repository: RepositoryConfig,
-    reconciliation: Extract<LegacyPublicationStaleLocalClassification, { readonly kind: "reconciling" }>,
-  ) => Promise<LegacyPublicationStaleRemoteDecision>;
-  /** Reconciles one exact, target-sealed publication action without posting. */
-  readonly reconcilePublication?: (work: PublicationReconciliationWorkItem) => Promise<void>;
-  /** Publishes a CI failure without invoking a code-review job. */
-  readonly publishCiFailure?: (observation: CiObservation) => Promise<void>;
-  /** Stops inherited sandbox children and disposes controller SDK sessions before new work is claimed. */
-  readonly reapControllerRuntime?: () => Promise<void>;
-  /** Reconciles controller worktree directories after durable startup recovery and before claims. */
-  readonly reconcileControllerWorkspaces?: () => Promise<void>;
-  /** Verifies additive native-tree custody migration before any native claim is admitted. */
-  readonly verifyNativeCustodyMigration?: () => Promise<void>;
-  /**
-   * Classifies and, when immutable material permits it, dispatches stranded
-   * same-tree repairs. It must not perform model or POST work on failure.
-   */
-  readonly reconcileNativeTreeCustody?: () => Promise<void>;
-  /** Receives the durable daemon native-claim gate for production admission. */
-  readonly setNativeClaimsEnabled?: (enabled: boolean, reason?: string) => void;
+  /** Stops active review commands before daemon shutdown completes. */
+  readonly stopReviewRuntime?: () => Promise<void>;
   /** Evidence-gated predicate used by the periodic workspace janitor. */
   readonly isWorktreeReclaimable?: (name: string) => boolean;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
@@ -125,9 +93,6 @@ export interface DaemonRuntime {
   readonly rateLimitGate?: RateLimitGate;
   readonly webhookDebounceMs?: number;
 }
-export type RetryReviewRequestResult =
-  | { readonly status: "requeued"; readonly snapshotId: string; readonly baseSha: string }
-  | Exclude<RetryReviewOutcome, "requeued">;
 interface WebhookRefreshState {
   readonly pending: Map<
     string,
@@ -445,10 +410,6 @@ export function startDaemonLifecycle(
   let lastOpenDiscoveryAt = 0;
   let lastCompletedRefreshAt = 0;
   const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? 30_000;
-  // Claims remain closed until all native custody checks have completed. This
-  // also protects a timer callback queued while startup is still awaiting I/O.
-  let nativeClaimsEnabled = false;
-  let startupRecoveryFailed = false;
 
   const diagnose = (component: DaemonDiagnostic["component"], error: unknown): void => {
     if (
@@ -469,72 +430,6 @@ export function startDaemonLifecycle(
       () => inFlight.delete(work),
     );
   };
-  const setNativeClaimsEnabled = (enabled: boolean, reason?: string): void => {
-    nativeClaimsEnabled = enabled;
-    runtime.setNativeClaimsEnabled?.(enabled, reason);
-    runtime.metrics?.nativeClaims(enabled);
-    runtime.metrics?.nativeCustodyBarrier(enabled ? "ready" : "safe_mode");
-  };
-  const enterNativeSafeMode = (error: unknown): void => {
-    const reason = error instanceof Error ? error.message : String(error);
-    setNativeClaimsEnabled(false, reason.slice(0, 1_000));
-    diagnose("reconciliation", new Error(`native claims disabled by custody barrier: ${reason.slice(0, 1_000)}`));
-  };
-  let startupCustodyReady = false;
-  let startupCustodyPrerequisitesReady = false;
-  let nativeCustodyAdmissionLocked = false;
-  let nativeCustodyRepairInFlight: Promise<boolean> | undefined;
-  const reconcileNativeCustody = (): Promise<boolean> => {
-    if (nativeCustodyRepairInFlight !== undefined) return nativeCustodyRepairInFlight;
-    nativeCustodyRepairInFlight = (async () => {
-      try {
-        await runtime.reconcileNativeTreeCustody?.();
-        if (repositories.scanStrandedReviewTreesV2(1).length > 0)
-          throw new Error("native custody repair remains pending");
-        return true;
-      } catch (error) {
-        // Only durable custody repair and its stranded-tree invariant govern
-        // native claim admission. GitHub observation must not close claims.
-        enterNativeSafeMode(error);
-        return false;
-      } finally {
-        nativeCustodyRepairInFlight = undefined;
-      }
-    })();
-    return nativeCustodyRepairInFlight;
-  };
-  let nativeCustodyAdmissionInFlight: Promise<boolean> | undefined;
-  const completeNativeCustodyAdmission = (): Promise<boolean> => {
-    if (nativeCustodyAdmissionInFlight !== undefined) return nativeCustodyAdmissionInFlight;
-    nativeCustodyAdmissionLocked = true;
-    nativeCustodyAdmissionInFlight = (async () => {
-      try {
-        if (!(await reconcileNativeCustody())) return false;
-        if (!startupCustodyPrerequisitesReady) return false;
-        if (runtime.reconcileNativeTreeCustody === undefined && repositories.scanStrandedReviewTreesV2(1).length > 0) {
-          throw new Error("stranded native tree requires a custody repair dispatcher");
-        }
-        if (!startupCustodyReady) {
-          if (stopped) return false;
-          await runtime.reapControllerRuntime?.();
-          if (stopped) return false;
-          await runtime.reconcileControllerWorkspaces?.();
-          if (stopped) return false;
-          startupCustodyReady = true;
-        }
-        if (!nativeClaimsEnabled) setNativeClaimsEnabled(true);
-        return true;
-      } catch (error) {
-        enterNativeSafeMode(error);
-        return false;
-      } finally {
-        nativeCustodyAdmissionInFlight = undefined;
-        nativeCustodyAdmissionLocked = false;
-      }
-    })();
-    return nativeCustodyAdmissionInFlight;
-  };
-  runtime.setNativeClaimsEnabled?.(false, "startup custody barrier");
   const transientFailureKind = (error: unknown): "rate_limited" | "transient" | undefined =>
     classifyGhError(error) ? "rate_limited" : isTransientGhError(error) ? "transient" : undefined;
   const recordRateMetric = (error: unknown): void => {
@@ -547,50 +442,12 @@ export function startDaemonLifecycle(
       );
     }
   };
-  const migrateLegacyPublicationStaleJobs = async (): Promise<void> => {
-    for (const candidate of repositories.listLegacyPublicationStaleCandidates(25)) {
-      if (stopped) return;
-      const local = repositories.classifyLegacyPublicationStaleCandidate(candidate);
-      let decision: LegacyPublicationStaleLocalClassification | LegacyPublicationStaleRemoteDecision = local;
-      if (local.kind === "reconciling") {
-        if (runtime.migrateLegacyPublicationStale === undefined) continue;
-        const stored = repositories.getEnabledRepository(candidate.repositoryId);
-        if (!stored) {
-          decision = { kind: "unprovable", code: "legacy_publication_unprovable", detail: local.detail };
-        } else {
-          try {
-            const remote = await runtime.migrateLegacyPublicationStale(candidate, policyRepository(stored), local);
-            decision = remote;
-          } catch (error) {
-            if (transientFailureKind(error)) recordRateMetric(error);
-            diagnose("reconciliation", error);
-            continue;
-          }
-        }
-      }
-      repositories.applyLegacyPublicationStaleDecision(candidate.jobId, decision);
-    }
-  };
   const reconcile = async (): Promise<void> => {
     if (stopped || reconciling) return;
     reconciling = true;
     try {
       reconcileExpiredLeases({ repositories });
       runtime.metrics?.reconcile("poll", "success");
-      if (runtime.rateLimitGate?.isBlocked()) return;
-      await migrateLegacyPublicationStaleJobs();
-      for (const work of repositories.claimPublicationReconciliationWork(REVIEW_REQUEST_RECONCILIATION_LIMIT)) {
-        if (stopped) break;
-        if (runtime.reconcilePublication) {
-          try {
-            await runtime.reconcilePublication(work);
-          } catch (error) {
-            if (!stopped) diagnose("reconciliation", error);
-            continue;
-          }
-          if (stopped) return;
-        }
-      }
     } catch (error) {
       runtime.metrics?.reconcile("poll", "failure");
       diagnose("reconciliation", error);
@@ -807,10 +664,6 @@ export function startDaemonLifecycle(
         );
     } else processCiObservation(repositories, effective);
     for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
-    if (effective.status === "FAILED" && !effective.running) {
-      await runtime.publishCiFailure?.(effective);
-      if (stopped) return;
-    }
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
@@ -1065,8 +918,7 @@ export function startDaemonLifecycle(
     periodicReconciliation = true;
     const refreshedExactHeads = new Set<string>();
     try {
-      // A live in-process controller still owns and heartbeats its exact job.
-      // Repair dispatch must not race that controller or revoke its custody.
+      // Let active reviews finish while read-only status refreshes keep running.
       if (activeReviewWorkers > 0) {
         // Completed-review discovery is read-only until it observes a terminal
         // PR, and that observation must still be allowed to retire live work.
@@ -1075,7 +927,6 @@ export function startDaemonLifecycle(
         await refreshPendingCi(refreshedExactHeads);
         return;
       }
-      if (!(await completeNativeCustodyAdmission())) return;
       if (runtime.rateLimitGate?.isBlocked()) {
         reconcileExpiredLeases({ repositories });
         runtime.metrics?.githubBlockedSeconds(
@@ -1083,7 +934,6 @@ export function startDaemonLifecycle(
         );
         return;
       }
-      if (!startupCustodyReady) return;
       await reconcile();
       if (runtime.rateLimitGate?.isBlocked()) {
         const blockedUntil = runtime.rateLimitGate.blockedUntil();
@@ -1134,7 +984,7 @@ export function startDaemonLifecycle(
     return configuredMaxConcurrentReviews;
   };
   const review = (): void => {
-    if (stopped || nativeCustodyAdmissionLocked || !nativeClaimsEnabled || runtime.rateLimitGate?.isBlocked()) return;
+    if (stopped || runtime.rateLimitGate?.isBlocked()) return;
     while (!stopped && activeReviewWorkers < concurrencyTarget()) {
       activeReviewWorkers += 1;
       track(
@@ -1142,8 +992,6 @@ export function startDaemonLifecycle(
           try {
             while (
               !stopped &&
-              !nativeCustodyAdmissionLocked &&
-              nativeClaimsEnabled &&
               activeReviewWorkers <= concurrencyTarget() &&
               (await runOneReview(repositories, async (job) => {
                 if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
@@ -1167,10 +1015,7 @@ export function startDaemonLifecycle(
                   }
                 }, runtime.reviewHeartbeatIntervalMs ?? 10_000);
                 try {
-                  const execution = await runtime.executeReview(job);
-                  if (execution.completion?.code === "continuation_assigned")
-                    setNativeClaimsEnabled(false, "native custody continuation is pending");
-                  return execution;
+                  return await runtime.executeReview(job);
                 } finally {
                   clearInterval(heartbeat);
                 }
@@ -1194,30 +1039,14 @@ export function startDaemonLifecycle(
     recovered = reconcileStartup({ repositories });
     runtime.metrics?.reconcile("startup", "success");
   } catch (error) {
-    startupRecoveryFailed = true;
     runtime.metrics?.reconcile("startup", "failure");
-    enterNativeSafeMode(error);
+    diagnose("reconciliation", error);
   }
   for (let index = 0; index < (recovered?.reapedLaneAllocations ?? 0); index += 1)
     runtime.metrics?.allocation("reaped");
   for (let index = 0; index < (recovered?.cancelledReviewSessions ?? 0); index += 1) runtime.metrics?.session("reaped");
   const startupReady = (async () => {
     const refreshedExactHeads = new Set<string>();
-    try {
-      if (startupRecoveryFailed) throw new Error("durable startup reconciliation failed");
-      await runtime.verifyNativeCustodyMigration?.();
-      // Publication reconciliation is intentionally retained while claims are
-      // closed: it is exact-target, GET-only observation at this stage.
-      await reconcile();
-      startupCustodyPrerequisitesReady = true;
-      if (!(await completeNativeCustodyAdmission())) return;
-    } catch (error) {
-      enterNativeSafeMode(error);
-    }
-    if (!nativeClaimsEnabled) return;
-    // Resolve durable publication intents/action reservations before discovery
-    // can admit CI work. Publication-only continuation must win this startup
-    // turn and never be mistaken for a fresh controller request.
     await reconcile();
     if (stopped) return;
     await refreshCompletedReviews();
@@ -1232,16 +1061,12 @@ export function startDaemonLifecycle(
   const reconciliationTimer = setInterval(() => {
     if (!stopped) track(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? 30_000);
-  const nativeCustodyTimer = setInterval(() => {
-    if (!stopped && activeReviewWorkers === 0) track(completeNativeCustodyAdmission().then(() => undefined));
-  }, runtime.reconciliationIntervalMs ?? 30_000);
   const reviewTimer = setInterval(() => {
     if (!stopped) review();
   }, runtime.reviewPollIntervalMs ?? 1_000);
   const stop = async (): Promise<void> => {
     stopped = true;
     clearInterval(reconciliationTimer);
-    clearInterval(nativeCustodyTimer);
     clearInterval(reviewTimer);
     const webhookState = webhookRefreshStates.get(runtime as object);
     if (webhookState !== undefined) {
@@ -1254,9 +1079,9 @@ export function startDaemonLifecycle(
     // clearInterval. Yield one macrotask so it observes `stopped` before the
     // owner closes its database.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    // Abort/terminate controller-owned work before waiting for its promises.
+    // Abort active review commands before waiting for their promises.
     try {
-      await runtime.reapControllerRuntime?.();
+      await runtime.stopReviewRuntime?.();
     } catch (error) {
       diagnose("reconciliation", error);
     }
@@ -1532,7 +1357,6 @@ export async function dispatchDaemonWebhook(
                     );
                 } else processCiObservation(repositories, effective);
                 for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
-                if (effective.status === "FAILED" && !effective.running) await runtime.publishCiFailure?.(effective);
                 repositories.appendAudit(
                   effective.repositoryId,
                   "ci.refreshed",

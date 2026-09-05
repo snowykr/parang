@@ -1,6 +1,4 @@
 import { expect, test } from "bun:test";
-import { controllerPolicyDigestV1 } from "../contracts/review-controller-v1/contract.js";
-import { DEFAULT_GJC_PRESET } from "../src/config/gjc-preset.js";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import {
@@ -8,9 +6,10 @@ import {
   resolveReviewRequestAuthority,
   reviewRequestEpochsConverge,
 } from "../src/runtime/production.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
+import { Repositories } from "../src/storage/repositories.js";
 
 const head = "a".repeat(40);
 const otherHead = "b".repeat(40);
@@ -112,11 +111,11 @@ test("GitHub authority history fails closed above its supported bound", async ()
   );
 });
 
-test("native admission rejects durable epoch divergence before materializing a worktree", async () => {
+test("review admission rejects durable epoch divergence before creating a worktree", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const policyDigest = controllerPolicyDigestV1(DEFAULT_GJC_PRESET);
+    const policyDigest = gjcReviewPolicyDigest();
     const repository = {
       id: "repo",
       provider: "github" as const,
@@ -171,17 +170,12 @@ test("native admission rejects durable epoch divergence before materializing a w
       source: "poll",
     });
     let worktrees = 0;
-    let posts = 0;
     const runtime = await createProductionRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
-      modelTransport: { preset: "lunamaxxing", async *stream() {} },
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-authority-test",
-        PARANG_BWRAP_PATH: "/usr/bin/bwrap",
-        PARANG_GJC_SECCOMP_PROFILE: "/tmp/parang-gjc-seccomp",
-        PARANG_GJC_TREE_WORKER: "/tmp/parang-gjc-review-tree-worker",
         PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
       seams: {
@@ -191,7 +185,6 @@ test("native admission rejects durable epoch divergence before materializing a w
         },
       } as never,
       runner: async ({ args }) => {
-        if (args.includes("POST")) posts += 1;
         const target = args[1] ?? "";
         if (target === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "snowykr" }), stderr: "" };
         if (target.includes("pulls?state=open"))
@@ -215,6 +208,26 @@ test("native admission rejects durable epoch divergence before materializing a w
             stdout: JSON.stringify([
               [{ event: "review_requested", created_at: staleEpoch, requested_reviewer: { login: "snowykr" } }],
             ]),
+            stderr: "",
+          };
+        if (target.includes("/check-runs"))
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              total_count: 1,
+              check_runs: [
+                {
+                  id: 1,
+                  name: "ci",
+                  started_at: "2026-08-24T22:00:00Z",
+                  status: "completed",
+                  conclusion: "success",
+                  details_url: "https://github.com/acme/widget/actions/runs/1",
+                  html_url: "https://github.com/acme/widget/actions/runs/1",
+                  app: null,
+                },
+              ],
+            }),
             stderr: "",
           };
         return {
@@ -243,39 +256,11 @@ test("native admission rejects durable epoch divergence before materializing a w
     const legacy = { ...legacyBase, id: "legacy-authority-probe", observedDescriptionDigest: "0".repeat(64) };
     const legacyResult = await runtime.executeReview(legacy);
     expect(legacyResult.completion?.code).not.toBe("request_not_active");
-    expect(legacyResult).toMatchObject({ completion: { code: "native_tree_runtime_failure" } });
+    expect(legacyResult).toMatchObject({ completion: { code: "description_changed" } });
     expect(await runtime.executeReview(claimed!)).toMatchObject({
       completion: { code: "request_not_active", phase: "controller" },
     });
     expect(worktrees).toBe(0);
-    await runtime.publishCiFailure!({
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha: head,
-      status: "FAILED",
-      running: false,
-      baseSha,
-      reviewConfigId: repository.reviewConfigId,
-      reviewRequestAt: staleEpoch,
-      ciFingerprint: "f".repeat(64),
-      snapshotKey: makeDescriptionSnapshotKey({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha: head,
-        baseSha,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-      }),
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-      intentProjection: description.projection,
-      failedChecks: [{ name: "ci", state: "FAILURE", bucket: "fail", link: "" }],
-    });
-    expect(posts).toBe(0);
-    expect(
-      database.sqlite
-        .query<{ state: string }, []>("SELECT state FROM review_publication_intents ORDER BY created_at DESC LIMIT 1")
-        .get(),
-    ).toBeNull();
   } finally {
     database.close();
   }

@@ -14,13 +14,13 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { RateLimitGate } from "../src/github-user/rate-limit.js";
+
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
-import { LEGACY_PUBLICATION_STALE_ERROR } from "../src/storage/repository-types.js";
+
 
 const repository = {
   id: "repo-1",
@@ -438,7 +438,7 @@ test("composed dashboard job cancellation preserves the repository store receive
   }
 });
 
-test("dashboard retry maps runtime validation errors to a precise blocked outcome", async () => {
+test("dashboard does not expose review retry", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -462,9 +462,6 @@ test("dashboard retry maps runtime validation errors to a precise blocked outcom
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      retryReviewJobRequest: async () => {
-        throw new TypeError("exact-head review-request evidence is unavailable");
-      },
     };
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
     const ingress = {
@@ -476,7 +473,7 @@ test("dashboard retry maps runtime validation errors to a precise blocked outcom
       }),
     };
     const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
-    expect(await controls.retry?.(claimed.id)).toBe("blocked_stale");
+    expect(controls.retry).toBeUndefined();
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
     ).toEqual({ state: "FAILED" });
@@ -2168,14 +2165,9 @@ test("production refresh persists a closed exact head without querying checks", 
     const runtime = await createProductionRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
-      modelTransport: { preset: "lunamaxxing", async *stream() {} },
-
       environment: {
         PARANG_GITHUB_USER_TOKEN: "user-token",
         PARANG_WORKSPACE_ROOT: "/tmp/parang-production-test",
-        PARANG_BWRAP_PATH: "/usr/bin/bwrap",
-        PARANG_GJC_SECCOMP_PROFILE: "/tmp/parang-gjc-seccomp",
-        PARANG_GJC_TREE_WORKER: "/tmp/parang-gjc-review-tree-worker",
         PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
       runner: async ({ args }) => {
@@ -2610,168 +2602,12 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
   }
 });
 
-test("startup ignores synthetic legacy-stale rows created after v49 and proceeds to discovery", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = { ...repository, id: "legacy-order", reviewConfigId: "c".repeat(64), requirePassedCi: false };
-    repositories.upsertRepository(configured);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, {
-      baseSha,
-      reviewConfigId: configured.reviewConfigId!,
-    });
-    if (!queued) throw new Error("expected legacy job");
-    database.sqlite
-      .query(
-        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?",
-      )
-      .run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
-    const order: string[] = [];
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
-      migrateLegacyPublicationStale: async () => {
-        order.push("migration");
-        return { kind: "defer" as const };
-      },
-      discoverOpenPullRequests: async () => {
-        order.push("discovery");
-        return [];
-      },
-    };
-    const stop = startDaemonLifecycle(repositories, runtime);
-    await stop.startupReady;
-    expect(order.slice(0, 1)).toEqual(["discovery"]);
-    expect(order).not.toContain("migration");
-    expect(
-      database.sqlite
-        .query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
-        .get(queued.id),
-    ).toEqual({ completion_code: null });
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("legacy read-only reconciliation is delegated to runtime before its exact observation is applied", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = {
-      ...repository,
-      id: "legacy-read-only",
-      externalId: "legacy-read-only",
-      reviewConfigId: "c".repeat(64),
-    };
-    repositories.upsertRepository(configured);
-    const detail = { reconciliationToken: "legacy-token", publicationTarget: "formal_review" };
-    const candidate = {
-      jobId: "legacy-job",
-      repositoryId: configured.id,
-      pullRequestNumber: 7,
-      headSha,
-      baseSha,
-      reviewConfigId: configured.reviewConfigId!,
-      priority: 0,
-      requestedAt: "2026-08-29T00:00:00.000Z",
-      error: LEGACY_PUBLICATION_STALE_ERROR,
-      evidenceEpoch: "e".repeat(64),
-      publicationTarget: "formal_review" as const,
-      historicalDetail: detail,
-      actions: [],
-      intents: [],
-    };
-    let listed = false;
-    repositories.listLegacyPublicationStaleCandidates = () => {
-      if (listed) return [];
-      listed = true;
-      return [candidate];
-    };
-    repositories.classifyLegacyPublicationStaleCandidate = () => ({
-      kind: "reconciling",
-      actionKey: "legacy-action",
-      verdict: "APPROVED",
-      body: "legacy body",
-      evidenceEpoch: "e".repeat(64),
-      publicationTarget: "formal_review",
-      detail,
-    });
-    let applied: string | undefined;
-    repositories.applyLegacyPublicationStaleDecision = (_jobId, decision) => {
-      applied = decision.kind;
-      return "resolved";
-    };
-    let runtimeCalls = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
-      migrateLegacyPublicationStale: async () => {
-        runtimeCalls += 1;
-        return { kind: "publication_observed" as const, detail };
-      },
-    });
-    await stop.startupReady;
-    expect(runtimeCalls).toBe(1);
-    expect(applied).toBe("publication_observed");
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("post-v49 synthetic legacy-stale rows never invoke remote migration", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const configured = {
-      ...repository,
-      id: "legacy-transient",
-      reviewConfigId: "c".repeat(64),
-      requirePassedCi: false,
-    };
-    repositories.upsertRepository(configured);
-    const queued = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, {
-      baseSha,
-      reviewConfigId: configured.reviewConfigId!,
-    });
-    if (!queued) throw new Error("expected legacy job");
-    database.sqlite
-      .query(
-        "UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = NULL WHERE id = ?",
-      )
-      .run(new Date().toISOString(), LEGACY_PUBLICATION_STALE_ERROR, queued.id);
-    let migrationCalls = 0;
-    const runtime = {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED" as const, detail: {} }),
-      migrateLegacyPublicationStale: async () => {
-        migrationCalls += 1;
-        throw new Error("temporary GitHub transport failure");
-      },
-    };
-    const stop = startDaemonLifecycle(repositories, runtime);
-    await stop.startupReady;
-    expect(repositories.listLegacyPublicationStaleCandidates()).toHaveLength(0);
-    expect(migrationCalls).toBe(0);
-    expect(
-      database.sqlite
-        .query<{ completion_code: string | null }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
-        .get(queued.id),
-    ).toEqual({ completion_code: null });
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("periodic GitHub observation failures leave native claims enabled", async () => {
+test("periodic GitHub observation failures do not stop review scheduling", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING");
-    const nativeClaims: boolean[] = [];
     const diagnostics: unknown[] = [];
     let refreshCalls = 0;
     const stop = startDaemonLifecycle(repositories, {
@@ -2780,7 +2616,6 @@ test("periodic GitHub observation failures leave native claims enabled", async (
         throw new Error("GitHub check-runs pagination failed");
       },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
       diagnose: (diagnostic) => diagnostics.push(diagnostic),
       reconciliationIntervalMs: 5,
       reviewPollIntervalMs: 60_000,
@@ -2789,332 +2624,12 @@ test("periodic GitHub observation failures leave native claims enabled", async (
     await Bun.sleep(20);
 
     expect(refreshCalls).toBeGreaterThan(1);
-    expect(nativeClaims).toEqual([false, true]);
     expect(diagnostics).toContainEqual(
       expect.objectContaining({
         component: "reconciliation",
         error: expect.objectContaining({ message: "GitHub check-runs pagination failed" }),
       }),
     );
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("periodic native custody repair failures disable native claims", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const nativeClaims: boolean[] = [];
-    let custodyPasses = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-        if (custodyPasses > 1) throw new Error("native custody repair failed");
-      },
-      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 60_000,
-    });
-    await stop.startupReady;
-    await Bun.sleep(20);
-
-    expect(custodyPasses).toBeGreaterThan(1);
-    expect(nativeClaims.slice(0, 2)).toEqual([false, true]);
-    expect(nativeClaims.at(-1)).toBeFalse();
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("startup custody failure recovers admission after a later clean repair pass", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const configured = { ...repository, requirePassedCi: false };
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(configured);
-    repositories.recordCiAndEnqueue(
-      configured.id,
-      7,
-      headSha,
-      "PASSED",
-      undefined,
-      reviewJobIdentity(baseSha, configured.reviewConfigId),
-    );
-    const nativeClaims: boolean[] = [];
-    let custodyPasses = 0;
-    let runtimeReaps = 0;
-    let workspaceReconciliations = 0;
-    let reviewExecutions = 0;
-    const releaseRuntimeReap = Promise.withResolvers<void>();
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => {
-        reviewExecutions += 1;
-        return { verdict: "APPROVED" as const, detail: {} };
-      },
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-        if (custodyPasses === 1) throw new Error("transient startup custody failure");
-      },
-      reapControllerRuntime: async () => {
-        runtimeReaps += 1;
-        await releaseRuntimeReap.promise;
-      },
-      reconcileControllerWorkspaces: async () => {
-        workspaceReconciliations += 1;
-      },
-      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 5,
-    });
-
-    await stop.startupReady;
-    for (let attempt = 0; runtimeReaps === 0 && attempt < 40; attempt += 1) await Bun.sleep(5);
-    await Bun.sleep(20);
-    const claimsBeforeCleanupCompleted = nativeClaims.at(-1);
-    const runtimeReapsBeforeCleanupCompleted = runtimeReaps;
-    const workspaceReconciliationsBeforeRuntimeReap = workspaceReconciliations;
-    releaseRuntimeReap.resolve();
-    for (let attempt = 0; nativeClaims.at(-1) !== true && attempt < 40; attempt += 1) await Bun.sleep(5);
-    for (let attempt = 0; reviewExecutions === 0 && attempt < 40; attempt += 1) await Bun.sleep(5);
-
-    expect(nativeClaims.slice(0, 2)).toEqual([false, false]);
-    expect(claimsBeforeCleanupCompleted).toBeFalse();
-    expect(runtimeReapsBeforeCleanupCompleted).toBe(1);
-    expect(workspaceReconciliationsBeforeRuntimeReap).toBe(0);
-    expect(nativeClaims.at(-1)).toBeTrue();
-    expect(runtimeReaps).toBe(1);
-    expect(workspaceReconciliations).toBe(1);
-    expect(reviewExecutions).toBe(1);
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("periodic custody failure re-enables claims without repeating startup cleanup", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const nativeClaims: boolean[] = [];
-    let custodyPasses = 0;
-    let runtimeReaps = 0;
-    let workspaceReconciliations = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-        if (custodyPasses === 2) throw new Error("transient periodic custody failure");
-      },
-      reapControllerRuntime: async () => {
-        runtimeReaps += 1;
-      },
-      reconcileControllerWorkspaces: async () => {
-        workspaceReconciliations += 1;
-      },
-      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 60_000,
-    });
-
-    await stop.startupReady;
-    for (
-      let attempt = 0;
-      !(nativeClaims.includes(false, 2) && nativeClaims.at(-1) === true) && attempt < 40;
-      attempt += 1
-    )
-      await Bun.sleep(5);
-
-    expect(nativeClaims).toEqual([false, true, false, true]);
-    expect(runtimeReaps).toBe(1);
-    expect(workspaceReconciliations).toBe(1);
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("custody repair continues while startup prerequisites block admission", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const releaseMigrationVerification = Promise.withResolvers<void>();
-    const nativeClaims: boolean[] = [];
-    let custodyPasses = 0;
-    let runtimeReaps = 0;
-    let workspaceReconciliations = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      verifyNativeCustodyMigration: async () => releaseMigrationVerification.promise,
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-      },
-      reapControllerRuntime: async () => {
-        runtimeReaps += 1;
-      },
-      reconcileControllerWorkspaces: async () => {
-        workspaceReconciliations += 1;
-      },
-      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 60_000,
-    });
-
-    await Bun.sleep(25);
-    const passesBeforePrerequisites = custodyPasses;
-    expect(passesBeforePrerequisites).toBeGreaterThan(0);
-    expect(runtimeReaps).toBe(0);
-    expect(workspaceReconciliations).toBe(0);
-    expect(nativeClaims).toEqual([false]);
-
-    releaseMigrationVerification.resolve();
-    await stop.startupReady;
-
-    expect(custodyPasses).toBeGreaterThanOrEqual(passesBeforePrerequisites);
-    expect(runtimeReaps).toBe(1);
-    expect(workspaceReconciliations).toBe(1);
-    expect(nativeClaims).toEqual([false, true]);
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("admission rechecks stranded custody when no repair dispatcher exists", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    let custodyScans = 0;
-    repositories.scanStrandedReviewTreesV2 = () => {
-      custodyScans += 1;
-      return custodyScans === 1 ? [] : [{} as never];
-    };
-    const nativeClaims: boolean[] = [];
-    let runtimeReaps = 0;
-    let workspaceReconciliations = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reapControllerRuntime: async () => {
-        runtimeReaps += 1;
-      },
-      reconcileControllerWorkspaces: async () => {
-        workspaceReconciliations += 1;
-      },
-      setNativeClaimsEnabled: (enabled) => nativeClaims.push(enabled),
-      reconciliationIntervalMs: 60_000,
-      reviewPollIntervalMs: 60_000,
-    });
-
-    await stop.startupReady;
-
-    expect(custodyScans).toBe(2);
-    expect(runtimeReaps).toBe(0);
-    expect(workspaceReconciliations).toBe(0);
-    expect(nativeClaims).toEqual([false, false]);
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("startup native custody repair does not spin on unresolved custody", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    let custodyPasses = 0;
-    repositories.scanStrandedReviewTreesV2 = () => [{} as never];
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-      },
-      reconciliationIntervalMs: 60_000,
-      reviewPollIntervalMs: 60_000,
-    });
-
-    await stop.startupReady;
-
-    expect(custodyPasses).toBe(1);
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("periodic native custody repair runs while GitHub rate-limit gate is blocked", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const gate = new RateLimitGate();
-    gate.recordBlocked("rest_primary", Date.now() + 60_000);
-    let custodyPasses = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-      },
-      rateLimitGate: gate,
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 60_000,
-    });
-    await stop.startupReady;
-    await Bun.sleep(20);
-
-    expect(custodyPasses).toBeGreaterThan(1);
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("native custody repair waits for an active in-process review controller", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
-    const execution = Promise.withResolvers<{ verdict: "APPROVED"; detail: Record<string, never> }>();
-    let executionStarted = false;
-    let custodyPasses = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => {
-        executionStarted = true;
-        return execution.promise;
-      },
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-      },
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 5,
-    });
-
-    await stop.startupReady;
-    for (let attempt = 0; !executionStarted && attempt < 40; attempt += 1) await Bun.sleep(5);
-    expect(executionStarted).toBeTrue();
-    const passesWhileReviewActive = custodyPasses;
-    await Bun.sleep(25);
-    expect(custodyPasses).toBe(passesWhileReviewActive);
-
-    execution.resolve({ verdict: "APPROVED", detail: {} });
-    for (let attempt = 0; custodyPasses === passesWhileReviewActive && attempt < 40; attempt += 1) await Bun.sleep(5);
-    expect(custodyPasses).toBeGreaterThan(passesWhileReviewActive);
     await stop();
   } finally {
     database.close();
@@ -3159,42 +2674,6 @@ test("completed-review discovery continues while review controllers are active",
   }
 });
 
-test("slow GitHub reconciliation does not block native custody repair cadence", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const remote = Promise.withResolvers<void>();
-    let refreshStarted = false;
-    let custodyPasses = 0;
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => {
-        refreshStarted = true;
-        await remote.promise;
-        return undefined;
-      },
-      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-      },
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 60_000,
-    });
-    await stop.startupReady;
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING");
-    for (let attempt = 0; !refreshStarted && attempt < 20; attempt += 1) await Bun.sleep(5);
-    expect(refreshStarted).toBeTrue();
-    const passesDuringRemoteRead = custodyPasses;
-    await Bun.sleep(20);
-
-    expect(custodyPasses).toBeGreaterThan(passesDuringRemoteRead);
-    remote.resolve();
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
 test("review polling claims queued work during slow remote reconciliation", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -3231,47 +2710,6 @@ test("review polling claims queued work during slow remote reconciliation", asyn
     expect(executionStarted).toBeTrue();
     execution.resolve({ verdict: "APPROVED", detail: {} });
     releaseRemote.resolve();
-    await stop();
-  } finally {
-    database.close();
-  }
-});
-
-test("review polling waits for an in-flight custody admission turn", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    let custodyPasses = 0;
-    let executionStarted = false;
-    const custodyStarted = Promise.withResolvers<void>();
-    const releaseCustody = Promise.withResolvers<void>();
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => undefined,
-      executeReview: async () => {
-        executionStarted = true;
-        return { verdict: "APPROVED" as const, detail: {} };
-      },
-      reconcileNativeTreeCustody: async () => {
-        custodyPasses += 1;
-        if (custodyPasses === 2) {
-          custodyStarted.resolve();
-          await releaseCustody.promise;
-        }
-      },
-      reconciliationIntervalMs: 5,
-      reviewPollIntervalMs: 5,
-    });
-
-    await stop.startupReady;
-    await custodyStarted.promise;
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
-    await Bun.sleep(30);
-    expect(executionStarted).toBeFalse();
-
-    releaseCustody.resolve();
-    for (let attempt = 0; !executionStarted && attempt < 40; attempt += 1) await Bun.sleep(5);
-    expect(executionStarted).toBeTrue();
     await stop();
   } finally {
     database.close();

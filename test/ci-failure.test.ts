@@ -97,15 +97,13 @@ const dispatchPassedReview = (repositories: Repositories) => async (observation:
   );
 };
 
-test("a repeated same-head CI failure publishes once per distinct durable failure epoch", async () => {
+test("a repeated same-head CI failure updates status without publishing a review", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-20T00:00:00Z",
     });
-    const published: unknown[] = [];
-    const publishedEpochs = new Set<string>();
     let cleared = 0;
     const statuses: Array<"FAILED" | "PASSED"> = ["FAILED", "FAILED", "PASSED", "FAILED"];
     const identity = sealedDescriptionIdentity(repositories);
@@ -125,14 +123,6 @@ test("a repeated same-head CI failure publishes once per distinct durable failur
         };
       },
       executeReview: async () => { throw new Error("code review must not run for failed CI"); },
-      publishCiFailure: async (observation: { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string; readonly ciFingerprint?: string;
-        readonly failedChecks?: readonly unknown[];
-      }) => {
-        const epoch = observation.ciFingerprint ?? "missing";
-        if (publishedEpochs.has(epoch)) return;
-        publishedEpochs.add(epoch);
-        published.push(observation.failedChecks);
-      },
       clearCiFailure: async () => {
         cleared += 1;
       },
@@ -144,8 +134,9 @@ test("a repeated same-head CI failure publishes once per distinct durable failur
 
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-1"));
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-2"));
-    expect(published).toEqual([[{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
-    ]);
+    expect(
+      database.sqlite.query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ status: "FAILED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
 
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("passed"), dispatchPassedReview(repositories));
@@ -153,9 +144,9 @@ test("a repeated same-head CI failure publishes once per distinct durable failur
     ).toBe("QUEUED");
     expect(cleared).toBe(0);
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("failed-3"));
-    expect(published).toEqual([
-      [{ name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" }],
-    ]);
+    expect(
+      database.sqlite.query<{ status: string }, []>("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ status: "FAILED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
     await dispatchDaemonWebhook(repositories, config, runtime, webhook("passed-again"), dispatchPassedReview(repositories),
     );
@@ -275,6 +266,11 @@ test("a fresh review request requeues a failed review even when CI failed", () =
     repositories.failReviewJob(running.id, running.claimToken, "prior publication failed");
 
     expect(processCiObservation(repositories, sealedCiObservation(repositories, "FAILED", { reviewRequestAt: "2026-08-20T00:00:00Z" }),
+      ),
+    ).toMatchObject({ state: "FAILED", headSha });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt: "2026-08-21T00:00:00Z",
+    });
+    expect(processCiObservation(repositories, sealedCiObservation(repositories, "FAILED", { reviewRequestAt: "2026-08-21T00:00:00Z" }),
       ),
     ).toMatchObject({ state: "QUEUED", headSha });
   } finally { database.close(); }

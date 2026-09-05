@@ -1020,7 +1020,7 @@ test("controller generation reservation and ownership evidence are durable and a
   }
 });
 
-test("failed dashboard projection is scoped by resolved and newer evidence and exposes retryability", () => {
+test("failed dashboard projection is scoped by resolved and newer evidence without retry", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1037,7 +1037,8 @@ test("failed dashboard projection is scoped by resolved and newer evidence and e
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("review job was not claimed");
     repositories.failReviewJob(claimed.id, claimed.claimToken, "transient lane failure");
-    expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id, retryable: true }]);
+    expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id }]);
+    expect(repositories.dashboardStatus().jobs[0]).not.toHaveProperty("retryable");
     repositories.recordCompletedReviewSnapshot({
       repositoryId: configured.id,
       pullRequestNumber: 7,

@@ -7,7 +7,7 @@ export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APP
 
 /**
  * Stable evidence used to decide whether a requested exact-head review may
- * enter the controller.  Observation timestamps and CI row ids are
+ * start the review. Observation timestamps and CI row ids are
  * deliberately absent: rediscovery of the same request/evidence must not
  * manufacture a new execution epoch.
  */
@@ -30,12 +30,14 @@ export interface ReviewEvidenceEpoch {
 
 export type ReviewCompletionKind =
   | "completed_publication"
+  | "review_submitted"
   | "stale_head"
   | "stale_base"
   | "stale_request"
   | "stale_policy"
   | "ci_running"
   | "review_request_removed"
+  | "runtime_failure"
   | "retryable_lane_runtime_failure"
   | "lane_exhausted"
   | "publication_reconciliation"
@@ -51,7 +53,7 @@ export interface ReviewCompletion {
   readonly code: string;
   readonly detail: JsonValue;
   readonly retry: ReviewCompletionRetry;
-  readonly phase: "admission" | "controller" | "publication" | "reconciliation" | "operator";
+  readonly phase: "admission" | "agent" | "controller" | "publication" | "reconciliation" | "operator";
   readonly evidenceEpoch?: string;
   readonly requestEpoch?: string;
   readonly ciFingerprint?: string;
@@ -91,6 +93,11 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
     (outcome.retry !== "none" || !new Set(["publication_confirmed", "publication_reconciled"]).has(outcome.code))
   )
     throw new TypeError("completed publication has an invalid code or retry direction");
+  if (
+    outcome.kind === "review_submitted" &&
+    (outcome.code !== "gjc_formal_review_submitted" || outcome.retry !== "none" || outcome.phase !== "agent")
+  )
+    throw new TypeError("submitted GJC review has an invalid disposition");
   if (
     (outcome.kind === "stale_head" ||
       outcome.kind === "stale_base" ||
@@ -749,62 +756,9 @@ export interface RetryableFailedJob {
   readonly publicationFenced: boolean;
 }
 
-const NON_RETRYABLE_COMPLETION_CODES = new Set([
-  "request_not_active",
-  "review_request_removed",
-  "head_changed",
-  "base_changed",
-  "description_changed",
-  "review_config_changed",
-  "controller_policy_changed",
-  "ci_running",
-  "ci_not_authorized",
-  "controller_lanes_exhausted",
-  "snapshot_capacity_exceeded",
-  "native_tree_runtime_failure",
-  "native_tree_incomplete",
-  "completed_tree_synthesis_unavailable",
-  "publication_ambiguous",
-  "publication_duplicate_active",
-  "publication_reconciliation",
-  "publication_retry_exhausted",
-  "legacy_publication_unprovable",
-  "self_review_unpublishable",
-  "claim_cancelled",
-  "operator_stopped",
-  "cancelled_by_dashboard",
-  "cancelled_by_chat",
-  "review_owner_confirmation_required",
-]);
-
-/** Single server-side retry allow-list shared by dashboard projection and retry controller. */
-export function isRetryableReviewFailure(error: string | undefined, completionCode?: string): boolean {
-  // Owner confirmation is a terminal human decision. It is deliberately not
-  // a retry authority; only durable native lane permits may re-enter work.
-  if (error === "owner_confirmation_required" || error === "review_owner_confirmation_required") return false;
-  if (completionCode !== undefined && NON_RETRYABLE_COMPLETION_CODES.has(completionCode)) return false;
-  if (error === undefined || error.length === 0) return false;
-  if (
-    /(?:cancelled|publication|duplicate|ambiguous|committed|stale|merged|closed|draft|review request|ci\b|check\b|policy|review[_ -]?config|config drift)/i.test(
-      error,
-    )
-  )
-    return false;
-  if (
-    /(?:all (?:review )?lanes exhausted|transient retry budgets|controller[_ -]+lanes[_ -]+exhausted|lane context (?:is not JSON data|contains a non-(?:JSON value|finite number))|(?:native|completed)[_ -]tree)/i.test(
-      error,
-    )
-  )
-    return false;
-  if (
-    /(?:synthesis rejected|synthesis could not be durably accepted|evidence digest|schema|malformed|must be|exactly one|controller (?:omitted|capability|must)|capability catalog)/i.test(
-      error,
-    )
-  )
-    return false;
-  return /(?:lane|sandbox|broker|timeout|timed out|network|github|gh\b|transport|worker|protocol|synthesis|controller|5\d\d|ECONN|EAI_)/i.test(
-    error,
-  );
+/** Review jobs are single-attempt; failures are terminal. */
+export function isRetryableReviewFailure(_error: string | undefined, _completionCode?: string): boolean {
+  return false;
 }
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;

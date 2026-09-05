@@ -11,17 +11,45 @@ import {
 } from "../src/storage/repository-types.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
-const reviewDescriptionIdentity = { observedDescriptionDigest: "d".repeat(64), projectionDigest: "e".repeat(64),
+const reviewDescriptionIdentity = {
+  observedDescriptionDigest: "d".repeat(64),
+  projectionDigest: "e".repeat(64),
 } as const;
-const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({ baseSha, reviewConfigId, ...reviewDescriptionIdentity,
+const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
+  baseSha,
+  reviewConfigId,
+  ...reviewDescriptionIdentity,
 });
 function handler(overrides: Partial<DashboardControl> = {}) {
   const controls: DashboardControl = {
-    status: () => ({ cards: [{ kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." }, tag: "CI RUNNING", copy: "Waiting for CI checks to finish.", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false,
+    status: () => ({
+      cards: [
+        {
+          kind: "QUEUED",
+          lane: "Queued",
+          gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+          tag: "CI RUNNING",
+          copy: "Waiting for CI checks to finish.",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          cancellable: false,
         },
-      ], jobs: [], waitingForCi: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), status: "PENDING",
+      ],
+      jobs: [],
+      waitingForCi: [
+        {
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          status: "PENDING",
         },
-      ], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 },
+      ],
+      completedReviews: [],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
     }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
@@ -40,55 +68,110 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
   const page = await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }));
   expect(page.status).toBe(200);
   expect(await page.text()).toContain("renderTypedCard");
-  expect((await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }))).status,
+  expect(
+    (await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } })))
+      .status,
   ).toBe(200);
 });
 
 test("trusted-network dashboard omits Basic authentication", async () => {
   const controls: DashboardControl = {
-    status: () => ({ cards: [], jobs: [], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 },
-    }), setPriority: () => "updated", cancel: async () => "cancelled", dismissMerged: () => "dismissed", concurrency: () => ({ target: 3, active: 0 }), setConcurrency: (value) => ({ target: value, active: 0 }),
+    status: () => ({
+      cards: [],
+      jobs: [],
+      waitingForCi: [],
+      completedReviews: [],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
+    }),
+    setPriority: () => "updated",
+    cancel: async () => "cancelled",
+    dismissMerged: () => "dismissed",
+    concurrency: () => ({ target: 3, active: 0 }),
+    setConcurrency: (value) => ({ target: value, active: 0 }),
   };
-  expect((await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status,
+  expect(
+    (await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/status"))).status,
   ).toBe(200);
 });
 
 test("dashboard renders a request-awaiting-admission card in Queued", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation.", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false,
+  const dashboard = handler({
+    status: () => ({
+      cards: [
+        {
+          kind: "REQUESTED_AWAITING_CI",
+          lane: "Queued",
+          tag: "REVIEW REQUESTED",
+          copy: "Review requested · awaiting CI observation.",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          cancellable: false,
         },
-      ], jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "webhook",
+      ],
+      jobs: [],
+      waitingForCi: [],
+      completedReviews: [],
+      requested: [
+        {
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          source: "webhook",
         },
-      ], queueDepth: 0, concurrency: { target: 3, active: 0 },
+      ],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
     }),
   });
-  const response = await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }),
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }),
   );
-  expect(await response.json()).toMatchObject({ cards: [{ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation." },
+  expect(await response.json()).toMatchObject({
+    cards: [
+      { kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", copy: "Review requested · awaiting CI observation." },
     ],
   });
 });
 
 test("dashboard validates priority and concurrency mutations", async () => {
   const dashboard = handler();
-  const request = (path: string, body: unknown) => new Request(`http://localhost${path}`, { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body),
+  const request = (path: string, body: unknown) =>
+    new Request(`http://localhost${path}`, {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify(body),
     });
   expect((await dashboard(request("/dashboard/api/priority", { jobId: "job", priority: 101 }))).status).toBe(400);
   expect((await dashboard(request("/dashboard/api/concurrency", { value: 33 }))).status).toBe(400);
-  expect(await (await dashboard(request("/dashboard/api/concurrency", { value: 2 }))).json()).toEqual({ target: 2, active: 0,
+  expect(await (await dashboard(request("/dashboard/api/concurrency", { value: 2 }))).json()).toEqual({
+    target: 2,
+    active: 0,
   });
 });
 
 test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", async () => {
   let outcome: "requeued" | "not_found" | "blocked_stale" = "requeued";
   const dashboard = handler({ retry: async () => outcome });
-  const request = (body: unknown, origin?: string) => new Request("http://localhost/dashboard/api/retry", {
-    method: "POST",
-    headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
-    body: JSON.stringify(body),
-  });
-  expect((await dashboard(new Request("http://localhost/dashboard/api/retry", { method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  const request = (body: unknown, origin?: string) =>
+    new Request("http://localhost/dashboard/api/retry", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
+      body: JSON.stringify(body),
+    });
+  expect(
+    (
+      await dashboard(
+        new Request("http://localhost/dashboard/api/retry", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
         }),
-      )).status,
+      )
+    ).status,
   ).toBe(401);
   expect((await dashboard(request({ jobId: "job" }, "https://attacker.example"))).status).toBe(403);
   expect((await dashboard(request({ jobId: "job", extra: true }))).status).toBe(400);
@@ -97,33 +180,74 @@ test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", 
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(404);
   outcome = "blocked_stale";
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(409);
-  expect((await dashboard(new Request("http://localhost/dashboard/api/retry", { method: "GET", headers: { authorization: auth } }),
-      )).status,
+  expect(
+    (
+      await dashboard(
+        new Request("http://localhost/dashboard/api/retry", { method: "GET", headers: { authorization: auth } }),
+      )
+    ).status,
   ).toBe(405);
 });
 
 test("dashboard accepts the external HTTPS origin forwarded by the trusted proxy", async () => {
   const dashboard = handler();
-  const response = await dashboard(new Request("http://snowyserver-n100.tail6666a1.ts.net/dashboard/api/concurrency", {
-    method: "POST",
-    headers: { authorization: auth, "content-type": "application/json", origin: "https://snowyserver-n100.tail6666a1.ts.net", "x-forwarded-proto": "https",
+  const response = await dashboard(
+    new Request("http://snowyserver-n100.tail6666a1.ts.net/dashboard/api/concurrency", {
+      method: "POST",
+      headers: {
+        authorization: auth,
+        "content-type": "application/json",
+        origin: "https://snowyserver-n100.tail6666a1.ts.net",
+        "x-forwarded-proto": "https",
       },
-    body: JSON.stringify({ value: 4 }),
-  }),
+      body: JSON.stringify({ value: 4 }),
+    }),
   );
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({ target: 4, active: 0 });
 });
 
 test("dashboard restores ordered circular card controls before the PR link", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "FAILED", reason: "worker_failure", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "job", cancellable: false, retryable: true,
+  const dashboard = handler({
+    status: () => ({
+      cards: [
+        {
+          kind: "INACTIVE",
+          lane: "Inactive",
+          tag: "FAILED",
+          reason: "worker_failure",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          jobId: "job",
+          cancellable: false,
+          retryable: true,
         },
-      ], jobs: [{ id: "job", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "FAILED", priority: 0, requestedAt: "2026-08-21T00:00:00.000Z", cancellable: false, retryable: true,
+      ],
+      jobs: [
+        {
+          id: "job",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          state: "FAILED",
+          priority: 0,
+          requestedAt: "2026-08-21T00:00:00.000Z",
+          cancellable: false,
+          retryable: true,
         },
-      ], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 },
+      ],
+      waitingForCi: [],
+      completedReviews: [],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
     }),
   });
-  const html = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const html = await (
+    await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
   const rendererStart = html.indexOf("function renderTypedCard");
   const rendererEnd = html.indexOf("function drawCards", rendererStart);
   if (rendererStart < 0 || rendererEnd < 0) throw new Error("typed card renderer is missing");
@@ -147,9 +271,11 @@ test("dashboard restores ordered circular card controls before the PR link", asy
   expect(renderer).not.toContain("textContent='Dismiss'");
   expect(renderer).toContain("jsonOptions({jobId:item.jobId})");
   expect(html).toContain("jsonOptions({jobId:job.jobId})");
-  expect(html).toContain("jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})",
+  expect(html).toContain(
+    "jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})",
   );
-  expect(html).toContain("jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha})",
+  expect(html).toContain(
+    "jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha})",
   );
   expect(html).toContain("state.focusReturn");
   expect(html).toContain("function openDismiss");
@@ -158,10 +284,16 @@ test("dashboard restores ordered circular card controls before the PR link", asy
 
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
   const dashboard = handler();
-  const crossOrigin = new Request("http://localhost/dashboard/api/cancel", { method: "POST", headers: { authorization: auth, origin: "https://attacker.example", "content-type": "application/json" }, body: JSON.stringify({ jobId: "job" }),
+  const crossOrigin = new Request("http://localhost/dashboard/api/cancel", {
+    method: "POST",
+    headers: { authorization: auth, origin: "https://attacker.example", "content-type": "application/json" },
+    body: JSON.stringify({ jobId: "job" }),
   });
   expect((await dashboard(crossOrigin)).status).toBe(403);
-  const malformed = new Request("http://localhost/dashboard/api/cancel", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify({ jobId: "job", extra: true }),
+  const malformed = new Request("http://localhost/dashboard/api/cancel", {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json" },
+    body: JSON.stringify({ jobId: "job", extra: true }),
   });
   expect((await dashboard(malformed)).status).toBe(400);
 });
@@ -170,32 +302,55 @@ test("dashboard merged-review dismissal enforces auth, origin, body, and outcome
   const headSha = "a".repeat(40);
   const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string }> = [];
   let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
-  const dashboard = handler({ dismissMerged: (repositoryId, pullRequestNumber, headSha) => { calls.push({ repositoryId, pullRequestNumber, headSha }); return outcome; },
+  const dashboard = handler({
+    dismissMerged: (repositoryId, pullRequestNumber, headSha) => {
+      calls.push({ repositoryId, pullRequestNumber, headSha });
+      return outcome;
+    },
   });
-  const request = (body: unknown, origin?: string) => new Request("http://localhost/dashboard/api/dismiss", {
-    method: "POST",
-    headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
-    body: JSON.stringify(body),
-  });
-  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  const request = (body: unknown, origin?: string) =>
+    new Request("http://localhost/dashboard/api/dismiss", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
+      body: JSON.stringify(body),
+    });
+  expect(
+    (
+      await dashboard(
+        new Request("http://localhost/dashboard/api/dismiss", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
         }),
-      )).status,
+      )
+    ).status,
   ).toBe(401);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example"))).status,
+  expect(
+    (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example")))
+      .status,
   ).toBe(403);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(400,
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(
+    400,
   );
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 0, headSha }))).status).toBe(400);
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha: "bad" }))).status).toBe(400);
-  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({ status: "dismissed", repositoryId: "repo", pullRequestNumber: 7, headSha,
+  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({
+    status: "dismissed",
+    repositoryId: "repo",
+    pullRequestNumber: 7,
+    headSha,
   });
   outcome = "not_found";
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(404);
   outcome = "conflict";
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
   expect(calls).toHaveLength(3);
-  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss", { method: "GET", headers: { authorization: auth } }),
-      )).status,
+  expect(
+    (
+      await dashboard(
+        new Request("http://localhost/dashboard/api/dismiss", { method: "GET", headers: { authorization: auth } }),
+      )
+    ).status,
   ).toBe(405);
 });
 
@@ -203,31 +358,56 @@ test("dashboard completed-card dismissal enforces auth, origin, body, and outcom
   const headSha = "a".repeat(40);
   const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string }> = [];
   let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
-  const dashboard = handler({ dismissCompleted: (repositoryId, pullRequestNumber, headSha) => { calls.push({ repositoryId, pullRequestNumber, headSha }); return outcome; },
+  const dashboard = handler({
+    dismissCompleted: (repositoryId, pullRequestNumber, headSha) => {
+      calls.push({ repositoryId, pullRequestNumber, headSha });
+      return outcome;
+    },
   });
-  const request = (body: unknown, origin?: string) => new Request("http://localhost/dashboard/api/dismiss-completed", {
-    method: "POST",
-    headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
-    body: JSON.stringify(body),
-  });
-  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss-completed", { method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  const request = (body: unknown, origin?: string) =>
+    new Request("http://localhost/dashboard/api/dismiss-completed", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json", ...(origin === undefined ? {} : { origin }) },
+      body: JSON.stringify(body),
+    });
+  expect(
+    (
+      await dashboard(
+        new Request("http://localhost/dashboard/api/dismiss-completed", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
         }),
-      )).status,
+      )
+    ).status,
   ).toBe(401);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example"))).status,
+  expect(
+    (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example")))
+      .status,
   ).toBe(403);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(400,
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(
+    400,
   );
-  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({ status: "dismissed", repositoryId: "repo", pullRequestNumber: 7, headSha,
+  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({
+    status: "dismissed",
+    repositoryId: "repo",
+    pullRequestNumber: 7,
+    headSha,
   });
   outcome = "not_found";
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(404);
   outcome = "conflict";
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
   expect(calls).toHaveLength(3);
-  expect((await dashboard(new Request("http://localhost/dashboard/api/dismiss-completed", { method: "GET", headers: { authorization: auth },
+  expect(
+    (
+      await dashboard(
+        new Request("http://localhost/dashboard/api/dismiss-completed", {
+          method: "GET",
+          headers: { authorization: auth },
         }),
-      )).status,
+      )
+    ).status,
   ).toBe(405);
 });
 
@@ -235,24 +415,64 @@ test("completed-card dismissal is local and a later review request supersedes it
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-20T00:00:00.000Z",
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "webhook",
+      requestedAt: "2026-08-20T00:00:00.000Z",
     });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: repository.id, pullRequestNumber: 7, headSha, status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-21T00:00:00.000Z",
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-21T00:00:00.000Z",
     });
+    const consumedRequest = database.sqlite
+      .query<{ cleared_at: string | null }, [string, number]>("SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?")
+      .get(repository.id, 7);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
     expect(repositories.dismissCompletedCard(repository.id, 7, headSha)).toBe("dismissed");
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
-    expect(database.sqlite.query<{ cleared_at: string | null }, [string, number]>("SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
-        ).get(repository.id, 7),
-    ).toEqual({ cleared_at: null });
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "webhook", requestedAt: "2026-08-22T00:00:00.000Z",
+    expect(
+      database.sqlite
+        .query<{ cleared_at: string | null }, [string, number]>(
+          "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repository.id, 7),
+    ).toEqual(consumedRequest);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "webhook",
+      requestedAt: "2026-08-22T00:00:00.000Z",
     });
-    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ repositoryId: repository.id, pullRequestNumber: 7, headSha },
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha },
     ]);
-    expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity("b".repeat(40), repository.reviewConfigId),
+    expect(
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        reviewJobIdentity("b".repeat(40), repository.reviewConfigId),
       ),
     ).toBeTruthy();
   } finally {
@@ -264,20 +484,39 @@ test("completed-card dismissal hides a local provisional completion without remo
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     };
     const headSha = "d".repeat(40);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewJobIdentity("b".repeat(40), repository.reviewConfigId),
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity("b".repeat(40), repository.reviewConfigId),
     );
     const running = repositories.claimNextReviewJob();
     if (!queued || !running?.claimToken) throw new Error("expected a claimed local review");
-    repositories.completeReviewJob(running.id, running.claimToken, "APPROVED", { publicationBody: "<!-- parang:local-dismiss -->",
+    repositories.completeReviewJob(running.id, running.claimToken, "APPROVED", {
+      publicationBody: "<!-- parang:local-dismiss -->",
     });
-    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", repositoryId: repository.id, pullRequestNumber: 8, headSha },
+    expect(repositories.dashboardStatus().cards).toMatchObject([
+      { kind: "COMPLETED", repositoryId: repository.id, pullRequestNumber: 8, headSha },
     ]);
     expect(repositories.dismissCompletedCard(repository.id, 8, headSha)).toBe("dismissed");
-    expect(repositories.dashboardStatus().cards.some((card) => card.repositoryId === repository.id && card.pullRequestNumber === 8),
+    expect(
+      repositories
+        .dashboardStatus()
+        .cards.some((card) => card.repositoryId === repository.id && card.pullRequestNumber === 8),
     ).toBeFalse();
   } finally {
     database.close();
@@ -350,7 +589,9 @@ test("repository policy transition retires live A and admits current B", () => {
     });
     expect(currentB?.policyDigest).toBe(policyB);
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", jobId: currentB!.id }]);
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("newer durable description snapshot retires live A and admits current B", () => {
@@ -358,21 +599,40 @@ test("newer durable description snapshot retires live A and admits current B", (
   try {
     const repositories = new Repositories(database);
     const repository = {
-      id: "repo-description", provider: "github" as const, externalId: "acme/description", owner: "acme",
-      name: "description", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+      id: "repo-description",
+      provider: "github" as const,
+      externalId: "acme/description",
+      owner: "acme",
+      name: "description",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
       policyDigest: "f".repeat(64),
     };
     const headSha = "8".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 8, headSha, source: "poll",
-      requestedAt: "2026-08-29T10:08:00.000Z" });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 8,
+      headSha,
+      source: "poll",
+      requestedAt: "2026-08-29T10:08:00.000Z",
+    });
     const descriptionA = createDescriptionObservationV1({ title: "Description A", body: "first" });
-    repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: repository.id, pullRequestNumber: 8, headSha,
-      baseSha, observedDescriptionDigest: descriptionA.observedDescriptionDigest,
-      projectionDigest: descriptionA.projection.projectionDigest, projection: descriptionA.projection });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: descriptionA.observedDescriptionDigest,
+      projectionDigest: descriptionA.projection.projectionDigest,
+      projection: descriptionA.projection,
+    });
     repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, {
-      baseSha, reviewConfigId: repository.reviewConfigId, policyDigest: repository.policyDigest,
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
       observedDescriptionDigest: descriptionA.observedDescriptionDigest,
       projectionDigest: descriptionA.projection.projectionDigest,
     });
@@ -381,106 +641,230 @@ test("newer durable description snapshot retires live A and admits current B", (
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "RUNNING", jobId: claimedA.id }]);
 
     const descriptionB = createDescriptionObservationV1({ title: "Description B", body: "second" });
-    repositories.insertOrGetReviewDescriptionSnapshot({ repositoryId: repository.id, pullRequestNumber: 8, headSha,
-      baseSha, observedDescriptionDigest: descriptionB.observedDescriptionDigest,
-      projectionDigest: descriptionB.projection.projectionDigest, projection: descriptionB.projection });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 8,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: descriptionB.observedDescriptionDigest,
+      projectionDigest: descriptionB.projection.projectionDigest,
+      projection: descriptionB.projection,
+    });
     expect(repositories.dashboardStatus().cards).toMatchObject([
       { kind: "REQUESTED_AWAITING_ADMISSION", pullRequestNumber: 8, headSha },
     ]);
     const currentB = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, {
-      baseSha, reviewConfigId: repository.reviewConfigId, policyDigest: repository.policyDigest,
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
       observedDescriptionDigest: descriptionB.observedDescriptionDigest,
       projectionDigest: descriptionB.projection.projectionDigest,
     });
     expect(currentB?.observedDescriptionDigest).toBe(descriptionB.observedDescriptionDigest);
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", jobId: currentB!.id }]);
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard cancellation only terminates the controller session linked to its running job", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId),
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId),
     );
     const running = repositories.claimNextReviewJob();
     if (!queued || !running) throw new Error("expected a running review job");
-    repositories.admitControllerSession({ jobId: running.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1,
-      }, "linked", "linked-task",
+    repositories.admitControllerSession(
+      {
+        jobId: running.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        presetId: "lunamaxxing",
+        generation: 1,
+      },
+      "linked",
+      "linked-task",
     );
-    repositories.admitControllerSession({ repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "other", generation: 1 }, "other", "other-task",
+    repositories.admitControllerSession(
+      { repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "other", generation: 1 },
+      "other",
+      "other-task",
     );
 
-    expect(repositories.cancelDashboardJob(running.id, "cancelled_by_dashboard")).toEqual({ outcome: "cancelled", jobId: running.id, sessionId: "linked",
+    expect(repositories.cancelDashboardJob(running.id, "cancelled_by_dashboard")).toEqual({
+      outcome: "cancelled",
+      jobId: running.id,
+      sessionId: "linked",
     });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("linked"),
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?")
+        .get("linked"),
     ).toEqual({ state: "CANCELLED" });
-    expect(database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("other"),
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_sessions WHERE id = ?").get("other"),
     ).toEqual({ state: "ADMITTED" });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("a cancelled job cannot admit a controller session after dashboard cancellation", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId),
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId),
     );
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected a claimed review job");
-    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard")).toEqual({ outcome: "cancelled", jobId: job.id,
+    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard")).toEqual({
+      outcome: "cancelled",
+      jobId: job.id,
     });
 
-    expect(() => repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1,
-        }, "late", "late-task",
+    expect(() =>
+      repositories.admitControllerSession(
+        {
+          jobId: job.id,
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          presetId: "lunamaxxing",
+          generation: 1,
+        },
+        "late",
+        "late-task",
       ),
-    )
-      .toThrow(`Review job ${job.id} is not running`);
-  } finally { database.close(); }
+    ).toThrow(`Review job ${job.id} is not running`);
+  } finally {
+    database.close();
+  }
 });
 
 test("a recovered terminal controller session releases its job for the next generation", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId),
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId),
     );
     const job = repositories.claimNextReviewJob();
     if (!job) throw new Error("expected a claimed review job");
-    repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 1,
-      }, "old", "old-task",
+    repositories.admitControllerSession(
+      {
+        jobId: job.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        presetId: "lunamaxxing",
+        generation: 1,
+      },
+      "old",
+      "old-task",
     );
     database.sqlite.query("UPDATE review_sessions SET state = 'CANCELLED' WHERE id = ?").run("old");
-    repositories.admitControllerSession({ jobId: job.id, repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "lunamaxxing", generation: 2,
-      }, "new", "new-task",
+    repositories.admitControllerSession(
+      {
+        jobId: job.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        presetId: "lunamaxxing",
+        generation: 2,
+      },
+      "new",
+      "new-task",
     );
-    expect(database.sqlite.query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?").get("old"),
+    expect(
+      database.sqlite
+        .query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?")
+        .get("old"),
     ).toEqual({ job_id: null });
-    expect(database.sqlite.query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?").get("new"),
+    expect(
+      database.sqlite
+        .query<{ job_id: string | null }, [string]>("SELECT job_id FROM review_sessions WHERE id = ?")
+        .get("new"),
     ).toEqual({ job_id: job.id });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard cancellation cannot cross a v2 publication fence", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
       policyDigest: "f".repeat(64),
     };
     const headSha = "a".repeat(40);
@@ -543,7 +927,8 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       jobClaimToken: committed.claimToken,
     });
     if (!reservation) throw new Error("expected publication reservation");
-    expect(repositories.fencePublicationV2({
+    expect(
+      repositories.fencePublicationV2({
         ...publication,
         actionKey: publicationActionKeyV2(identity),
         bodyDigest: publicationBodyDigestV2(body),
@@ -553,40 +938,76 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
     ).toBeTrue();
     expect(repositories.cancelDashboardJob(committed.id, "cancelled_by_dashboard")).toEqual({ outcome: "terminal" });
 
-    repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId),
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId),
     );
     const cancelled = repositories.claimNextReviewJob();
     if (!cancelled?.claimToken) throw new Error("expected a second claimed review job");
-    expect(repositories.cancelDashboardJob(cancelled.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled", jobId: cancelled.id,
+    expect(repositories.cancelDashboardJob(cancelled.id, "cancelled_by_dashboard")).toMatchObject({
+      outcome: "cancelled",
+      jobId: cancelled.id,
     });
-    expect(repositories.reservePublicationIntentV2(publication.intentId, publication.actionId, {
+    expect(
+      repositories.reservePublicationIntentV2(publication.intentId, publication.actionId, {
         jobId: cancelled.id,
         jobEpoch: cancelled.evidenceEpoch!,
         jobClaimToken: cancelled.claimToken!,
       }),
     ).toBeNull();
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqueue", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    const repository = { id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    const repository = {
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     repositories.upsertRepository(repository);
-    const first = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewJobIdentity(baseSha, repository.reviewConfigId),
+    const first = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId),
     );
     if (!first) throw new Error("expected a queued review job");
-    expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled", jobId: first.id,
+    expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard")).toMatchObject({
+      outcome: "cancelled",
+      jobId: first.id,
     });
-    expect(repositories.enqueueReviewForPassedHead(repository.id, 7, headSha, reviewJobIdentity(baseSha, repository.reviewConfigId), undefined, true,
+    expect(
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        reviewJobIdentity(baseSha, repository.reviewConfigId),
+        undefined,
+        true,
       ),
     ).toMatchObject({ id: first.id, state: "CANCELLED" });
     expect(repositories.claimNextReviewJob()).toBeNull();
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard status derives exact PR URLs from configured repository identity", () => {
@@ -594,40 +1015,72 @@ test("dashboard status derives exact PR URLs from configured repository identity
   try {
     const repositories = new Repositories(database);
     const repository = {
-      id: "repo", provider: "github" as const, externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
-      githubHost: "ghe.example.test", reviewConfigId: "c".repeat(64),
+      id: "repo",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "ghe.example.test",
+      reviewConfigId: "c".repeat(64),
     };
     repositories.upsertRepository(repository);
     repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PENDING", undefined, true);
-    repositories.recordCiAndEnqueue(repository.id, 8, "b".repeat(40), "PASSED", undefined, reviewJobIdentity("d".repeat(40), repository.reviewConfigId),
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      "b".repeat(40),
+      "PASSED",
+      undefined,
+      reviewJobIdentity("d".repeat(40), repository.reviewConfigId),
     );
 
     const status = repositories.dashboardStatus();
     expect(status.jobs[0]?.pullRequestUrl).toBe("https://ghe.example.test/acme/widget/pull/8");
     expect(status.waitingForCi[0]?.pullRequestUrl).toBe("https://ghe.example.test/acme/widget/pull/7");
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard completed lane renders only the server-projected review evidence", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+    repositories.upsertRepository({
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
     });
-    repositories.recordCompletedReviewSnapshot({ repositoryId: "repo", pullRequestNumber: 9, headSha: "e".repeat(40), status: "RESOLVED", reviewState: "APPROVED", submittedAt: "2026-08-20T00:01:00.000Z",
-    });
-    const status = repositories.dashboardStatus();
-    expect(status.completedReviews).toEqual([{
+    repositories.recordCompletedReviewSnapshot({
       repositoryId: "repo",
       pullRequestNumber: 9,
-      pullRequestUrl: "https://github.com/acme/widget/pull/9",
       headSha: "e".repeat(40),
+      status: "RESOLVED",
       reviewState: "APPROVED",
       submittedAt: "2026-08-20T00:01:00.000Z",
-    },
+    });
+    const status = repositories.dashboardStatus();
+    expect(status.completedReviews).toEqual([
+      {
+        repositoryId: "repo",
+        pullRequestNumber: 9,
+        pullRequestUrl: "https://github.com/acme/widget/pull/9",
+        headSha: "e".repeat(40),
+        reviewState: "APPROVED",
+        submittedAt: "2026-08-20T00:01:00.000Z",
+      },
     ]);
-    const page = await (await handler({ status: () => ({ ...status, concurrency: { target: 3, active: 0 } }) })(new Request("http://localhost/dashboard", { headers: { authorization: auth } }),
-      )).text();
+    const page = await (
+      await handler({ status: () => ({ ...status, concurrency: { target: 3, active: 0 } }) })(
+        new Request("http://localhost/dashboard", { headers: { authorization: auth } }),
+      )
+    ).text();
     expect(page).toContain("renderTypedCard");
     expect(page).toContain("drawCards");
     expect(page).not.toContain("startsWith");
@@ -638,33 +1091,86 @@ test("dashboard completed lane renders only the server-projected review evidence
     expect(page).toContain("verdict-merged");
     expect(page).toContain("item.gate.tag");
     expect(page).toContain("item.gate.copy");
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard exposes strict administration controls and renders the PR card UI", async () => {
   const calls: string[] = [];
   const dashboard = handler({
-    status: () => ({ cards: [{ kind: "INACTIVE", lane: "Inactive", tag: "STOPPED", reason: "cancelled_by_dashboard", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), jobId: "stopped", cancellable: false,
+    status: () => ({
+      cards: [
+        {
+          kind: "INACTIVE",
+          lane: "Inactive",
+          tag: "STOPPED",
+          reason: "cancelled_by_dashboard",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          jobId: "stopped",
+          cancellable: false,
         },
-      ], jobs: [{ id: "stopped", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), state: "CANCELLED", priority: 0, requestedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", error: "cancelled_by_dashboard", cancellable: false,
+      ],
+      jobs: [
+        {
+          id: "stopped",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          state: "CANCELLED",
+          priority: 0,
+          requestedAt: "2026-01-01T00:00:00.000Z",
+          finishedAt: "2026-01-01T00:01:00.000Z",
+          error: "cancelled_by_dashboard",
+          cancellable: false,
         },
-      ], waitingForCi: [], completedReviews: [], queueDepth: 0, concurrency: { target: 3, active: 0 },
+      ],
+      waitingForCi: [],
+      completedReviews: [],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
     }),
     submitReview: async (): Promise<"accepted"> => "accepted",
     repositories: {
-      list: () => [{ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+      list: () => [
+        {
+          id: "repo",
+          provider: "github",
+          externalId: "acme/widget",
+          owner: "acme",
+          name: "widget",
+          defaultBranch: "main",
+          enabled: true,
         },
       ],
       status: () => [{ id: "repo", queuedReviews: 0, pendingCi: 0 }],
-      add: (repository) => { calls.push(`add:${repository.id}`); },
-      remove: (id) => { calls.push(`remove:${id}`); return true; },
+      add: (repository) => {
+        calls.push(`add:${repository.id}`);
+      },
+      remove: (id) => {
+        calls.push(`remove:${id}`);
+        return true;
+      },
     },
-    sessions: { list: () => [], cancel: async (id): Promise<"cancelled"> => { calls.push(`session:${id}`); return "cancelled"; },
+    sessions: {
+      list: () => [],
+      cancel: async (id): Promise<"cancelled"> => {
+        calls.push(`session:${id}`);
+        return "cancelled";
+      },
     },
   });
-  const request = (path: string, method = "GET", body?: unknown) => body === undefined
-    ? new Request(`http://localhost${path}`, { method, headers: { authorization: auth } })
-    : new Request(`http://localhost${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body),
+  const request = (path: string, method = "GET", body?: unknown) =>
+    body === undefined
+      ? new Request(`http://localhost${path}`, { method, headers: { authorization: auth } })
+      : new Request(`http://localhost${path}`, {
+          method,
+          headers: { authorization: auth, "content-type": "application/json" },
+          body: JSON.stringify(body),
         });
   const page = await (await dashboard(request("/dashboard"))).text();
   expect(page).toContain("Stop this review?");
@@ -706,7 +1212,8 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".brand-mark{display:none}");
   expect(page).toContain("card-top-actions");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
-  expect(page).not.toContain("Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.",
+  expect(page).not.toContain(
+    "Enabled means reviews require completed passing CI; disabled means completed CI failures may proceed.",
   );
   expect(page).not.toContain("repo.webhookState||'disabled'");
   expect(page).toContain("input.dataset.requirePassedCi='true'");
@@ -746,12 +1253,27 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".card-top-actions .danger{color:#fb7185}");
   expect(page).not.toContain(".danger{background:#5e6ad2}");
   expect(page).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
-  expect((await dashboard(request("/dashboard/api/reviews", "POST", { pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
-      )).status,
+  expect(
+    (
+      await dashboard(
+        request("/dashboard/api/reviews", "POST", { pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+      )
+    ).status,
   ).toBe(202);
-  expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+  expect(
+    (
+      await dashboard(
+        request("/dashboard/api/repositories", "POST", {
+          id: "repo",
+          provider: "github",
+          externalId: "acme/widget",
+          owner: "acme",
+          name: "widget",
+          defaultBranch: "main",
+          enabled: true,
         }),
-      )).status,
+      )
+    ).status,
   ).toBe(201);
   expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/sessions/live/cancel", "POST", {}))).status).toBe(200);
@@ -760,46 +1282,66 @@ test("dashboard exposes strict administration controls and renders the PR card U
 });
 
 test("dashboard require-passed-ci route validates and persists repository policy", async () => {
- const calls: Array<{ repositoryId: string; requirePassedCi: boolean }> = [];
- const dashboard = handler({ repositories: {
-   list: () => [],
-   status: () => [],
-   add: () => {},
-   remove: () => false,
-   setRequirePassedCi: (repositoryId, requirePassedCi) => { calls.push({ repositoryId, requirePassedCi }); return "updated"; },
- },
+  const calls: Array<{ repositoryId: string; requirePassedCi: boolean }> = [];
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => [],
+      add: () => {},
+      remove: () => false,
+      setRequirePassedCi: (repositoryId, requirePassedCi) => {
+        calls.push({ repositoryId, requirePassedCi });
+        return "updated";
+      },
+    },
   });
- const request = (body: unknown) => new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
-   method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body),
- });
- const response = await dashboard(request({ repositoryId: "repo", requirePassedCi: false }));
- expect(response.status).toBe(200);
- expect(await response.json()).toEqual({ status: "updated", repositoryId: "repo", requirePassedCi: false });
- expect(calls).toEqual([{ repositoryId: "repo", requirePassedCi: false }]);
- expect((await dashboard(request({ repositoryId: "repo", requirePassedCi: false, extra: true }))).status).toBe(400);
+  const request = (body: unknown) =>
+    new Request("http://localhost/dashboard/api/repositories/require-passed-ci", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const response = await dashboard(request({ repositoryId: "repo", requirePassedCi: false }));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ status: "updated", repositoryId: "repo", requirePassedCi: false });
+  expect(calls).toEqual([{ repositoryId: "repo", requirePassedCi: false }]);
+  expect((await dashboard(request({ repositoryId: "repo", requirePassedCi: false, extra: true }))).status).toBe(400);
 });
 
 test("dashboard webhook toggle is strict, same-origin, and reports convergence", async () => {
   const calls: Array<{ repositoryId: string; useWebhook: boolean }> = [];
-  const dashboard = handler({ repositories: {
-    list: () => [], status: () => [], add: () => {}, remove: () => false,
-    setUseWebhook: (repositoryId, useWebhook) => { calls.push({ repositoryId, useWebhook }); return "pending"; },
-  },
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => [],
+      add: () => {},
+      remove: () => false,
+      setUseWebhook: (repositoryId, useWebhook) => {
+        calls.push({ repositoryId, useWebhook });
+        return "pending";
+      },
+    },
   });
-  const request = (body: unknown, headers: Record<string, string> = {}) => new Request("http://localhost/dashboard/api/repositories/use-webhook", {
-    method: "POST", headers: { authorization: auth, origin: "http://localhost", "content-type": "application/json", ...headers }, body: JSON.stringify(body),
-  });
+  const request = (body: unknown, headers: Record<string, string> = {}) =>
+    new Request("http://localhost/dashboard/api/repositories/use-webhook", {
+      method: "POST",
+      headers: { authorization: auth, origin: "http://localhost", "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
   const response = await dashboard(request({ repositoryId: "repo", useWebhook: true }));
   expect(response.status).toBe(202);
   expect(await response.json()).toEqual({ status: "pending", repositoryId: "repo", useWebhook: true });
   expect(calls).toEqual([{ repositoryId: "repo", useWebhook: true }]);
   expect((await dashboard(request({ repositoryId: "repo", useWebhook: true, extra: true }))).status).toBe(400);
-  expect((await dashboard(request({ repositoryId: "repo", useWebhook: false }, { origin: "https://evil.example" }))).status,
+  expect(
+    (await dashboard(request({ repositoryId: "repo", useWebhook: false }, { origin: "https://evil.example" }))).status,
   ).toBe(403);
 });
 
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
-  const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
@@ -807,7 +1349,14 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
-  const makeRefresh = new Function("state", "$", "drawCards", "call", "say", "message", `${script.slice(refreshStart, openStopStart)};return refresh;`,
+  const makeRefresh = new Function(
+    "state",
+    "$",
+    "drawCards",
+    "call",
+    "say",
+    "message",
+    `${script.slice(refreshStart, openStopStart)};return refresh;`,
   ) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
   const state: { busy: number; refreshPending: boolean } = { busy: 1, refreshPending: false };
   const stopDialog = { open: false };
@@ -817,8 +1366,13 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const refresh = makeRefresh(
     state,
     (id: string) => (id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : undefined),
-    () => { draws += 1; },
-    async () => { requests += 1; return {}; },
+    () => {
+      draws += 1;
+    },
+    async () => {
+      requests += 1;
+      return {};
+    },
     () => {},
     {},
   );
@@ -841,30 +1395,44 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
 });
 
 test("dashboard client script remains syntactically valid", async () => {
-  const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
   const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
   if (script === undefined) throw new Error("dashboard script is missing");
   expect(() => new Function(script)).not.toThrow();
 });
 
 test("dashboard DOM stop dialog restores the initiating control focus", async () => {
-  const page = await (await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
   const openStopStart = script.indexOf("function openStop");
   const closeStopStart = script.indexOf("function closeStop", openStopStart);
   const handlersStart = script.indexOf("$('stop-close').onclick", closeStopStart);
-  if (openStopStart < 0 || closeStopStart < 0 || handlersStart < 0) throw new Error("dashboard stop dialog functions are missing");
+  if (openStopStart < 0 || closeStopStart < 0 || handlersStart < 0)
+    throw new Error("dashboard stop dialog functions are missing");
 
   class FakeElement {
     open = false;
     focused = 0;
     readonly isConnected = true;
-    focus(): void { this.focused += 1; dom.activeElement = this; }
-    showModal(): void { this.open = true; }
-    close(): void { this.open = false; }
-    setAttribute(name: string): void { if (name === "open") this.open = true; }
+    focus(): void {
+      this.focused += 1;
+      dom.activeElement = this;
+    }
+    showModal(): void {
+      this.open = true;
+    }
+    close(): void {
+      this.open = false;
+    }
+    setAttribute(name: string): void {
+      if (name === "open") this.open = true;
+    }
     addEventListener(): void {}
   }
   const dom: { activeElement: FakeElement | null } = { activeElement: null };
@@ -874,9 +1442,20 @@ test("dashboard DOM stop dialog restores the initiating control focus", async ()
     ["stop-close", new FakeElement()],
     ["refresh", new FakeElement()],
   ]);
-  const state: { dialogJob: unknown; focusReturn: FakeElement | null; refreshPending: boolean; busy: number } = { dialogJob: null, focusReturn: null, refreshPending: false, busy: 0,
+  const state: { dialogJob: unknown; focusReturn: FakeElement | null; refreshPending: boolean; busy: number } = {
+    dialogJob: null,
+    focusReturn: null,
+    refreshPending: false,
+    busy: 0,
   };
-  const makeControls = new Function("$", "state", "document", "HTMLElement", "setTimeout", "refresh", `${script.slice(openStopStart, handlersStart)};return {openStop,closeStop};`,
+  const makeControls = new Function(
+    "$",
+    "state",
+    "document",
+    "HTMLElement",
+    "setTimeout",
+    "refresh",
+    `${script.slice(openStopStart, handlersStart)};return {openStop,closeStop};`,
   ) as (...args: unknown[]) => { openStop: (job: unknown) => void; closeStop: () => void };
   const controls = makeControls(
     (id: string) => elements.get(id),
@@ -904,14 +1483,35 @@ test("dashboard session cancellation durably transitions the session before abor
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ id: "repo", provider: "github", externalId: "acme/widget", owner: "acme", name: "widget", defaultBranch: "main", enabled: true, reviewConfigId: "c".repeat(64),
+    repositories.upsertRepository({
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
     });
-    repositories.admitControllerSession({ repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40), baseSha: "b".repeat(40), presetId: "c".repeat(64), generation: 1,
-      }, "dashboard-session", "dashboard-task",
+    repositories.admitControllerSession(
+      {
+        repositoryId: "repo",
+        pullRequestNumber: 7,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+        presetId: "c".repeat(64),
+        generation: 1,
+      },
+      "dashboard-session",
+      "dashboard-task",
     );
     const aborted: Array<{ sessionId: string; reason: string }> = [];
     const events: string[] = [];
-    const runtime = { abortReviewSession(sessionId: string, reason: string): void { aborted.push({ sessionId, reason }); events.push("abort"); },
+    const runtime = {
+      abortReviewSession(sessionId: string, reason: string): void {
+        aborted.push({ sessionId, reason });
+        events.push("abort");
+      },
     };
     const dashboard = handler({
       sessions: {
@@ -926,19 +1526,23 @@ test("dashboard session cancellation durably transitions the session before abor
         },
       },
     });
-    const response = await dashboard(new Request("http://localhost/dashboard/api/sessions/dashboard-session/cancel", {
-      method: "POST",
-      headers: { authorization: auth, "content-type": "application/json" },
-      body: "{}",
-    }),
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/sessions/dashboard-session/cancel", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: "{}",
+      }),
     );
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "cancelled" });
-    expect(database.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
-        ).get("dashboard-session"),
-    )
-      .toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
+    expect(
+      database.sqlite
+        .query<{ state: string; cancellation_reason: string | null }, [string]>(
+          "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
+        )
+        .get("dashboard-session"),
+    ).toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
     expect(events).toEqual(["durable", "abort"]);
     expect(aborted).toEqual([{ sessionId: "dashboard-session", reason: "cancelled_by_dashboard" }]);
   } finally {
@@ -947,60 +1551,68 @@ test("dashboard session cancellation durably transitions the session before abor
 });
 
 test("dashboard sessions project bounded lane diagnostics without leaking terminal error fields", async () => {
-  const dashboard = handler({ sessions: {
-    list: () => [{
+  const dashboard = handler({
+    sessions: {
+      list: () => [
+        {
+          sessionId: "failed-session",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          state: "FAILED",
+          lanes: [
+            {
+              lane: "A1",
+              attempt: 2,
+              maxAttempts: 2,
+              state: "FAILED",
+              terminal: true,
+              diagnostic: {
+                category: "assistant_error",
+                rootError: "Provider returned HTTP 503",
+                rootCause: "transportFailure=upstream_overloaded",
+                retryable: true,
+                evidence: "bounded terminal evidence",
+                error: "secret-token-must-not-cross-dashboard",
+              },
+            },
+          ],
+        },
+      ],
+      cancel: async (): Promise<"terminal"> => "terminal",
+    },
+  });
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/sessions", { headers: { authorization: auth } }),
+  );
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual([
+    {
       sessionId: "failed-session",
       repositoryId: "repo",
       pullRequestNumber: 7,
       state: "FAILED",
-      lanes: [{
-        lane: "A1",
-        attempt: 2,
-        maxAttempts: 2,
-        state: "FAILED",
-        terminal: true,
-        diagnostic: {
-          category: "assistant_error",
-          rootError: "Provider returned HTTP 503",
-          rootCause: "transportFailure=upstream_overloaded",
-          retryable: true,
-          evidence: "bounded terminal evidence",
-          error: "secret-token-must-not-cross-dashboard",
+      lanes: [
+        {
+          lane: "A1",
+          attempt: 2,
+          maxAttempts: 2,
+          state: "FAILED",
+          terminal: true,
+          diagnostic: {
+            category: "assistant_error",
+            rootError: "Provider returned HTTP 503",
+            rootCause: "transportFailure=upstream_overloaded",
+            retryable: true,
+            evidence: "bounded terminal evidence",
+          },
         },
-      },
-          ],
-    },
       ],
-    cancel: async (): Promise<"terminal"> => "terminal",
-  },
-  });
-  const response = await dashboard(new Request("http://localhost/dashboard/api/sessions", { headers: { authorization: auth } }),
-  );
-  expect(response.status).toBe(200);
-  expect(await response.json()).toEqual([{
-    sessionId: "failed-session",
-    repositoryId: "repo",
-    pullRequestNumber: 7,
-    state: "FAILED",
-    lanes: [{
-      lane: "A1",
-      attempt: 2,
-      maxAttempts: 2,
-      state: "FAILED",
-      terminal: true,
-      diagnostic: {
-        category: "assistant_error",
-        rootError: "Provider returned HTTP 503",
-        rootCause: "transportFailure=upstream_overloaded",
-        retryable: true,
-        evidence: "bounded terminal evidence",
-      },
     },
-      ],
-  },
   ]);
 
-  const page = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const page = await (
+    await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
   expect(page).toContain("appendFailedLaneDiagnostics");
   expect(page).toContain("rootError");
   expect(page).toContain("rootCause");
@@ -1010,21 +1622,44 @@ test("dashboard sessions project bounded lane diagnostics without leaking termin
 });
 
 test("dashboard renders the merged-without-fix exception in Inactive", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX", copy: "Merged without a fix.", reviewState: "CHANGES_REQUESTED", mergedWithoutFix: true, repositoryId: "repo", pullRequestNumber: 10, pullRequestUrl: "https://github.com/acme/widget/pull/10", headSha: "f".repeat(40), submittedAt: "2026-08-20T00:01:00.000Z", cancellable: false,
+  const dashboard = handler({
+    status: () => ({
+      cards: [
+        {
+          kind: "COMPLETED",
+          lane: "Inactive",
+          tag: "MERGED WITHOUT FIX",
+          copy: "Merged without a fix.",
+          reviewState: "CHANGES_REQUESTED",
+          mergedWithoutFix: true,
+          repositoryId: "repo",
+          pullRequestNumber: 10,
+          pullRequestUrl: "https://github.com/acme/widget/pull/10",
+          headSha: "f".repeat(40),
+          submittedAt: "2026-08-20T00:01:00.000Z",
+          cancellable: false,
         },
-      ], jobs: [], waitingForCi: [], completedReviews: [{
-    repositoryId: "repo",
-    pullRequestNumber: 10,
-    pullRequestUrl: "https://github.com/acme/widget/pull/10",
-    headSha: "f".repeat(40),
-    reviewState: "CHANGES_REQUESTED",
-    submittedAt: "2026-08-20T00:01:00.000Z",
-    tag: "MERGED WITHOUT FIX",
-  },
-      ], queueDepth: 0, concurrency: { target: 3, active: 0 },
+      ],
+      jobs: [],
+      waitingForCi: [],
+      completedReviews: [
+        {
+          repositoryId: "repo",
+          pullRequestNumber: 10,
+          pullRequestUrl: "https://github.com/acme/widget/pull/10",
+          headSha: "f".repeat(40),
+          reviewState: "CHANGES_REQUESTED",
+          submittedAt: "2026-08-20T00:01:00.000Z",
+          tag: "MERGED WITHOUT FIX",
+        },
+      ],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
     }),
   });
-  const page = await (await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))).text();
+  const page = await (
+    await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
   expect(page).toContain("chip.classList.add('verdict-merged')");
   expect(page).toContain("mergedWithoutFix");
   expect(page).toContain("dismiss-dialog");
@@ -1033,12 +1668,22 @@ test("dashboard renders the merged-without-fix exception in Inactive", async () 
 });
 
 test("dashboard separates invalid review requests from upstream failures", async () => {
-  const request = (body: unknown) => new Request("http://localhost/dashboard/api/reviews", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: JSON.stringify(body),
+  const request = (body: unknown) =>
+    new Request("http://localhost/dashboard/api/reviews", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify(body),
     });
-  const invalid = handler({ submitReview: () => { throw new TypeError("Pull request URL is invalid"); },
+  const invalid = handler({
+    submitReview: () => {
+      throw new TypeError("Pull request URL is invalid");
+    },
   });
   expect((await invalid(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }))).status).toBe(400);
-  const unavailable = handler({ submitReview: () => { throw new Error("token leaked from upstream"); },
+  const unavailable = handler({
+    submitReview: () => {
+      throw new Error("token leaked from upstream");
+    },
   });
   const response = await unavailable(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
   expect(response.status).toBe(502);
@@ -1047,25 +1692,58 @@ test("dashboard separates invalid review requests from upstream failures", async
 
 test("dashboard rejects malformed controller session ids before dispatch", async () => {
   const dashboard = handler({ sessions: { list: () => [], cancel: async (): Promise<"cancelled"> => "cancelled" } });
-  const response = await dashboard(new Request("http://localhost/dashboard/api/sessions/bad%20id/cancel", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body: "{}",
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/sessions/bad%20id/cancel", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: "{}",
     }),
   );
   expect(response.status).toBe(400);
   expect(await response.json()).toEqual({ error: "sessionId is invalid" });
 });
 
-
 test("dashboard distinguishes observed terminal CI from an unobserved request", async () => {
-  const dashboard = handler({ status: () => ({ cards: [{ kind: "CI_BLOCKED", lane: "Queued", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: "FAILED", repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), cancellable: false,
+  const dashboard = handler({
+    status: () => ({
+      cards: [
+        {
+          kind: "CI_BLOCKED",
+          lane: "Queued",
+          tag: "CI BLOCKED",
+          copy: "CI checks are not authorized for review.",
+          ciStatus: "FAILED",
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          cancellable: false,
         },
-      ], jobs: [], waitingForCi: [], completedReviews: [], requested: [{ repositoryId: "repo", pullRequestNumber: 7, pullRequestUrl: "https://github.com/acme/widget/pull/7", headSha: "a".repeat(40), source: "poll", ciDisposition: "awaiting_admission", ciStatus: "FAILED",
+      ],
+      jobs: [],
+      waitingForCi: [],
+      completedReviews: [],
+      requested: [
+        {
+          repositoryId: "repo",
+          pullRequestNumber: 7,
+          pullRequestUrl: "https://github.com/acme/widget/pull/7",
+          headSha: "a".repeat(40),
+          source: "poll",
+          ciDisposition: "awaiting_admission",
+          ciStatus: "FAILED",
         },
-      ], queueDepth: 0, concurrency: { target: 3, active: 0 },
+      ],
+      queueDepth: 0,
+      concurrency: { target: 3, active: 0 },
     }),
   });
-  const response = await dashboard(new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }),
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }),
   );
-  expect(await response.json()).toMatchObject({ cards: [{ kind: "CI_BLOCKED", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: "FAILED" },
+  expect(await response.json()).toMatchObject({
+    cards: [
+      { kind: "CI_BLOCKED", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: "FAILED" },
     ],
   });
 });

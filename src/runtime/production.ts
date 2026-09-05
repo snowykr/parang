@@ -1,11 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { controllerPolicyDigestV1 } from "../../contracts/review-controller-v1/contract.js";
-import type { RetryReviewRequestResult } from "../cli/daemon/lifecycle.js";
 import type { DaemonRuntime } from "../cli/main.js";
-import { DEFAULT_GJC_PRESET } from "../config/gjc-preset.js";
+import { resolveGjcPreset } from "../config/gjc-preset.js";
+import { loadConfigFile } from "../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import {
@@ -17,60 +15,15 @@ import {
   type PullRequestReviewRequest,
 } from "../github-user/gh-gateway.js";
 import type { CoherentPullRequestObservation } from "../github-user/gh-gateway-pr.js";
-import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
-import { type MutationTarget, reconcilePublishedVerdict } from "../github-user/publisher.js";
+import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { classifyGhError, isTransientGhError, RateLimitGate } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
-import { preflightGjcReviewSeccompInstallation } from "../providers/gjc-review-seccomp.js";
-import { GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 } from "../providers/gjc-review-tree-protocol.js";
-import { renderCiFailureReview, renderFormalReview } from "../review/renderer.js";
-
-import type {
-  CompletedReviewObservation,
-  CompletedReviewState,
-  Repositories,
-  RetryableFailedJob,
-} from "../storage/repositories.js";
-import {
-  descriptionIdentityIsCurrent,
-  type LegacyPublicationStaleCandidate,
-  type LegacyPublicationStaleRemoteDecision,
-  makeDescriptionSnapshotKey,
-  type PublicationDescriptionIdentityInput,
-  type PublicationIntentV2Identity,
-  type PublicationReconciliationWorkItem,
-  publicationMarkerV2,
-  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
-  REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
-  REVIEW_TREE_LANES_V2,
-  type ReviewCompletion,
-  reviewTreeAuthorityDigestV2,
-} from "../storage/repository-types.js";
-import {
-  deriveFinalVerdictV1,
-  REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
-  reviewFinalEvidenceDigestV2,
-} from "../storage/repository-work.js";
+import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
+import { makeDescriptionSnapshotKey, type ReviewCompletion } from "../storage/repository-types.js";
 import type { CiObservation } from "../workers/ci-gate.js";
-import { type PublicationSourceAuthorityV1, publishReview } from "../workers/publication.js";
 import { createControllerWorktree, reclaimControllerWorktree } from "./gjc-controller-worktree.js";
-import { materializeExactHeadSnapshot } from "./gjc-exact-head-snapshot.js";
-import { MAX_REVIEW_FACT_DIFF_BYTES_V1 } from "./gjc-lane-broker.js";
-import { LANE_REVIEW_PROMPT_DIGEST } from "./gjc-lane-prompt.js";
-import {
-  buildGjcProductionTreeWorkerBundle,
-  GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1,
-  type GjcHostModelTransport,
-  reclaimTerminalGjcSdkState,
-  runGjcProductionTree,
-} from "./gjc-production-tree-launcher.js";
-import { WRAP_UP_PROMPT_DIGEST } from "./gjc-review-master-prompt.js";
-import {
-  REVIEW_SESSION_WORKER_AUTHORITY_DIGEST,
-  REVIEW_SESSION_WORKER_TOOL_SCHEMA_DIGEST,
-} from "./gjc-review-tree-worker.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -82,28 +35,9 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
+import { gjcReviewPolicyDigest, runGjcReviewSession } from "./gjc-review-session.js";
 
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
-
-export const GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1 = sha256Hex(
-  readFileSync(fileURLToPath(import.meta.url), "utf8"),
-);
-// A resumed tree performs the same bounded evidence traversal and adjudication
-// as an initial tree. Giving repair only five minutes caused healthy large-PR
-// reviews to be killed and restarted while the normal tree budget is 30 minutes.
-export const GJC_NATIVE_REPAIR_TIMEOUT_MS_V1 = 1_800_000;
-export const GJC_REVIEW_TREE_EXECUTION_AUTHORITY_DIGEST_V13 = sha256Hex(
-  canonicalizeJson({
-    workerAuthorityDigest: REVIEW_SESSION_WORKER_AUTHORITY_DIGEST,
-    durableSemanticAuthorityDigest: REVIEW_TREE_DURABLE_SEMANTIC_AUTHORITY_DIGEST_V1,
-    controllerImplementationDigest: GJC_REVIEW_TREE_CONTROLLER_IMPLEMENTATION_DIGEST_V1,
-    launcherImplementationDigest: GJC_PRODUCTION_TREE_LAUNCHER_IMPLEMENTATION_DIGEST_V1,
-    laneMaxAttempts: REVIEW_TREE_LANE_MAX_ATTEMPTS_V2,
-    adjudicationMaxAttempts: REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
-    repairTimeoutMs: GJC_NATIVE_REPAIR_TIMEOUT_MS_V1,
-    custodySchedulerVersion: "native-custody-scheduler-v6",
-  }),
-);
 
 function executionCompletion(
   job: {
@@ -147,37 +81,19 @@ function executionCompletion(
 
 export interface ProductionRuntimeOptions {
   readonly config: ParangConfig;
+  /** Path to the validated daemon config; loaded at the start of each review execution. */
+  readonly configPath?: string;
   readonly repositories: Repositories;
   readonly runner?: CommandRunner;
   readonly environment?: Readonly<Record<string, string | undefined>>;
-  /** Host-owned resolved model/auth transport. It is never exposed to the tree sandbox. */
-  readonly modelTransport?: GjcHostModelTransport;
   readonly metrics?: ControlPlaneMetrics;
   /** Hermetic integration seams; production uses the concrete defaults. */
   readonly seams?: Readonly<{
     readonly gateway?: GhGateway;
-    /** Hermetic native tree launcher seam; production uses runGjcProductionTree. */
-    readonly launchTree?: typeof runGjcProductionTree;
+    /** Runs one non-isolated GJC turn in the prepared review worktree. */
+    readonly runReviewSession?: typeof runGjcReviewSession;
     readonly createWorktree?: typeof createControllerWorktree;
-    readonly materializeSnapshot?: typeof materializeExactHeadSnapshot;
   }>;
-}
-
-function currentEngineBindingDigest(repositories: Repositories, hostPolicyBundleDigest: string): string {
-  const digest = (value: JsonValue): string => sha256Hex(canonicalizeJson(value));
-  return (
-    repositories as Repositories & {
-      insertOrGetReviewEngineBindingComponentsV1(components: Record<string, string>): string;
-    }
-  ).insertOrGetReviewEngineBindingComponentsV1({
-    lanePromptDigest: LANE_REVIEW_PROMPT_DIGEST,
-    masterSystemPromptDigest: WRAP_UP_PROMPT_DIGEST,
-    masterTaskPromptDigest: WRAP_UP_PROMPT_DIGEST,
-    masterAdjudicationPromptDigest: WRAP_UP_PROMPT_DIGEST,
-    workerToolSchemaDigest: REVIEW_SESSION_WORKER_TOOL_SCHEMA_DIGEST,
-    brokerFrameSchemaDigest: digest(GJC_REVIEW_TREE_PROTOCOL_BINDING_V2 as unknown as JsonValue),
-    hostPolicyBundleDigest,
-  });
 }
 
 export type ReviewRequestAuthorityDecision =
@@ -268,10 +184,10 @@ function newestReviewOccurrence(reviews: readonly PullRequestReview[]): PullRequ
   })[0];
 }
 
-/** Creates the production daemon runtime with authenticated GitHub and an isolated native review tree. */
+/** Creates the production daemon runtime with authenticated GitHub and one GJC review turn per job. */
 export async function createProductionRuntime(options: ProductionRuntimeOptions): Promise<DaemonRuntime> {
   const environment = options.environment ?? process.env;
-  let publicationMutationsEnabled = true;
+  const policyDigest = gjcReviewPolicyDigest();
   const host = githubHost(options.config.providers.github?.apiUrl);
   const credential: GitHubUserCredential = {
     kind: "github_user",
@@ -370,14 +286,11 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     viewer = { login: cachedLogin };
   }
   const activeJobAborters = new Map<string, AbortController>();
-  const workerPids = new Set<number>();
-  if (options.seams?.launchTree === undefined) {
-    preflightGjcReviewSeccompInstallation();
-    if (process.platform !== "linux") throw new Error("native review tree production requires Linux");
-    const bwrapPath = required(environment, "PARANG_BWRAP_PATH");
-    if (Bun.which(bwrapPath) === null) throw new Error(`native review tree sandbox is unavailable: ${bwrapPath}`);
-    required(environment, "PARANG_GJC_TREE_WORKER");
-  }
+  const activeReviewJobs = new Map<
+    string,
+    { readonly repositoryId: string; readonly pullRequestNumber: number; readonly headSha: string }
+  >();
+  const activeWorktreeNames = new Set<string>();
   const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
   const reviewRequestDecision = async (
     repository: Pick<RepositoryConfig, "owner" | "name">,
@@ -426,7 +339,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       ? { requested: true, requestEpoch: decision.requestEpoch }
       : { requested: false, requestEpoch: "" };
   };
-  /** Final publication authority bypasses discovery's short-lived list cache. */
+  /** Exact-head admission bypasses discovery's short-lived list cache. */
   const freshReviewRequestAuthority = async (
     repository: Pick<RepositoryConfig, "owner" | "name">,
     pullRequestNumber: number,
@@ -439,33 +352,6 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       repo: repository.name,
     });
     return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha);
-  };
-  const sealedDescriptionIdentity = (
-    repositoryId: string,
-    pullRequestNumber: number,
-    headSha: string,
-    baseSha: string | undefined,
-    observedDescriptionDigest: string | undefined,
-    projectionDigest: string | undefined,
-  ): PublicationDescriptionIdentityInput | undefined => {
-    if (
-      baseSha === undefined ||
-      observedDescriptionDigest === undefined ||
-      projectionDigest === undefined ||
-      !descriptionIdentityIsCurrent({ observedDescriptionDigest, projectionDigest })
-    )
-      return undefined;
-    return {
-      snapshotKey: makeDescriptionSnapshotKey({
-        repositoryId,
-        pullRequestNumber,
-        headSha,
-        baseSha,
-        observedDescriptionDigest,
-      }),
-      observedDescriptionDigest,
-      projectionDigest,
-    };
   };
   const durableRequestEpoch = (
     repositoryId: string,
@@ -519,148 +405,6 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       );
     }
     return current;
-  };
-  /**
-   * Establishes the complete host-owned publication tuple and returns the
-   * target selected from that same observation. The publisher posts this
-   * returned target directly; it must not perform a second target read.
-   */
-  const verifyMutationTarget = async (
-    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "requirePassedCi" | "requiredCiChecks" | "ciSource">,
-    pullRequestNumber: number,
-    headSha: string,
-    baseSha: string | undefined,
-    reviewConfigId: string | undefined,
-    reviewPolicyId: string,
-    liveClaim: Readonly<{ readonly jobId: string; readonly claimToken: string }> | undefined,
-    ownerJobId: string | undefined,
-    expectedDescription:
-      | Readonly<{ readonly observedDescriptionDigest: string; readonly projectionDigest: string }>
-      | undefined,
-    expectedRequestEpoch: string | undefined,
-    expectedCiFingerprint: string | undefined,
-    commentOnSelfReview: boolean,
-    allowDraft: boolean,
-  ): Promise<MutationTarget> => {
-    if (liveClaim !== undefined && !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken)) {
-      throw new Error("Review claim is no longer live");
-    }
-    const authorityJobId = liveClaim?.jobId ?? ownerJobId;
-    const manualAuthority =
-      authorityJobId !== undefined && options.repositories.reviewJobRequestAuthority(authorityJobId) === "manual";
-    const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-    // Complete every authorization and liveness read before taking the final
-    // coherent PR/CI/description observation.  Nothing below that observation
-    // may await a remote validation: the returned target is consumed directly
-    // by the publisher POST.
-    const identity = await gateway.verifyUser();
-    if (identity.login.length === 0) throw new Error("GitHub USER identity is empty");
-    if (
-      !manualAuthority &&
-      !(await reviewRequestAuthorityIsCurrent(repository, pullRequestNumber, headSha, expectedRequestEpoch))
-    )
-      throw new Error("Review request is no longer active or its epoch changed");
-    await gateway.preflightFormalReview?.(pr);
-    if (
-      reviewConfigId !== undefined &&
-      options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId
-    )
-      throw new Error("Review configuration changed before publication");
-    if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId)
-      throw new Error("Controller policy changed before publication");
-    if (liveClaim !== undefined && !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))
-      throw new Error("Review claim is no longer live");
-    let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
-    let checks: readonly PullRequestCheck[];
-    let observedDescription: ReturnType<typeof createDescriptionObservationV1> | undefined;
-    if (gateway.getCoherentPullRequestObservation !== undefined) {
-      const coherent = await gateway.getCoherentPullRequestObservation(pr, headSha, async (target, expectedHeadSha) =>
-        observeChecks(repository, target, expectedHeadSha),
-      );
-      current = coherent.pullRequest;
-      checks = coherent.checks;
-      observedDescription = coherent.description;
-      if (
-        current.state !== "OPEN" ||
-        (current.isDraft && !manualAuthority) ||
-        current.headRefOid.toLowerCase() !== headSha.toLowerCase()
-      )
-        throw new Error("Pull request changed before publication");
-      if (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
-        throw new Error("Pull request base changed before publication");
-      if (
-        expectedDescription !== undefined &&
-        (observedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest ||
-          observedDescription.projection.projectionDigest !== expectedDescription.projectionDigest)
-      )
-        throw new Error("Pull request description changed before publication");
-      if (
-        (!manualAuthority && checks.some((check) => !isNeedsHuman(check) && check.running === true)) ||
-        (!manualAuthority && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
-      )
-        throw new Error("CI authorization changed before publication");
-      if (
-        expectedCiFingerprint !== undefined &&
-        normalizedCiFingerprint(repository, headSha, current.baseRefOid, checks) !== expectedCiFingerprint
-      )
-        throw new Error("CI authorization changed before publication");
-      const selfAuthored = current.authorLogin.toLowerCase() === identity.login.toLowerCase();
-      if (manualAuthority && allowDraft && current.isDraft) return "pr_comment";
-      if (selfAuthored && commentOnSelfReview) return "pr_comment";
-      return "formal_review";
-    }
-    // Hermetic gateways without the shared helper still use the same ordering:
-    // the reads below are the final coherent tuple observation.
-    const before = await gateway.getPullRequest(pr);
-    if (typeof before.title !== "string" || typeof before.body !== "string")
-      throw new Error("Pull request title and body are required for coherent observation");
-    observedDescription = createDescriptionObservationV1({ title: before.title, body: before.body });
-    if (before.headRefOid.toLowerCase() !== headSha.toLowerCase())
-      throw new Error("Pull request changed before publication");
-    checks = await observeChecks(repository, pr, headSha);
-    const after = await gateway.getPullRequest(pr);
-    if (typeof after.title !== "string" || typeof after.body !== "string")
-      throw new Error("Pull request title and body are required for coherent observation");
-    if (
-      after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
-      after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-      after.state !== before.state ||
-      after.isDraft !== before.isDraft
-    )
-      throw new Error("Pull request changed before publication");
-    current = after;
-    const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
-    if (observedDescription.observedDescriptionDigest !== confirmedDescription.observedDescriptionDigest)
-      throw new Error("Pull request description changed before publication");
-    if (
-      current.state !== "OPEN" ||
-      (current.isDraft && !manualAuthority) ||
-      current.headRefOid.toLowerCase() !== headSha.toLowerCase()
-    )
-      throw new Error("Pull request changed before publication");
-    if (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
-      throw new Error("Pull request base changed before publication");
-    if (
-      expectedDescription !== undefined &&
-      (confirmedDescription === undefined ||
-        confirmedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest ||
-        confirmedDescription.projection.projectionDigest !== expectedDescription.projectionDigest)
-    )
-      throw new Error("Pull request description changed before publication");
-    if (
-      (!manualAuthority && checks.some((check) => !isNeedsHuman(check) && check.running === true)) ||
-      (!manualAuthority && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
-    )
-      throw new Error("CI authorization changed before publication");
-    if (
-      expectedCiFingerprint !== undefined &&
-      normalizedCiFingerprint(repository, headSha, current.baseRefOid, checks) !== expectedCiFingerprint
-    )
-      throw new Error("CI authorization changed before publication");
-    const selfAuthored = current.authorLogin.toLowerCase() === identity.login.toLowerCase();
-    if (manualAuthority && allowDraft && current.isDraft) return "pr_comment";
-    if (selfAuthored && commentOnSelfReview) return "pr_comment";
-    return "formal_review";
   };
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
@@ -892,7 +636,19 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
     try {
       for (const entry of pending) {
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
-        const coherent = await observeCoherentPullRequest(repository, entry.pullRequestNumber, entry.headSha);
+        let coherent: CoherentPullRequestObservation;
+        try {
+          coherent = await observeCoherentPullRequest(repository, entry.pullRequestNumber, entry.headSha);
+        } catch (error) {
+          // A force-push or another concurrent PR mutation invalidates only
+          // this exact-head candidate. It must not prevent later candidates
+          // in the same repository batch from being refreshed and admitted.
+          if (error instanceof CoherentPullRequestObservationError) {
+            output.set(key, undefined);
+            continue;
+          }
+          throw error;
+        }
         const observed = coherent.pullRequest;
         if (observed.state === "CLOSED" || observed.state === "MERGED") {
           output.set(key, {
@@ -926,6 +682,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           ciFingerprint: ciAuthorizationFingerprint(repository, entry.headSha, observed.baseRefOid, checks),
           baseSha: observed.baseRefOid,
           reviewConfigId: storedReviewConfigId(repository),
+          policyDigest,
           snapshotKey: makeDescriptionSnapshotKey({
             repositoryId: repository.id,
             pullRequestNumber: entry.pullRequestNumber,
@@ -1000,7 +757,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         ciFingerprint: normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
-        policyDigest: controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET),
+        policyDigest,
         snapshotKey: makeDescriptionSnapshotKey({
           repositoryId: repository.id,
           pullRequestNumber,
@@ -1025,373 +782,43 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
       throw error;
     }
   };
-  const retryReviewJobRequest = async (
-    job: RetryableFailedJob,
-    repository: RepositoryConfig,
-  ): Promise<RetryReviewRequestResult> => {
-    if (job.publicationFenced) return "blocked_publication_committed";
-    const manualAuthority = options.repositories.reviewJobRequestAuthority(job.id) === "manual";
-    const observation = await refreshCi(repository, job.pullRequestNumber, job.headSha, manualAuthority);
-    if (
-      !observation ||
-      observation.headSha.toLowerCase() !== job.headSha.toLowerCase() ||
-      observation.baseSha === undefined ||
-      (observation.reviewConfigId !== undefined && observation.reviewConfigId !== job.reviewConfigId)
-    ) {
-      return "blocked_stale";
-    }
-    if (observation.status === "CANCELLED") return "blocked_stale";
-    if (
-      !manualAuthority &&
-      !(await reviewRequestAuthorityIsCurrent(repository, job.pullRequestNumber, job.headSha, job.requestEpoch))
-    )
-      return "blocked_stale";
-    const snapshotId = options.repositories.recordCiSnapshot(
-      repository.id,
-      job.pullRequestNumber,
-      job.headSha,
-      observation.status,
-      observation.sourceUrl,
-      observation.running === true,
-      observation.ciFingerprint,
-    );
-    return { status: "requeued", snapshotId, baseSha: observation.baseSha };
-  };
-  const migrateLegacyPublicationStale = async (
-    candidate: LegacyPublicationStaleCandidate,
-    repository: RepositoryConfig,
-    local: Extract<
-      ReturnType<Repositories["classifyLegacyPublicationStaleCandidate"]>,
-      { readonly kind: "reconciling" }
-    >,
-  ): Promise<LegacyPublicationStaleRemoteDecision> => {
-    const observation = await reconcilePublishedVerdict(
-      gateway,
-      local.publicationTarget,
-      local.verdict,
-      {
-        owner: repository.owner,
-        repo: repository.name,
-        number: candidate.pullRequestNumber,
-        headSha: candidate.headSha,
-      },
-      local.body,
-    );
-    const detail = local.detail;
-    if (observation.kind === "MATCH") return { kind: "publication_observed", detail };
-    if (observation.kind === "NOT_OBSERVED") return { kind: "publication_absent", detail };
-    return { kind: "defer", detail };
-  };
-  const publishCiFailure = async (observation: CiObservation): Promise<void> => {
-    if (!publicationMutationsEnabled) return;
-    const repository = options.repositories.getEnabledRepository(observation.repositoryId);
-    const descriptionIdentity =
-      repository === undefined
-        ? undefined
-        : sealedDescriptionIdentity(
-            repository.id,
-            observation.pullRequestNumber,
-            observation.headSha,
-            observation.baseSha,
-            observation.observedDescriptionDigest,
-            observation.projectionDigest,
-          );
-    const requestEpoch =
-      repository === undefined
-        ? undefined
-        : (observation.reviewRequestAt ??
-          durableRequestEpoch(repository.id, observation.pullRequestNumber, observation.headSha));
-    if (
-      !repository ||
-      !requiresPassedCi(repository) ||
-      observation.baseSha === undefined ||
-      observation.reviewConfigId === undefined ||
-      observation.ciFingerprint === undefined ||
-      !/^[0-9a-f]{64}$/i.test(observation.ciFingerprint) ||
-      observation.snapshotKey === undefined ||
-      descriptionIdentity === undefined ||
-      descriptionIdentity.snapshotKey !== observation.snapshotKey ||
-      typeof requestEpoch !== "string" ||
-      requestEpoch.length === 0 ||
-      observation.intentProjection === undefined
-    )
-      return;
-    const baseSha = observation.baseSha;
-    const observedDescriptionDigest = descriptionIdentity.observedDescriptionDigest;
-    const projectionDigest = descriptionIdentity.projectionDigest;
-    const failedChecks = observation.failedChecks ?? [];
-    const epoch = options.repositories.getReviewEvidenceEpoch(
-      repository.id,
-      observation.pullRequestNumber,
-      observation.headSha,
-      {
-        baseSha,
-        reviewConfigId: observation.reviewConfigId,
-        requestEpoch,
-        ciFingerprint: observation.ciFingerprint,
-        observedDescriptionDigest,
-        projectionDigest,
-      },
-    );
-    const identity: PublicationIntentV2Identity = {
-      channel: "ci_failure",
-      repositoryId: repository.id,
-      pullRequestNumber: observation.pullRequestNumber,
-      headSha: observation.headSha,
-      baseSha,
-      verdict: "CHANGES_REQUESTED",
-      evidenceEpoch: epoch.digest,
-      requestEpoch,
-      ciFingerprint: observation.ciFingerprint,
-      reviewConfigId: observation.reviewConfigId,
-      policyDigest: controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET),
-      observedDescriptionDigest,
-      projectionDigest,
-      descriptionSnapshotKey: descriptionIdentity.snapshotKey,
-    };
-    const body = renderCiFailureReview({
-      reviewedHeadSha: observation.headSha,
-      baseSha,
-      failedChecks,
-      evidenceDigest: sha256Hex(canonicalizeJson(failedChecks as unknown as JsonValue)),
-      marker: publicationMarkerV2(identity),
-    });
-    try {
-      const outcome = await publishReview("CHANGES_REQUESTED", {
-        repositories: options.repositories,
-        repositoryId: repository.id,
-        gateway,
-        mutationAllowed: () => publicationMutationsEnabled,
-        isCurrent: async () => {
-          if (!publicationMutationsEnabled) return false;
-          const before = await gateway.getPullRequest({
-            owner: repository.owner,
-            repo: repository.name,
-            number: observation.pullRequestNumber,
-          });
-          if (
-            before.state !== "OPEN" ||
-            before.isDraft ||
-            before.headRefOid.toLowerCase() !== observation.headSha.toLowerCase() ||
-            before.baseRefOid.toLowerCase() !== baseSha.toLowerCase()
-          )
-            return false;
-          if (typeof before.title !== "string" || typeof before.body !== "string") return false;
-          const beforeDescription = createDescriptionObservationV1({ title: before.title, body: before.body });
-          if (
-            beforeDescription.observedDescriptionDigest !== observedDescriptionDigest ||
-            beforeDescription.projection.projectionDigest !== projectionDigest
-          )
-            return false;
-          if (
-            !(await reviewRequestAuthorityIsCurrent(
-              repository,
-              observation.pullRequestNumber,
-              observation.headSha,
-              requestEpoch,
-            ))
-          )
-            return false;
-          const checks = await observeChecks(repository, {
-            owner: repository.owner,
-            repo: repository.name,
-            number: observation.pullRequestNumber,
-          });
-          const after = await gateway.getPullRequest({
-            owner: repository.owner,
-            repo: repository.name,
-            number: observation.pullRequestNumber,
-          });
-          return (
-            after.state === "OPEN" &&
-            !after.isDraft &&
-            after.headRefOid.toLowerCase() === observation.headSha.toLowerCase() &&
-            after.baseRefOid.toLowerCase() === baseSha.toLowerCase() &&
-            typeof after.title === "string" &&
-            typeof after.body === "string" &&
-            createDescriptionObservationV1({ title: after.title, body: after.body }).observedDescriptionDigest ===
-              observedDescriptionDigest &&
-            createDescriptionObservationV1({ title: after.title, body: after.body }).projection.projectionDigest ===
-              projectionDigest &&
-            normalizedCiFingerprint(repository, observation.headSha, after.baseRefOid, checks) ===
-              observation.ciFingerprint &&
-            !checks.some((check) => !isNeedsHuman(check) && check.running === true) &&
-            checks.some((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL"))
-          );
-        },
-        currentDisposition: () =>
-          publicationDisposition(
-            repository,
-            observation.pullRequestNumber,
-            observation.headSha,
-            baseSha,
-            observation.reviewConfigId,
-            controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET),
-            undefined,
-            descriptionIdentity,
-            requestEpoch,
-            observation.ciFingerprint,
-          ),
-        verifyMutationTarget: async () => {
-          const pr = { owner: repository.owner, repo: repository.name, number: observation.pullRequestNumber };
-          // Complete every remote authorization read before taking the final
-          // coherent PR/CI/description observation. The returned target is
-          // consumed directly by the publisher; no remote await may occur
-          // after the tuple is complete and before the POST.
-          const identity = await gateway.verifyUser();
-          if (identity.login.length === 0) throw new Error("GitHub USER identity is empty");
-          if (
-            !(await reviewRequestAuthorityIsCurrent(
-              repository,
-              observation.pullRequestNumber,
-              observation.headSha,
-              requestEpoch,
-            ))
-          )
-            throw new Error("Review request is no longer active or its epoch changed");
-          await gateway.preflightFormalReview?.(pr);
-          if (options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== observation.reviewConfigId)
-            throw new Error("Review configuration changed before publication");
-
-          let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
-          let checks: readonly PullRequestCheck[];
-          let currentDescription: ReturnType<typeof createDescriptionObservationV1>;
-          if (gateway.getCoherentPullRequestObservation !== undefined) {
-            const coherent = await gateway.getCoherentPullRequestObservation(
-              pr,
-              observation.headSha,
-              async (target, expectedHeadSha) => observeChecks(repository, target, expectedHeadSha),
-            );
-            current = coherent.pullRequest;
-            checks = coherent.checks;
-            currentDescription = coherent.description;
-          } else {
-            const before = await gateway.getPullRequest(pr);
-            if (typeof before.title !== "string" || typeof before.body !== "string")
-              throw new Error("Pull request description changed before publication");
-            if (before.headRefOid.toLowerCase() !== observation.headSha.toLowerCase())
-              throw new Error("Pull request changed before publication");
-            const beforeDescription = createDescriptionObservationV1({ title: before.title, body: before.body });
-            checks = await observeChecks(repository, pr, observation.headSha);
-            const after = await gateway.getPullRequest(pr);
-            if (typeof after.title !== "string" || typeof after.body !== "string")
-              throw new Error("Pull request description changed before publication");
-            if (
-              after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
-              after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-              after.state !== before.state ||
-              after.isDraft !== before.isDraft
-            )
-              throw new Error("Pull request changed before publication");
-            current = after;
-            currentDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
-            if (
-              currentDescription.observedDescriptionDigest !== beforeDescription.observedDescriptionDigest ||
-              currentDescription.projection.projectionDigest !== beforeDescription.projection.projectionDigest
-            )
-              throw new Error("Pull request description changed before publication");
-          }
-          if (
-            current.state !== "OPEN" ||
-            current.isDraft ||
-            current.headRefOid.toLowerCase() !== observation.headSha.toLowerCase()
-          )
-            throw new Error("Pull request changed before publication");
-          if (current.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
-            throw new Error("Pull request base changed before publication");
-          if (
-            currentDescription.observedDescriptionDigest !== observedDescriptionDigest ||
-            currentDescription.projection.projectionDigest !== projectionDigest
-          )
-            throw new Error("Pull request description changed before publication");
-          if (
-            checks.some((check) => !isNeedsHuman(check) && check.running === true) ||
-            normalizedCiFingerprint(repository, observation.headSha, current.baseRefOid, checks) !==
-              observation.ciFingerprint
-          )
-            throw new Error("CI authorization changed before publication");
-          if (!checks.some((check) => !isNeedsHuman(check) && (check.bucket === "fail" || check.bucket === "FAIL")))
-            throw new Error("CI failure is no longer current");
-          return "formal_review";
-        },
-        pr: {
-          owner: repository.owner,
-          repo: repository.name,
-          number: observation.pullRequestNumber,
-          headSha: observation.headSha,
-        },
-        body,
-        evidenceEpoch: epoch.digest,
-        requestEpoch,
-        ciFingerprint: observation.ciFingerprint,
-        baseSha,
-        reviewConfigId: observation.reviewConfigId,
-        policyDigest: identity.policyDigest,
-        channel: "ci_failure",
-        descriptionIdentity,
-      });
-      options.metrics?.api("publish", outcome.kind === "published" ? "success" : "failure");
-    } catch (error) {
-      options.metrics?.api("publish", "failure");
-      throw error;
-    }
-  };
   const reconcileClosedPullRequest = async (
     repository: RepositoryConfig,
     pullRequestNumber: number,
-    status: "MERGED" | "STALE",
+    _status: "MERGED" | "STALE",
     headSha: string,
   ): Promise<void> => {
-    const current = await gateway.getPullRequest({
-      owner: repository.owner,
-      repo: repository.name,
-      number: pullRequestNumber,
-    });
-    if (
-      current.headRefOid.toLowerCase() !== headSha.toLowerCase() ||
-      (current.state !== "CLOSED" && current.state !== "MERGED")
-    )
-      return;
-    const reason = `Pull request ${repository.owner}/${repository.name}#${pullRequestNumber} is ${status.toLowerCase()}; review work is no longer current`;
-    for (const jobId of options.repositories.reviewJobIdsForPullRequest(repository.id, pullRequestNumber)) {
-      options.repositories.cancelReviewJobById(jobId, reason);
-      activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
+    for (const [jobId, job] of activeReviewJobs) {
+      if (
+        job.repositoryId !== repository.id ||
+        job.pullRequestNumber !== pullRequestNumber ||
+        job.headSha.toLowerCase() !== headSha.toLowerCase()
+      )
+        continue;
+      activeJobAborters.get(jobId)?.abort(new DOMException("pull request closed", "AbortError"));
     }
   };
-  const executeIndependentReviewTree = async (
+  const executeGjcReview = async (
     job: import("../storage/repositories.js").ReviewJob,
   ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
+    const executionConfig =
+      options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
+    const preset = resolveGjcPreset(executionConfig.gjc?.preset);
     const repository = options.repositories.getEnabledRepository(job.repositoryId);
-    const policyDigest = controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET);
-    const detailFailure = (
-      code: string,
-      reason: string,
-      kind: ReviewCompletion["kind"] = "retryable_lane_runtime_failure",
-    ) => {
-      const retry: ReviewCompletion["retry"] = new Set<ReviewCompletion["kind"]>([
-        "stale_head",
-        "stale_base",
-        "stale_request",
-        "stale_policy",
-        "review_request_removed",
-      ]).has(kind)
-        ? "none"
-        : "controller";
+    const detailFailure = (code: string, reason: string, kind: ReviewCompletion["kind"]) => {
       return {
-      verdict: "OWNER_CONFIRMATION_REQUIRED" as const,
-      detail: { phase: "independent", code, reason } as const,
-      completion: executionCompletion(
-        job,
-        kind,
-        code,
-        { phase: "independent", code, reason },
-        retry,
-        "controller",
-      ),
+        verdict: "OWNER_CONFIRMATION_REQUIRED" as const,
+        detail: { phase: "controller", code, reason, preset } as const,
+        completion: executionCompletion(
+          job,
+          kind,
+          code,
+          { phase: "controller", code, reason, preset },
+          kind === "ci_running" ? "defer" : "none",
+          "controller",
+        ),
       };
     };
-    const manualAuthority = job.requestAuthority === "manual";
-    const publicationRequestEpoch = manualAuthority ? undefined : job.requestEpoch;
     if (!repository || repository.reviewConfigId !== job.reviewConfigId)
       return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
     if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
@@ -1433,432 +860,178 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
         "CI authorization is not satisfied for this exact head.",
         "stale_request",
       );
+    const reviewRef = {
+      owner: repository.owner,
+      repo: repository.name,
+      number: job.pullRequestNumber,
+    };
+    const getReviews = gateway.getPullRequestReviews;
+    const baselineReviewIds =
+      getReviews === undefined ? undefined : new Set((await getReviews(reviewRef)).map((review) => review.id));
+    const findSubmittedReview = async (): Promise<PullRequestReview | undefined> => {
+      if (getReviews === undefined || baselineReviewIds === undefined) return undefined;
+      return (await getReviews(reviewRef)).find(
+        (review) =>
+          !baselineReviewIds.has(review.id) &&
+          review.login.toLowerCase() === viewer.login.toLowerCase() &&
+          review.commitId.toLowerCase() === job.headSha.toLowerCase() &&
+          (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"),
+      );
+    };
     const worktreeGeneration = new Date(job.requestedAt).getTime();
     if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
       throw new Error("review job requestedAt cannot bind a worktree generation");
     const worktreeName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${worktreeGeneration}`;
     const durableWorktreePath = resolve(workspaceRoot, worktreeName);
     if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
-      const reclaimed = await reclaimControllerWorktree({
-        workspaceRoot,
-        name: worktreeName,
-      });
-      if (reclaimed === "refused") throw new Error("existing exact-head worktree could not be safely reclaimed");
+      const reclaimed = await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
+      if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
     }
     const worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
-          workspaceRoot,
-          repository: { owner: repository.owner, name: repository.name },
-          pullRequestNumber: job.pullRequestNumber,
-          generation: worktreeGeneration,
-          headSha: job.headSha,
-          baseSha: job.baseSha,
-          runner,
-          credential,
-        });
-    const snapshot = await (options.seams?.materializeSnapshot ?? materializeExactHeadSnapshot)({
-      workspacePath: worktree.path,
-      runner,
+      workspaceRoot,
       repository: { owner: repository.owner, name: repository.name },
       pullRequestNumber: job.pullRequestNumber,
+      generation: worktreeGeneration,
       headSha: job.headSha,
       baseSha: job.baseSha,
-      reviewPolicyId: policyDigest,
-      reviewConfigId: job.reviewConfigId,
-      generation: job.id,
-      checks: checks as unknown as JsonValue,
-      protection: { state: pr.state, isDraft: pr.isDraft, mergeable: pr.mergeable } as unknown as JsonValue,
-      intentProjection: coherent.description.projection,
+      runner,
+      credential,
     });
-    if (snapshot.diff.byteLength > MAX_REVIEW_FACT_DIFF_BYTES_V1)
-      return detailFailure("native_evidence_oversized", "Exact-head diff exceeds the native semantic coverage bound.");
-    const engineDigest = currentEngineBindingDigest(options.repositories, policyDigest);
-    const authority = {
-      repositoryId: repository.id,
-      pullRequestNumber: job.pullRequestNumber,
-      headSha: job.headSha,
-      baseSha: job.baseSha,
-      presetId: options.config.gjc?.preset ?? DEFAULT_GJC_PRESET,
-      reviewConfigId: job.reviewConfigId,
-      policyDigest,
-      engineDigest,
-      snapshotDigest: snapshot.digest,
-    };
-    let authorityDigest = reviewTreeAuthorityDigestV2(authority);
-    let treeId = `review-tree-${authorityDigest}`;
-    let existing = options.repositories.readReviewAgentTreeV2(treeId);
-    let generationEpoch: string | undefined;
-    if (existing !== undefined && options.repositories.getIndependentReviewTreeState(treeId) === undefined) {
-      if (job.evidenceEpoch === undefined)
-        return detailFailure("legacy_tree_terminal", "Historical tree requires a new evidence epoch.");
-      generationEpoch = job.evidenceEpoch;
-      const retryAuthority = { ...authority, generationEpoch };
-      authorityDigest = reviewTreeAuthorityDigestV2(retryAuthority);
-      treeId = `review-tree-${authorityDigest}`;
-      existing = options.repositories.readReviewAgentTreeV2(treeId);
-      if (existing !== undefined && options.repositories.getIndependentReviewTreeState(treeId) === undefined)
-        return detailFailure("legacy_tree_terminal", "Historical tree identity collides with the independent runtime.");
-    }
-    if (
-      existing !== undefined &&
-      options.repositories.getIndependentReviewTreeState(treeId) !== undefined &&
-      new Date(job.requestedAt).getTime() > new Date(existing.createdAt).getTime()
-    ) {
-      generationEpoch = sha256Hex(`${job.evidenceEpoch ?? authorityDigest}:${job.requestedAt}`);
-      authorityDigest = reviewTreeAuthorityDigestV2({ ...authority, generationEpoch });
-      treeId = `review-tree-${authorityDigest}`;
-      existing = options.repositories.readReviewAgentTreeV2(treeId);
-    }
-    if (existing?.state === "COMPLETED")
-      return detailFailure(
-        "legacy_tree_terminal",
-        "A terminal historical tree remains reconcilable but is not a new independent session.",
-      );
-    if (existing?.state === "FAILED" || existing?.state === "CANCELLED") {
-      if (job.evidenceEpoch === undefined)
-        return detailFailure("legacy_tree_terminal", "Terminal historical tree requires a new evidence epoch.");
-      generationEpoch = sha256Hex(`${job.evidenceEpoch}:${job.requestedAt}`);
-      const retryAuthority = { ...authority, generationEpoch };
-      authorityDigest = reviewTreeAuthorityDigestV2(retryAuthority);
-      treeId = `review-tree-${authorityDigest}`;
-      existing = options.repositories.readReviewAgentTreeV2(treeId);
-    }
-    const tree =
-      existing ??
-      options.repositories.admitReviewTree({
-        id: treeId,
-        authorityDigest,
-        ...authority,
-        ...(generationEpoch === undefined ? {} : { generationEpoch }),
-      });
-    if (!tree.leaseToken)
-      return detailFailure("tree_lease_missing", "Independent tree admission did not return a lease.");
-    const statePath = resolve(environment.PARANG_GJC_AGENT_DIR ?? resolve(".gjc-agent"), "review-trees", tree.id);
-    const factsPath = resolve(workspaceRoot, `.review-tree-facts-${tree.id}`);
-    const workerPath =
-      options.seams?.launchTree === undefined
-        ? required(environment, "PARANG_GJC_TREE_WORKER")
-        : (environment.PARANG_GJC_TREE_WORKER ?? "/native-tree-worker");
-    let workerBundle: Awaited<ReturnType<typeof buildGjcProductionTreeWorkerBundle>> | undefined;
-    try {
-      workerBundle =
-        options.seams?.launchTree === undefined
-          ? await buildGjcProductionTreeWorkerBundle(workerPath, statePath)
-          : undefined;
-    } catch (error) {
-      await worktree.cleanup();
-      await reclaimTerminalGjcSdkState(statePath);
-      throw error;
-    }
-    const evidenceEpoch =
-      job.evidenceEpoch ??
-      options.repositories.getReviewEvidenceEpoch(repository.id, job.pullRequestNumber, job.headSha, {
-        baseSha: job.baseSha,
-        reviewConfigId: job.reviewConfigId,
-        policyDigest,
-        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-        projectionDigest: coherent.description.projection.projectionDigest,
-      }).digest;
-    try {
-      const launched = await (options.seams?.launchTree ?? runGjcProductionTree)({
-        repositories: options.repositories,
-        tree,
-        snapshot,
-        worktreePath: worktree.path,
-        factsPath,
-        statePath,
-        workerPath,
-        ...(workerBundle === undefined ? {} : { workerBundle }),
-        bwrapPath:
-          options.seams?.launchTree === undefined
-            ? required(environment, "PARANG_BWRAP_PATH")
-            : (environment.PARANG_BWRAP_PATH ?? "/bwrap"),
-        modelTransport: requiredModelTransport(options.modelTransport),
-        evidenceEpoch,
-        ...(publicationRequestEpoch === undefined ? {} : { requestEpoch: publicationRequestEpoch }),
-        ...(manualAuthority || job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
-        descriptionIdentity: {
-          snapshotKey: makeDescriptionSnapshotKey({
-            repositoryId: repository.id,
-            pullRequestNumber: job.pullRequestNumber,
-            headSha: job.headSha,
-            baseSha: job.baseSha,
-            observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-          }),
-          observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-          projectionDigest: coherent.description.projection.projectionDigest,
-        },
-        ...(activeJobAborters.get(job.id)?.signal === undefined
-          ? {}
-          : { signal: activeJobAborters.get(job.id)!.signal }),
-        timeoutMs: GJC_NATIVE_REPAIR_TIMEOUT_MS_V1,
-        onWorkerStarted: (pid) => {
-          workerPids.add(pid);
-        },
-        onWorkerExited: (pid) => {
-          workerPids.delete(pid);
-        },
-      });
-      const independent = launched as typeof launched & {
-        readonly normalizedDocument?: import("../storage/repository-types.js").NormalizedReviewDocument;
-        readonly finalFindings?: readonly import("../storage/repository-types.js").FinalFindingV1[];
-        readonly verdict?: "APPROVED" | "CHANGES_REQUESTED";
-        readonly acceptedSynthesisDigest?: string;
-      };
-      if (
-        independent.normalizedDocument === undefined ||
-        independent.finalFindings === undefined ||
-        independent.verdict === undefined
-      )
-        return detailFailure(
-          "independent_normalization_missing",
-          "Independent normalization did not produce host-validated findings.",
-        );
-      if (
-        reviewFinalEvidenceDigestV2(tree.id, engineDigest, independent.finalFindings) !==
-        independent.normalizedDocument.finalEvidenceDigest
-      )
-        return detailFailure(
-          "final_evidence_mismatch",
-          "Host final evidence digest does not match the normalized document.",
-        );
-      const summaryDocument = options.repositories.getAcceptedWrapUpDocument(tree.id, "SUMMARY");
-      if (summaryDocument === undefined || summaryDocument.phase !== "SUMMARY")
-        return detailFailure("summary_missing", "Accepted summary document is unavailable.");
-      const descriptionIdentity = {
-        snapshotKey: makeDescriptionSnapshotKey({
-          repositoryId: repository.id,
-          pullRequestNumber: job.pullRequestNumber,
-          headSha: job.headSha,
-          baseSha: job.baseSha,
-          observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-        }),
-        observedDescriptionDigest: coherent.description.observedDescriptionDigest,
-        projectionDigest: coherent.description.projection.projectionDigest,
-      };
-      const identity: PublicationIntentV2Identity = {
-        channel: "review",
+    const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
+    const submittedExecution = (review: PullRequestReview): import("../workers/scheduler.js").ReviewExecution => {
+      if (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED")
+        throw new Error("Expected a formal GitHub review");
+      options.repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
         pullRequestNumber: job.pullRequestNumber,
-        headSha: job.headSha,
-        baseSha: job.baseSha,
-        verdict: independent.verdict,
-        evidenceEpoch,
-        ...(publicationRequestEpoch === undefined ? {} : { requestEpoch: publicationRequestEpoch }),
-        ...(manualAuthority || job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
-        reviewConfigId: job.reviewConfigId,
-        policyDigest,
-        observedDescriptionDigest: descriptionIdentity.observedDescriptionDigest,
-        projectionDigest: descriptionIdentity.projectionDigest,
-        descriptionSnapshotKey: descriptionIdentity.snapshotKey,
-      };
-      const laneCoverage = Object.fromEntries(
-        REVIEW_TREE_LANES_V2.map((lane) => {
-          const laneDocument = options.repositories.getAcceptedLaneReviewDocument(tree.id, lane);
-          if (laneDocument === undefined) throw new Error(`accepted lane coverage ${lane} is unavailable`);
-          return [lane, laneDocument.coverageSummary];
-        }),
-      ) as Record<(typeof REVIEW_TREE_LANES_V2)[number], string>;
-      const limitations = independent.normalizedDocument.limitations.map((limitation, index) => ({
-        ...limitation,
-        limitationId: sha256Hex(`${tree.id}:limitation:${index}`),
-      }));
-      const checkGaps = checks.filter((check) => check.running === true || check.bucket.toLowerCase() !== "pass");
-      if (checkGaps.length > 0) {
-        const checkNames = checkGaps.map((check) => `${check.name} (${check.state})`).join(", ");
-        limitations.push({
-          schemaVersion: 1,
-          category: "ci_unavailable",
-          fact: `Exact-head CI was not fully passing during this manual review: ${checkNames}.`,
-          preventedClaim: "The review cannot claim that all exact-head CI and contract verification completed successfully.",
-          sourceRole: "A4",
-          limitationId: sha256Hex(`${tree.id}:limitation:ci:${checkNames}`),
-        });
-      }
-      const sourceAuthority: PublicationSourceAuthorityV1 = {
-        schemaVersion: 1 as const,
-        treeId: tree.id,
-        sourceTreeId: tree.id,
-        sourceSnapshotDigest: snapshot.digest,
-        engineBindingDigest: engineDigest,
-        rawEvidenceDigest: independent.normalizedDocument.rawEvidenceDigest,
-        receiptLedgerDigest: independent.normalizedDocument.receiptLedgerDigest,
-        validatedFindingsDigest: independent.normalizedDocument.laneSetDigest,
-        acceptedAdjudicationDigest: independent.normalizedDocument.summaryDigest,
-        finalEvidenceDigest: independent.normalizedDocument.finalEvidenceDigest,
-        acceptedSynthesisDigest:
-          independent.acceptedSynthesisDigest ?? independent.normalizedDocument.finalEvidenceDigest,
-        verdict: independent.verdict,
-        finalFindings: independent.finalFindings,
-        limitations,
-        coverage: laneCoverage,
-      };
-      const body = renderFormalReview({
-        verdict: independent.verdict,
-        summary: summaryDocument.summary,
-        findings: independent.finalFindings,
-        verification: [],
-        ciChecks: checks,
-        limitations: sourceAuthority.limitations,
-        axisCoverage: laneCoverage,
-        axisVerdicts: deriveFinalVerdictV1(independent.finalFindings).axes,
-        reviewedHeadSha: job.headSha,
-        baseSha: job.baseSha,
-        evidenceDigest: snapshot.digest,
-        marker: publicationMarkerV2(identity),
-      });
-      const publication = await publishReview(independent.verdict, {
-        repositories: options.repositories,
-        repositoryId: repository.id,
-        gateway,
-        pr: { owner: repository.owner, repo: repository.name, number: job.pullRequestNumber, headSha: job.headSha },
-        body,
-        allowCommentTarget: job.requestAuthority === "manual" || (repository.commentOnSelfReview ?? true),
-        mutationAllowed: () => publicationMutationsEnabled,
-        jobId: job.id,
-        jobClaimToken: job.claimToken!,
-        evidenceEpoch,
-        ...(publicationRequestEpoch === undefined ? {} : { requestEpoch: publicationRequestEpoch }),
-        ...(manualAuthority || job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
-        baseSha: job.baseSha,
-        reviewConfigId: job.reviewConfigId,
-        policyDigest,
-        channel: "review",
-        sourceTreeId: tree.id,
-        sourceSnapshotDigest: snapshot.digest,
-        acceptedSynthesisDigest: sourceAuthority.acceptedSynthesisDigest,
-        sourceAuthority,
-        descriptionIdentity,
-        isCurrent: async () =>
-          isCurrentPublication(
-            repository,
-            job.pullRequestNumber,
-            job.headSha,
-            job.baseSha,
-            job.reviewConfigId,
-            policyDigest,
-            { jobId: job.id, claimToken: job.claimToken! },
-            undefined,
-            descriptionIdentity,
-            publicationRequestEpoch,
-            manualAuthority ? undefined : job.ciFingerprint,
-          ),
-        currentDisposition: () =>
-          publicationDisposition(
-            repository,
-            job.pullRequestNumber,
-            job.headSha,
-            job.baseSha,
-            job.reviewConfigId,
-            policyDigest,
-            job.id,
-            descriptionIdentity,
-            publicationRequestEpoch,
-            manualAuthority ? undefined : job.ciFingerprint,
-          ),
-        verifyMutationTarget: () =>
-          verifyMutationTarget(
-            repository,
-            job.pullRequestNumber,
-            job.headSha,
-            job.baseSha,
-            job.reviewConfigId,
-            policyDigest,
-            { jobId: job.id, claimToken: job.claimToken! },
-            undefined,
-            descriptionIdentity,
-            publicationRequestEpoch,
-            manualAuthority ? undefined : job.ciFingerprint,
-            repository.commentOnSelfReview ?? true,
-            job.requestAuthority === "manual",
-          ),
+        headSha: review.commitId,
+        status: "RESOLVED",
+        reviewState: review.state,
+        submittedAt: review.submittedAt,
       });
       const detail = {
-        phase: "publication",
-        code: publication.code,
-        ...(publication.detail === undefined ? {} : { publicationDetail: publication.detail }),
-        treeId: tree.id,
-        independentSessions:
-          (independent as unknown as { readonly independentSessions?: readonly unknown[] }).independentSessions
-            ?.length ?? 0,
+        phase: "agent",
+        code: "gjc_formal_review_submitted",
+        preset,
+        pullRequestUrl,
+        reviewId: review.id,
+        reviewState: review.state,
+        submittedAt: review.submittedAt,
       } as const;
-      return {
-        verdict: independent.verdict,
-        detail,
-        completion: executionCompletion(
-          job,
-          publication.kind === "published"
-            ? "completed_publication"
-            : publication.kind === "ambiguous"
-              ? "publication_reconciliation"
-              : publication.kind === "duplicate"
-                ? "publication_duplicate"
-                : "retryable_lane_runtime_failure",
-          publication.code,
-          detail,
-          publication.kind === "published" ? "none" : "publication",
-          "publication",
-        ),
+      return { detail, completion: executionCompletion(job, "review_submitted", detail.code, detail, "none", "agent") };
+    };
+    activeWorktreeNames.add(worktreeName);
+    try {
+      const reviewAborter = new AbortController();
+      const jobSignal = activeJobAborters.get(job.id)?.signal;
+      const abortReview = (): void =>
+        reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
+      if (jobSignal?.aborted) abortReview();
+      else jobSignal?.addEventListener("abort", abortReview, { once: true });
+      const pollingAborter = new AbortController();
+      const waitForRemoteTerminalState = async (): Promise<
+        { readonly kind: "submitted"; readonly review: PullRequestReview } | undefined
+      > => {
+        while (!pollingAborter.signal.aborted) {
+          const observation = await findSubmittedReview()
+            .then((review) => (review === undefined ? undefined : { kind: "submitted" as const, review }))
+            .catch(() => undefined);
+          if (observation !== undefined) return observation;
+          await new Promise<void>((resolveDelay) => {
+            const timer = setTimeout(resolveDelay, 15_000);
+            pollingAborter.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolveDelay();
+              },
+              { once: true },
+            );
+          });
+        }
+        return undefined;
       };
-    } catch (error) {
-      const reason = boundedRuntimeError(error);
-      new StructuredLogger().error("independent review tree failed", {
-        component: "independent_review",
-        error,
-        errorStack: error instanceof Error ? error.stack : undefined,
-        repositoryId: job.repositoryId,
-        pullRequestNumber: job.pullRequestNumber,
-      });
-      return detailFailure("independent_tree_runtime_failure", reason);
+      const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
+      options.metrics?.preset(preset);
+      const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
+        runner,
+        cwd: worktree.path,
+        agentDir,
+        preset,
+        pullRequestUrl,
+        githubToken: credential.token,
+        githubHost: identityHost,
+        environment,
+        ...(environment.PARANG_GJC_CLI === undefined ? {} : { command: environment.PARANG_GJC_CLI }),
+        signal: reviewAborter.signal,
+      }).then(
+        (result) => ({ kind: "ended" as const, result }),
+        (error: unknown) => ({ kind: "failed" as const, error }),
+      );
+      try {
+        const first = await Promise.race([
+          session,
+          waitForRemoteTerminalState().then((observation) =>
+            observation === undefined ? { kind: "monitor_stopped" as const } : observation,
+          ),
+        ]);
+        if (first.kind === "submitted") {
+          reviewAborter.abort(new DOMException("formal review submitted", "AbortError"));
+          await session;
+          return submittedExecution(first.review);
+        }
+        pollingAborter.abort();
+        if (first.kind === "failed") {
+          const submitted = await findSubmittedReview();
+          if (submitted !== undefined) {
+            return submittedExecution(submitted);
+          }
+          throw first.error;
+        }
+        if (first.kind !== "ended") throw new Error("formal review monitor ended without a review");
+        const submitted = await findSubmittedReview();
+        if (submitted === undefined) {
+          const diagnostic = `${first.result.stdout}\n${first.result.stderr}`
+            .replace(/[\u0000-\u001F\u007F]/g, " ")
+            .trim()
+            .slice(-4_000);
+          throw new Error(
+            `GJC main turn ended before submitting a formal review${diagnostic.length === 0 ? "" : `: ${diagnostic}`}`,
+          );
+        }
+        return submittedExecution(submitted);
+      } finally {
+        pollingAborter.abort();
+        jobSignal?.removeEventListener("abort", abortReview);
+      }
     } finally {
       try {
         await worktree.cleanup();
-        await reclaimTerminalGjcSdkState(statePath);
       } catch (error) {
-        new StructuredLogger().error("independent review cleanup failed", {
-          component: "independent_review_cleanup",
+        new StructuredLogger().error("review worktree cleanup failed", {
+          component: "review_worktree_cleanup",
           error,
-          repositoryId: job.repositoryId,
+          repositoryId: repository.id,
           pullRequestNumber: job.pullRequestNumber,
+          worktreeName,
         });
+      } finally {
+        activeWorktreeNames.delete(worktreeName);
       }
     }
-  };
-  const reconcileNativeTreeCustody = async (): Promise<void> => {
-    // Independent binding leases and immutable artifacts are reconciled by the
-    // storage scheduler.
   };
   return {
     githubLogin: viewer.login,
     rateLimitGate: startupGate,
-    isWorktreeReclaimable: (name: string) => options.repositories.isReviewTreeWorktreeReclaimableV1(name),
-    reconcileNativeTreeCustody,
-    setNativeClaimsEnabled(enabled: boolean): void {
-      publicationMutationsEnabled = enabled;
-      // Safe mode closes admission and publication while custody is repaired.
-      // It must not kill an already-owned, heartbeating review tree; doing so
-      // turned unrelated stranded-tree observations into process_lost loops.
-    },
-    async reapControllerRuntime(): Promise<void> {
+    isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
+    async stopReviewRuntime(): Promise<void> {
       for (const aborter of activeJobAborters.values())
         aborter.abort(new DOMException("daemon shutdown", "AbortError"));
-      for (const pid of workerPids) {
-        try {
-          process.kill(-pid, "SIGTERM");
-        } catch {
-          try {
-            process.kill(pid, "SIGTERM");
-          } catch {}
-        }
-      }
-      workerPids.clear();
     },
     reconcileClosedPullRequest,
     isReviewRequested: reviewRequestAuthority,
-    retryReviewJobRequest,
-    migrateLegacyPublicationStale,
     refreshCi,
     refreshCiBatch,
-    publishCiFailure,
     discoverCompletedReviews,
     async resolvePullRequest(repository, pullRequestNumber) {
       if (repository.provider !== "github")
@@ -1952,6 +1125,7 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
           ...(requestedAt === undefined ? {} : { reviewRequestAt: requestedAt }),
           baseSha: pr.baseSha,
           reviewConfigId: storedReviewConfigId(repository),
+          policyDigest,
           ...(description === undefined
             ? {}
             : {
@@ -1968,286 +1142,29 @@ export async function createProductionRuntime(options: ProductionRuntimeOptions)
               }),
         }));
     },
-    async reconcilePublication(work: PublicationReconciliationWorkItem): Promise<void> {
-      const repository = options.repositories.getEnabledRepository(work.repositoryId);
-      if (!repository) {
-        options.repositories.applyPublicationReconciliationObservation({
-          reconciliationToken: work.reconciliationToken,
-          actionId: work.actionId,
-          intentId: work.intentId,
-          identityDigest: work.identityDigest,
-          publicationTarget: work.publicationTarget,
-          observation: "INCONCLUSIVE",
-        });
-        return;
-      }
-      const observation = await reconcilePublishedVerdict(
-        gateway,
-        work.publicationTarget,
-        work.verdict,
-        { owner: repository.owner, repo: repository.name, number: work.pullRequestNumber, headSha: work.headSha },
-        work.body,
-      );
-      options.repositories.applyPublicationReconciliationObservation({
-        reconciliationToken: work.reconciliationToken,
-        actionId: work.actionId,
-        intentId: work.intentId,
-        identityDigest: work.identityDigest,
-        publicationTarget: work.publicationTarget,
-        observation: observation.kind,
-      });
-    },
     abortReviewJob(jobId, reason): void {
       activeJobAborters.get(jobId)?.abort(new DOMException(reason, "AbortError"));
     },
     executeReview: async (job) => {
-      const treeAborter = new AbortController();
-      activeJobAborters.set(job.id, treeAborter);
+      const reviewAborter = new AbortController();
+      activeJobAborters.set(job.id, reviewAborter);
+      activeReviewJobs.set(job.id, {
+        repositoryId: job.repositoryId,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+      });
       try {
-        return await executeIndependentReviewTree(job);
-      } catch (error) {
-        new StructuredLogger().error("independent review admission failed", {
-          component: "independent_review",
-          error,
-          repositoryId: job.repositoryId,
-          pullRequestNumber: job.pullRequestNumber,
-        });
-        const detail = {
-          phase: "controller",
-          code: "native_tree_runtime_failure",
-          reason: boundedRuntimeError(error),
-        } as const;
-        return {
-          verdict: "OWNER_CONFIRMATION_REQUIRED",
-          detail,
-          completion: executionCompletion(
-            job,
-            "retryable_lane_runtime_failure",
-            "native_tree_runtime_failure",
-            detail,
-            "none",
-            "controller",
-          ),
-        };
+        return await executeGjcReview(job);
       } finally {
         activeJobAborters.delete(job.id);
+        activeReviewJobs.delete(job.id);
       }
     },
     diagnose: ({ component, error }) =>
       new StructuredLogger().error("production daemon worker failed", { component, error }),
   };
-
-  async function isCurrentPublication(
-    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "requirePassedCi" | "requiredCiChecks" | "ciSource">,
-    pullRequestNumber: number,
-    headSha: string,
-    baseSha: string | undefined,
-    reviewConfigId: string | undefined,
-    reviewPolicyId: string,
-    liveClaim?: Readonly<{ jobId: string; claimToken: string }>,
-    ownerJobId?: string,
-    expectedDescription?: Readonly<{ observedDescriptionDigest: string; projectionDigest: string }>,
-    expectedRequestEpoch?: string,
-    expectedCiFingerprint?: string,
-  ): Promise<boolean> {
-    if (
-      liveClaim !== undefined &&
-      (liveClaim.claimToken === undefined ||
-        !options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken))
-    ) {
-      options.repositories.appendAudit(
-        repository.id,
-        "review.publication.currentness_mismatch",
-        `${pullRequestNumber}:${headSha}`,
-        { phase: "initial_claim", jobId: liveClaim.jobId },
-      );
-      return false;
-    }
-    const authorityJobId = liveClaim?.jobId ?? ownerJobId;
-    const manualAuthority =
-      authorityJobId !== undefined && options.repositories.reviewJobRequestAuthority(authorityJobId) === "manual";
-    const observed = await gateway.getPullRequest({
-      owner: repository.owner,
-      repo: repository.name,
-      number: pullRequestNumber,
-    });
-    const observedDescription =
-      expectedDescription !== undefined && typeof observed.title === "string" && typeof observed.body === "string"
-        ? createDescriptionObservationV1({ title: observed.title, body: observed.body })
-        : undefined;
-    const initialDimensions = {
-      open: observed.state === "OPEN",
-      draftAuthorized: !observed.isDraft || manualAuthority,
-      head: observed.headRefOid.toLowerCase() === headSha.toLowerCase(),
-      base: baseSha === undefined || observed.baseRefOid.toLowerCase() === baseSha.toLowerCase(),
-      description:
-        expectedDescription === undefined ||
-        (observedDescription !== undefined &&
-          observedDescription.observedDescriptionDigest === expectedDescription.observedDescriptionDigest &&
-          observedDescription.projection.projectionDigest === expectedDescription.projectionDigest),
-      reviewConfig:
-        reviewConfigId === undefined ||
-        options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId,
-      policy: controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId,
-    };
-    if (Object.values(initialDimensions).some((value) => !value)) {
-      options.repositories.appendAudit(
-        repository.id,
-        "review.publication.currentness_mismatch",
-        `${pullRequestNumber}:${headSha}`,
-        { phase: "initial", ...initialDimensions },
-      );
-      return false;
-    }
-    if (
-      !manualAuthority &&
-      !(await reviewRequestAuthorityIsCurrent(repository, pullRequestNumber, headSha, expectedRequestEpoch))
-    )
-      return false;
-    const checks = await observeChecks(
-      repository,
-      { owner: repository.owner, repo: repository.name, number: pullRequestNumber },
-      headSha,
-    );
-    const confirmed = await gateway.getPullRequest({
-      owner: repository.owner,
-      repo: repository.name,
-      number: pullRequestNumber,
-    });
-    const confirmedDescription =
-      expectedDescription !== undefined && typeof confirmed.title === "string" && typeof confirmed.body === "string"
-        ? createDescriptionObservationV1({ title: confirmed.title, body: confirmed.body })
-        : undefined;
-    const dimensions = {
-      liveClaim:
-        liveClaim === undefined ||
-        (liveClaim.claimToken !== undefined &&
-          options.repositories.hasLiveReviewClaim(liveClaim.jobId, liveClaim.claimToken)),
-      open: confirmed.state === "OPEN",
-      draftAuthorized: !confirmed.isDraft || manualAuthority,
-      head: confirmed.headRefOid.toLowerCase() === headSha.toLowerCase(),
-      base: baseSha === undefined || confirmed.baseRefOid.toLowerCase() === baseSha.toLowerCase(),
-      description:
-        expectedDescription === undefined ||
-        (confirmedDescription !== undefined &&
-          confirmedDescription.observedDescriptionDigest === expectedDescription.observedDescriptionDigest &&
-          confirmedDescription.projection.projectionDigest === expectedDescription.projectionDigest),
-      reviewConfig:
-        reviewConfigId === undefined ||
-        options.repositories.getEnabledRepository(repository.id)?.reviewConfigId === reviewConfigId,
-      policy: controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) === reviewPolicyId,
-      ciFingerprint:
-        manualAuthority ||
-        expectedCiFingerprint === undefined ||
-        normalizedCiFingerprint(repository, headSha, confirmed.baseRefOid, checks) === expectedCiFingerprint,
-      ciIdle: manualAuthority || !checks.some((check) => !isNeedsHuman(check) && check.running === true),
-      ciPassed: manualAuthority || !requiresPassedCi(repository) || ciProofPassed(repository, checks),
-    };
-    const current = Object.values(dimensions).every(Boolean);
-    if (!current)
-      options.repositories.appendAudit(
-        repository.id,
-        "review.publication.currentness_mismatch",
-        `${pullRequestNumber}:${headSha}`,
-        dimensions,
-      );
-    return current;
-  }
-
-  async function publicationDisposition(
-    repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "requirePassedCi" | "requiredCiChecks" | "ciSource">,
-    pullRequestNumber: number,
-    headSha: string,
-    baseSha: string | undefined,
-    reviewConfigId: string | undefined,
-    reviewPolicyId: string,
-    ownerJobId?: string,
-    expectedDescription?: Readonly<{ observedDescriptionDigest: string; projectionDigest: string }>,
-    expectedRequestEpoch?: string,
-    expectedCiFingerprint?: string,
-  ): Promise<
-    | "head_changed"
-    | "base_changed"
-    | "description_changed"
-    | "request_not_active"
-    | "review_config_changed"
-    | "controller_policy_changed"
-    | "ci_running"
-    | "ci_not_authorized"
-    | "publication_authority_mismatch"
-  > {
-    const observed = await gateway.getPullRequest({
-      owner: repository.owner,
-      repo: repository.name,
-      number: pullRequestNumber,
-    });
-    if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return "head_changed";
-    if (baseSha !== undefined && observed.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) return "base_changed";
-    if (expectedDescription !== undefined) {
-      if (typeof observed.title !== "string" || typeof observed.body !== "string") return "description_changed";
-      const observedDescription = createDescriptionObservationV1({ title: observed.title, body: observed.body });
-      if (
-        observedDescription.observedDescriptionDigest !== expectedDescription.observedDescriptionDigest ||
-        observedDescription.projection.projectionDigest !== expectedDescription.projectionDigest
-      )
-        return "description_changed";
-    }
-    if (
-      reviewConfigId !== undefined &&
-      options.repositories.getEnabledRepository(repository.id)?.reviewConfigId !== reviewConfigId
-    )
-      return "review_config_changed";
-    if (controllerPolicyDigestV1(options.config.gjc?.preset ?? DEFAULT_GJC_PRESET) !== reviewPolicyId)
-      return "controller_policy_changed";
-    const manualAuthority =
-      ownerJobId !== undefined && options.repositories.reviewJobRequestAuthority(ownerJobId) === "manual";
-    if (
-      observed.state !== "OPEN" ||
-      (observed.isDraft && !manualAuthority) ||
-      (!manualAuthority &&
-        !(await reviewRequestAuthorityIsCurrent(repository, pullRequestNumber, headSha, expectedRequestEpoch)))
-    )
-      return "request_not_active";
-    const checks = await observeChecks(repository, {
-      owner: repository.owner,
-      repo: repository.name,
-      number: pullRequestNumber,
-    });
-    if (!manualAuthority && checks.some((check) => !isNeedsHuman(check) && check.running === true))
-      return "ci_running";
-    if (
-      !manualAuthority &&
-      expectedCiFingerprint !== undefined &&
-      normalizedCiFingerprint(repository, headSha, observed.baseRefOid, checks) !== expectedCiFingerprint
-    )
-      return "ci_not_authorized";
-    if (!manualAuthority && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
-      return "ci_not_authorized";
-    return "publication_authority_mismatch";
-  }
 }
 
-function requiredModelTransport(transport: GjcHostModelTransport | undefined): GjcHostModelTransport {
-  if (transport === undefined)
-    throw new Error("production host model transport must be constructed before runtime startup");
-  return transport;
-}
-function boundedRuntimeError(error: unknown): string {
-  const messages: string[] = [];
-  let current: unknown = error;
-  const seen = new Set<unknown>();
-  while (current instanceof Error && !seen.has(current) && messages.length < 6) {
-    seen.add(current);
-    messages.push(current.message);
-    current = current.cause;
-  }
-  if (messages.length === 0) messages.push(String(error));
-  return messages
-    .join("; caused by: ")
-    .replace(/[\u0000-\u001F\u007F]/g, " ")
-    .trim()
-    .slice(0, 2_000);
-}
 function normalizedCiFingerprint(
   repository: Pick<RepositoryConfig, "requiredCiChecks">,
   headSha: string,

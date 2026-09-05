@@ -1,0 +1,722 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import { createProductionRuntime } from "../src/runtime/production.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
+import { runOneReview } from "../src/workers/scheduler.js";
+
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+const reviewConfigId = "c".repeat(64);
+
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  reviewConfigId,
+  requirePassedCi: false,
+};
+
+const pullRequest = {
+  number: 7,
+  headRefOid: headSha,
+  baseRefOid: baseSha,
+  baseRefName: "main",
+  title: "Review fixture",
+  body: "Review body",
+  authorLogin: "contributor",
+  state: "OPEN" as const,
+  isDraft: false,
+  mergeable: "MERGEABLE" as const,
+};
+
+function reviewJob(description: ReturnType<typeof createDescriptionObservationV1>): ReviewJob {
+  return {
+    id: "job-1",
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    reviewConfigId,
+    state: "RUNNING",
+    priority: 0,
+    requestedAt: "2026-09-03T00:00:00.000Z",
+    evidenceEpoch: "evidence-1",
+    policyDigest: gjcReviewPolicyDigest(),
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    requestAuthority: "manual",
+    claimToken: "claim-1",
+  };
+}
+
+function executionConfigText(preset: string): string {
+  const { reviewConfigId: _reviewConfigId, ...savedRepository } = repository;
+  return JSON.stringify({ providers: { github: {} }, repositories: [savedRepository], gjc: { preset } });
+}
+
+function submittedReview(id: number): PullRequestReview {
+  return {
+    id,
+    state: "APPROVED",
+    commitId: headSha,
+    login: "reviewer",
+    submittedAt: "2026-09-05T09:00:00.000Z",
+  };
+}
+
+test("production detects the submitted formal review and terminates the GJC session", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let reviewReads = 0;
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => [],
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        checks: [],
+        description,
+      }),
+      getPullRequestReviews: async () => {
+        reviewReads += 1;
+        return reviewReads === 1
+          ? []
+          : [
+              {
+                id: 91,
+                state: "CHANGES_REQUESTED",
+                commitId: headSha,
+                login: "reviewer",
+                submittedAt: "2026-09-03T00:01:00.000Z",
+              },
+            ];
+      },
+      run: async () => {
+        throw new Error("Parang must not publish the GJC-owned review");
+      },
+    } as unknown as GhGateway;
+    let sessionInput:
+      | Parameters<
+          NonNullable<NonNullable<Parameters<typeof createProductionRuntime>[0]["seams"]>["runReviewSession"]>
+        >[0]
+      | undefined;
+    let cleaned = false;
+    let sessionAborted = false;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({
+          path: "/reviews/acme-widget-pr7-g1",
+          cleanup: async () => {
+            cleaned = true;
+            throw new Error("simulated cleanup failure");
+          },
+        }),
+        runReviewSession: async (input) => {
+          sessionInput = input;
+          if (input.signal === undefined) throw new Error("review session signal is missing");
+          await new Promise<void>((_resolve, reject) => {
+            input.signal!.addEventListener(
+              "abort",
+              () => {
+                sessionAborted = true;
+                reject(input.signal!.reason);
+              },
+              { once: true },
+            );
+          });
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    const job = reviewJob(description);
+
+    const execution = runtime.executeReview(job);
+    expect(await execution).toMatchObject({
+      completion: {
+        kind: "review_submitted",
+        code: "gjc_formal_review_submitted",
+        retry: "none",
+        phase: "agent",
+        detail: { reviewId: 91, preset: "review-luna" },
+      },
+    });
+    expect(sessionInput).toMatchObject({
+      cwd: "/reviews/acme-widget-pr7-g1",
+      agentDir: "/gjc-agent",
+      preset: "review-luna",
+      pullRequestUrl: "https://github.com/acme/widget/pull/7",
+      githubToken: "github-token",
+      githubHost: "github.com",
+    });
+    expect(sessionAborted).toBeTrue();
+    expect(cleaned).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+test("production rejects a completed GJC turn without a formal review", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => [],
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: "review was not submitted", stderr: "" }),
+      },
+    });
+
+    expect(
+      await runtime.executeReview({ ...reviewJob(description), id: "stale-config", reviewConfigId: "d".repeat(64) }),
+    ).toMatchObject({ detail: { preset: "review-luna" }, completion: { detail: { preset: "review-luna" } } });
+    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
+      "GJC main turn ended before submitting a formal review: review was not submitted",
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("production reloads the execution preset for each review", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-reload-"));
+  const configPath = join(root, "config.json");
+  const database = new ParangDatabase(":memory:");
+  try {
+    await writeFile(configPath, executionConfigText("review-luna"));
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let reviews: PullRequestReview[] = [];
+    let nextReviewId = 90;
+    const presets: string[] = [];
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => [],
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => reviews,
+    } as unknown as GhGateway;
+    const registry = new PrometheusMetrics();
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      metrics: new ControlPlaneMetrics(registry),
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async ({ preset }) => {
+          presets.push(preset);
+          reviews = [submittedReview(++nextReviewId)];
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    const first = await runtime.executeReview(reviewJob(description));
+    expect(first).toMatchObject({
+      detail: { preset: "review-luna" },
+      completion: { detail: { preset: "review-luna" } },
+    });
+    await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
+    const second = await runtime.executeReview({
+      ...reviewJob(description),
+      id: "job-2",
+      requestedAt: "2026-09-04T00:00:00.000Z",
+    });
+    expect(second).toMatchObject({
+      detail: { preset: "prxy-cdx-eco" },
+      completion: { detail: { preset: "prxy-cdx-eco" } },
+    });
+    expect(presets).toEqual(["review-luna", "prxy-cdx-eco"]);
+    expect(registry.render()).toContain('parang_preset_runs_total{preset="review-luna"} 1');
+    expect(registry.render()).toContain('parang_preset_runs_total{preset="prxy-cdx-eco"} 1');
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("production pins a loaded preset while its GJC turn is pending", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-pending-"));
+  const configPath = join(root, "config.json");
+  const database = new ParangDatabase(":memory:");
+  try {
+    await writeFile(configPath, executionConfigText("review-luna"));
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let reviews: PullRequestReview[] = [];
+    let resolveSession!: () => void;
+    let signalAborted = false;
+    let sessionReleased = false;
+    let resolveSessionStarted!: () => void;
+    const sessionStarted = new Promise<void>((resolve) => {
+      resolveSessionStarted = resolve;
+    });
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => [],
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => reviews,
+    } as unknown as GhGateway;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async ({ preset, signal }) => {
+          expect(preset).toBe("review-luna");
+          resolveSessionStarted();
+          if (signal !== undefined)
+            signal.addEventListener(
+              "abort",
+              () => {
+                if (!sessionReleased) signalAborted = true;
+              },
+              { once: true },
+            );
+          await new Promise<void>((resolve) => {
+            resolveSession = resolve;
+          });
+          reviews = [submittedReview(91)];
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    const execution = runtime.executeReview(reviewJob(description));
+    await sessionStarted;
+    await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
+    sessionReleased = true;
+    resolveSession();
+    const result = await execution;
+    expect(result).toMatchObject({
+      detail: { preset: "review-luna" },
+      completion: { detail: { preset: "review-luna" } },
+    });
+    expect(signalAborted).toBeFalse();
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("production rejects malformed or unreadable execution config without stale preset fallback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-invalid-"));
+  const configPath = join(root, "config.json");
+  const database = new ParangDatabase(":memory:");
+  try {
+    await writeFile(configPath, executionConfigText("review-luna"));
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let pullRequestReads = 0;
+    let worktreeCreates = 0;
+    let sessionLaunches = 0;
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return pullRequest;
+      },
+      getPullRequestChecks: async () => [],
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => {
+          worktreeCreates += 1;
+          return { path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} };
+        },
+        runReviewSession: async () => {
+          sessionLaunches += 1;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    await writeFile(configPath, '{"gjc":');
+    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow();
+    await rm(configPath);
+    await expect(runtime.executeReview({ ...reviewJob(description), id: "job-unreadable" })).rejects.toThrow();
+    expect(pullRequestReads).toBe(0);
+    expect(worktreeCreates).toBe(0);
+    expect(sessionLaunches).toBe(0);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("production keeps queued admission identity stable across a preset-only edit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-queue-"));
+  const configPath = join(root, "config.json");
+  const database = new ParangDatabase(":memory:");
+  try {
+    await writeFile(configPath, executionConfigText("review-luna"));
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const requestedAt = "2026-09-05T08:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+    });
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    let reviews: PullRequestReview[] = [];
+    let launches = 0;
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getPullRequestChecks: async () => checks,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => reviews,
+    } as unknown as GhGateway;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      configPath,
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async ({ preset }) => {
+          launches += 1;
+          expect(preset).toBe("prxy-cdx-eco");
+          reviews = [submittedReview(91)];
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    const observation = await runtime.refreshCi(repository, 7, headSha);
+    expect(observation?.policyDigest).toBe(gjcReviewPolicyDigest());
+    const queued = processCiObservation(repositories, {
+      ...observation!,
+      reviewRequestAt: requestedAt,
+      policyDigest: gjcReviewPolicyDigest(),
+    });
+    expect(queued).toMatchObject({ state: "QUEUED", policyDigest: gjcReviewPolicyDigest() });
+    await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
+    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
+    expect(launches).toBe(1);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("production lets a long-running GJC review finish after admission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let pullRequestReads = 0;
+    let reviewReads = 0;
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => {
+        pullRequestReads += 1;
+        return pullRequestReads === 1 ? pullRequest : { ...pullRequest, headRefOid: "f".repeat(40) };
+      },
+      getPullRequestChecks: async () => [],
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => {
+        reviewReads += 1;
+        return reviewReads === 1
+          ? []
+          : [
+              {
+                id: 91,
+                state: "APPROVED",
+                commitId: headSha,
+                login: "reviewer",
+                submittedAt: "2026-09-05T07:00:00.000Z",
+              },
+            ];
+      },
+    } as unknown as GhGateway;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
+        runReviewSession: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
+      completion: { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" },
+    });
+    expect(pullRequestReads).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getCoherentPullRequestObservation: async (input: { number: number }) => {
+        if (input.number === 7) throw new CoherentPullRequestObservationError("expected_head_mismatch");
+        return { pullRequest: { ...pullRequest, number: 8 }, checks: [], description };
+      },
+    } as unknown as GhGateway;
+    const runtime = await createProductionRuntime({
+      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: { gateway },
+    });
+
+    const refreshed = await runtime.refreshCiBatch!(repository, [
+      { pullRequestNumber: 7, headSha },
+      { pullRequestNumber: 8, headSha },
+    ]);
+    expect(refreshed.get(`7:${headSha}`)).toBeUndefined();
+    expect(refreshed.get(`8:${headSha}`)).toMatchObject({ pullRequestNumber: 8, headSha });
+  } finally {
+    database.close();
+  }
+});
+
+for (const bucket of ["pending", "fail", "pass"] as const) {
+  test(`batch CI ${bucket} admits and completes with the execution policy`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      const preset = "prxy-cdx-eco";
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      const checks = [{ name: "CI", state: bucket, bucket, link: null, running: false }];
+      let launched = 0;
+      const gateway = {
+        verifyUser: async () => ({ login: "reviewer" }),
+        getPullRequest: async () => pullRequest,
+        getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+        listReviewRequestedPullRequests: async () => [
+          { number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] },
+        ],
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () =>
+          launched === 0
+            ? []
+            : [
+                {
+                  id: 91,
+                  state: "APPROVED",
+                  commitId: headSha,
+                  login: "reviewer",
+                  submittedAt: new Date().toISOString(),
+                },
+              ],
+      } as unknown as GhGateway;
+      const runtime = await createProductionRuntime({
+        config: { providers: { github: {} }, repositories: [repository], gjc: { preset } },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "github-token",
+          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_GJC_AGENT_DIR: "/gjc-agent",
+        },
+        seams: {
+          gateway,
+          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          runReviewSession: async (input) => {
+            expect(input.preset).toBe(preset);
+            launched += 1;
+            return { stdout: "", stderr: "" };
+          },
+        },
+      });
+      const batch = await runtime.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
+      const observation = batch.get(`7:${headSha}`)!;
+      const single = await runtime.refreshCi(repository, 7, headSha);
+      expect(observation.policyDigest).toBe(gjcReviewPolicyDigest());
+      expect(observation.policyDigest).toBe(single?.policyDigest);
+      expect(observation.policyDigest).not.toBe(reviewConfigId);
+      expect(await runtime.discoverOpenPullRequests!(repository)).toMatchObject([
+        { pullRequestNumber: 7, policyDigest: observation.policyDigest },
+      ]);
+
+      // Reproduce an already rejected job carrying the substituted repository
+      // hash, then recover it via the same fresh observation as the daemon.
+      const poisoned = processCiObservation(repositories, { ...observation, policyDigest: reviewConfigId });
+      expect(poisoned?.state).toBe("QUEUED");
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+      expect(
+        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
+      ).toMatchObject({
+        state: "CANCELLED",
+        completion_code: "controller_policy_changed",
+      });
+      expect(launched).toBe(0);
+
+      const recovered = processCiObservation(repositories, observation);
+      expect(recovered).toMatchObject({
+        id: poisoned!.id,
+        state: "QUEUED",
+        policyDigest: gjcReviewPolicyDigest(),
+      });
+      expect(recovered?.evidenceEpoch).not.toBe(poisoned?.evidenceEpoch);
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+      expect(
+        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
+      ).toMatchObject({
+        state: "COMPLETED",
+        completion_code: "gjc_formal_review_submitted",
+      });
+      processCiObservation(repositories, observation);
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
+      expect(launched).toBe(1);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      expect(repositories.dashboardStatus().cards).toMatchObject([
+        { kind: "COMPLETED", reviewState: "APPROVED", headSha, completionSource: "REMOTE_VERIFIED" },
+      ]);
+      // Lagging discovery may still report the consumed assignment. Neither
+      // new CI evidence nor that old request can authorize another review.
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+      for (const status of ["PENDING", "FAILED", "PASSED"] as const) {
+        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+      }
+      // Simulate the already-corrupted rows seen in production, including a
+      // duplicate queued by an old daemon. Claim must never promote it.
+      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(poisoned!.id);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      database.sqlite
+        .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = 'request_not_active' WHERE id = ?")
+        .run(poisoned!.id);
+      const completed = repositories.listOpenCompletedReviewSnapshots()[0]!;
+      repositories.recordCompletedReviewSnapshot(completed);
+      expect(
+        database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
+      ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
+      expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
+
+      const nextRequest = new Date(Date.parse(completed.submittedAt!) + 1_000).toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: nextRequest,
+      });
+      expect(processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest })?.state).toBe(
+        "QUEUED",
+      );
+      // Late discovery of the older review cannot consume a fresh request.
+      repositories.recordCompletedReviewSnapshot(completed);
+      expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+      expect(repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", requestEpoch: nextRequest });
+    } finally {
+      database.close();
+    }
+  });
+}

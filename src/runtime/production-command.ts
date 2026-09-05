@@ -23,6 +23,7 @@ function positive(value: number | undefined, fallback: number, name: string): nu
   return result;
 }
 export async function bunCommandRunner(request: CommandRequest): Promise<CommandResult> {
+  request.signal?.throwIfAborted();
   const stdin =
     request.stdin === undefined
       ? undefined
@@ -31,16 +32,19 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
         : request.stdin;
   if (stdin !== undefined && stdin.byteLength > MAX_COMMAND_STDIN_BYTES)
     throw new RangeError(`Command stdin exceeds ${MAX_COMMAND_STDIN_BYTES} bytes`);
-  const stdoutLimit = positive(request.maxStdoutBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStdoutBytes");
-  const stderrLimit = positive(request.maxStderrBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStderrBytes");
+  const stdoutLimit = request.discardOutput
+    ? Infinity
+    : positive(request.maxStdoutBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStdoutBytes");
+  const stderrLimit = request.discardOutput
+    ? Infinity
+    : positive(request.maxStderrBytes, MAX_COMMAND_OUTPUT_BYTES, "maxStderrBytes");
+  const configuredTimeout =
+    request.timeoutMs === null ? Infinity : positive(request.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, "timeoutMs");
   const timeout = Math.min(
-    positive(request.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, "timeoutMs"),
+    configuredTimeout,
     request.deadlineMs === undefined ? Infinity : Math.max(0, request.deadlineMs - Date.now()),
   );
-  if (timeout < 1 || !Number.isFinite(timeout)) {
-    if (timeout === Infinity) throw new TypeError("Invalid command timeout");
-    throw new CommandExecutionError("timeout");
-  }
+  if (timeout < 1) throw new CommandExecutionError("timeout");
   const child = spawnNativeCommand({
     argv: [request.command, ...request.args],
     env: request.env,
@@ -53,6 +57,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   const stderr = child.stderr.getReader();
   const exited = child.exited;
   let failure: CommandExecutionFailure | undefined;
+  let aborted = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;
   const signal = (value: "SIGTERM" | "SIGKILL"): void => {
@@ -70,7 +75,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     void stderr.cancel().catch(() => undefined);
   };
   const stop = (kind: CommandExecutionFailure): void => {
-    if (failure !== undefined) return;
+    if (failure !== undefined || aborted) return;
     failure = kind;
     cancelStreams();
     signal("SIGTERM");
@@ -81,24 +86,54 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }, COMMAND_TERMINATION_GRACE_MS);
     });
   };
+  const abort = (): void => {
+    if (failure !== undefined || aborted) return;
+    aborted = true;
+    cancelStreams();
+    signal("SIGTERM");
+    termination = new Promise((resolve) => {
+      killTimer = setTimeout(() => {
+        signal("SIGKILL");
+        setTimeout(resolve, 100);
+      }, COMMAND_TERMINATION_GRACE_MS);
+    });
+  };
+  request.signal?.addEventListener("abort", abort, { once: true });
   const collect = async (
     reader: ReadableStreamDefaultReader<Uint8Array>,
     limit: number,
     kind: "stdout_overflow" | "stderr_overflow",
   ): Promise<Uint8Array> => {
     const chunks: Uint8Array[] = [];
-    let size = 0;
+    let totalSize = 0;
+    let retainedSize = 0;
     let bytesSinceYield = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        size += value.byteLength;
-        if (size > limit) {
+        totalSize += value.byteLength;
+        if (!request.truncateOutput && totalSize > limit) {
           stop(kind);
           break;
         }
-        chunks.push(value);
+        if (!request.discardOutput) {
+          chunks.push(value);
+          retainedSize += value.byteLength;
+          if (request.truncateOutput) {
+            while (retainedSize > limit) {
+              const first = chunks[0]!;
+              const overflow = retainedSize - limit;
+              if (first.byteLength <= overflow) {
+                chunks.shift();
+                retainedSize -= first.byteLength;
+              } else {
+                chunks[0] = first.subarray(overflow);
+                retainedSize -= overflow;
+              }
+            }
+          }
+        }
         bytesSinceYield += value.byteLength;
         if (bytesSinceYield >= 262_144) {
           bytesSinceYield = 0;
@@ -106,12 +141,12 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
         }
       }
     } catch (error) {
-      if (failure === undefined) throw error;
+      if (failure === undefined && !aborted) throw error;
     } finally {
       reader.releaseLock();
     }
-    if (failure !== undefined) return new Uint8Array();
-    const bytes = new Uint8Array(size);
+    if (failure !== undefined || aborted) return new Uint8Array();
+    const bytes = new Uint8Array(request.discardOutput ? 0 : retainedSize);
     let offset = 0;
     for (const chunk of chunks) {
       bytes.set(chunk, offset);
@@ -119,7 +154,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     }
     return bytes;
   };
-  const timer = setTimeout(() => stop("timeout"), timeout);
+  const timer = timeout === Infinity ? undefined : setTimeout(() => stop("timeout"), timeout);
   try {
     const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([
       collect(stdout, stdoutLimit, "stdout_overflow"),
@@ -130,6 +165,12 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       await termination;
       throw new CommandExecutionError(failure);
     }
+    if (aborted) {
+      await termination;
+      throw request.signal?.reason instanceof Error
+        ? request.signal.reason
+        : new DOMException("Command aborted", "AbortError");
+    }
     return {
       exitCode,
       stdout: new TextDecoder().decode(stdoutBytes),
@@ -137,7 +178,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       stderr: new TextDecoder().decode(stderrBytes),
     };
   } finally {
-    clearTimeout(timer);
+    request.signal?.removeEventListener("abort", abort);
+    if (timer !== undefined) clearTimeout(timer);
     if (killTimer !== undefined) clearTimeout(killTimer);
   }
 }
@@ -201,9 +243,7 @@ export function ciStatus(repository: CiPolicy, checks: readonly CiCheck[]): "PAS
   if (ciProofPassed(repository, checks)) return "PASSED";
   const required = new Set(repository.requiredCiChecks ?? []);
   const failed = (check: CiCheck): boolean => check.bucket === "fail" || check.bucket === "FAIL";
-  return checks.some((check) => failed(check) || (required.has(check.name) && failed(check)))
-    ? "FAILED"
-    : "PENDING";
+  return checks.some((check) => failed(check) || (required.has(check.name) && failed(check))) ? "FAILED" : "PENDING";
 }
 export function storedReviewConfigId(repository: RepositoryConfig): string {
   if (repository.reviewConfigId === undefined || repository.reviewConfigId.length === 0)

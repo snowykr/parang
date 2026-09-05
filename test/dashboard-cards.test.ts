@@ -545,7 +545,7 @@ test("head rollover, request clear, and re-upsert preserve one current card", ()
   }
 });
 
-test("historical exact-head completion cannot outrank an active request without request identity", () => {
+test("historical exact-head completion cannot consume a newer request", () => {
   const { database, repositories } = fixture();
   try {
     const sha = head("e");
@@ -563,7 +563,7 @@ test("historical exact-head completion cannot outrank an active request without 
       headSha: sha,
       status: "RESOLVED",
       reviewState: "APPROVED",
-      submittedAt: "2026-08-22T00:01:00.000Z",
+      submittedAt: "2026-08-21T23:59:00.000Z",
     });
     expect(cards(repositories)).toMatchObject([{ pullRequestNumber: 13, kind: "REQUESTED_AWAITING_CI" }]);
   } finally {
@@ -854,6 +854,73 @@ test("matching remote resolved evidence upgrades a locally verified completion i
   }
 });
 
+for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
+  test(`current GitHub ${reviewState} replaces an opposite verdict on a historical head`, () => {
+    const { database, repositories } = fixture(false);
+    try {
+      const historicalHead = head("1");
+      const currentHead = head("2");
+      const historicalVerdict = reviewState === "APPROVED" ? "CHANGES_REQUESTED" : "APPROVED";
+      const publication = materialize(
+        repositories,
+        publicationIdentity(40, historicalHead, "6", historicalVerdict),
+        "old review",
+      );
+      setPublicationState(database, publication.action, "CONFIRMED");
+      expect(cards(repositories)).toMatchObject([
+        { kind: "COMPLETED", reviewState: historicalVerdict, headSha: historicalHead },
+      ]);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id, pullRequestNumber: 40, headSha: currentHead,
+        status: "STALE", staleReason: "stale_head",
+      });
+      expect(cards(repositories)).toHaveLength(0);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 40,
+        headSha: currentHead,
+        status: "RESOLVED",
+        reviewState,
+        submittedAt: new Date().toISOString(),
+      });
+      expect(cards(repositories)).toMatchObject([
+        {
+          kind: "COMPLETED",
+          completionSource: "REMOTE_VERIFIED",
+          reviewState,
+          headSha: currentHead,
+          tag: reviewState === "APPROVED" ? "APPROVED" : "CHANGES REQUESTED",
+        },
+      ]);
+      expect(cards(repositories)).toHaveLength(1);
+      repositories.recordCiSnapshot(repository.id, 40, currentHead, "PENDING", undefined, true);
+      expect(cards(repositories)).toMatchObject([{ kind: "COMPLETED", headSha: currentHead, reviewState }]);
+      expect(repositories.dismissCompletedCard(repository.id, 40, currentHead)).toBe("dismissed");
+      expect(cards(repositories)).toHaveLength(0);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("completed-card dismissal targets the exact locally verified projection", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("4");
+    const publication = materialize(repositories, publicationIdentity(35, sha, "5"), "dismiss verified 35");
+    setPublicationState(database, publication.action, "CONFIRMED");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 35)).toMatchObject([
+      { kind: "COMPLETED", completionSource: "LOCAL_VERIFIED", headSha: sha },
+    ]);
+
+    expect(repositories.dismissCompletedCard(repository.id, 35, sha)).toBe("dismissed");
+    expect(cards(repositories).some((card) => card.pullRequestNumber === 35)).toBeFalse();
+    expect(repositories.dismissCompletedCard(repository.id, 35, sha)).toBe("dismissed");
+  } finally {
+    database.close();
+  }
+});
+
 test("matching remote resolved evidence replaces an orphaned pending publication card", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -1082,9 +1149,9 @@ test("manual summary rejection remains an inactive retryable card", () => {
       },
     );
     expect(repositories.manualReviewCanRetry(repository.id, 38, sha)).toBeFalse();
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 38)).toMatchObject([
-      { kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected", retryable: true },
-    ]);
+    const failed = cards(repositories).filter((card) => card.pullRequestNumber === 38);
+    expect(failed).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected" }]);
+    expect(failed[0]).not.toHaveProperty("retryable");
   } finally {
     database.close();
   }

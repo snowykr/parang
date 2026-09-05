@@ -57,6 +57,25 @@ export function processCiObservation(repositories: Repositories, observation: Ci
           candidate.headSha.toLowerCase() === observation.headSha.toLowerCase(),
       );
     const requestEpoch = observation.reviewRequestAt ?? request?.requestEpoch ?? request?.requestedAt;
+    if (
+      repositories.hasEffectiveFormalReview(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+        requestEpoch,
+      )
+    ) {
+      repositories.recordCiSnapshot(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+        observation.status,
+        observation.sourceUrl,
+        observation.running,
+        observation.ciFingerprint,
+      );
+      return null;
+    }
     const carriesDescriptionIdentity =
       observation.snapshotKey !== undefined ||
       observation.observedDescriptionDigest !== undefined ||

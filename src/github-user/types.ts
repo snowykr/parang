@@ -1,7 +1,4 @@
-export const VERDICTS = [
-  "CHANGES_REQUESTED",
-  "APPROVED",
-] as const;
+export const VERDICTS = ["CHANGES_REQUESTED", "APPROVED"] as const;
 
 export type Verdict = (typeof VERDICTS)[number];
 
@@ -30,14 +27,20 @@ export interface CommandRequest {
   readonly command: string;
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string | undefined>>;
+  /** Cancels the command and its process group. */
+  readonly signal?: AbortSignal;
   /** Optional working directory for local, read-only checkout inspection. */
   readonly cwd?: string;
   /** Optional bounded standard input, supplied separately from process arguments. */
   readonly stdin?: string | Uint8Array;
-  /** Maximum execution time; deadline takes precedence when sooner. */
-  readonly timeoutMs?: number;
+  /** Maximum execution time; `null` disables the timeout and a deadline still takes precedence. */
+  readonly timeoutMs?: number | null;
   /** Absolute Unix-millisecond execution deadline. */
   readonly deadlineMs?: number;
+  /** Drains stdout and stderr without retaining bytes or enforcing capture limits. */
+  readonly discardOutput?: boolean;
+  /** Retains only the newest bounded output instead of terminating on overflow. */
+  readonly truncateOutput?: boolean;
   /** Maximum captured stdout bytes. */
   readonly maxStdoutBytes?: number;
   /** Maximum captured stderr bytes. */
@@ -54,9 +57,7 @@ export interface CommandResult {
 
 export type CommandRunner = (request: CommandRequest) => Promise<CommandResult>;
 
-export function selectGitHubUserCredential(
-  credentials: readonly GitHubUserCredential[],
-): GitHubUserCredential {
+export function selectGitHubUserCredential(credentials: readonly GitHubUserCredential[]): GitHubUserCredential {
   if (credentials.length !== 1) {
     throw new TypeError("Exactly one GitHub USER credential must be configured");
   }
@@ -83,7 +84,8 @@ export function assertPullRequestRef(value: PullRequestRef): void {
 }
 
 export function assertHeadSha(headSha: string): void {
-  if (!gitCommitSha.test(headSha)) throw new TypeError("Head SHA must be a lowercase 40- or 64-character Git commit ID");
+  if (!gitCommitSha.test(headSha))
+    throw new TypeError("Head SHA must be a lowercase 40- or 64-character Git commit ID");
 }
 
 export function repositorySlug(repository: RepositoryRef): string {

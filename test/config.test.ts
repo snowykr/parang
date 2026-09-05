@@ -176,6 +176,17 @@ test("production command runner hard-kills a SIGTERM-ignoring process group", as
   ).rejects.toMatchObject({ kind: "timeout" });
   expect(performance.now() - started).toBeLessThan(1_000);
 });
+test("production command runner aborts an active review process group", async () => {
+  const controller = new AbortController();
+  const running = bunCommandRunner({
+    command: "bun",
+    args: ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1_000)"],
+    env: process.env,
+    signal: controller.signal,
+  });
+  controller.abort(new DOMException("dashboard stopped review", "AbortError"));
+  await expect(running).rejects.toMatchObject({ name: "AbortError", message: "dashboard stopped review" });
+});
 test("production command runner kills output-overflow processes", async () => {
   const request = (args: readonly string[], limits: Record<string, number>) =>
     bunCommandRunner({ command: "bun", args, env: process.env, ...limits });
@@ -185,6 +196,28 @@ test("production command runner kills output-overflow processes", async () => {
   await expect(request(["-e", "process.stderr.write('x'.repeat(32))"], { maxStderrBytes: 16 })).rejects.toMatchObject({
     kind: "stderr_overflow",
   });
+});
+test("production command runner can drain unbounded review output without retaining it", async () => {
+  const result = await bunCommandRunner({
+    command: "bun",
+    args: ["-e", "process.stdout.write('x'.repeat(32)); process.stderr.write('y'.repeat(32))"],
+    env: process.env,
+    maxStdoutBytes: 16,
+    maxStderrBytes: 16,
+    discardOutput: true,
+  });
+  expect(result).toMatchObject({ exitCode: 0, stdout: "", stderr: "" });
+});
+test("production command runner retains bounded diagnostic tails without terminating", async () => {
+  const result = await bunCommandRunner({
+    command: "bun",
+    args: ["-e", "process.stdout.write('a'.repeat(16) + 'b'.repeat(16)); process.stderr.write('c'.repeat(32))"],
+    env: process.env,
+    maxStdoutBytes: 16,
+    maxStderrBytes: 16,
+    truncateOutput: true,
+  });
+  expect(result).toMatchObject({ exitCode: 0, stdout: "b".repeat(16), stderr: "c".repeat(16) });
 });
 test("production command runner cancels locked continuous streams without hanging", async () => {
   const request = (script: string, options: Record<string, number>) =>

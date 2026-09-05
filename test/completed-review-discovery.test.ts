@@ -125,8 +125,8 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-test" },
       seams: {
         gateway: gatewayFor(pullRequests, reviews, commits),
-        launchTree: async () => {
-          throw new Error("discovery test must not launch review trees");
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
         },
       },
     });
@@ -241,8 +241,8 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
       },
       seams: {
         gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])),
-        launchTree: async () => {
-          throw new Error("discovery test must not launch review trees");
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
         },
       },
     });
@@ -390,8 +390,8 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
       },
       seams: {
         gateway: gatewayFor(pullRequests, new Map()),
-        launchTree: async () => {
-          throw new Error("discovery test must not launch review trees");
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
         },
       },
     });

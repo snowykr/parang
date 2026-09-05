@@ -1,8 +1,6 @@
-import { controllerPolicyDigestV1 } from "../../../contracts/review-controller-v1/contract.js";
-import { DEFAULT_GJC_PRESET } from "../../config/gjc-preset.js";
 import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
-import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
@@ -25,12 +23,10 @@ import {
   TelegramTransport,
 } from "../../notifications/outbox.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
-import { createGjcHostModelTransport } from "../../runtime/gjc-host-model-transport.js";
 import { createProductionRuntime } from "../../runtime/production.js";
+import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import type { RetryReviewOutcome } from "../../storage/repository-types.js";
-import { isRetryableReviewFailure } from "../../storage/repository-types.js";
 import type { CiObservation } from "../../workers/ci-gate.js";
 import { cleanupStaleArtifacts } from "../../workers/cleanup.js";
 import { policyReviewConfigId } from "../policy-identity.js";
@@ -40,25 +36,17 @@ import {
   policyRepository,
   type RepositoryCliApi,
 } from "../repository-api.js";
-import {
-  type DaemonRuntime,
-  dispatchDaemonWebhook,
-  type RetryReviewRequestResult,
-  startDaemonLifecycle,
-} from "./lifecycle.js";
+import { type DaemonRuntime, dispatchDaemonWebhook, startDaemonLifecycle } from "./lifecycle.js";
 export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Promise<void> {
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
   const port = portFromEnvironment("PARANG_HTTP_PORT", 8787);
-  const agentDir = requiredEnvironment("PARANG_GJC_AGENT_DIR");
+  requiredEnvironment("PARANG_GJC_AGENT_DIR");
   const pollIntervalMs = boundedIntervalFromEnvironment("PARANG_POLL_INTERVAL_MS", 120_000, 30_000);
   const reconciliationIntervalMs = pollIntervalMs;
   const prometheus = new PrometheusMetrics();
   const metrics = new ControlPlaneMetrics(prometheus);
-  metrics.preset(config.gjc!.preset);
-  const modelTransport =
-    runtime === undefined ? await createGjcHostModelTransport(config.gjc!.preset, agentDir) : undefined;
   const database = new ParangDatabase(databasePath);
   let databaseClosed = false;
   try {
@@ -68,9 +56,9 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       runtime ??
       (await createProductionRuntime({
         config,
+        configPath,
         repositories,
         metrics,
-        ...(modelTransport === undefined ? {} : { modelTransport }),
       }));
     const repositoryDashboard = repositories as unknown as DashboardRepositoryApi;
     const durableConcurrency = repositoryDashboard.getDashboardConcurrency?.();
@@ -96,7 +84,7 @@ export async function runDaemon(configPath: string, runtime?: DaemonRuntime): Pr
       daemonRuntime.diagnose?.({ component, error });
     const dispatcher = createOutboxDispatcher(repositories, config);
     const stopWorkers = dispatcher === undefined ? async () => {} : startOutboxWorker(dispatcher, diagnose);
-    const reviewPolicyDigest = controllerPolicyDigestV1(config.gjc?.preset ?? DEFAULT_GJC_PRESET);
+    const reviewPolicyDigest = gjcReviewPolicyDigest();
     const ingress = createReviewIngress(repositories, daemonRuntime, reviewPolicyDigest);
     const stopLifecycle = startDaemonLifecycle(
       repositories,
@@ -212,29 +200,6 @@ interface DashboardRepositoryApi {
     pullRequestNumber: number,
     headSha: string,
   ) => "dismissed" | "not_found" | "conflict";
-  readonly getRetryableFailedJob?: (
-    jobId: string,
-  ) => import("../../storage/repository-types.js").RetryableFailedJob | undefined;
-  readonly retryFailedReviewJob?: (
-    jobId: string,
-    ciSnapshotId: string,
-    priority: number,
-    baseSha?: string,
-  ) => RetryReviewOutcome;
-}
-
-function retryValidationOutcome(error: unknown): RetryReviewOutcome | undefined {
-  if (isTransientGhError(error) || classifyGhError(error)) return undefined;
-  const message = error instanceof Error ? error.message : String(error);
-  if (/(?:ci\b|check\b|running|passed)/i.test(message)) return "ci_blocked";
-  if (
-    error instanceof TypeError ||
-    /(?:review request|exact[- ]head|head (?:changed|moved|does not)|draft|closed|merged|policy|config|repository|evidence unavailable|unsupported production provider|pull request|invalid|missing|unavailable)/i.test(
-      message,
-    )
-  )
-    return "blocked_stale";
-  return undefined;
 }
 
 export function createDashboardControls(
@@ -324,54 +289,10 @@ export function createDashboardControls(
     }
     return outcome;
   };
-  const retry = async (jobId: string): Promise<RetryReviewOutcome> => {
-    const job = store.getRetryableFailedJob?.(jobId);
-    if (!job) return "not_found";
-    if (job.publicationFenced) return "blocked_publication_committed";
-    if (job.error === "cancelled_by_dashboard" || job.error === "cancelled_by_chat") return "blocked_cancelled";
-    if (
-      [
-        "request_not_active",
-        "review_request_removed",
-        "head_changed",
-        "base_changed",
-        "review_config_changed",
-        "controller_policy_changed",
-        "ci_running",
-        "ci_not_authorized",
-        "snapshot_capacity_exceeded",
-        "publication_ambiguous",
-        "publication_duplicate_active",
-        "self_review_unpublishable",
-        "claim_cancelled",
-        "operator_stopped",
-      ].includes(job.completionCode ?? "")
-    ) {
-      return job.completionCode === "ci_running" ? "ci_blocked" : "blocked_stale";
-    }
-    if (/(?:ci\b|check\b)/i.test(job.error ?? "")) return "ci_blocked";
-    if (!isRetryableReviewFailure(job.error, job.completionCode)) return "blocked_stale";
-    const repository = repositories.getEnabledRepository(job.repositoryId);
-    if (!repository || repository.reviewConfigId !== job.reviewConfigId) return "blocked_stale";
-    const validateRetry = runtime.retryReviewJobRequest;
-    const enqueueRetry = store.retryFailedReviewJob;
-    if (validateRetry === undefined || enqueueRetry === undefined) return "blocked_stale";
-    let live: RetryReviewRequestResult;
-    try {
-      live = await validateRetry(job, policyRepository(repository));
-    } catch (error) {
-      const blocked = retryValidationOutcome(error);
-      if (blocked !== undefined) return blocked;
-      throw error;
-    }
-    if (typeof live === "string") return live;
-    return enqueueRetry(jobId, live.snapshotId, job.priority, live.baseSha) ?? "terminal";
-  };
   return {
     status,
     setPriority,
     cancel,
-    retry,
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
@@ -701,7 +622,7 @@ function jsonInteractionType(body: string): number | undefined {
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
   for (const repository of config.repositories) {
-    const reviewConfigId = policyReviewConfigId(repository, config.providers, config.gjc?.preset);
+    const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,

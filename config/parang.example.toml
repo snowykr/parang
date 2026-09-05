@@ -7,8 +7,13 @@
 # Formal reviews are published only after exact-head CI passes.
 # Omit [gjc] to use the service default preset ("review-luna"). Set gjc.preset
 # only to an exact profile name already present in the service-owned GJC agent
-# directory. A blank or unknown name fails daemon startup before the database,
-# webhook provisioning, or claim processing begins.
+# directory. Each review execution rereads this file and captures the preset;
+# edits apply to subsequent executions without a daemon restart, including
+# queued reviews. Running reviews keep their captured preset. Use atomic file
+# replacement: unreadable/invalid configuration fails execution rather than
+# silently using the previous preset. GJC rejects unavailable profile names.
+# Preset-only changes do not change admission policy or reopen completed work.
+# This reloads only the execution preset, not other daemon configuration.
 # Operate one daemon per durable database. On restart, recovery reaps abandoned
 # controller lanes, replays only current exact-head work, and observes ambiguous
 # publication attempts before it permits another action.

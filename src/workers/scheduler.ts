@@ -7,7 +7,7 @@ export interface ScheduledWork {
   readonly review: ReviewJob | null;
 }
 export interface ReviewExecution {
-  readonly verdict: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
+  readonly verdict?: "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
   readonly detail: import("../contracts/canonical.js").JsonValue;
   /** Explicit durable disposition; no caller reason is collapsed to generic stale text. */
   readonly completion?: ReviewCompletion;
@@ -50,45 +50,17 @@ export async function runOneReview(
       if (result.completion !== undefined) assertReviewCompletion(result.completion);
       const durableDetail = result.completion?.detail ?? result.detail;
       if (result.completion === undefined) {
+        if (result.verdict === undefined) throw new Error("Review execution is missing its verdict");
         if (result.verdict === "OWNER_CONFIRMATION_REQUIRED")
           repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
         else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail);
+      } else if (result.completion.kind === "review_submitted") {
+        repositories.completeReviewJobAfterGjc(job.id, job.claimToken, durableDetail, result.completion);
       } else if (result.completion.kind === "completed_publication") {
+        if (result.verdict === undefined) throw new Error("Published review completion is missing its verdict");
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
-      } else if (result.completion.code === "continuation_assigned") {
-        // Exit reconciliation has durably assigned same-tree custody to this
-        // exact live owner. Finalizing here would make the repair unbindable.
-        // Only a terminal repair receipt may finalize the owner job.
-        return true;
       } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
         repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
-      } else if (
-        result.completion.kind === "retryable_lane_runtime_failure" &&
-        result.completion.retry === "controller"
-      ) {
-        repositories.retryReviewJob(
-          job.id,
-          job.claimToken,
-          result.completion.code,
-          3,
-          durableDetail,
-          result.completion,
-        );
-      } else if (
-        result.completion.kind === "retryable_lane_runtime_failure" &&
-        result.completion.retry === "publication"
-      ) {
-        repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
-      } else if (
-        result.completion.kind === "publication_reconciliation" ||
-        result.completion.kind === "publication_duplicate"
-      ) {
-        // A possibly-mutating publication is terminal for tree
-        // execution. Reconciliation owns the durable intent and must not
-        // consume another tree attempt.
-        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
-      } else if (result.completion.kind === "lane_exhausted") {
-        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
       } else {
         repositories.cancelReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
       }
@@ -105,11 +77,11 @@ export async function runOneReview(
         job.id,
         job.claimToken,
         code,
-        { phase: "operator", code, reason: message || "Review tree execution cancelled" },
+        { phase: "operator", code, reason: message || "Review execution cancelled" },
         {
           kind: code === "operator_stopped" ? "operator_stopped" : "claim_cancelled",
           code,
-          detail: { phase: "operator", code, reason: message || "Review tree execution cancelled" },
+          detail: { phase: "operator", code, reason: message || "Review execution cancelled" },
           retry: "none",
           phase: "operator",
           ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
@@ -121,7 +93,7 @@ export async function runOneReview(
     }
     const detail = { phase: "controller", code: "runtime_failure", error: message } as const;
     repositories.failReviewJob(job.id, job.claimToken, message, detail, {
-      kind: "retryable_lane_runtime_failure",
+      kind: "runtime_failure",
       code: "runtime_failure",
       detail,
       retry: "none",

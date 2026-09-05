@@ -14,16 +14,11 @@ WorkingDirectory=/opt/parang
 EnvironmentFile=/etc/parang/parang.env
 Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
 Environment=PARANG_GJC_AGENT_DIR=/var/lib/parang/gjc-agent
-# Keep the OAuth/API-key registry in the dedicated service account's 0700 state
-# tree; never configure fallback to an operator-home credential store.
 Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent
-# bwrap re-binds only the deployed Bun executable and package/runtime source
-# for lanes; the controller credential directory is never mounted in a lane.
 ExecStart=/usr/bin/bun run src/cli/bin.ts daemon
 Restart=on-failure
 RestartSec=5s
-# A graceful stop must let the controller cancel its five isolated lanes and
-# dispose the authenticated SDK session before systemd reaps the process.
+# A graceful stop terminates the active GJC CLI review process group.
 TimeoutStopSec=90s
 MemoryHigh=2G
 MemoryMax=3G
@@ -34,22 +29,10 @@ UMask=0077
 StateDirectory=parang
 StateDirectoryMode=0700
 ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
-# Refresh the service-owned SDK registry and preflight the configured profile's
-# selected provider credential before the daemon opens its database or touches
-# opted-in webhook lifecycles. This deliberately does not hard-code an
-# OpenAI/Codex provider.
-ExecStartPre=/usr/bin/bun -e "import { loadConfigFile } from './src/config/load.ts'; import { createGjcHostModelTransport } from './src/runtime/gjc-host-model-transport.ts'; const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH); await createGjcHostModelTransport(config.gjc.preset, process.env.GJC_CODING_AGENT_DIR);"
 RuntimeDirectory=parang
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
-# Do not add systemd filesystem/namespace isolation directives here. Ubuntu's
-# restricted-userns profile rejects bwrap's nested namespace when the daemon is
-# already inside a systemd-created mount namespace. The dedicated `parang` user,
-# restrictive file modes, capability drop, syscall filter, and lane-owned bwrap
-# boundary provide the compatible isolation layers.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# Lanes use bwrap --unshare-all. Keep the daemon hardened while allowing bwrap
-# to create its short-lived namespace and mount setup before lane seccomp loads.
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes

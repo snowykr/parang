@@ -221,7 +221,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
     expect(
       database.sqlite
         .query<{ count: number }, []>(
-          "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.retryable_lane_runtime_failure'",
+          "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.runtime_failure'",
         )
         .get()?.count,
     ).toBe(1);
@@ -235,7 +235,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
     expect(
       database.sqlite
         .query<{ count: number }, []>(
-          "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.retryable_lane_runtime_failure'",
+          "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.runtime_failure'",
         )
         .get()?.count,
     ).toBe(1);
@@ -249,7 +249,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
     database.close();
   }
 });
-test("native tree lane exhaustion never requeues the whole review", async () => {
+test("a submitted GJC review completes the job without inventing a verdict", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -260,29 +260,20 @@ test("native tree lane exhaustion never requeues the whole review", async () => 
       owner: "acme",
       name: "widget",
       defaultBranch: "main",
+      requirePassedCi: false,
     });
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
     const completion = {
-      kind: "lane_exhausted",
-      code: "controller_lanes_exhausted",
-      detail: { phase: "controller", code: "controller_lanes_exhausted" },
+      kind: "review_submitted",
+      code: "gjc_formal_review_submitted",
+      detail: { phase: "agent", code: "gjc_formal_review_submitted" },
       retry: "none",
-      phase: "controller",
-    } as const;
-    const nativeTree = {
-      schemaVersion: 2,
-      treeId: "review-tree-1",
-      snapshotDigest: "d".repeat(64),
-      state: "FAILED",
-      acceptedCompleteLanes: ["A1", "A3", "A5"],
-      retryableLanes: ["A2", "A4"],
+      phase: "agent",
     } as const;
     expect(
       await runOneReview(repositories, async () => ({
-        verdict: "CHANGES_REQUESTED",
         detail: completion.detail,
         completion,
-        nativeTree,
       })),
     ).toBeTrue();
     expect(
@@ -291,15 +282,22 @@ test("native tree lane exhaustion never requeues the whole review", async () => 
           "SELECT state, completion_code FROM review_jobs WHERE id = ?",
         )
         .get(job.id),
-    ).toEqual({ state: "FAILED", completion_code: "controller_lanes_exhausted" });
+    ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
     expect(
-      await runOneReview(repositories, async () => ({
-        verdict: "CHANGES_REQUESTED",
-        detail: completion.detail,
-        completion,
-        nativeTree,
-      })),
-    ).toBeFalse();
+      database.sqlite
+        .query<{ state: string; verdict: string | null }, [string]>(
+          "SELECT state, verdict FROM review_runs WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({ state: "COMPLETED", verdict: null });
+    for (const status of ["PENDING", "PASSED"] as const) {
+      const next = processCiObservation(repositories, {
+        ...sealedObservation(repositories, status),
+        ciFingerprint: "f".repeat(64),
+      });
+      expect(next?.state).toBe("COMPLETED");
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    }
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -327,6 +325,45 @@ test("aborted review generation becomes terminally cancelled without retry", asy
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
         ?.state,
     ).toBe("CANCELLED");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("only an exact-head formal review can settle queued work", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: "repo-1",
+      provider: "github",
+      externalId: "123",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      requirePassedCi: false,
+    });
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
+    for (const review of [
+      { headSha: "f".repeat(40), reviewState: "APPROVED" as const },
+      { headSha, reviewState: "COMMENTED" as const },
+    ]) {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: "repo-1",
+        pullRequestNumber: 7,
+        ...review,
+        status: "RESOLVED",
+        submittedAt: new Date().toISOString(),
+      });
+      expect(repositories.listOpenReviewRequests("repo-1")).toHaveLength(1);
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+    }
+    repositories.clearReviewRequest("repo-1", 7, "verified removal", headSha);
+    // Even an old writer restoring QUEUED cannot promote a removed assignment.
+    database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();

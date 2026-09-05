@@ -7,7 +7,6 @@ import { RepositoryIdentityConflictError } from "../src/storage/repository-lifec
 import {
   makeDescriptionSnapshotKey,
   type PublicationIntentV2Identity,
-  type PublicationReconciliationWorkItem,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { reconcileExpiredLeases, reconcileStartup } from "../src/workers/reconciler.js";
@@ -357,61 +356,6 @@ test("completed review detail retains the publication body for reconciliation", 
     database.close();
   }
 });
-test("lifecycle routes the exact target-bound v2 work item to its reconciler", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const identity: PublicationIntentV2Identity = {
-      channel: "ci_failure",
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha: head,
-      baseSha: reviewIdentity.baseSha,
-      verdict: "APPROVED",
-      evidenceEpoch: "3".repeat(64),
-      reviewConfigId: reviewIdentity.reviewConfigId,
-      policyDigest: "4".repeat(64),
-      observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
-      projectionDigest: reviewIdentity.projectionDigest,
-      descriptionSnapshotKey: descriptionIdentity.snapshotKey,
-    };
-    const body = `review\n${publicationMarkerV2(identity)}`;
-    const action = repositories.materializePublicationIntentV2({ ...identity, body });
-    database.sqlite
-      .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
-      .run(action.intentId, action.identityDigest);
-    database.sqlite
-      .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'formal_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
-      )
-      .run(at, at, action.actionId, action.intentId, action.identityDigest);
-    const reconciled: PublicationReconciliationWorkItem[] = [];
-    const stop = startDaemonLifecycle(repositories, {
-      refreshCi: async () => ({ repositoryId: repository.id, pullRequestNumber: 7, headSha: head, status: "PENDING" }),
-      executeReview: async () => ({ verdict: "OWNER_CONFIRMATION_REQUIRED", detail: {} }),
-      reconcilePublication: async (work) => {
-        reconciled.push(work);
-      },
-      reconciliationIntervalMs: 1_000,
-      reviewPollIntervalMs: 1_000,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await stop();
-
-    expect(reconciled).toHaveLength(1);
-    expect(reconciled[0]).toMatchObject({
-      ...action,
-      publicationTarget: "formal_review",
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha: head,
-    });
-  } finally {
-    database.close();
-  }
-});
-
 test("documented daemon environment includes the repository lifecycle webhook URL", async () => {
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
@@ -422,27 +366,22 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
-  expect(environment).toContain("OAuth");
-  expect(environment).toContain("API keys");
-  expect(environment).toContain("service-owned GJC registry");
-  expect(environment).toContain("dedicated service account");
+  expect(environment).toContain("PARANG_GJC_CLI=");
+  expect(environment).toContain("one `gjc");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(service).toContain("dedicated service account's 0700 state");
   expect(service).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
   expect(service).toContain("ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent");
-  expect(service).toContain("createGjcHostModelTransport");
-  expect(service).toContain("config.gjc.preset");
-  expect(service).not.toContain("openai-codex");
+  expect(service).not.toContain("createGjcHostModelTransport");
+  expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.14.0");
+  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.16.0");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",
     "PARANG_WORKSPACE_ROOT",
     "PARANG_CLEANUP_MAX_AGE_MS",
-    "PARANG_BWRAP_PATH",
-    "PARANG_GJC_TREE_WORKER",
     "PARANG_GJC_AGENT_DIR",
+    "PARANG_GJC_CLI",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
     "PARANG_GITHUB_USER_TOKEN",
@@ -456,14 +395,13 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   ]);
 });
 
-test("systemd readiness preflights the selected profile and provider dynamically", async () => {
+test("systemd starts the daemon without a separate review-session preflight", async () => {
   const service = await Bun.file("systemd/parang.service").text();
-  expect(service).toContain("createGjcHostModelTransport(config.gjc.preset");
-  expect(service).not.toContain("getOAuthAccess('openai-codex'");
-  expect(service).not.toContain("getApiKey('openai-codex'");
+  expect(service).not.toContain("createGjcHostModelTransport");
+  expect(service.match(/^ExecStartPre=/gm)).toHaveLength(1);
 });
 
-test("systemd permits bwrap's unshare-all namespace setup without relaxing other hardening", async () => {
+test("systemd keeps process hardening for the direct GJC runtime", async () => {
   const service = await Bun.file("systemd/parang.service").text();
   expect(service).not.toContain("RestrictNamespaces=yes");
   expect(service).not.toMatch(/^PrivateTmp=(?:yes|true)$/m);

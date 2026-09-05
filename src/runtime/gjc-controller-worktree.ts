@@ -104,19 +104,6 @@ export async function preflightExactHeadCheckoutV1(value: unknown): Promise<Exac
   return Object.freeze({ ok: true, descriptor, path });
 }
 
-async function makeReadonly(path: string, root = true): Promise<void> {
-  const stat = await lstat(path);
-  // A checkout may legitimately contain links. lstat makes them terminal
-  // entries, so neither their target nor its permissions are touched.
-  if (stat.isSymbolicLink()) {
-    if (root) throw new Error("controller worktree root cannot be a symbolic link");
-    return;
-  }
-  if (!stat.isDirectory()) { await chmod(path, 0o444); return; }
-  await Promise.all((await readdir(path, { withFileTypes: true })).map((entry) => makeReadonly(join(path, entry.name), false)));
-  await chmod(path, 0o555);
-}
-
 /**
  * Restores only directory permissions needed for unlinking descendants. Every
  * path is lstat'ed, so cleanup never follows a checkout-provided symlink.
@@ -190,7 +177,7 @@ export async function finishControllerWorktreeReclaim(workspaceRoot: string, nam
   return true;
 }
 
-/** Creates one isolated, immutable checkout for a single repo/PR/generation. */
+/** Creates one writable exact-head review checkout for a single repo/PR/generation. */
 export async function createControllerWorktree(input: {
   readonly workspaceRoot: string;
   readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
@@ -252,7 +239,6 @@ export async function createControllerWorktree(input: {
     if ((await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !== input.headSha.toLowerCase()) throw new Error("checked out head does not match requested exact head");
     await git("remote", "set-url", "--push", "origin", "disabled://parang-read-only");
     await git("config", "remote.origin.receivepack", "false");
-    await makeReadonly(path);
     return { path, cleanup };
   } catch (error) { await cleanup(); throw error; }
 }
