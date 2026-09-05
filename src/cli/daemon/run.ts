@@ -293,6 +293,7 @@ export function createDashboardControls(
     status,
     setPriority,
     cancel,
+    retry: async (jobId) => repositoryLifecycle.retryReview?.(jobId) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>

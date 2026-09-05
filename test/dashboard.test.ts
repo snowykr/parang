@@ -443,7 +443,9 @@ test("completed-card dismissal is local and a later review request supersedes it
       submittedAt: "2026-08-21T00:00:00.000Z",
     });
     const consumedRequest = database.sqlite
-      .query<{ cleared_at: string | null }, [string, number]>("SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?")
+      .query<{ cleared_at: string | null }, [string, number]>(
+        "SELECT cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+      )
       .get(repository.id, 7);
     expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
     expect(repositories.dismissCompletedCard(repository.id, 7, headSha)).toBe("dismissed");
@@ -523,7 +525,7 @@ test("completed-card dismissal hides a local provisional completion without remo
   }
 });
 
-test("repository policy transition retires live A and admits current B", () => {
+test("repository policy transition keeps live A visible until retirement and admits current B", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -571,6 +573,8 @@ test("repository policy transition retires live A and admits current B", () => {
     const policyB = "1".repeat(64);
     repositories.upsertRepository({ ...repository, policyDigest: policyB });
 
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "RUNNING", jobId: claimed.id }]);
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "policy superseded");
     expect(repositories.dashboardStatus().cards).toMatchObject([
       {
         kind: "REQUESTED_AWAITING_ADMISSION",
@@ -579,7 +583,6 @@ test("repository policy transition retires live A and admits current B", () => {
         headSha,
       },
     ]);
-    repositories.failReviewJob(claimed.id, claimed.claimToken, "policy superseded");
     const currentB = repositories.recordCiAndEnqueue(repository.id, 9, headSha, "PASSED", undefined, {
       baseSha: "b".repeat(40),
       reviewConfigId: repository.reviewConfigId,
@@ -594,7 +597,7 @@ test("repository policy transition retires live A and admits current B", () => {
   }
 });
 
-test("newer durable description snapshot retires live A and admits current B", () => {
+test("newer description keeps live A visible until fresh admission replaces it", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -651,7 +654,7 @@ test("newer durable description snapshot retires live A and admits current B", (
       projection: descriptionB.projection,
     });
     expect(repositories.dashboardStatus().cards).toMatchObject([
-      { kind: "REQUESTED_AWAITING_ADMISSION", pullRequestNumber: 8, headSha },
+      { kind: "RUNNING", jobId: claimedA.id, pullRequestNumber: 8, headSha },
     ]);
     const currentB = repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, {
       baseSha,
@@ -1003,7 +1006,8 @@ test("a dashboard-cancelled exact-head job cannot be resurrected by a later enqu
         undefined,
         true,
       ),
-    ).toMatchObject({ id: first.id, state: "CANCELLED" });
+    ).toBeNull();
+    expect(repositories.getOperatorStoppedReview(first.id)).toBeDefined();
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
@@ -1358,7 +1362,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
     "message",
     `${script.slice(refreshStart, openStopStart)};return refresh;`,
   ) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
-  const state: { busy: number; refreshPending: boolean } = { busy: 1, refreshPending: false };
+  const state = { busy: 1, refreshPending: false, refreshSequence: 0, refreshInFlight: false };
   const stopDialog = { open: false };
   const dismissDialog = { open: false };
   let requests = 0;

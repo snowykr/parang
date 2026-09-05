@@ -11,6 +11,7 @@ import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { randomUUID } from "node:crypto";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import type { RetryReviewOutcome } from "../storage/repository-types.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -18,6 +19,7 @@ export interface RepositoryCliApi {
   list(): Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   status(id?: string): Promise<unknown> | unknown;
   requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
+  retryReview?(jobId: string): Promise<RetryReviewOutcome>;
   cancelReview?(sessionId: string): Promise<boolean> | boolean;
   ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
   setUseWebhook?(
@@ -75,8 +77,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     }
     return { url: options.webhookUrl, secret: options.webhookSecret };
   };
-  const requestReview = async (pullRequestUrl: string): Promise<unknown> => {
+  const requestReview = async (
+    pullRequestUrl: string,
+    stopped?: { readonly jobId: string; readonly stopToken: string },
+  ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome }> => {
     let resolvedCiFingerprint: string | undefined;
+    let retryOutcome: RetryReviewOutcome | undefined;
+    let queued = false;
     const manualRequestEpoch = new Date().toISOString();
     const policyDigest = gjcReviewPolicyDigest();
     const targets = options.repositories.listRepositories().map((repository) => ({
@@ -134,6 +141,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
               : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
           const pullRequest = coherent.pullRequest;
           const checks = coherent.checks;
+          if (pullRequest.state !== "OPEN") return undefined;
           if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
           const status = ciStatus(repository, checks);
           const observation = {
@@ -188,27 +196,45 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         },
       },
       queue: (request) => {
-        options.repositories.enqueueReviewForPassedHead(
-          request.repositoryId,
-          request.pullRequestNumber,
-          request.headSha,
-          {
-            baseSha: request.baseSha,
-            reviewConfigId: request.presetId,
-            policyDigest,
-            ...(request.requestEpoch === undefined ? {} : { requestEpoch: request.requestEpoch }),
-            observedDescriptionDigest: request.observedDescriptionDigest,
-            projectionDigest: request.projectionDigest,
-            ...(resolvedCiFingerprint === undefined ? {} : { ciFingerprint: resolvedCiFingerprint }),
-          },
-          undefined,
-          true,
-          0,
-          "manual",
-        );
+        const enqueue = () =>
+          options.repositories.enqueueReviewForPassedHead(
+            request.repositoryId,
+            request.pullRequestNumber,
+            request.headSha,
+            {
+              baseSha: request.baseSha,
+              reviewConfigId: request.presetId,
+              policyDigest,
+              ...(request.requestEpoch === undefined ? {} : { requestEpoch: request.requestEpoch }),
+              observedDescriptionDigest: request.observedDescriptionDigest,
+              projectionDigest: request.projectionDigest,
+              ...(resolvedCiFingerprint === undefined ? {} : { ciFingerprint: resolvedCiFingerprint }),
+            },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+        if (stopped === undefined) {
+          const job = enqueue();
+          queued = job?.state === "QUEUED" || job?.state === "RUNNING";
+        } else {
+          retryOutcome = options.repositories.retryOperatorStoppedReview(stopped.jobId, stopped.stopToken, enqueue);
+          queued = retryOutcome === "requeued";
+        }
       },
     });
-    return { review: await dispatcher.dispatch(intent) };
+    const review = await dispatcher.dispatch(intent);
+    return {
+      review: review === "accepted" && !queued ? "stale" : review,
+      ...(retryOutcome === undefined ? {} : { retryOutcome }),
+    };
+  };
+  const retryReview = async (jobId: string): Promise<RetryReviewOutcome> => {
+    const stopped = options.repositories.getOperatorStoppedReview(jobId);
+    if (stopped === undefined) return "terminal";
+    const result = await requestReview(stopped.pullRequestUrl, stopped);
+    return result.retryOutcome ?? "blocked_stale";
   };
   const ensureWebhookEvents = async (repository: RepositoryConfig): Promise<void> => {
     const normalized = policy(repository);
@@ -326,6 +352,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       };
     },
     requestReview,
+    retryReview,
     cancelReview(sessionId: string): boolean {
       return options.repositories.cancelReviewSession(sessionId, "cancelled_by_cli");
     },

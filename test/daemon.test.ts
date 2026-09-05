@@ -21,7 +21,6 @@ import { createProductionRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
 
-
 const repository = {
   id: "repo-1",
   provider: "github" as const,
@@ -438,7 +437,7 @@ test("composed dashboard job cancellation preserves the repository store receive
   }
 });
 
-test("dashboard does not expose review retry", async () => {
+test("dashboard retry without an operator retry adapter leaves failures terminal", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -473,7 +472,7 @@ test("dashboard does not expose review retry", async () => {
       }),
     };
     const controls = createDashboardControls(repositories, runtime, 3, repositoryLifecycle, ingress);
-    expect(controls.retry).toBeUndefined();
+    expect(await controls.retry!(claimed.id)).toBe("terminal");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(claimed.id),
     ).toEqual({ state: "FAILED" });

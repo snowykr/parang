@@ -70,6 +70,15 @@ inline, dependency-free board; it polls bounded status data and provides
 priority, cancellation, and hot concurrency controls. Leave both dashboard
 variables unset when the operator UI is not required.
 
+An explicit dashboard/chat stop keeps the PR in **Inactive** until the operator
+uses **Retry** on that stopped card. Polling, CI changes, new commits, policy
+refreshes, and daemon restarts do not clear the stop. Prior completed-review
+evidence is retained but does not hide the stopped card. Retry observes the
+current GitHub head, description, repository policy, and required CI, then
+atomically releases that stop and queues a new manual attempt. Failed validation
+leaves the stop intact; repeated clicks cannot admit duplicate attempts. This is
+an explicit operator action, not automatic retry of failed model executions.
+
 ## Recovery and rollback
 
 Inspect failures with `systemctl status parang` and `journalctl -u parang`.

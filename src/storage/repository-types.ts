@@ -792,6 +792,22 @@ export interface DashboardStatus {
   readonly queueDepth: number;
   readonly concurrency: DashboardConcurrency;
 }
+
+/**
+ * Server-side identity used to authorize an explicit retry of an operator
+ * stopped review.  The stop token is an immutable audit event id; it changes
+ * whenever a newer stop is recorded, even when the job id is reused.
+ */
+export interface OperatorStoppedReview {
+  readonly jobId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly pullRequestUrl: string;
+  readonly stopToken: string;
+}
+
+export type OperatorStoppedReviewRetryOutcome = "requeued" | "terminal" | "blocked_stale";
+
 export interface OutboxMessage {
   readonly id: string;
   readonly topic: string;

@@ -117,13 +117,21 @@ export interface DashboardRepositories {
   readonly status: (id?: string) => Promise<unknown> | unknown;
   readonly add: (repository: RepositoryConfig) => Promise<void> | void;
   readonly remove: (id: string) => Promise<boolean> | boolean;
-  readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => Promise<"updated" | "not_found"> | "updated" | "not_found";
-  readonly setUseWebhook?: (repositoryId: string, useWebhook: boolean) => Promise<"updated" | "not_found" | "pending"> | "updated" | "not_found" | "pending";
+  readonly setRequirePassedCi?: (
+    repositoryId: string,
+    requirePassedCi: boolean,
+  ) => Promise<"updated" | "not_found"> | "updated" | "not_found";
+  readonly setUseWebhook?: (
+    repositoryId: string,
+    useWebhook: boolean,
+  ) => Promise<"updated" | "not_found" | "pending"> | "updated" | "not_found" | "pending";
 }
 
 export interface DashboardSessions {
   readonly list: () => Promise<readonly DashboardSession[]> | readonly DashboardSession[];
-  readonly cancel: (sessionId: string) => Promise<"cancelled" | "not_found" | "terminal"> | "cancelled" | "not_found" | "terminal";
+  readonly cancel: (
+    sessionId: string,
+  ) => Promise<"cancelled" | "not_found" | "terminal"> | "cancelled" | "not_found" | "terminal";
 }
 
 /**
@@ -137,8 +145,16 @@ export interface DashboardControl {
   readonly setPriority: (jobId: string, priority: number) => "updated" | "not_found" | "conflict";
   readonly cancel: (jobId: string) => Promise<"cancelled" | "not_found" | "terminal">;
   readonly retry?: (jobId: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
-  readonly dismissMerged: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
-  readonly dismissCompleted?: (repositoryId: string, pullRequestNumber: number, headSha: string) => "dismissed" | "not_found" | "conflict";
+  readonly dismissMerged: (
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+  ) => "dismissed" | "not_found" | "conflict";
+  readonly dismissCompleted?: (
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+  ) => "dismissed" | "not_found" | "conflict";
   readonly concurrency: () => DashboardConcurrency;
   readonly setConcurrency: (value: number) => DashboardConcurrency;
   readonly submitReview?: (pullRequestUrl: string) => Promise<DashboardReviewResult> | DashboardReviewResult;
@@ -166,7 +182,8 @@ export type DashboardHandler = (request: Request) => Promise<Response>;
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "cache-control": "no-store",
-  "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+  "content-security-policy":
+    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
@@ -187,11 +204,18 @@ function json(value: unknown, status = 200): Response {
 }
 
 function text(value: string, status: number, headers?: HeadersInit): Response {
-  return withSecurityHeaders(new Response(value, { status, headers: { "content-type": "text/plain; charset=utf-8", ...Object.fromEntries(new Headers(headers)) } }));
+  return withSecurityHeaders(
+    new Response(value, {
+      status,
+      headers: { "content-type": "text/plain; charset=utf-8", ...Object.fromEntries(new Headers(headers)) },
+    }),
+  );
 }
 
 function unauthorized(): Response {
-  return text("Authentication required", 401, { "www-authenticate": 'Basic realm="Parang Dashboard", charset="UTF-8"' });
+  return text("Authentication required", 401, {
+    "www-authenticate": 'Basic realm="Parang Dashboard", charset="UTF-8"',
+  });
 }
 
 function methodNotAllowed(allow: string): Response {
@@ -199,7 +223,12 @@ function methodNotAllowed(allow: string): Response {
 }
 
 function apiMethodNotAllowed(allow: string): Response {
-  return withSecurityHeaders(new Response(JSON.stringify({ error: "method_not_allowed" }), { status: 405, headers: { "content-type": "application/json; charset=utf-8", allow } }));
+  return withSecurityHeaders(
+    new Response(JSON.stringify({ error: "method_not_allowed" }), {
+      status: 405,
+      headers: { "content-type": "application/json; charset=utf-8", allow },
+    }),
+  );
 }
 
 function sameOrigin(request: Request): boolean {
@@ -240,12 +269,16 @@ function authenticated(request: Request, auth: DashboardAuth): boolean {
   }
   const separator = decoded.indexOf(":");
   if (separator < 0) return false;
-  return constantTimeEqual(decoded.slice(0, separator), auth.username) && constantTimeEqual(decoded.slice(separator + 1), auth.password);
+  return (
+    constantTimeEqual(decoded.slice(0, separator), auth.username) &&
+    constantTimeEqual(decoded.slice(separator + 1), auth.password)
+  );
 }
 
 async function readJson(request: Request, maximum: number): Promise<Record<string, unknown> | undefined> {
   const contentType = request.headers.get("content-type");
-  if (contentType === null || contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") return undefined;
+  if (contentType === null || contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
+    return undefined;
   const declared = request.headers.get("content-length");
   if (declared !== null && (!/^(?:0|[1-9][0-9]*)$/.test(declared) || Number(declared) > maximum)) return undefined;
   const body = await request.text();
@@ -264,7 +297,11 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
   return Object.keys(value).every((key) => allowed.has(key)) && keys.every((key) => Object.hasOwn(value, key));
 }
 
-function optionalKeys(value: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean {
+function optionalKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
   const allowed = new Set([...required, ...optional]);
   return Object.keys(value).every((key) => allowed.has(key)) && required.every((key) => Object.hasOwn(value, key));
 }
@@ -282,13 +319,38 @@ function validText(value: unknown, maximum = 256): value is string {
 }
 
 function validRepository(value: Record<string, unknown>): value is Record<string, unknown> & RepositoryConfig {
-  if (!optionalKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"], ["useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"])) return false;
-  if (!validId(value.id) || value.provider !== "github" || !validText(value.externalId, 256) || !validText(value.owner, 128) || !validText(value.name, 128) || !validText(value.defaultBranch, 256) || typeof value.enabled !== "boolean") return false;
+  if (
+    !optionalKeys(
+      value,
+      ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"],
+      ["useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"],
+    )
+  )
+    return false;
+  if (
+    !validId(value.id) ||
+    value.provider !== "github" ||
+    !validText(value.externalId, 256) ||
+    !validText(value.owner, 128) ||
+    !validText(value.name, 128) ||
+    !validText(value.defaultBranch, 256) ||
+    typeof value.enabled !== "boolean"
+  )
+    return false;
   if (value.requirePassedCi !== undefined && typeof value.requirePassedCi !== "boolean") return false;
   if (value.useWebhook !== undefined && typeof value.useWebhook !== "boolean") return false;
-  if (value.ciSource !== undefined && value.ciSource !== "rest_check_runs" && value.ciSource !== "graphql_status_check_rollup") return false;
+  if (
+    value.ciSource !== undefined &&
+    value.ciSource !== "rest_check_runs" &&
+    value.ciSource !== "graphql_status_check_rollup"
+  )
+    return false;
   if (value.commentOnSelfReview !== undefined && typeof value.commentOnSelfReview !== "boolean") return false;
-  if (value.requiredCiChecks !== undefined && (!Array.isArray(value.requiredCiChecks) || value.requiredCiChecks.some((check) => !validText(check, 256)))) return false;
+  if (
+    value.requiredCiChecks !== undefined &&
+    (!Array.isArray(value.requiredCiChecks) || value.requiredCiChecks.some((check) => !validText(check, 256)))
+  )
+    return false;
   return true;
 }
 
@@ -311,7 +373,14 @@ function projectDashboardSessionDiagnostic(value: unknown): DashboardSessionLane
   const rootCause = boundedDashboardDiagnosticText(source.rootCause, 768);
   const evidence = boundedDashboardDiagnosticText(source.evidence, 768);
   const retryable = typeof source.retryable === "boolean" ? source.retryable : undefined;
-  if (category === undefined && rootError === undefined && rootCause === undefined && evidence === undefined && retryable === undefined) return undefined;
+  if (
+    category === undefined &&
+    rootError === undefined &&
+    rootCause === undefined &&
+    evidence === undefined &&
+    retryable === undefined
+  )
+    return undefined;
   return {
     ...(category === undefined ? {} : { category }),
     ...(rootError === undefined ? {} : { rootError }),
@@ -368,7 +437,7 @@ function renderDashboard(): string {
 <section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label">ID<input class="field" name="id" required pattern="[A-Za-z0-9._-]{1,128}"></label><label class="form-label">External ID<input class="field" name="externalId" required placeholder="org/repository"></label><label class="form-label">Owner<input class="field" name="owner" required></label><label class="form-label">Name<input class="field" name="name" required></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
-const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null};
+const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0};
 const message=$('message');
 const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','CI observed · awaiting admission.','Publication retry is deferred.','Publication requires reconciliation.']);
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
@@ -376,14 +445,14 @@ function relabelPriorityOptions(root){root.querySelectorAll('select.select optio
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
 async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok)throw new Error(body&&body.error||'Request failed ('+response.status+')');return body}
 function jsonOptions(body){return {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}}
-function busyElement(target){return target&&target.matches('input,select,textarea,button,[contenteditable=true]')}
+function busyElement(target){return target&&target.matches('input,select,textarea,[contenteditable=true]')}
 function enterBusy(event){if(busyElement(event.target))state.busy++}
 function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.busy=Math.max(0,state.busy-1);if(state.busy===0&&state.refreshPending&&!$('stop-dialog').open&&!$('dismiss-dialog').open){state.refreshPending=false;void refresh()}},0)}
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 
 function renderTypedCard(item){const el=document.createElement('article');el.className='card';const title=document.createElement('div');title.className='card-title';const copy=document.createElement('div');const pr=document.createElement('div');pr.className='pr';pr.textContent='#'+String(item.pullRequestNumber??'—');const repo=document.createElement('div');repo.className='repo';repo.textContent=String(item.repositoryId??'Unknown repository');const subline=document.createElement('div');subline.className='card-subline';if(item.authorLogin){const author=document.createElement('span');author.textContent='@'+String(item.authorLogin).replace(/^@/,'');subline.append(author)}if(item.kind==='COMPLETED'&&item.submittedAt){const reviewed=new Date(item.submittedAt);if(!Number.isNaN(reviewed.getTime())){const stamp=document.createElement('span');stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);subline.append(stamp)}}copy.append(pr);if(subline.childNodes.length)copy.append(subline);copy.append(repo);const dot=document.createElement('span');dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');dot.setAttribute('aria-hidden','true');title.append(copy,dot);const topActions=document.createElement('div');topActions.className='card-top-actions';const iconSvg=pathData=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d',pathData);svg.append(path);return svg};const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{const button=document.createElement('button');button.className=className;button.type='button';button.title=titleText;button.setAttribute('aria-label',ariaLabel);button.append(iconSvg(pathData));button.onclick=onclick;return button};const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));topActions.append(stop)}if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{try{await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(retry)}if(item.kind==='COMPLETED'&&item.mergedWithoutFix){const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));topActions.append(dismiss)}if(item.kind==='COMPLETED'&&item.lane==='Completed'){const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hide)}const link=document.createElement('a');link.className='icon-button pr-link-button';link.href=item.pullRequestUrl;link.target='_blank';link.rel='noopener noreferrer';link.title='Open pull request';link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');linkSvg.setAttribute('viewBox','0 0 24 24');linkSvg.setAttribute('aria-hidden','true');const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');linkSvg.append(linkPath);link.append(linkSvg);topActions.append(link);title.append(topActions);el.append(title);const meta=document.createElement('div');meta.className='card-meta';const chip=document.createElement('span');chip.className='chip';chip.textContent=String(item.kind==='QUEUED'?item.gate.tag:item.tag);if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');if(item.kind==='RUNNING'||(item.kind==='QUEUED'&&(item.gate.kind==='CI_RUNNING'||item.kind==='REQUESTED_AWAITING_CI'||item.kind==='REQUESTED_AWAITING_ADMISSION'||item.kind==='CI_BLOCKED')))chip.classList.add('verdict-ci');meta.append(chip);if(item.headSha){const sha=document.createElement('span');sha.className='chip';sha.textContent=String(item.headSha).slice(0,8);meta.append(sha)}el.append(meta);const text=item.kind==='QUEUED'?item.gate.copy:item.copy;if(text&&item.lane!=='Completed'&&!redundantCardCopy.has(String(text))){const note=document.createElement('div');note.className='inline-message';note.textContent=String(text);el.append(note)}if(item.kind==='INACTIVE'&&item.reason){const reason=document.createElement('div');reason.className='inline-message error';reason.textContent=String(item.reason);el.append(reason)}if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&item.retryNotBefore){const retryAt=document.createElement('div');retryAt.className='metric-note';retryAt.textContent='Retry after '+String(item.retryNotBefore);el.append(retryAt)}if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){const actions=document.createElement('div');actions.className='card-actions';const select=document.createElement('select');select.className='select';select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));[['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;if(Number(item.priority)===Number(value))option.selected=true;select.append(option)});select.onchange=async()=>{try{await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));say(message,'Priority updated');await refresh(true)}catch(error){say(message,error.message,true)}};actions.append(select);el.append(actions)}return el}
 function drawCards(status){state.lastStatus=status;const cards=status.cards,groups=new Map([['In progress',[]],['Queued',[]],['Completed',[]],['Inactive',[]]]);cards.forEach(item=>{const lane=groups.get(item.lane);if(lane)lane.push(item)});const board=$('board');board.replaceChildren();groups.forEach((items,name)=>{const lane=document.createElement('section');lane.className='lane';const head=document.createElement('div');head.className='lane-head';const label=document.createElement('span');label.textContent=name;const count=document.createElement('span');count.className='lane-count';count.textContent=String(items.length);head.append(label,count);lane.append(head);if(items.length===0){const empty=document.createElement('div');empty.className='empty';empty.textContent='Nothing here';lane.append(empty)}else items.forEach(item=>lane.append(renderTypedCard(item)));board.append(lane)});const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;say(message,'Updated '+new Date().toLocaleTimeString())}
-async function refresh(force=false){if(!force&&(state.busy||$('stop-dialog').open||$('dismiss-dialog').open)){state.refreshPending=true;return}state.refreshPending=false;try{drawCards(await call('/dashboard/api/status',{method:'GET'}))}catch(error){say(message,error.message,true)}}
+async function refresh(force=false){if(!force&&(state.busy||$('stop-dialog').open||$('dismiss-dialog').open)){state.refreshPending=true;return}if(!force&&state.refreshInFlight!==0)return;state.refreshPending=false;const requestSequence=state.refreshSequence+1;state.refreshSequence=requestSequence;state.refreshInFlight=requestSequence;try{const status=await call('/dashboard/api/status',{method:'GET'});if(requestSequence===state.refreshSequence)drawCards(status)}catch(error){if(requestSequence===state.refreshSequence)say(message,error.message,true)}finally{if(state.refreshInFlight===requestSequence)state.refreshInFlight=0}}
 function openStop(job){state.dialogJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('stop-copy').textContent='Stop review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This durable action also aborts active runtime work.';const dialog=$('stop-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('stop-close').focus(),0)}
 function closeStop(){state.dialogJob=null;const dialog=$('stop-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
 $('stop-close').onclick=closeStop;$('stop-dialog').addEventListener('cancel',event=>{event.preventDefault();closeStop()});$('stop-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('stop-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('stop-confirm').onclick=async()=>{const job=state.dialogJob;if(!job)return;try{await call('/dashboard/api/cancel',jsonOptions({jobId:job.jobId}));closeStop();say(message,'Review stopped');await refresh(true)}catch(error){say(message,error.message,true)}};function openDismiss(job){state.dismissJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('dismiss-copy').textContent='Dismiss merged review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This hides this exact merged evidence epoch until GitHub records new evidence.';const dialog=$('dismiss-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('dismiss-close').focus(),0)}
@@ -409,32 +478,50 @@ const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{
 }
 
 export function createDashboardHandler(options: DashboardHandlerOptions): DashboardHandler {
-  const suppliedAuth = options.auth ?? (options.username === undefined && options.password === undefined ? undefined : { username: options.username ?? "", password: options.password ?? "" });
-  if (suppliedAuth !== undefined && (suppliedAuth.username.length === 0 || suppliedAuth.password.length === 0)) throw new TypeError("Dashboard credentials must not be empty");
+  const suppliedAuth =
+    options.auth ??
+    (options.username === undefined && options.password === undefined
+      ? undefined
+      : { username: options.username ?? "", password: options.password ?? "" });
+  if (suppliedAuth !== undefined && (suppliedAuth.username.length === 0 || suppliedAuth.password.length === 0))
+    throw new TypeError("Dashboard credentials must not be empty");
   const maximum = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  if (!Number.isSafeInteger(maximum) || maximum < 1) throw new TypeError("Dashboard body limit must be a positive safe integer");
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new TypeError("Dashboard body limit must be a positive safe integer");
   return async (request: Request): Promise<Response> => {
     if (suppliedAuth !== undefined && !authenticated(request, suppliedAuth)) return unauthorized();
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/dashboard" || path === "/dashboard/") {
-      return request.method === "GET" ? withSecurityHeaders(new Response(renderDashboard(), { headers: { "content-type": "text/html; charset=utf-8" } })) : methodNotAllowed("GET");
+      return request.method === "GET"
+        ? withSecurityHeaders(
+            new Response(renderDashboard(), { headers: { "content-type": "text/html; charset=utf-8" } }),
+          )
+        : methodNotAllowed("GET");
     }
     if (path.indexOf("/dashboard/api/") !== 0) return text("Not found", 404);
-    if (path === "/dashboard/api/status") return request.method === "GET" ? json(options.controls.status()) : apiMethodNotAllowed("GET");
+    if (path === "/dashboard/api/status")
+      return request.method === "GET" ? json(options.controls.status()) : apiMethodNotAllowed("GET");
     if (path === "/dashboard/api/concurrency" && request.method === "GET") return json(options.controls.concurrency());
     if (path === "/dashboard/api/retry" && request.method !== "POST") return apiMethodNotAllowed("POST");
-    if (request.method !== "GET" && request.method !== "POST" && request.method !== "DELETE") return apiMethodNotAllowed("GET, POST, DELETE");
+    if (request.method !== "GET" && request.method !== "POST" && request.method !== "DELETE")
+      return apiMethodNotAllowed("GET, POST, DELETE");
     if (!sameOrigin(request)) return json({ error: "Origin is not allowed" }, 403);
 
     if (path === "/dashboard/api/repositories" && request.method === "GET") {
-      return options.controls.repositories === undefined ? json({ error: "repository_adapter_unavailable" }, 503) : json(await options.controls.repositories.list());
+      return options.controls.repositories === undefined
+        ? json({ error: "repository_adapter_unavailable" }, 503)
+        : json(await options.controls.repositories.list());
     }
     if (path === "/dashboard/api/repositories/status" && request.method === "GET") {
-      return options.controls.repositories === undefined ? json({ error: "repository_adapter_unavailable" }, 503) : json(await options.controls.repositories.status());
+      return options.controls.repositories === undefined
+        ? json({ error: "repository_adapter_unavailable" }, 503)
+        : json(await options.controls.repositories.status());
     }
-    if (path === "/dashboard/api/repositories/require-passed-ci" && request.method !== "POST") return apiMethodNotAllowed("POST");
-    if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST") return apiMethodNotAllowed("POST");
+    if (path === "/dashboard/api/repositories/require-passed-ci" && request.method !== "POST")
+      return apiMethodNotAllowed("POST");
+    if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST")
+      return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/sessions" && request.method === "GET") {
       if (options.controls.sessions === undefined) return json({ error: "session_adapter_unavailable" }, 503);
       const sessions = await options.controls.sessions.list();
@@ -454,14 +541,26 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     const body = await readJson(request, maximum);
     if (body === undefined) return json({ error: "Expected a JSON object" }, 400);
     if (path === "/dashboard/api/priority") {
-      if (!exactKeys(body, ["jobId", "priority"]) || !validJobId(body.jobId) || typeof body.priority !== "number" || !Number.isSafeInteger(body.priority) || body.priority < -100 || body.priority > 100) return json({ error: "jobId and integer priority (-100..100) are required" }, 400);
+      if (
+        !exactKeys(body, ["jobId", "priority"]) ||
+        !validJobId(body.jobId) ||
+        typeof body.priority !== "number" ||
+        !Number.isSafeInteger(body.priority) ||
+        body.priority < -100 ||
+        body.priority > 100
+      )
+        return json({ error: "jobId and integer priority (-100..100) are required" }, 400);
       const result = options.controls.setPriority(body.jobId, body.priority);
-      return result === "updated" ? json({ status: result, jobId: body.jobId, priority: body.priority }) : json({ error: result }, result === "not_found" ? 404 : 409);
+      return result === "updated"
+        ? json({ status: result, jobId: body.jobId, priority: body.priority })
+        : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/cancel") {
       if (!exactKeys(body, ["jobId"]) || !validJobId(body.jobId)) return json({ error: "jobId is required" }, 400);
       const result = await options.controls.cancel(body.jobId);
-      return result === "cancelled" ? json({ status: result, jobId: body.jobId }) : json({ error: result }, result === "not_found" ? 404 : 409);
+      return result === "cancelled"
+        ? json({ status: result, jobId: body.jobId })
+        : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/retry") {
       if (options.controls.retry === undefined) return json({ error: "retry_adapter_unavailable" }, 503);
@@ -476,31 +575,66 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       }
     }
     if (path === "/dashboard/api/dismiss") {
-      if (!exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) || !validId(body.repositoryId) || typeof body.pullRequestNumber !== "number" || !Number.isSafeInteger(body.pullRequestNumber) || body.pullRequestNumber < 1 || typeof body.headSha !== "string" || !/^[0-9a-f]{40}$/i.test(body.headSha)) {
+      if (
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !validId(body.repositoryId) ||
+        typeof body.pullRequestNumber !== "number" ||
+        !Number.isSafeInteger(body.pullRequestNumber) ||
+        body.pullRequestNumber < 1 ||
+        typeof body.headSha !== "string" ||
+        !/^[0-9a-f]{40}$/i.test(body.headSha)
+      ) {
         return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
       }
       const result = options.controls.dismissMerged(body.repositoryId, body.pullRequestNumber, body.headSha);
       return result === "dismissed"
-        ? json({ status: result, repositoryId: body.repositoryId, pullRequestNumber: body.pullRequestNumber, headSha: body.headSha })
+        ? json({
+            status: result,
+            repositoryId: body.repositoryId,
+            pullRequestNumber: body.pullRequestNumber,
+            headSha: body.headSha,
+          })
         : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/dismiss-completed") {
-      if (options.controls.dismissCompleted === undefined) return json({ error: "completed_dismissal_adapter_unavailable" }, 503);
-      if (!exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) || !validId(body.repositoryId) || typeof body.pullRequestNumber !== "number" || !Number.isSafeInteger(body.pullRequestNumber) || body.pullRequestNumber < 1 || typeof body.headSha !== "string" || !/^[0-9a-f]{40}$/i.test(body.headSha)) {
+      if (options.controls.dismissCompleted === undefined)
+        return json({ error: "completed_dismissal_adapter_unavailable" }, 503);
+      if (
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !validId(body.repositoryId) ||
+        typeof body.pullRequestNumber !== "number" ||
+        !Number.isSafeInteger(body.pullRequestNumber) ||
+        body.pullRequestNumber < 1 ||
+        typeof body.headSha !== "string" ||
+        !/^[0-9a-f]{40}$/i.test(body.headSha)
+      ) {
         return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
       }
       const result = options.controls.dismissCompleted(body.repositoryId, body.pullRequestNumber, body.headSha);
       return result === "dismissed"
-        ? json({ status: result, repositoryId: body.repositoryId, pullRequestNumber: body.pullRequestNumber, headSha: body.headSha })
+        ? json({
+            status: result,
+            repositoryId: body.repositoryId,
+            pullRequestNumber: body.pullRequestNumber,
+            headSha: body.headSha,
+          })
         : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/concurrency") {
-      if (!exactKeys(body, ["value"]) || typeof body.value !== "number" || !Number.isSafeInteger(body.value) || body.value < 1 || body.value > MAX_DASHBOARD_CONCURRENCY) return json({ error: `value must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}` }, 400);
+      if (
+        !exactKeys(body, ["value"]) ||
+        typeof body.value !== "number" ||
+        !Number.isSafeInteger(body.value) ||
+        body.value < 1 ||
+        body.value > MAX_DASHBOARD_CONCURRENCY
+      )
+        return json({ error: `value must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}` }, 400);
       return json(options.controls.setConcurrency(body.value));
     }
     if (path === "/dashboard/api/reviews") {
       if (options.controls.submitReview === undefined) return json({ error: "review_adapter_unavailable" }, 503);
-      if (!exactKeys(body, ["pullRequestUrl"]) || !validText(body.pullRequestUrl, 2_048)) return json({ error: "pullRequestUrl is required" }, 400);
+      if (!exactKeys(body, ["pullRequestUrl"]) || !validText(body.pullRequestUrl, 2_048))
+        return json({ error: "pullRequestUrl is required" }, 400);
       try {
         const result = await options.controls.submitReview(body.pullRequestUrl);
         const status = typeof result === "string" ? result : result.status;
@@ -521,8 +655,13 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       }
     }
     if (path === "/dashboard/api/repositories/require-passed-ci") {
-      if (options.controls.repositories?.setRequirePassedCi === undefined) return json({ error: "repository_policy_adapter_unavailable" }, 503);
-      if (!exactKeys(body, ["repositoryId", "requirePassedCi"]) || !validId(body.repositoryId) || typeof body.requirePassedCi !== "boolean") {
+      if (options.controls.repositories?.setRequirePassedCi === undefined)
+        return json({ error: "repository_policy_adapter_unavailable" }, 503);
+      if (
+        !exactKeys(body, ["repositoryId", "requirePassedCi"]) ||
+        !validId(body.repositoryId) ||
+        typeof body.requirePassedCi !== "boolean"
+      ) {
         return json({ error: "repositoryId and requirePassedCi are required" }, 400);
       }
       const result = await options.controls.repositories.setRequirePassedCi(body.repositoryId, body.requirePassedCi);
@@ -531,13 +670,21 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         : json({ error: result }, 404);
     }
     if (path === "/dashboard/api/repositories/use-webhook") {
-      if (options.controls.repositories?.setUseWebhook === undefined) return json({ error: "repository_webhook_adapter_unavailable" }, 503);
-      if (!exactKeys(body, ["repositoryId", "useWebhook"]) || !validId(body.repositoryId) || typeof body.useWebhook !== "boolean") {
+      if (options.controls.repositories?.setUseWebhook === undefined)
+        return json({ error: "repository_webhook_adapter_unavailable" }, 503);
+      if (
+        !exactKeys(body, ["repositoryId", "useWebhook"]) ||
+        !validId(body.repositoryId) ||
+        typeof body.useWebhook !== "boolean"
+      ) {
         return json({ error: "repositoryId and useWebhook are required" }, 400);
       }
       const result = await options.controls.repositories.setUseWebhook(body.repositoryId, body.useWebhook);
       return result === "updated" || result === "pending"
-        ? json({ status: result, repositoryId: body.repositoryId, useWebhook: body.useWebhook }, result === "pending" ? 202 : 200)
+        ? json(
+            { status: result, repositoryId: body.repositoryId, useWebhook: body.useWebhook },
+            result === "pending" ? 202 : 200,
+          )
         : json({ error: result }, 404);
     }
     const sessionCancel = path.match(/^\/dashboard\/api\/sessions\/([^/]+)\/cancel$/);
@@ -547,7 +694,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       const sessionId = sessionCancel[1]!;
       if (!validId(sessionId)) return json({ error: "sessionId is invalid" }, 400);
       const result = await options.controls.sessions.cancel(sessionId);
-      return result === "cancelled" ? json({ status: result }) : json({ error: result }, result === "not_found" ? 404 : 409);
+      return result === "cancelled"
+        ? json({ status: result })
+        : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     return json({ error: "not_found" }, 404);
   };
