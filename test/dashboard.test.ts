@@ -1109,7 +1109,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
           kind: "INACTIVE",
           lane: "Inactive",
           tag: "STOPPED",
-          reason: "cancelled_by_dashboard",
+          reason: "Stopped by operator.",
           repositoryId: "repo",
           pullRequestNumber: 7,
           pullRequestUrl: "https://github.com/acme/widget/pull/7",

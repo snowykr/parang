@@ -614,9 +614,7 @@ for (const staleReason of ["closed", "merged"] as const) {
       ]);
 
       expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
-      expect(repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 96)).toMatchObject([
-        { kind: "INACTIVE", tag: "STOPPED", retryable: true },
-      ]);
+      expect(repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 96)).toEqual([]);
       expect(repositories.dashboardStatus().concurrency.active).toBe(0);
     } finally {
       database.close();
@@ -624,7 +622,7 @@ for (const staleReason of ["closed", "merged"] as const) {
   });
 }
 
-test("an explicit stop remains visible over a remote merged observation", () => {
+test("a stopped card remains actionable until a merged completion is projected", () => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("5");

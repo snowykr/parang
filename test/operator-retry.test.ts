@@ -96,7 +96,7 @@ test("stopped card exposes retry and HTTP retry queues fresh head through normal
   const f = await fixture();
   try {
     expect(f.repositories.dashboardStatus().cards).toMatchObject([
-      { kind: "INACTIVE", lane: "Inactive", reason: "cancelled_by_dashboard", retryable: true },
+      { kind: "INACTIVE", lane: "Inactive", reason: "Stopped by operator.", retryable: true },
     ]);
     const before = f.reads();
     f.setHead("c".repeat(40));

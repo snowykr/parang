@@ -2861,12 +2861,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.error === null ? {} : { error: job.error }),
       };
     };
-    const inactiveCard = (
-      job: DashboardCardJobRow,
-      requestedAt?: string,
-      operatorStopped = false,
-      operatorStopReason?: string,
-    ): DashboardCard => ({
+    const inactiveCard = (job: DashboardCardJobRow, requestedAt?: string, operatorStopped = false): DashboardCard => ({
       kind: "INACTIVE",
       lane: "Inactive",
       tag:
@@ -2877,7 +2872,13 @@ export class RepositoryWork extends RepositoryLifecycle {
             : job.completion_code === "cancelled_by_dashboard" || job.completion_code === "cancelled_by_chat"
               ? "STOPPED"
               : "CANCELLED",
-      reason: operatorStopReason ?? job.completion_code ?? job.error ?? job.state,
+      reason:
+        operatorStopped ||
+        job.completion_code === "operator_stopped" ||
+        job.completion_code === "cancelled_by_dashboard" ||
+        job.completion_code === "cancelled_by_chat"
+          ? "Stopped by operator."
+          : (job.completion_code ?? job.error ?? job.state),
       repositoryId: job.repository_id,
       pullRequestNumber: job.pull_request_number,
       pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
@@ -3095,17 +3096,20 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
     };
 
-    // Operator stop is PR-scoped and outranks every later head, CI, policy,
-    // publication, or remote-completion observation until explicit retry.
+    // Operator stop is PR-scoped and outranks every later open-PR head, CI,
+    // policy, publication, or remote-completion observation until explicit
+    // retry. A closed or merged PR is terminal and has no actionable retry.
     for (const stop of activeStops) {
+      const key = keyOf(stop.repositoryId, stop.pullRequestNumber);
+      if (terminalPullRequestKeys.has(key)) continue;
       const job = jobs.find((candidate) => candidate.id === stop.jobId);
       if (job === undefined) continue;
-      const request = requestByKey.get(keyOf(stop.repositoryId, stop.pullRequestNumber));
+      const request = requestByKey.get(key);
       const requestedAt =
         request !== undefined && sameHead(request.head_sha, job.head_sha)
           ? (request.requested_at ?? undefined)
           : undefined;
-      cards.set(keyOf(stop.repositoryId, stop.pullRequestNumber), inactiveCard(job, requestedAt, true, stop.reason));
+      cards.set(key, inactiveCard(job, requestedAt, true));
     }
 
     // A currently owned claim is the strongest dashboard authority.  Populate
