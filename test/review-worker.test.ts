@@ -1,0 +1,855 @@
+import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startDaemonLifecycle, type DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { runOneReview, type ReviewExecution } from "../src/workers/scheduler.js";
+
+const repository = {
+  id: "worker-repo",
+  provider: "github" as const,
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+  reviewConfigId: "c".repeat(64),
+};
+const description = createDescriptionObservationV1({ title: "Worker split", body: "Durable execution" });
+const identity = {
+  baseSha: "b".repeat(40),
+  reviewConfigId: repository.reviewConfigId,
+  observedDescriptionDigest: description.observedDescriptionDigest,
+  projectionDigest: description.projection.projectionDigest,
+};
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "parang-worker-"));
+  const path = join(directory, "shared.sqlite");
+  const controlDb = new ParangDatabase(path);
+  const workerDb = new ParangDatabase(path);
+  const control = new Repositories(controlDb);
+  const worker = new Repositories(workerDb);
+  control.upsertRepository(repository);
+  return { directory, path, controlDb, workerDb, control, worker };
+}
+function enqueue(repositories: Repositories, number = 7): ReviewJob {
+  const job = repositories.recordCiAndEnqueue(repository.id, number, "a".repeat(40), "PASSED", undefined, identity);
+  if (!job) throw new Error("expected queued job");
+  return job;
+}
+async function barrier<T>(promise: Promise<T>, timeoutMs = 2_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("barrier timed out")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function until(check: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (check()) return;
+    await Bun.sleep(5);
+  }
+  throw new Error("condition timed out");
+}
+
+test.each([
+  ["file limit below the default", 1, undefined, undefined, 1],
+  ["file limit above the default", 5, undefined, undefined, 5],
+  ["injected lower limit", 5, 1, undefined, 1],
+  ["injected higher limit", 1, 5, undefined, 5],
+  ["durable dashboard override", 1, 2, 4, 4],
+] as const)(
+  "worker entrypoint honors %s",
+  async (_label, fileMax, injectedMax, dashboardMax, expected) => {
+    const f = fixture();
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const jobs = Array.from({ length: 7 }, (_, index) => enqueue(f.control, index + 1));
+      if (dashboardMax !== undefined) f.control.setDashboardConcurrencyTarget(dashboardMax);
+      const configPath = join(f.directory, "config.toml");
+      await writeFile(configPath, `maxConcurrentReviews = ${fileMax}\nrepositories = []\n[providers.github]\n`);
+      const fixturePath = join(f.directory, "worker.ts");
+      const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+      await writeFile(
+        fixturePath,
+        `
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const started = Promise.withResolvers();
+const held = Promise.withResolvers();
+const starts = [];
+const runtime = {
+  ${injectedMax === undefined ? "" : `maxConcurrentReviews: ${injectedMax},`}
+  reviewPollIntervalMs: 20,
+  executeReview: async (job) => {
+    starts.push(job.id);
+    started.resolve();
+    await held.promise;
+    return { verdict: "APPROVED", detail: {} };
+  },
+  stopReviewRuntime: async () => { held.resolve(); },
+  isWorktreeReclaimable: () => false,
+  diagnose: (diagnostic) => console.error(String(diagnostic.error)),
+};
+const running = runReviewWorker(process.env.CONFIG, runtime);
+await Promise.race([started.promise, running]);
+// Hold every execution across several poll turns so starts measures concurrent admission.
+await Bun.sleep(100);
+process.kill(process.pid, "SIGTERM");
+await running;
+console.log(JSON.stringify(starts));
+`,
+      );
+      const portProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = portProbe.port!;
+      portProbe.stop(true);
+      const worker = Bun.spawn([process.execPath, fixturePath], {
+        env: {
+          ...process.env,
+          CONFIG: configPath,
+          PARANG_DATABASE_PATH: f.path,
+          PARANG_WORKSPACE_ROOT: join(f.directory, "workspaces"),
+          PARANG_WORKER_METRICS_PORT: String(port),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      child = worker;
+      const stdout = new Response(worker.stdout).text();
+      const stderr = new Response(worker.stderr).text();
+      expect(await barrier(worker.exited, 10_000)).toBe(0);
+      expect(await stderr).toBe("");
+      const starts: string[] = JSON.parse(await stdout);
+      expect(starts).toHaveLength(expected);
+      expect(new Set(starts).size).toBe(expected);
+      for (const id of starts) expect(jobs.some((job) => job.id === id)).toBeTrue();
+      expect(f.control.dashboardStatus().queueDepth).toBe(jobs.length - expected);
+      expect(f.control.getDashboardConcurrencyTarget()).toBe(dashboardMax);
+    } finally {
+      if (child?.exitCode === null) child.kill("SIGKILL");
+      await child?.exited;
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
+
+test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs only one claim lookup", async (state) => {
+  const f = fixture();
+  f.control.setDashboardConcurrencyTarget(7);
+  if (state === "deferred") {
+    const queued = enqueue(f.control);
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
+      .run("2999-01-01T00:00:00.000Z", queued.id);
+  }
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    reviewPollIntervalMs: 60_000,
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+  });
+  try {
+    await stop.startupReady;
+    // startupReady means recovery finished, not that the async pump settled.
+    await until(() => claim.mock.calls.length > 0);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(executions).toBe(0);
+    expect(f.workerDb.sqlite.inTransaction).toBeFalse();
+  } finally {
+    await stop();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker pump fills concurrent slots and refills a completion without waiting for the poll timer", async () => {
+  const f = fixture();
+  f.control.setDashboardConcurrencyTarget(2);
+  for (const number of [7, 8, 9]) enqueue(f.control, number);
+  const starts: string[] = [];
+  const releases = new Map<string, ReturnType<typeof Promise.withResolvers<ReviewExecution>>>();
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    reviewPollIntervalMs: 60_000,
+    executeReview: async (job) => {
+      const release = Promise.withResolvers<ReviewExecution>();
+      releases.set(job.id, release);
+      starts.push(job.id);
+      return release.promise;
+    },
+  });
+  try {
+    await stop.startupReady;
+    await until(() => starts.length === 2);
+    expect(f.control.dashboardStatus().concurrency.active).toBe(2);
+    releases.get(starts[0]!)!.resolve({ verdict: "APPROVED", detail: {} });
+    // until's subsecond bound is well below the 60s timer. The second review
+    // remains unresolved throughout, so execution has not been serialized.
+    await until(() => starts.length === 3);
+    expect(f.control.dashboardStatus().concurrency.active).toBe(2);
+    expect(new Set(starts).size).toBe(3);
+  } finally {
+    const stopping = stop();
+    for (const release of releases.values()) release.resolve({ verdict: "APPROVED", detail: {} });
+    await stopping;
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker retries only the same deferred stale session and never restarts a merged terminal job", async () => {
+  const f = fixture();
+  try {
+    const queued = enqueue(f.control);
+    let attempts = 0;
+    const execute = async (job: ReviewJob): Promise<ReviewExecution> => {
+      attempts += 1;
+      expect(job.id).toBe(queued.id);
+      expect(job.headSha).toBe(queued.headSha);
+      expect(job.evidenceEpoch).toBe(queued.evidenceEpoch);
+      const detail = {
+        phase: "controller",
+        code: attempts === 1 ? "review_session_stale" : "review_request_removed",
+      } as const;
+      return {
+        detail,
+        completion: {
+          kind: attempts === 1 ? "runtime_failure" : "stale_request",
+          code: detail.code,
+          phase: "controller",
+          retry: attempts === 1 ? "defer" : "none",
+          detail,
+          ...(attempts === 1 ? { retryNotBefore: new Date(Date.now() + 60_000).toISOString() } : {}),
+        },
+      };
+    };
+    expect(await runOneReview(f.worker, execute)).toBeTrue();
+    expect(await runOneReview(f.worker, execute)).toBeFalse();
+    expect(attempts).toBe(1);
+    expect(
+      f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+    ).toEqual({ state: "QUEUED", completion_code: "review_session_stale" });
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1_000).toISOString(), queued.id);
+    expect(await runOneReview(f.worker, execute)).toBeTrue();
+    expect(
+      f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "review_request_removed" });
+    expect(await runOneReview(f.worker, execute)).toBeFalse();
+    expect(attempts).toBe(2);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("control-plane bounce and database close preserve a live worker; worker stop leaves monitoring usable", async () => {
+  const f = fixture();
+  const started = Promise.withResolvers<ReviewJob>();
+  const execution = Promise.withResolvers<ReviewExecution>();
+  const monitoredAfterStop = Promise.withResolvers<void>();
+  const monitoredWhileSaturated = Promise.withResolvers<void>();
+  let workerStopped = false;
+  let executions = 0;
+  let runtimeStops = 0;
+  let discoveries = 0;
+  let controlStop: DaemonLifecycleStop | undefined;
+  let replacementDb: ParangDatabase | undefined;
+  let controlClosed = false;
+  let workerClosed = false;
+  const queued = enqueue(f.control);
+  f.control.setDashboardConcurrencyTarget(1);
+  const workerStop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async (job) => {
+      executions += 1;
+      started.resolve(job);
+      return execution.promise;
+    },
+    stopReviewRuntime: async () => {
+      runtimeStops += 1;
+      execution.reject(new DOMException("operator stopped", "AbortError"));
+    },
+    reviewPollIntervalMs: 2,
+    reviewHeartbeatIntervalMs: 2,
+  });
+  const runtime = {
+    refreshCi: async () => undefined,
+    discoverOpenPullRequests: async () => {
+      discoveries += 1;
+      if (discoveries >= 2 && !workerStopped) monitoredWhileSaturated.resolve();
+      if (workerStopped) monitoredAfterStop.resolve();
+      return [];
+    },
+    reconciliationIntervalMs: 2,
+    // The control plane must not invoke even an accidentally supplied execution stop hook.
+    stopReviewRuntime: async () => {
+      runtimeStops += 1;
+    },
+  };
+  try {
+    const claimed = await barrier(started.promise);
+    controlStop = startDaemonLifecycle(f.control, runtime);
+    await controlStop.startupReady;
+    expect(f.worker.hasLiveReviewClaim(claimed.id, claimed.claimToken!)).toBe(true);
+    await barrier(monitoredWhileSaturated.promise);
+    await controlStop();
+    f.controlDb.close();
+    controlClosed = true;
+    expect(f.worker.heartbeatReviewJob(claimed.id, claimed.claimToken!)).toBe("renewed");
+    expect(runtimeStops).toBe(0);
+    replacementDb = new ParangDatabase(f.path);
+    const replacement = new Repositories(replacementDb);
+    controlStop = startDaemonLifecycle(replacement, runtime);
+    await controlStop.startupReady;
+    expect(replacement.dashboardStatus().jobs).toContainEqual(
+      expect.objectContaining({ id: queued.id, state: "RUNNING" }),
+    );
+    expect(executions).toBe(1);
+    await workerStop();
+    workerStopped = true;
+    f.workerDb.close();
+    workerClosed = true;
+    await barrier(monitoredAfterStop.promise);
+    expect(replacement.dashboardStatus().jobs).not.toContainEqual(
+      expect.objectContaining({ id: queued.id, state: "RUNNING" }),
+    );
+    expect(runtimeStops).toBe(1);
+  } finally {
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await workerStop();
+    await controlStop?.();
+    if (!controlClosed) f.controlDb.close();
+    if (!workerClosed) f.workerDb.close();
+    replacementDb?.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "cancelled_by_dashboard",
+  "cancelled_by_chat",
+] as const)("%s across SQLite connections revokes the heartbeat and stays terminal", async (reason) => {
+  const f = fixture();
+  const queued = enqueue(f.control);
+  const started = Promise.withResolvers<ReviewJob>();
+  const execution = Promise.withResolvers<ReviewExecution>();
+  const aborted = Promise.withResolvers<{ id: string; reason: string }>();
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async (job) => {
+      executions += 1;
+      started.resolve(job);
+      return execution.promise;
+    },
+    abortReviewJob: (id, reason) => {
+      aborted.resolve({ id, reason });
+      execution.reject(new DOMException(reason, "AbortError"));
+    },
+    reviewPollIntervalMs: 2,
+    reviewHeartbeatIntervalMs: 2,
+  });
+  try {
+    const claimed = await barrier(started.promise);
+    expect(f.control.cancelDashboardJob(queued.id, reason).outcome).toBe("cancelled");
+    expect(await barrier(aborted.promise)).toEqual({ id: queued.id, reason: "review claim revoked" });
+    expect(f.worker.hasLiveReviewClaim(claimed.id, claimed.claimToken!)).toBe(false);
+    await stop();
+    const restarted = startReviewWorkerLifecycle(f.worker, {
+      executeReview: async () => {
+        executions += 1;
+        return { verdict: "APPROVED", detail: {} };
+      },
+      reviewPollIntervalMs: 2,
+    });
+    await restarted.startupReady;
+    await restarted();
+    expect(executions).toBe(1);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+  } finally {
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("failed and generic claim cancellations remain terminal across worker restart", async () => {
+  const f = fixture();
+  const failed = enqueue(f.control, 7);
+  const interrupted = enqueue(f.control, 8);
+  let executions = 0;
+  const diagnostics: unknown[] = [];
+  let stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async (job) => {
+      executions += 1;
+      if (job.id === failed.id) throw new Error("model failed");
+      throw new DOMException("review claim revoked", "AbortError");
+    },
+    diagnose: (value) => diagnostics.push(value),
+    reviewPollIntervalMs: 2,
+  });
+  try {
+    await until(() => executions === 2 && f.control.dashboardStatus().concurrency.active === 0);
+    await stop();
+    expect(diagnostics).toHaveLength(1);
+    stop = startReviewWorkerLifecycle(f.worker, {
+      executeReview: async () => {
+        executions += 1;
+        return { verdict: "APPROVED", detail: {} };
+      },
+      reviewPollIntervalMs: 2,
+    });
+    await stop.startupReady;
+    await stop();
+    expect(executions).toBe(2);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+    for (const job of [failed, interrupted])
+      expect(f.control.dashboardStatus().jobs).not.toContainEqual(
+        expect.objectContaining({ id: job.id, state: "QUEUED" }),
+      );
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker shutdown replays the same active request automatically as attempt two", async () => {
+  const f = fixture();
+  f.control.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 5338,
+    headSha: "a".repeat(40),
+    requestedAt: "2026-09-01T00:00:00.000Z",
+    source: "poll",
+  });
+  const queued = enqueue(f.control, 5338);
+  const started = Promise.withResolvers<ReviewJob>();
+  const execution = Promise.withResolvers<ReviewExecution>();
+  let stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async (job) => {
+      started.resolve(job);
+      return execution.promise;
+    },
+    stopReviewRuntime: async () => execution.reject(new DOMException("review worker shutdown", "AbortError")),
+  });
+  try {
+    const first = await barrier(started.promise);
+    await stop();
+    const cancelledRun = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(first.claimToken!);
+    expect(cancelledRun).toMatchObject({
+      state: "CANCELLED",
+      attempt: 1,
+      outcome_kind: "claim_cancelled",
+      outcome_code: "claim_cancelled",
+    });
+    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    const finishedAt = f.controlDb.sqlite
+      .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
+      .get(queued.id)!.finished_at;
+    const discoveryTime = f.controlDb.sqlite.query(
+      "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+    );
+    // Equal wall-clock milliseconds cannot prove discovery followed cancellation.
+    discoveryTime.run(finishedAt, repository.id);
+    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
+    discoveryTime.run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
+    const restarted = Promise.withResolvers<ReviewJob>();
+    stop = startReviewWorkerLifecycle(f.worker, {
+      executeReview: async (job) => {
+        restarted.resolve(job);
+        return { verdict: "APPROVED", detail: {} };
+      },
+    });
+    const second = await barrier(restarted.promise);
+    await stop();
+    expect(second).toMatchObject({
+      id: queued.id,
+      headSha: first.headSha,
+      baseSha: first.baseSha,
+      evidenceEpoch: first.evidenceEpoch,
+      requestEpoch: first.requestEpoch,
+      ciFingerprint: first.ciFingerprint,
+      reviewConfigId: first.reviewConfigId,
+    });
+    expect(second.claimToken).not.toBe(first.claimToken);
+    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE id = ?").get(second.claimToken!)).toEqual({
+      attempt: 2,
+    });
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(first.claimToken!)).toEqual(
+      cancelledRun,
+    );
+    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
+  } finally {
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "missing request",
+  "cleared request",
+  "new request epoch",
+  "changed head",
+  "running CI",
+  "failed CI",
+  "disabled repository",
+  "generic cancellation",
+  "malformed detail",
+  "different outcome",
+  "newer run",
+  "changed CI fingerprint",
+  "revoked CI fingerprint",
+  "missing CI fingerprint",
+  "queued sibling",
+  "running sibling",
+])("shutdown replay refuses %s without changing history", (blocker) => {
+  const f = fixture();
+  try {
+    f.control.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 5338,
+      headSha: "a".repeat(40),
+      requestedAt: "2026-09-01T00:00:00.000Z",
+      source: "poll",
+    });
+    const job = enqueue(f.control, 5338);
+    const claimed = f.control.claimNextReviewJob()!;
+    const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
+    f.control.cancelReviewJob(job.id, claimed.claimToken!, "claim_cancelled", detail, {
+      kind: "claim_cancelled",
+      code: "claim_cancelled",
+      detail,
+      retry: "none",
+      phase: "operator",
+    });
+    switch (blocker) {
+      case "missing request":
+        f.controlDb.sqlite.query("DELETE FROM review_requests").run();
+        break;
+      case "cleared request":
+        f.controlDb.sqlite.query("UPDATE review_requests SET cleared_at = '2026-09-02T00:00:00.000Z'").run();
+        break;
+      case "new request epoch":
+        f.controlDb.sqlite.query("UPDATE review_requests SET request_epoch = '2026-09-02T00:00:00.000Z'").run();
+        break;
+      case "changed head":
+        f.control.recordCiSnapshot(repository.id, 5338, "d".repeat(40), "PASSED");
+        break;
+      case "running CI":
+        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "PASSED", undefined, true);
+        break;
+      case "failed CI":
+        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "FAILED");
+        break;
+      case "changed CI fingerprint":
+        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "PASSED", undefined, false, "e".repeat(64));
+        break;
+      case "revoked CI fingerprint":
+        f.controlDb.sqlite
+          .query("UPDATE review_jobs SET ci_fingerprint = ? WHERE id = ?")
+          .run(`revoked:${job.ciFingerprint}`, job.id);
+        break;
+      case "missing CI fingerprint":
+        f.controlDb.sqlite.query("UPDATE ci_snapshots SET authorization_fingerprint = NULL").run();
+        break;
+      case "disabled repository":
+        f.control.upsertRepository({ ...repository, enabled: false });
+        break;
+      case "queued sibling":
+      case "running sibling": {
+        const sibling = enqueue(f.control, 5339);
+        if (blocker === "running sibling") expect(f.control.claimNextReviewJob()?.id).toBe(sibling.id);
+        f.controlDb.sqlite
+          .query("UPDATE review_jobs SET pull_request_number = 5338, head_sha = ? WHERE id = ?")
+          .run("d".repeat(40), sibling.id);
+        break;
+      }
+      case "generic cancellation":
+        f.controlDb.sqlite
+          .query("UPDATE review_runs SET detail_json = ?")
+          .run(JSON.stringify({ reason: "review claim revoked" }));
+        break;
+      case "malformed detail":
+        f.controlDb.sqlite.query("UPDATE review_runs SET detail_json = 'not json'").run();
+        break;
+      case "different outcome":
+        f.controlDb.sqlite.query("UPDATE review_runs SET outcome_code = 'operator_stopped'").run();
+        break;
+      case "newer run":
+        f.controlDb.sqlite
+          .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, outcome_kind, outcome_code, detail_json)
+          VALUES ('newer-run', ?, 2, 'CANCELLED', ?, 'claim_cancelled', 'claim_cancelled', ?)`)
+          .run(job.id, "2026-09-02T00:00:00.000Z", JSON.stringify({ reason: "review claim revoked" }));
+        break;
+    }
+    const before = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+    const runs = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id);
+    expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(before);
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id)).toEqual(
+      runs,
+    );
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("formal review published while a shutdown candidate exists prevents worker restart replay", async () => {
+  const f = fixture();
+  const request = {
+    repositoryId: repository.id,
+    pullRequestNumber: 5338,
+    headSha: "a".repeat(40),
+    requestedAt: "2026-09-01T00:00:00.000Z",
+    source: "poll" as const,
+  };
+  f.control.upsertReviewRequest(request);
+  const queued = enqueue(f.control, 5338);
+  const claimed = f.control.claimNextReviewJob()!;
+  const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
+  f.control.cancelReviewJob(claimed.id, claimed.claimToken!, "claim_cancelled", detail, {
+    kind: "claim_cancelled",
+    code: "claim_cancelled",
+    detail,
+    retry: "none",
+    phase: "operator",
+  });
+  // Keep the request/job projection active to exercise the independent formal-review guard.
+  f.controlDb.sqlite
+    .query(`INSERT INTO completed_review_snapshots
+    (id, repository_id, pull_request_number, head_sha, status, review_state, submitted_at, observed_at)
+    VALUES ('shutdown-formal-review', ?, 5338, ?, 'RESOLVED', 'APPROVED', ?, ?)`)
+    .run(repository.id, request.headSha, "2026-09-02T00:00:00.000Z", "2026-09-02T00:00:00.000Z");
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+  });
+  try {
+    await stop.startupReady;
+    await stop();
+    expect(executions).toBe(0);
+    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "CANCELLED",
+    });
+    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual([
+      { attempt: 1 },
+    ]);
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("durable concurrency reduction drains active claims without aborting or claiming replacements early", async () => {
+  const f = fixture();
+  f.control.setDashboardConcurrencyTarget(2);
+  enqueue(f.control, 7);
+  enqueue(f.control, 8);
+  enqueue(f.control, 9);
+  const releases = new Map<string, ReturnType<typeof Promise.withResolvers<ReviewExecution>>>();
+  const starts: string[] = [];
+  const aborts: string[] = [];
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async (job) => {
+      const release = Promise.withResolvers<ReviewExecution>();
+      releases.set(job.id, release);
+      starts.push(job.id);
+      return release.promise;
+    },
+    abortReviewJob: (id) => aborts.push(id),
+    reviewPollIntervalMs: 2,
+    reviewHeartbeatIntervalMs: 2,
+  });
+  try {
+    await until(() => starts.length === 2);
+    f.control.setDashboardConcurrencyTarget(1);
+    releases.get(starts[0]!)!.resolve({ verdict: "APPROVED", detail: {} });
+    await until(() => f.control.dashboardStatus().concurrency.active === 1);
+    await Bun.sleep(20);
+    expect(starts).toHaveLength(2);
+    expect(aborts).toEqual([]);
+    releases.get(starts[1]!)!.resolve({ verdict: "APPROVED", detail: {} });
+    await until(() => starts.length === 3);
+    expect(f.control.dashboardStatus().concurrency.active).toBe(1);
+    releases.get(starts[2]!)!.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+  } finally {
+    for (const release of releases.values()) release.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker startup terminalizes an expired interrupted claim without retrying it", async () => {
+  const f = fixture();
+  const queued = enqueue(f.control);
+  const claimed = f.control.claimNextReviewJob();
+  expect(claimed?.id).toBe(queued.id);
+  f.controlDb.sqlite
+    .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+    .run("2000-01-01T00:00:00.000Z", queued.id);
+  const controlStop = startDaemonLifecycle(f.control, {
+    reconciliationIntervalMs: 2,
+    refreshCi: async () => undefined,
+    executeReview: async () => {
+      throw new Error("control must not execute reviews");
+    },
+  });
+  await controlStop.startupReady;
+  await Bun.sleep(10);
+  await controlStop();
+  expect(
+    f.controlDb.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id),
+  ).toEqual({ state: "RUNNING" });
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    reviewPollIntervalMs: 2,
+  });
+  try {
+    await stop.startupReady;
+    await stop();
+    expect(executions).toBe(0);
+    expect(f.control.hasLiveReviewClaim(claimed!.id, claimed!.claimToken!)).toBe(false);
+    expect(
+      f.controlDb.sqlite
+        .query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_jobs WHERE id = ?")
+        .get(queued.id),
+    ).toEqual({ state: "FAILED", error: "runtime_recovery" });
+    expect(f.control.claimNextReviewJob()).toBeNull();
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker periodically terminalizes an expired interrupted claim without a restart", async () => {
+  const f = fixture();
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    reviewPollIntervalMs: 1_000,
+    leaseReconciliationIntervalMs: 2,
+  });
+  try {
+    await stop.startupReady;
+    const queued = enqueue(f.control);
+    const claimed = f.control.claimNextReviewJob();
+    expect(claimed?.id).toBe(queued.id);
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", queued.id);
+    await until(
+      () =>
+        f.controlDb.sqlite
+          .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
+          .get(queued.id)?.state === "FAILED",
+    );
+    expect(executions).toBe(0);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("immediate shutdown drains startup without claiming queued work", async () => {
+  const f = fixture();
+  enqueue(f.control);
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    reviewPollIntervalMs: 1,
+  });
+  try {
+    await stop();
+    await stop.startupReady;
+    expect(executions).toBe(0);
+    expect(f.control.dashboardStatus().jobs).toContainEqual(expect.objectContaining({ state: "QUEUED" }));
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("startup reconciliation failure cannot claim work, and shutdown drains startup", async () => {
+  const f = fixture();
+  enqueue(f.control);
+  let executions = 0;
+  f.worker.reconcileExpiredLeases = () => {
+    throw new Error("storage unavailable");
+  };
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    diagnose: () => {},
+    reviewPollIntervalMs: 2,
+  });
+  try {
+    expect(executions).toBe(0);
+    await expect(stop.startupReady).rejects.toThrow("storage unavailable");
+    await Bun.sleep(10);
+    expect(executions).toBe(0);
+    expect(f.control.dashboardStatus().concurrency.active).toBe(0);
+    await stop();
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});

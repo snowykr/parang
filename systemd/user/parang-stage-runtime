@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+  control|worker) role=$1 ;;
+  *) printf '%s\n' 'Usage: parang-stage-runtime control|worker' >&2; exit 2 ;;
+esac
+source_root=${PARANG_SOURCE_ROOT:-"$HOME/coding/parang"}
+runtime_root=${PARANG_RUNTIME_ROOT:-"$HOME/.local/share/parang/runtime"}
+bun_source=${PARANG_BUN_SOURCE:-"$HOME/.bun/bin/bun"}
+role_root="$runtime_root/$role"
+current="$role_root/current"
+umask 077
+mkdir -p "$role_root"
+staging=$(mktemp -d "$role_root/.stage.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$staging/app" "$staging/bin"
+cp "$bun_source" "$staging/bin/bun"
+cp -a "$source_root/src" "$source_root/node_modules" "$staging/app/"
+cp "$source_root/package.json" "$source_root/bun.lock" "$source_root/tsconfig.json" "$source_root/biome.json" "$staging/app/"
+git -C "$source_root" rev-parse HEAD > "$staging/REVISION"
+# ExecStartPre runs after this role's previous cgroup has stopped. Never replace
+# the sibling role's runtime: its modules and executable may still be in use.
+rm -rf "$current"
+mv "$staging" "$current"
+trap - EXIT HUP INT TERM

@@ -1,0 +1,44 @@
+[Unit]
+Description=Parang PR monitoring and web control plane
+Documentation=https://github.com/snowykr/parang
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=parang
+Group=parang
+WorkingDirectory=/opt/parang
+EnvironmentFile=/etc/parang/parang.env
+Environment=PARANG_CONFIG_PATH=/etc/parang/config.toml
+ExecStart=/usr/bin/bun run src/cli/bin.ts daemon
+Restart=on-failure
+RestartSec=5s
+# Stopping this service leaves the independent review worker running.
+TimeoutStopSec=90s
+MemoryHigh=2G
+MemoryMax=3G
+TasksMax=256
+LimitNOFILE=8192
+OOMPolicy=stop
+UMask=0077
+StateDirectory=parang
+StateDirectoryMode=0700
+RuntimeDirectory=parang
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=clone clone3 unshare mount umount2
+
+[Install]
+WantedBy=multi-user.target

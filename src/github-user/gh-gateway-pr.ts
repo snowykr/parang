@@ -1,0 +1,833 @@
+import {
+  assertHeadSha,
+  assertPullRequestRef,
+  repositorySlug,
+  type CommandResult,
+  type PullRequestRef,
+  type RepositoryRef,
+} from "./types.js";
+import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
+import type {
+  OpenPullRequest,
+  PullRequestCheck,
+  PullRequestData,
+  PullRequestReview,
+  PullRequestReviewRequest,
+} from "./gh-gateway.js";
+import {
+  CoherentPullRequestObservationError,
+  createDescriptionObservationV1,
+  type DescriptionObservationV1,
+} from "./pr-intent.js";
+import { classifyGhError } from "./rate-limit.js";
+
+type Run = (args: readonly string[]) => Promise<CommandResult>;
+export type ObservePullRequestChecks = (
+  pr: PullRequestRef,
+  expectedHeadSha: string,
+) => Promise<readonly PullRequestCheck[]>;
+
+export type CoherentPullRequestObservation = Readonly<{
+  readonly pullRequest: PullRequestData;
+  readonly checks: readonly PullRequestCheck[];
+  readonly description: DescriptionObservationV1;
+}>;
+
+const ROLLUP_PAGE_SIZE = 100;
+const ROLLUP_PAGE_LIMIT = 10;
+const CHECK_RUN_PAGE_SIZE = 100;
+// GitHub returns at most 100 runs per page. Keep REST observation bounded at
+// the same maintained 1,000-item ceiling as the explicit GraphQL rollup.
+const CHECK_RUN_PAGE_LIMIT = 10;
+const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
+const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
+const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
+const REVIEW_REQUEST_PROCESSING_LIMIT = 25;
+const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
+const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      headRefOid
+      commits(last:1) {
+        nodes {
+          commit {
+            id
+            oid
+            statusCheckRollup {
+              state
+              contexts(first:${ROLLUP_PAGE_SIZE}) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    completedAt
+                    detailsUrl
+                    checkSuite {
+                      workflowRun {
+                        workflow { name }
+                      }
+                    }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
+  node(id:$id) {
+    ... on Commit {
+      oid
+      statusCheckRollup {
+        state
+        contexts(first:${ROLLUP_PAGE_SIZE}, after:$after) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            __typename
+            ... on CheckRun {
+              name
+              status
+              conclusion
+              completedAt
+              detailsUrl
+              checkSuite {
+                workflowRun {
+                  workflow { name }
+                }
+              }
+            }
+            ... on StatusContext {
+              context
+              state
+              targetUrl
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+function nullableString(value: unknown, field: string): string | null {
+  if (value === undefined) return null;
+  if (value !== null && typeof value !== "string")
+    throw new Error(`gh GraphQL field ${field} must be a string or null`);
+  return value as string | null;
+}
+
+function graphQlPayload(stdout: string): Record<string, unknown> {
+  const payload = object(parseJson(stdout));
+  const classified = classifyGhError(payload);
+  if (classified) throw classified;
+  if (payload.errors !== undefined) {
+    const errors = array(payload.errors, "gh GraphQL errors must be an array");
+    if (errors.length > 0) throw new Error("gh GraphQL query returned errors");
+  }
+  return object(payload.data);
+}
+
+function nullableStringRest(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw new Error(`gh REST field ${field} must be a string or null`);
+  return value;
+}
+
+type RestCheckRunOccurrence = Readonly<{
+  readonly value: unknown;
+  readonly name: string;
+  readonly startedAt: number;
+  readonly id: number;
+}>;
+
+function restCheckRunOccurrence(value: unknown): RestCheckRunOccurrence {
+  const check = object(value);
+  const name = string(check.name, "check_run.name");
+  const id = number(check.id, "check_run.id");
+  if (id < 1) throw new Error("gh REST check_run.id must be a positive integer");
+  const startedAtValue =
+    nullableStringRest(check.started_at, "check_run.started_at") ??
+    nullableStringRest(check.created_at, "check_run.created_at");
+  if (startedAtValue === null) throw new Error("gh REST check_run.started_at or check_run.created_at must be present");
+  const startedAt = Date.parse(startedAtValue);
+  if (!Number.isFinite(startedAt)) throw new Error("gh REST check-run occurrence timestamp must be valid");
+  return { value, name, startedAt, id };
+}
+
+function latestRestCheckRunOccurrences(values: readonly unknown[]): readonly RestCheckRunOccurrence[] {
+  const latestByName = new Map<string, RestCheckRunOccurrence>();
+  for (const value of values) {
+    const occurrence = restCheckRunOccurrence(value);
+    const current = latestByName.get(occurrence.name);
+    if (
+      current === undefined ||
+      occurrence.startedAt > current.startedAt ||
+      (occurrence.startedAt === current.startedAt && occurrence.id > current.id)
+    )
+      latestByName.set(occurrence.name, occurrence);
+  }
+  return [...latestByName.values()].sort((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+  );
+}
+
+function mapRestCheckRun(value: unknown): PullRequestCheck {
+  const check = object(value);
+  const name = string(check.name, "check_run.name");
+  const status = string(check.status, "check_run.status").toUpperCase();
+  const conclusionValue = nullableStringRest(check.conclusion, "check_run.conclusion");
+  const conclusion = conclusionValue?.toUpperCase();
+  const link =
+    nullableStringRest(check.details_url, "check_run.details_url") ??
+    nullableStringRest(check.html_url, "check_run.html_url");
+  const app = check.app === null || check.app === undefined ? null : object(check.app);
+  const workflow = app === null ? null : nullableStringRest(app.name, "check_run.app.name");
+  const output = check.output === null || check.output === undefined ? undefined : object(check.output);
+  const needsHuman =
+    output !== undefined &&
+    [
+      nullableStringRest(output.title, "check_run.output.title"),
+      nullableStringRest(output.summary, "check_run.output.summary"),
+      nullableStringRest(output.text, "check_run.output.text"),
+    ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
+  const humanMarker = needsHuman ? { needsHuman: true as const } : {};
+  if (status === "COMPLETED") {
+    if (conclusion === undefined) throw new Error("gh REST check_run.conclusion must be present for completed checks");
+    if (conclusion === "SUCCESS")
+      return { name, state: conclusion, bucket: "pass", link, workflow, running: false, ...humanMarker };
+    if (["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "ACTION_REQUIRED"].includes(conclusion))
+      return { name, state: conclusion, bucket: "fail", link, workflow, running: false, ...humanMarker };
+    if (["SKIPPED", "NEUTRAL"].includes(conclusion))
+      return { name, state: conclusion, bucket: "skipping", link, workflow, running: false, ...humanMarker };
+    if (["CANCELLED", "STALE"].includes(conclusion))
+      return { name, state: conclusion, bucket: "cancel", link, workflow, running: false, ...humanMarker };
+    throw new Error(`Unsupported REST check-run conclusion ${conclusion}`);
+  }
+  if (["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(status))
+    return { name, state: status, bucket: "pending", link, workflow, running: true, ...humanMarker };
+  if (status === "IN_PROGRESS")
+    return { name, state: status, bucket: "pending", link, workflow, running: true, ...humanMarker };
+  throw new Error(`Unsupported REST check-run status ${status}`);
+}
+
+/** Bounded REST check-runs truth for one exact pull-request head. */
+export async function getPullRequestRestChecks(
+  run: Run,
+  pr: PullRequestRef,
+  headSha?: string,
+): Promise<readonly PullRequestCheck[]> {
+  assertPullRequestRef(pr);
+  const pullRequest = await getPullRequest(run, pr);
+  const expectedHead = headSha ?? pullRequest.headRefOid;
+  assertHeadSha(expectedHead);
+  if (pullRequest.headRefOid.toLowerCase() !== expectedHead.toLowerCase())
+    throw new Error("Pull request head does not match the requested exact SHA");
+  const values: unknown[] = [];
+  let totalCount: number | undefined;
+  for (let page = 1; page <= CHECK_RUN_PAGE_LIMIT; page += 1) {
+    const payload = object(
+      parseJson(
+        (
+          await run([
+            "api",
+            `repos/${repositorySlug(pr)}/commits/${expectedHead}/check-runs?per_page=${CHECK_RUN_PAGE_SIZE}&page=${page}`,
+            "--method",
+            "GET",
+          ])
+        ).stdout,
+      ),
+    );
+    const pageRuns = array(payload.check_runs, "gh REST check-runs check_runs must be an array");
+    if (pageRuns.length > CHECK_RUN_PAGE_SIZE)
+      throw new Error("gh REST check-runs page exceeds the supported page size");
+    const pageTotal = number(payload.total_count, "check-runs.total_count");
+    if (totalCount === undefined) totalCount = pageTotal;
+    else if (pageTotal !== totalCount) throw new Error("gh REST check-runs total_count changed during pagination");
+    if (totalCount > CHECK_RUN_PAGE_SIZE * CHECK_RUN_PAGE_LIMIT)
+      throw new Error("gh REST check-runs exceed the supported page limit");
+    values.push(...pageRuns);
+    if (values.length >= totalCount) break;
+    if (page === CHECK_RUN_PAGE_LIMIT)
+      throw new Error("gh REST check-runs pagination exceeded the supported page limit");
+  }
+  if (totalCount === undefined || values.length < totalCount)
+    throw new Error("gh REST check-runs response was incomplete");
+  const occurrences = latestRestCheckRunOccurrences(values);
+  const confirmed = await getPullRequest(run, pr);
+  if (
+    confirmed.headRefOid.toLowerCase() !== expectedHead.toLowerCase() ||
+    confirmed.baseRefOid.toLowerCase() !== pullRequest.baseRefOid.toLowerCase()
+  )
+    throw new Error("Pull request head or base changed while observing CI");
+  return Promise.all(
+    occurrences.map(async ({ value }) => {
+      const mapped = mapRestCheckRun(value);
+      if (mapped.needsHuman === true || mapped.bucket !== "fail") return mapped;
+      const check = object(value);
+      const output = check.output === null || check.output === undefined ? undefined : object(check.output);
+      const annotationsCount =
+        output === undefined || output.annotations_count === undefined
+          ? 0
+          : number(output.annotations_count, "check_run.output.annotations_count");
+      if (annotationsCount === 0) return mapped;
+      if (annotationsCount > 1_000) throw new Error("check-run annotations exceed the supported limit");
+      const id = number(check.id, "check_run.id");
+      const annotations: unknown[] = [];
+      for (let page = 1; annotations.length < annotationsCount; page += 1) {
+        if (page > 10) throw new Error("check-run annotation pagination exceeded the supported limit");
+        const pageValues = array(
+          parseJson(
+            (
+              await run([
+                "api",
+                `repos/${repositorySlug(pr)}/check-runs/${id}/annotations?per_page=100&page=${page}`,
+                "--method",
+                "GET",
+              ])
+            ).stdout,
+          ),
+          "gh check-run annotations must be an array",
+        );
+        annotations.push(...pageValues);
+        if (pageValues.length < 100) break;
+      }
+      if (annotations.length < annotationsCount) throw new Error("check-run annotations response was incomplete");
+      const humanBlocked = annotations.some((value) => {
+        const annotation = object(value);
+        return [
+          nullableStringRest(annotation.title, "check_run.annotation.title"),
+          nullableStringRest(annotation.message, "check_run.annotation.message"),
+          nullableStringRest(annotation.raw_details, "check_run.annotation.raw_details"),
+        ].some((part) => part !== null && /\bneeds-human\b/i.test(part.slice(0, 131_072)));
+      });
+      return humanBlocked ? { ...mapped, needsHuman: true as const } : mapped;
+    }),
+  );
+}
+
+function rollupPage(value: unknown): {
+  readonly nodes: readonly unknown[];
+  readonly hasNextPage: boolean;
+  readonly endCursor: string | null;
+} {
+  const contexts = object(value);
+  const nodes = array(contexts.nodes, "gh GraphQL status-check rollup nodes must be an array");
+  const pageInfo = object(contexts.pageInfo);
+  const hasNextPage = pageInfo.hasNextPage;
+  if (typeof hasNextPage !== "boolean")
+    throw new Error("gh GraphQL status-check rollup pageInfo.hasNextPage must be a boolean");
+  const endCursor = nullableString(pageInfo.endCursor, "status-check rollup pageInfo.endCursor");
+  return { nodes, hasNextPage, endCursor };
+}
+
+function workflowName(checkSuite: unknown): string | null {
+  if (checkSuite === null || checkSuite === undefined) return null;
+  const suite = object(checkSuite);
+  if (suite.workflowRun === null || suite.workflowRun === undefined) return null;
+  const workflowRun = object(suite.workflowRun);
+  if (workflowRun.workflow === null || workflowRun.workflow === undefined) return null;
+  return string(object(workflowRun.workflow).name, "checkSuite.workflowRun.workflow.name");
+}
+
+function mapRollupContext(value: unknown): PullRequestCheck {
+  const context = object(value);
+  const typeName = string(context.__typename, "status-check rollup context.__typename");
+  if (typeName === "CheckRun") {
+    const name = string(context.name, "CheckRun.name");
+    const status = string(context.status, "CheckRun.status").toUpperCase();
+    const conclusionValue = nullableString(context.conclusion, "CheckRun.conclusion");
+    const conclusion = conclusionValue?.toUpperCase();
+    nullableString(context.completedAt, "CheckRun.completedAt");
+    const detailsUrl = nullableString(context.detailsUrl, "CheckRun.detailsUrl");
+    const workflow = workflowName(context.checkSuite);
+    if (status === "COMPLETED") {
+      if (conclusion === undefined)
+        throw new Error("gh GraphQL field CheckRun.conclusion must be a string for a completed check");
+      if (
+        conclusion === "FAILURE" ||
+        conclusion === "STARTUP_FAILURE" ||
+        conclusion === "TIMED_OUT" ||
+        conclusion === "ACTION_REQUIRED"
+      ) {
+        return { name, state: conclusion, bucket: "fail", link: detailsUrl, workflow, running: false };
+      }
+      if (conclusion === "SUCCESS")
+        return { name, state: conclusion, bucket: "pass", link: detailsUrl, workflow, running: false };
+      if (conclusion === "SKIPPED" || conclusion === "NEUTRAL")
+        return { name, state: conclusion, bucket: "skipping", link: detailsUrl, workflow, running: false };
+      if (conclusion === "CANCELLED" || conclusion === "STALE")
+        return { name, state: conclusion, bucket: "cancel", link: detailsUrl, workflow, running: false };
+      throw new Error(`Unsupported CheckRun conclusion ${conclusion}`);
+    }
+    if (status === "QUEUED" || status === "WAITING" || status === "PENDING" || status === "REQUESTED") {
+      return { name, state: status, bucket: "pending", link: detailsUrl, workflow, running: true };
+    }
+    if (status === "IN_PROGRESS")
+      return { name, state: status, bucket: "pending", link: detailsUrl, workflow, running: true };
+    throw new Error(`Unsupported CheckRun status ${status}`);
+  }
+  if (typeName === "StatusContext") {
+    const name = string(context.context, "StatusContext.context");
+    const state = string(context.state, "StatusContext.state").toUpperCase();
+    const link = nullableString(context.targetUrl, "StatusContext.targetUrl");
+    if (state === "SUCCESS") return { name, state, bucket: "pass", link, workflow: null, running: false };
+    if (state === "FAILURE" || state === "ERROR")
+      return { name, state, bucket: "fail", link, workflow: null, running: false };
+    if (state === "PENDING" || state === "EXPECTED")
+      return { name, state, bucket: "pending", link, workflow: null, running: true };
+    throw new Error(`Unsupported StatusContext state ${state}`);
+  }
+  throw new Error(`Unsupported status-check rollup context type ${typeName}`);
+}
+export async function listReviewRequestedPullRequests(
+  run: Run,
+  repository: RepositoryRef,
+): Promise<readonly OpenPullRequest[]> {
+  const values: unknown[] = [];
+  for (let page = 1; page <= OPEN_PULL_REQUEST_PAGE_LIMIT; page += 1) {
+    const pageValues = array(
+      parseJson(
+        (
+          await run([
+            "api",
+            `repos/${repositorySlug(repository)}/pulls?state=open&per_page=${OPEN_PULL_REQUEST_PAGE_SIZE}&page=${page}`,
+            "--method",
+            "GET",
+          ])
+        ).stdout,
+      ),
+      "gh REST open pull requests JSON must be an array",
+    );
+    if (pageValues.length > OPEN_PULL_REQUEST_PAGE_SIZE)
+      throw new Error("gh REST open pull requests page exceeds the supported page size");
+    if (values.length + pageValues.length > OPEN_PULL_REQUEST_ITEM_LIMIT)
+      throw new Error("gh REST open pull requests exceed the supported item limit");
+    values.push(...pageValues);
+    if (pageValues.length < OPEN_PULL_REQUEST_PAGE_SIZE) break;
+    if (page === OPEN_PULL_REQUEST_PAGE_LIMIT)
+      throw new Error("gh REST open pull requests pagination exceeded the supported page limit");
+  }
+  const pullRequests = new Map<number, OpenPullRequest>();
+  for (const entry of values) {
+    const pull = object(entry);
+    const requested =
+      pull.requested_reviewers === undefined || pull.requested_reviewers === null
+        ? []
+        : array(pull.requested_reviewers, "gh REST pull request requested_reviewers must be an array");
+    const requestedTeams =
+      pull.requested_teams === undefined || pull.requested_teams === null
+        ? []
+        : array(pull.requested_teams, "gh REST pull request requested_teams must be an array");
+    if (requested.length === 0 && requestedTeams.length === 0) continue;
+    const head = object(pull.head);
+    const base = object(pull.base);
+    const current = {
+      number: number(pull.number, "number"),
+      headSha: string(head.sha, "pull.head.sha"),
+      baseSha: string(base.sha, "pull.base.sha"),
+      requestedReviewers: requested.map((entry) => string(object(entry).login, "requested_reviewers.login")),
+    };
+    if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
+    assertHeadSha(current.headSha);
+    assertHeadSha(current.baseSha);
+    const previous = pullRequests.get(current.number);
+    if (previous !== undefined && (previous.headSha !== current.headSha || previous.baseSha !== current.baseSha)) {
+      throw new Error("Duplicate open pull request has conflicting exact SHAs");
+    }
+    pullRequests.set(current.number, current);
+  }
+  return [...pullRequests.values()].slice(0, REVIEW_REQUEST_PROCESSING_LIMIT);
+}
+
+/** Lists open pull requests already reviewed by the authenticated account. */
+export async function listReviewedByMePullRequests(
+  run: Run,
+  repository: RepositoryRef,
+): Promise<readonly OpenPullRequest[]> {
+  const values = parseJson(
+    (
+      await run([
+        "pr",
+        "list",
+        "--repo",
+        repositorySlug(repository),
+        "--state",
+        "open",
+        "--search",
+        "reviewed-by:@me",
+        "--limit",
+        "25",
+        "--json",
+        "number,headRefOid,baseRefOid",
+      ])
+    ).stdout,
+  );
+  if (!Array.isArray(values)) throw new Error("gh reviewed-by pull requests JSON must be an array");
+  const pullRequests = new Map<number, OpenPullRequest>();
+  for (const entry of values) {
+    const pull = object(entry);
+    const current = {
+      number: number(pull.number, "number"),
+      headSha: string(pull.headRefOid, "headRefOid"),
+      baseSha: string(pull.baseRefOid, "baseRefOid"),
+    };
+    if (current.number < 1) throw new Error("gh JSON field number must be a positive integer");
+    assertHeadSha(current.headSha);
+    assertHeadSha(current.baseSha);
+    const previous = pullRequests.get(current.number);
+    if (previous !== undefined && (previous.headSha !== current.headSha || previous.baseSha !== current.baseSha)) {
+      throw new Error("Duplicate open pull request has conflicting exact SHAs");
+    }
+    pullRequests.set(current.number, current);
+  }
+  return [...pullRequests.values()];
+}
+
+export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<PullRequestData> {
+  assertPullRequestRef(pr);
+  const result = await run([
+    "pr",
+    "view",
+    String(pr.number),
+    "--repo",
+    repositorySlug(pr),
+    "--json",
+    "number,author,reviewRequests,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
+  ]);
+  const value = object(parseJson(result.stdout));
+  const requestedReviewers: string[] = [];
+  for (const entry of array(value.reviewRequests, "gh PR reviewRequests must be an array")) {
+    const reviewer = object(entry);
+    const typeName = string(reviewer.__typename, "reviewRequests.__typename");
+    if (typeName === "User") {
+      const login = string(reviewer.login, "reviewRequests.login");
+      if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login)) throw new Error("Invalid gh PR reviewRequests.login");
+      requestedReviewers.push(login);
+    } else if (typeName === "Team") {
+      const slug = string(reviewer.slug, "reviewRequests.slug");
+      if (slug.length === 0 || /\s/.test(slug)) throw new Error("Invalid gh PR reviewRequests.slug");
+    } else {
+      throw new Error(`Unsupported PR reviewRequests type ${typeName}`);
+    }
+  }
+  return {
+    number: number(value.number, "number"),
+    authorLogin: string(object(value.author).login, "author.login"),
+    requestedReviewers,
+    headRefOid: string(value.headRefOid, "headRefOid"),
+    baseRefOid: string(value.baseRefOid, "baseRefOid"),
+    baseRefName: string(value.baseRefName, "baseRefName"),
+    title: string(value.title, "title"),
+    body: string(value.body, "body"),
+    state: string(value.state, "state"),
+    isDraft: boolean(value.isDraft, "isDraft"),
+    mergeable: string(value.mergeable, "mergeable"),
+  };
+}
+
+function descriptionObservation(pullRequest: PullRequestData): DescriptionObservationV1 {
+  if (typeof pullRequest.title !== "string" || typeof pullRequest.body !== "string") {
+    throw new Error("Pull request title and body are required for coherent observation");
+  }
+  return createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+}
+
+/**
+ * Reads one PR before CI, pins CI to the expected head, then re-reads the PR
+ * and accepts the checks only when every host-owned freshness field remains
+ * unchanged.  The check observer is injected so callers retain their
+ * configured REST or explicit GraphQL source.
+ */
+export async function getCoherentPullRequestObservation(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha: string,
+  observeChecks: ObservePullRequestChecks,
+): Promise<CoherentPullRequestObservation> {
+  assertPullRequestRef(pr);
+  assertHeadSha(expectedHeadSha);
+  if (typeof observeChecks !== "function") throw new TypeError("A pull request check observer is required");
+
+  const before = await getPullRequest(run, pr);
+  const expectedHead = expectedHeadSha.toLowerCase();
+  if (before.headRefOid.toLowerCase() !== expectedHead) {
+    throw new CoherentPullRequestObservationError("expected_head_mismatch");
+  }
+  const description = descriptionObservation(before);
+  const checks = await observeChecks(pr, expectedHeadSha);
+  const after = await getPullRequest(run, pr);
+
+  if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {
+    throw new CoherentPullRequestObservationError("head_drift");
+  }
+  if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase()) {
+    throw new CoherentPullRequestObservationError("base_drift");
+  }
+  if (after.state !== before.state) {
+    throw new CoherentPullRequestObservationError("state_drift");
+  }
+  if (after.isDraft !== before.isDraft) {
+    throw new CoherentPullRequestObservationError("draft_drift");
+  }
+  let afterDescription: DescriptionObservationV1;
+  try {
+    afterDescription = descriptionObservation(after);
+  } catch {
+    throw new CoherentPullRequestObservationError("description_drift");
+  }
+  if (afterDescription.observedDescriptionDigest !== description.observedDescriptionDigest) {
+    throw new CoherentPullRequestObservationError("description_drift");
+  }
+
+  return Object.freeze({
+    pullRequest: after,
+    checks: Object.freeze([...checks]),
+    description,
+  });
+}
+
+export async function getPullRequestCommitMessages(run: Run, pr: PullRequestRef): Promise<readonly string[]> {
+  assertPullRequestRef(pr);
+  const slug = repositorySlug(pr);
+  const pull = object(parseJson((await run(["api", `repos/${slug}/pulls/${pr.number}`, "--method", "GET"])).stdout));
+  if (number(pull.commits, "commits") > 250)
+    throw new Error("Pull request commit history exceeds GitHub's 250-commit API limit");
+  const values = slurpedPaginatedArray(
+    (
+      await run([
+        "api",
+        `repos/${slug}/pulls/${pr.number}/commits?per_page=100`,
+        "--method",
+        "GET",
+        "--paginate",
+        "--slurp",
+      ])
+    ).stdout,
+    "gh pull request commits JSON must be a slurped array",
+  );
+  return values.map((entry) => string(object(object(entry).commit).message, "commit.message"));
+}
+
+export async function getPullRequestCommitShas(run: Run, pr: PullRequestRef): Promise<readonly string[]> {
+  assertPullRequestRef(pr);
+  const slug = repositorySlug(pr);
+  const pull = object(parseJson((await run(["api", `repos/${slug}/pulls/${pr.number}`, "--method", "GET"])).stdout));
+  if (number(pull.commits, "commits") > 250)
+    throw new Error("Pull request commit history exceeds GitHub's 250-commit API limit");
+  const values = slurpedPaginatedArray(
+    (
+      await run([
+        "api",
+        `repos/${slug}/pulls/${pr.number}/commits?per_page=100`,
+        "--method",
+        "GET",
+        "--paginate",
+        "--slurp",
+      ])
+    ).stdout,
+    "gh pull request commits JSON must be a slurped array",
+  );
+  const shas = values.map((entry) => {
+    const sha = string(object(entry).sha, "sha");
+    assertHeadSha(sha);
+    return sha;
+  });
+  if (shas.length === 0) throw new Error("Pull request commit history is empty");
+  return shas;
+}
+
+export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promise<readonly PullRequestReview[]> {
+  assertPullRequestRef(pr);
+  const values = slurpedPaginatedArray(
+    (
+      await run([
+        "api",
+        `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews?per_page=100`,
+        "--method",
+        "GET",
+        "--paginate",
+        "--slurp",
+      ])
+    ).stdout,
+    "gh pull request reviews JSON must be a slurped array",
+  );
+  if (values.length > REVIEW_AUTHORITY_HISTORY_LIMIT)
+    throw new Error("Pull request review history exceeds the supported limit");
+  return values.map((entry) => {
+    const review = object(entry);
+    return {
+      id: number(review.id, "id"),
+      state: string(review.state, "state"),
+      commitId: string(review.commit_id, "commit_id"),
+      login: string(object(review.user).login, "user.login"),
+      submittedAt: string(review.submitted_at, "submitted_at"),
+      ...(typeof review.body === "string" ? { body: review.body } : {}),
+    };
+  });
+}
+
+/** Returns durable review-request events, including requests made after a prior review. */
+export async function getPullRequestReviewRequests(
+  run: Run,
+  pr: PullRequestRef,
+): Promise<readonly PullRequestReviewRequest[]> {
+  assertPullRequestRef(pr);
+  const values = slurpedPaginatedArray(
+    (
+      await run([
+        "api",
+        `repos/${repositorySlug(pr)}/issues/${pr.number}/timeline?per_page=100`,
+        "--method",
+        "GET",
+        "--paginate",
+        "--slurp",
+      ])
+    ).stdout,
+    "gh review-request timeline must be a slurped array",
+  );
+  const requests = values.flatMap((entry) => {
+    const event = object(entry);
+    if (event.event !== "review_requested") return [];
+    const requested = event.requested_reviewer;
+    if (requested === null || typeof requested !== "object" || Array.isArray(requested)) return [];
+    return [
+      {
+        login: string((requested as Record<string, unknown>).login, "requested_reviewer.login"),
+        requestedAt: string(event.created_at, "created_at"),
+      },
+    ];
+  });
+  if (requests.length > REVIEW_AUTHORITY_HISTORY_LIMIT)
+    throw new Error("Pull request review-request history exceeds the supported limit");
+  return requests;
+}
+
+/** Explicit opt-in GraphQL exception path. Routine callers must use REST. */
+export async function getPullRequestGraphQlChecks(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha?: string,
+): Promise<readonly PullRequestCheck[]> {
+  assertPullRequestRef(pr);
+  const first = graphQlPayload(
+    (
+      await run([
+        "api",
+        "graphql",
+        "-F",
+        `owner=${pr.owner}`,
+        "-F",
+        `name=${pr.repo}`,
+        "-F",
+        `number=${pr.number}`,
+        "-f",
+        `query=${ROLLUP_QUERY}`,
+      ])
+    ).stdout,
+  );
+  const repository = object(first.repository);
+  const pullRequest = object(repository.pullRequest);
+  const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
+  assertHeadSha(headRefOid);
+  if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
+    throw new Error("Pull request head does not match the requested exact SHA");
+  const commits = object(pullRequest.commits);
+  const commitNodes = array(commits.nodes, "gh GraphQL pull request commits.nodes must be an array");
+  if (commitNodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
+  const commit = object(object(commitNodes[0]).commit);
+  const commitId = string(commit.id, "commit.id");
+  const commitOid = string(commit.oid, "commit.oid").toLowerCase();
+  assertHeadSha(commitOid);
+  if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  const rollup = commit.statusCheckRollup;
+  if (rollup === null) return [];
+  let page = rollupPage(object(rollup).contexts);
+  const contexts = [...page.nodes];
+  let pages = 1;
+  while (page.hasNextPage) {
+    if (pages >= ROLLUP_PAGE_LIMIT) throw new Error("gh GraphQL status-check rollup exceeds the supported page limit");
+    if (page.endCursor === null || page.endCursor.length === 0)
+      throw new Error("gh GraphQL status-check rollup pagination cursor is missing");
+    const next = graphQlPayload(
+      (
+        await run([
+          "api",
+          "graphql",
+          "-F",
+          `id=${commitId}`,
+          "-F",
+          `after=${page.endCursor}`,
+          "-f",
+          `query=${ROLLUP_PAGE_QUERY}`,
+        ])
+      ).stdout,
+    );
+    const node = next.node;
+    if (node === null) throw new Error("gh GraphQL status-check rollup commit node is missing");
+    const nextCommit = object(node);
+    const nextOid = string(nextCommit.oid, "commit.oid").toLowerCase();
+    if (nextOid !== commitOid) throw new Error("gh GraphQL status-check rollup commit changed during pagination");
+    const nextRollup = nextCommit.statusCheckRollup;
+    if (nextRollup === null) throw new Error("gh GraphQL status-check rollup disappeared during pagination");
+    page = rollupPage(object(nextRollup).contexts);
+    contexts.push(...page.nodes);
+    pages += 1;
+  }
+  return contexts.map(mapRollupContext);
+}
+
+/** Routine CI observation always uses bounded REST check-runs. */
+export async function getPullRequestChecks(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha?: string,
+): Promise<readonly PullRequestCheck[]> {
+  return getPullRequestRestChecks(run, pr, expectedHeadSha);
+}
+
+export interface PullRequestHeadObservation {
+  readonly number: number;
+  readonly headRefOid: string;
+  readonly baseRefOid: string;
+  readonly state: string;
+  readonly isDraft: boolean;
+}
+
+/** Lightweight exact-head revalidation using REST pull-request reads. */
+export async function getPullRequestHeads(
+  run: Run,
+  repository: RepositoryRef,
+  numbers: readonly number[],
+): Promise<ReadonlyMap<number, PullRequestHeadObservation>> {
+  if (!numbers.every((numberValue) => Number.isSafeInteger(numberValue) && numberValue > 0))
+    throw new TypeError("Pull request numbers must be positive safe integers");
+  const unique = [...new Set(numbers)];
+  const result = new Map<number, PullRequestHeadObservation>();
+  for (const numberValue of unique) {
+    const pullRequest = await getPullRequest(run, {
+      owner: repository.owner,
+      repo: repository.repo,
+      number: numberValue,
+    });
+    const headRefOid = pullRequest.headRefOid.toLowerCase();
+    assertHeadSha(headRefOid);
+    result.set(numberValue, {
+      number: numberValue,
+      headRefOid,
+      baseRefOid: pullRequest.baseRefOid,
+      state: pullRequest.state,
+      isDraft: pullRequest.isDraft,
+    });
+  }
+  return result;
+}

@@ -1,0 +1,53 @@
+import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+
+export interface PolicyRepositoryIdentityV1 {
+  readonly id: string;
+  readonly provider: string;
+  readonly externalId: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly defaultBranch: string;
+  readonly enabled?: boolean;
+  /** Transport acceleration is intentionally excluded from review identity. */
+  readonly useWebhook?: boolean;
+  readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
+  readonly requirePassedCi?: boolean;
+  readonly requiredCiChecks?: readonly string[];
+  readonly commentOnSelfReview?: boolean;
+}
+
+export interface PolicyProviderIdentityV1 {
+  readonly github?: Readonly<{ readonly apiUrl?: string }>;
+}
+
+/** Computes the durable identity from repository configuration and the single-turn review policy. */
+export function policyReviewConfigId(
+  repository: PolicyRepositoryIdentityV1,
+  providers: PolicyProviderIdentityV1 = {},
+): string {
+  const providerConfig = providers.github === undefined ? {} : { github: providers.github };
+  const policyBinding = gjcReviewPolicyBinding();
+  return sha256Hex(
+    canonicalizeJson({
+      repository: {
+        id: repository.id,
+        provider: repository.provider,
+        externalId: repository.externalId,
+        owner: repository.owner,
+        name: repository.name,
+        defaultBranch: repository.defaultBranch,
+        enabled: repository.enabled !== false,
+        requirePassedCi: repository.requirePassedCi !== false,
+        requiredCiChecks: repository.requiredCiChecks ?? [],
+        commentOnSelfReview: repository.commentOnSelfReview !== false,
+        ciSource: repository.ciSource ?? "rest_check_runs",
+      },
+      providers: providerConfig,
+      reviewPolicy: {
+        policyBinding,
+        policyBindingDigest: gjcReviewPolicyDigest(),
+      },
+    } as unknown as JsonValue),
+  );
+}
