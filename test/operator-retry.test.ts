@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
@@ -159,8 +159,17 @@ test("ordinary manual submission does not release an operator stop", async () =>
 test("hiding a stopped card persists without releasing Stop or changing review history", async () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-stop-hide-"));
   const path = join(directory, "state.sqlite");
-  const f = await fixture(path);
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
   try {
+    // Test durable card writes, not the fsync cost of every historical migration.
+    // The fixture and every assertion below still use the real file-backed DB.
+    const schema = new ParangDatabase(":memory:");
+    try {
+      writeFileSync(path, schema.sqlite.serialize());
+    } finally {
+      schema.close();
+    }
+    f = await fixture(path);
     const stop = f.repositories.getOperatorStoppedReview(f.claimed.id)!;
     const jobs = f.database.sqlite.query("SELECT * FROM review_jobs").all();
     const runs = f.database.sqlite.query("SELECT * FROM review_runs").all();
@@ -195,7 +204,7 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED", headSha: "c".repeat(40) }]);
     expect(f.repositories.dismissStoppedCard(f.claimed.id, stop.stopToken)).toBe("conflict");
   } finally {
-    f.database.close();
+    f?.database.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });
