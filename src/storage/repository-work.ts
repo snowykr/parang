@@ -16,6 +16,7 @@ import type {
   CompletedReviewState,
   DashboardCard,
   DashboardCompletedCard,
+  DashboardInactiveCard,
   DashboardQueuedCard,
   DashboardStatus,
   DismissCompletedCardOutcome,
@@ -366,6 +367,7 @@ export const MERGED_WITHOUT_FIX_TAG = "MERGED WITHOUT FIX" as const;
 export const DASHBOARD_STOP_REASONS = ["cancelled_by_dashboard", "cancelled_by_chat"] as const;
 const OPERATOR_STOP_EVENT = "review.operator_stopped" as const;
 const OPERATOR_STOP_RELEASE_EVENT = "review.operator_stop_released" as const;
+const STOPPED_CARD_DISMISSED_EVENT = "dashboard.stopped_card_dismissed" as const;
 export const MAX_DASHBOARD_CONCURRENCY = 32;
 /** Maximum number of queued/running jobs inspected during one request reconciliation turn. */
 export const REVIEW_REQUEST_RECONCILIATION_LIMIT = 200;
@@ -1807,6 +1809,40 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.activeOperatorStops().find((stop) => stop.jobId === jobId);
   }
 
+  /** Hiding a stopped card never releases its PR-scoped execution stop. */
+  dismissStoppedCard(jobId: string, stopToken: string): "dismissed" | "not_found" | "conflict" {
+    return this.database.transaction(() => {
+      const job = this.database.sqlite
+        .query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ?")
+        .get(jobId);
+      if (job === null) return "not_found";
+      const stop = this.activeOperatorStopForJob(jobId);
+      if (stop === undefined || stop.stopToken !== stopToken) return "conflict";
+      const live = this.database.sqlite
+        .query<{ id: string }, [string, number]>(
+          "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('RUNNING','QUEUED') LIMIT 1",
+        )
+        .get(stop.repositoryId, stop.pullRequestNumber);
+      if (live !== null) return "conflict";
+      const key = `dashboard.stopped_card_dismissed:${stop.stopToken}`;
+      if (this.database.sqlite.query("SELECT 1 FROM audit_log WHERE reconciliation_key = ?").get(key) !== null)
+        return "dismissed";
+      this.database.sqlite
+        .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          randomUUID(),
+          stop.repositoryId,
+          STOPPED_CARD_DISMISSED_EVENT,
+          `${stop.repositoryId}:${stop.pullRequestNumber}`,
+          canonicalizeJson({ jobId, stopToken: stop.stopToken, pullRequestNumber: stop.pullRequestNumber }),
+          now(),
+          key,
+        );
+      return "dismissed";
+    });
+  }
+
   private appendOperatorStopRelease(stop: ActiveOperatorStop, timestamp: string): void {
     this.database.sqlite
       .query(
@@ -2861,7 +2897,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.error === null ? {} : { error: job.error }),
       };
     };
-    const inactiveCard = (job: DashboardCardJobRow, requestedAt?: string, operatorStopped = false): DashboardCard => ({
+    const inactiveCard = (
+      job: DashboardCardJobRow,
+      requestedAt?: string,
+      operatorStopped = false,
+    ): DashboardInactiveCard => ({
       kind: "INACTIVE",
       lane: "Inactive",
       tag:
@@ -3109,7 +3149,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         request !== undefined && sameHead(request.head_sha, job.head_sha)
           ? (request.requested_at ?? undefined)
           : undefined;
-      cards.set(key, inactiveCard(job, requestedAt, true));
+      cards.set(key, { ...inactiveCard(job, requestedAt, true), stopToken: stop.stopToken });
     }
 
     // A currently owned claim is the strongest dashboard authority.  Populate
@@ -3389,8 +3429,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         "SELECT repository_id, pull_request_number, head_sha, submitted_at, request_epoch FROM completed_review_card_dismissals",
       )
       .all();
+    const dismissedStops = new Set(
+      this.database.sqlite
+        .query<{ stop_token: string }, [string]>(
+          "SELECT json_extract(detail_json, '$.stopToken') AS stop_token FROM audit_log WHERE event_type = ? AND json_valid(detail_json) = 1",
+        )
+        .all(STOPPED_CARD_DISMISSED_EVENT)
+        .map((row) => row.stop_token),
+    );
     return [...cards.values()]
       .filter((card) => {
+        if (card.kind === "INACTIVE" && card.tag === "STOPPED") {
+          const stop = activeStops.find((candidate) => candidate.jobId === card.jobId);
+          if (stop !== undefined && dismissedStops.has(stop.stopToken)) return false;
+        }
         if (card.kind !== "COMPLETED") return true;
         const dismissal = completedDismissals.find(
           (candidate) =>

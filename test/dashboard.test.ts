@@ -259,9 +259,13 @@ test("dashboard restores ordered circular card controls before the PR link", asy
   expect(renderer).toContain("'Hide completed card'");
   expect(renderer).toContain("'Hide completed card for pull request #'+String(item.pullRequestNumber)");
   expect(renderer).toContain("item.kind==='COMPLETED'&&item.lane==='Completed'");
+  expect(renderer).toContain("'Hide stopped card'");
+  expect(renderer).toContain("'Hide stopped card for pull request #'+String(item.pullRequestNumber)");
+  expect(renderer).toContain("item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken");
   expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
   expect(renderer.indexOf("topActions.append(dismiss)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
   expect(renderer.indexOf("topActions.append(hide)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
+  expect(renderer.indexOf("topActions.append(hideStopped)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
   expect(renderer).toContain("M6 6h12v12H6V6Z");
   expect(renderer).toContain("M12 5a7 7 0 1 1-6.7 5H3");
   expect(renderer).toContain("M6.4 7.8 7.8 6.4");
@@ -270,6 +274,10 @@ test("dashboard restores ordered circular card controls before the PR link", asy
   expect(renderer).not.toContain("textContent='Retry'");
   expect(renderer).not.toContain("textContent='Dismiss'");
   expect(renderer).toContain("jsonOptions({jobId:item.jobId})");
+  expect(renderer).toContain(
+    "call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}))",
+  );
+  expect(renderer).not.toContain("call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId}))");
   expect(html).toContain("jsonOptions({jobId:job.jobId})");
   expect(html).toContain(
     "jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})",
@@ -280,6 +288,173 @@ test("dashboard restores ordered circular card controls before the PR link", asy
   expect(html).toContain("state.focusReturn");
   expect(html).toContain("function openDismiss");
   expect(html).not.toContain("restart-dialog");
+});
+
+test("dashboard stopped hide requires an observed stop token and waits for durable dismissal before refreshing", async () => {
+  const html = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const rendererStart = html.indexOf("function renderTypedCard");
+  const rendererEnd = html.indexOf("function drawCards", rendererStart);
+  if (rendererStart < 0 || rendererEnd < 0) throw new Error("typed card renderer is missing");
+
+  class FakeElement {
+    className = "";
+    title = "";
+    onclick?: () => Promise<void> | void;
+    readonly childNodes: FakeElement[] = [];
+    readonly attributes = new Map<string, string>();
+    readonly classList = {
+      add: (name: string) => {
+        this.className += ` ${name}`;
+      },
+    };
+    append(...nodes: FakeElement[]): void {
+      this.childNodes.push(...nodes);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, value);
+    }
+  }
+  const calls: Array<{ path: string; options: RequestInit }> = [];
+  const observedStopToken = " stop-S1:감사 ";
+  const refreshes: boolean[] = [];
+  const errors: Array<{ text: string; error: boolean }> = [];
+  const dialogs: string[] = [];
+  let rejectDismissal = false;
+  let finishDismissal: () => void = () => {
+    throw new Error("dismissal is not pending");
+  };
+  const dismissal = new Promise<void>((resolve) => {
+    finishDismissal = resolve;
+  });
+  const render = new Function(
+    "document",
+    "redundantCardCopy",
+    "call",
+    "jsonOptions",
+    "refresh",
+    "say",
+    "message",
+    "openStop",
+    "openDismiss",
+    `${html.slice(rendererStart, rendererEnd)};return renderTypedCard;`,
+  )(
+    { createElement: () => new FakeElement(), createElementNS: () => new FakeElement() },
+    new Set(),
+    async (path: string, options: RequestInit) => {
+      calls.push({ path, options });
+      if (rejectDismissal) throw new Error("conflict");
+      await dismissal;
+    },
+    (body: unknown) => ({ method: "POST", body: JSON.stringify(body) }),
+    async (force: boolean) => {
+      refreshes.push(force);
+    },
+    (_node: unknown, text: string, error: boolean) => {
+      errors.push({ text, error });
+    },
+    {},
+    () => {
+      dialogs.push("stop");
+    },
+    () => {
+      dialogs.push("merged");
+    },
+  ) as (item: Record<string, unknown>) => FakeElement;
+  const actions = (overrides: Record<string, unknown> = {}): FakeElement[] => {
+    const card = render({
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag: "STOPPED",
+      jobId: "stopped-job",
+      stopToken: observedStopToken,
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      pullRequestUrl: "https://github.com/acme/widget/pull/7",
+      headSha: "a".repeat(40),
+      cancellable: false,
+      ...overrides,
+    });
+    const controls = card.childNodes[0]?.childNodes.find((node) => node.className === "card-top-actions");
+    if (!controls) throw new Error("card controls are missing");
+    return controls.childNodes;
+  };
+  const stopped = actions();
+  expect(stopped.map((node) => node.title)).toEqual(["Hide stopped card", "Open pull request"]);
+  const hide = stopped[0]!;
+  expect(hide.attributes.get("aria-label")).toBe("Hide stopped card for pull request #7");
+  expect(hide.className).toBe("icon-button dismiss-button");
+  expect(hide.childNodes).toHaveLength(1);
+  for (const overrides of [
+    { jobId: undefined },
+    { jobId: "" },
+    { stopToken: undefined },
+    { stopToken: null },
+    { stopToken: "" },
+    { tag: "FAILED", retryable: true },
+    { tag: "SUPERSEDED" },
+    { kind: "RUNNING", lane: "In progress", cancellable: true },
+    { kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING", tag: "CI RUNNING" }, cancellable: true },
+    { kind: "COMPLETED", lane: "Completed" },
+    { kind: "COMPLETED", mergedWithoutFix: true },
+    { kind: "REQUESTED_AWAITING_CI", lane: "Queued" },
+    { kind: "PUBLICATION_RETRYING", lane: "In progress" },
+  ]) {
+    expect(actions(overrides).some((node) => node.title === "Hide stopped card")).toBeFalse();
+  }
+
+  const newStopped = actions({ stopToken: "stop-S2" });
+  expect(newStopped.map((node) => node.title)).toEqual(["Hide stopped card", "Open pull request"]);
+  const pending = hide.onclick?.();
+  expect(calls).toEqual([
+    {
+      path: "/dashboard/api/dismiss-stopped",
+      options: {
+        method: "POST",
+        body: JSON.stringify({ jobId: "stopped-job", stopToken: observedStopToken }),
+      },
+    },
+  ]);
+  expect(refreshes).toEqual([]);
+  finishDismissal();
+  await pending;
+  expect(refreshes).toEqual([true]);
+  expect(dialogs).toEqual([]);
+  expect(errors).toEqual([]);
+
+  rejectDismissal = true;
+  await hide.onclick?.();
+  expect(refreshes).toEqual([true]);
+  expect(errors).toEqual([{ text: "conflict", error: true }]);
+  expect(dialogs).toEqual([]);
+  rejectDismissal = false;
+
+  await newStopped[0]?.onclick?.();
+  expect(calls.at(-1)).toEqual({
+    path: "/dashboard/api/dismiss-stopped",
+    options: { method: "POST", body: JSON.stringify({ jobId: "stopped-job", stopToken: "stop-S2" }) },
+  });
+  expect(refreshes).toEqual([true, true]);
+
+  const failed = actions({ tag: "FAILED", retryable: true });
+  expect(failed.map((node) => node.title)).toEqual(["Retry review", "Open pull request"]);
+  await failed[0]?.onclick?.();
+  expect(calls.at(-1)?.path).toBe("/dashboard/api/retry");
+  const completed = actions({ kind: "COMPLETED", lane: "Completed" });
+  expect(completed.map((node) => node.title)).toEqual(["Hide completed card", "Open pull request"]);
+  await completed[0]?.onclick?.();
+  expect(calls.at(-1)).toEqual({
+    path: "/dashboard/api/dismiss-completed",
+    options: {
+      method: "POST",
+      body: JSON.stringify({ repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40) }),
+    },
+  });
+  const merged = actions({ kind: "COMPLETED", mergedWithoutFix: true });
+  expect(merged.map((node) => node.title)).toEqual(["Dismiss merged review", "Open pull request"]);
+  await merged[0]?.onclick?.();
+  expect(dialogs).toEqual(["merged"]);
 });
 
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
@@ -409,6 +584,143 @@ test("dashboard completed-card dismissal enforces auth, origin, body, and outcom
       )
     ).status,
   ).toBe(405);
+});
+
+test("dashboard stopped-card dismissal enforces auth, origin, exact stop identity, methods, and outcomes", async () => {
+  const calls: Array<{ jobId: string; stopToken: string }> = [];
+  const stopIdentity = { jobId: "stopped-job", stopToken: "stop-S1" };
+  let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
+  const dashboard = handler({
+    dismissStopped: (jobId, stopToken) => {
+      calls.push({ jobId, stopToken });
+      return outcome;
+    },
+  });
+  const url = "http://localhost/dashboard/api/dismiss-stopped";
+  const request = (body: unknown, headers: Record<string, string> = {}) =>
+    new Request(url, {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  expect((await dashboard(new Request(url, { method: "POST" }))).status).toBe(401);
+  for (const authorization of ["", "Basic invalid"]) {
+    expect((await dashboard(request(stopIdentity, { authorization }))).status).toBe(401);
+  }
+  for (const origin of ["https://attacker.example", "null"]) {
+    expect((await dashboard(request(stopIdentity, { origin }))).status).toBe(403);
+  }
+  for (const body of [
+    {},
+    null,
+    [],
+    "stopped-job",
+    { jobId: stopIdentity.jobId },
+    { stopToken: stopIdentity.stopToken },
+    { ...stopIdentity, extra: true },
+    { ...stopIdentity, releaseStop: true },
+    { repositoryId: "repo", pullRequestNumber: 7, headSha: "a".repeat(40) },
+  ]) {
+    expect((await dashboard(request(body))).status).toBe(400);
+  }
+  for (const key of ["jobId", "stopToken"]) {
+    for (const value of [null, 1, true, {}, [], "", "a".repeat(257)]) {
+      expect((await dashboard(request({ ...stopIdentity, [key]: value }))).status).toBe(400);
+    }
+  }
+  for (const body of ["{", " ".repeat(16 * 1024) + JSON.stringify(stopIdentity)]) {
+    expect(
+      (
+        await dashboard(
+          new Request(url, {
+            method: "POST",
+            headers: { authorization: auth, "content-type": "application/json" },
+            body,
+          }),
+        )
+      ).status,
+    ).toBe(400);
+  }
+  expect((await dashboard(request(stopIdentity, { "content-type": "text/plain" }))).status).toBe(400);
+  expect((await dashboard(request(stopIdentity, { "content-length": "16385" }))).status).toBe(400);
+  for (const method of ["GET", "HEAD", "DELETE", "PUT", "PATCH", "OPTIONS"]) {
+    const response = await dashboard(new Request(url, { method, headers: { authorization: auth } }));
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("POST");
+  }
+  expect(calls).toEqual([]);
+
+  const validIdentities = [
+    stopIdentity,
+    stopIdentity,
+    { jobId: "j", stopToken: "s" },
+    { jobId: "a".repeat(256), stopToken: "b".repeat(256) },
+    { jobId: "stopped-job", stopToken: " stop-S1:감사 " },
+  ];
+  for (const identity of validIdentities) {
+    const response = await dashboard(request(identity, { origin: "http://localhost" }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "dismissed", ...identity });
+  }
+  for (const [result, status] of [
+    ["not_found", 404],
+    ["conflict", 409],
+  ] as const) {
+    outcome = result;
+    const response = await dashboard(request(stopIdentity));
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({ error: result });
+  }
+  expect(calls).toEqual([...validIdentities, stopIdentity, stopIdentity]);
+});
+
+test("dashboard stopped-card dismissal forwards a delayed observed token instead of the latest stop identity", async () => {
+  const calls: Array<{ jobId: string; stopToken: string }> = [];
+  let activeStopToken = "stop-S1";
+  const dashboard = handler({
+    dismissStopped: (jobId, stopToken) => {
+      calls.push({ jobId, stopToken });
+      return stopToken === activeStopToken ? "dismissed" : "conflict";
+    },
+  });
+  const request = (stopToken: string) =>
+    new Request("http://localhost/dashboard/api/dismiss-stopped", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ jobId: "stopped-job", stopToken }),
+    });
+  const delayed = request(activeStopToken);
+  activeStopToken = "stop-S2";
+
+  const staleResponse = await dashboard(delayed);
+  expect(staleResponse.status).toBe(409);
+  expect(await staleResponse.json()).toEqual({ error: "conflict" });
+  expect(calls).toEqual([{ jobId: "stopped-job", stopToken: "stop-S1" }]);
+
+  const currentResponse = await dashboard(request(activeStopToken));
+  expect(currentResponse.status).toBe(200);
+  expect(await currentResponse.json()).toEqual({
+    status: "dismissed",
+    jobId: "stopped-job",
+    stopToken: "stop-S2",
+  });
+  expect(calls).toEqual([
+    { jobId: "stopped-job", stopToken: "stop-S1" },
+    { jobId: "stopped-job", stopToken: "stop-S2" },
+  ]);
+});
+
+test("dashboard stopped-card dismissal fails closed when the adapter is unavailable", async () => {
+  const dashboard = handler();
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/dismiss-stopped", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ jobId: "stopped-job", stopToken: "stop-S1" }),
+    }),
+  );
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ error: "stopped_dismissal_adapter_unavailable" });
 });
 
 test("completed-card dismissal is local and a later review request supersedes it", () => {
@@ -1115,6 +1427,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
           pullRequestUrl: "https://github.com/acme/widget/pull/7",
           headSha: "a".repeat(40),
           jobId: "stopped",
+          stopToken: "stopped-token",
           cancellable: false,
         },
       ],
@@ -1349,7 +1662,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(11);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");

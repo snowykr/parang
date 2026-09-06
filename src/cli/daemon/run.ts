@@ -197,6 +197,7 @@ interface DashboardRepositoryApi {
     pullRequestNumber: number,
     headSha: string,
   ) => "dismissed" | "not_found" | "conflict";
+  readonly dismissStoppedCard: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
 }
 
 export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
@@ -295,6 +296,7 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
+    dismissStopped: (jobId, stopToken) => store.dismissStoppedCard(jobId, stopToken),
     concurrency: () => {
       const current = readConcurrency();
       return { target: current.target, active: current.active };

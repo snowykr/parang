@@ -683,6 +683,8 @@ export interface DashboardInactiveCard extends DashboardCardBase {
   readonly kind: "INACTIVE";
   readonly lane: "Inactive";
   readonly tag: "FAILED" | "STOPPED" | "CANCELLED";
+  /** Audit identity for hiding this observed stop, never execution authority. */
+  readonly stopToken?: string;
   readonly reason: string;
   readonly error?: string;
 }

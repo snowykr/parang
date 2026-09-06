@@ -127,7 +127,13 @@ priority, cancellation, and hot concurrency controls. Leave both dashboard
 variables unset when the operator UI is not required.
 
 An explicit dashboard/chat stop keeps the PR in **Inactive** until the operator
-uses **Retry** on that stopped card. Polling, CI changes, new commits, policy
+uses **Retry** or **Hide stopped card**. Hiding only removes the card from the
+dashboard; it preserves the stop, request history, and published reviews. The
+dismissal survives restarts and applies to that stop, not a later stop after an
+explicit retry. `POST /dashboard/api/dismiss-stopped` requires the displayed
+card's `jobId` and `stopToken`; a stale stop identity is rejected with HTTP 409.
+A hidden job can still be explicitly retried through
+`POST /dashboard/api/retry` with its `jobId`. Polling, CI changes, new commits, policy
 refreshes, and daemon restarts do not clear the stop. Prior completed-review
 evidence is retained but does not hide the stopped card. Retry observes the
 current GitHub head, description, repository policy, and required CI, then
