@@ -133,9 +133,7 @@ requests, and Retry attempts remain queued; priority does not bypass the pause.
 Review executions already in progress retain their leases and finish normally;
 this is not a publication kill switch. Worker-driven recovery of expired
 `FINALIZING` reviews waits until the target is positive. A claim committed before
-the zero-setting write belongs to that draining
-population. The dashboard distinguishes fully paused from paused with reviews
-still draining, and preserves the indication after refresh. Set **1–32** to
+the zero-setting write belongs to that draining population. Set **1–32** to
 resume on the next worker poll (normally within one second, subject to rate
 limits and admission gates), without a restart. Discovery, CI observation,
 webhooks, lease reconciliation, and cleanup continue while paused.

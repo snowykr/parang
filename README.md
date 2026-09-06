@@ -203,7 +203,7 @@ The address above is local to the Parang host. For remote access, use an authent
 
 No CLI review command is needed for this workflow. Eligible GitHub review requests are also picked up automatically for enabled repositories.
 
-**Pause new reviews:** set the concurrency target to **0** in Overview. Eligible PRs stay queued, including manual requests and Retry; already-claimed reviews finish normally. Set it back to **1–32** to resume through the worker's regular polling, without restarting. Discovery, CI observation, webhooks, and the dashboard stay active. The paused/draining indicator remains visible after refresh.
+**Pause new reviews:** set the concurrency target to **0** in Overview. Eligible PRs stay queued, including manual requests and Retry; already-claimed reviews finish normally. Set it back to **1–32** to resume through the worker's regular polling, without restarting. Discovery, CI observation, webhooks, and the dashboard stay active.
 
 The saved dashboard target survives restarts and overrides `maxConcurrentReviews` in the config file (default **3**). A config value of **0** pauses startup only when no dashboard target is saved; it does not overwrite that saved target. Editing the file is not a live concurrency update—use the dashboard for a running worker.
 
