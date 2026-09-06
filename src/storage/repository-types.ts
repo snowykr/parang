@@ -81,6 +81,7 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
     "base_changed",
     "description_changed",
     "request_not_active",
+    "review_request_removed",
     "review_config_changed",
     "controller_policy_changed",
     "ci_not_authorized",

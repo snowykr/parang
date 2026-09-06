@@ -94,6 +94,8 @@ export interface ProductionRuntimeOptions {
     /** Runs one non-isolated GJC turn in the prepared review worktree. */
     readonly runReviewSession?: typeof runGjcReviewSession;
     readonly createWorktree?: typeof createControllerWorktree;
+    readonly reviewSessionTimeoutMs?: number;
+    readonly remoteObservationIntervalMs?: number;
   }>;
 }
 
@@ -838,6 +840,8 @@ async function createProductionRoleRuntime(
         repo: repository.name,
         number: job.pullRequestNumber,
       });
+      if (pr.state !== "OPEN")
+        return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
       if (
         pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
         pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
@@ -961,23 +965,25 @@ async function createProductionRoleRuntime(
         else jobSignal?.addEventListener("abort", abortReview, { once: true });
         const pollingAborter = new AbortController();
         const waitForRemoteTerminalState = async (): Promise<
-          { readonly kind: "submitted"; readonly review: PullRequestReview } | undefined
+          { readonly kind: "submitted"; readonly review: PullRequestReview } | { readonly kind: "closed" } | undefined
         > => {
           while (!pollingAborter.signal.aborted) {
+            const current = await gateway.getPullRequest(reviewRef).catch(() => undefined);
+            if (pollingAborter.signal.aborted) return undefined;
+            if (current !== undefined && current.state !== "OPEN") return { kind: "closed" };
             const observation = await findSubmittedReview()
               .then((review) => (review === undefined ? undefined : { kind: "submitted" as const, review }))
               .catch(() => undefined);
             if (observation !== undefined) return observation;
             await new Promise<void>((resolveDelay) => {
-              const timer = setTimeout(resolveDelay, 15_000);
-              pollingAborter.signal.addEventListener(
-                "abort",
-                () => {
-                  clearTimeout(timer);
-                  resolveDelay();
-                },
-                { once: true },
-              );
+              const finish = (): void => {
+                clearTimeout(timer);
+                pollingAborter.signal.removeEventListener("abort", finish);
+                resolveDelay();
+              };
+              const timer = setTimeout(finish, options.seams?.remoteObservationIntervalMs ?? 15_000);
+              if (pollingAborter.signal.aborted) finish();
+              else pollingAborter.signal.addEventListener("abort", finish, { once: true });
             });
           }
           return undefined;
@@ -999,19 +1005,47 @@ async function createProductionRoleRuntime(
           (result) => ({ kind: "ended" as const, result }),
           (error: unknown) => ({ kind: "failed" as const, error }),
         );
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<{ readonly kind: "timeout" }>((resolveTimeout) => {
+          timeoutTimer = setTimeout(() => resolveTimeout({ kind: "timeout" }), options.seams?.reviewSessionTimeoutMs ?? 30 * 60_000);
+        });
         try {
           const first = await Promise.race([
             session,
+            timeout,
             waitForRemoteTerminalState().then((observation) =>
               observation === undefined ? { kind: "monitor_stopped" as const } : observation,
             ),
           ]);
+          if (first.kind === "closed" || first.kind === "timeout") {
+            pollingAborter.abort();
+            reviewAborter.abort(new DOMException(first.kind === "closed" ? "pull request closed or merged" : "review session stale", "AbortError"));
+            await session;
+            if (jobSignal?.aborted) throw jobSignal.reason;
+            if (first.kind === "closed")
+              return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+            const submitted = await findSubmittedReview();
+            if (submitted !== undefined) return submittedExecution(submitted);
+            const current = await gateway.getPullRequest(reviewRef);
+            if (current.state !== "OPEN")
+              return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+            const detail = { phase: "controller", code: "review_session_stale", reason: "Review session exceeded its 30 minute deadline.", preset } as const;
+            return {
+              detail,
+              completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller", new Date(Date.now() + 60_000).toISOString()),
+            };
+          }
           if (first.kind === "submitted") {
             reviewAborter.abort(new DOMException("formal review submitted", "AbortError"));
             await session;
             return submittedExecution(first.review);
           }
           pollingAborter.abort();
+          if (first.kind === "ended" || first.kind === "failed") {
+            const current = await gateway.getPullRequest(reviewRef);
+            if (current.state !== "OPEN")
+              return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+          }
           if (first.kind === "failed") {
             const submitted = await findSubmittedReview();
             if (submitted !== undefined) {
@@ -1032,6 +1066,7 @@ async function createProductionRoleRuntime(
           }
           return submittedExecution(submitted);
         } finally {
+          clearTimeout(timeoutTimer);
           pollingAborter.abort();
           jobSignal?.removeEventListener("abort", abortReview);
         }

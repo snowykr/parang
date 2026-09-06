@@ -288,6 +288,64 @@ test("failed worktree preparation releases janitor ownership after rejection set
   }
 });
 
+test.each(["timeout", "submitted_at_timeout", "MERGED", "CLOSED"] as const)("production bounds a live review session: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let launched = false;
+    let aborted = false;
+    let cleaned = false;
+    let remoteReads = 0;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews", PARANG_GJC_AGENT_DIR: "/gjc-agent" },
+      seams: {
+        reviewSessionTimeoutMs: 25,
+        remoteObservationIntervalMs: 2,
+        gateway: {
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => {
+            if (launched) remoteReads += 1;
+            return { ...pullRequest, state: launched && remoteReads > 1 && (scenario === "MERGED" || scenario === "CLOSED") ? scenario : "OPEN" };
+          },
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => aborted && scenario === "submitted_at_timeout" ? [submittedReview(101)] : [],
+          run: async () => { throw new Error("Parang must not publish"); },
+        } as unknown as GhGateway,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => { cleaned = true; } }),
+        runReviewSession: async ({ signal }) => {
+          launched = true;
+          await new Promise<void>((_resolve, reject) => signal!.addEventListener("abort", () => {
+            aborted = true;
+            reject(signal!.reason);
+          }, { once: true }));
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    const started = Date.now();
+    const result = await runtime.executeReview(reviewJob(description));
+    expect(aborted).toBeTrue();
+    expect(cleaned).toBeTrue();
+    if (scenario === "timeout") {
+      expect(result).toMatchObject({ completion: { kind: "runtime_failure", code: "review_session_stale", retry: "defer", phase: "controller" } });
+      expect(Date.parse(result.completion!.retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
+    } else if (scenario === "submitted_at_timeout") {
+      expect(result).toMatchObject({ completion: { kind: "review_submitted", retry: "none" } });
+      expect(repositories.listOpenCompletedReviewSnapshots()).toHaveLength(1);
+    } else {
+      expect(result).toMatchObject({ completion: { kind: "stale_request", code: "review_request_removed", retry: "none" } });
+      expect(result.completion!.retryNotBefore).toBeUndefined();
+      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
 test("production rejects a completed GJC turn without a formal review", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -647,7 +705,7 @@ test("production lets a long-running GJC review finish after admission", async (
     expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
       completion: { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" },
     });
-    expect(pullRequestReads).toBe(1);
+    expect(pullRequestReads).toBeGreaterThanOrEqual(2);
   } finally {
     database.close();
   }
@@ -713,7 +771,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ headSha: advancedHead, reviewState }]);
       expect(repositories.listOpenReviewRequests()).toEqual([]);
       expect(aborted).toBeTrue();
-      expect(currentHeadReads).toBe(1);
+      expect(currentHeadReads).toBeGreaterThanOrEqual(1);
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launches).toBe(1);
     } finally {
@@ -765,12 +823,16 @@ for (const scenario of ["noncurrent", "closed", "prebaseline", "old_submission",
           },
         },
       });
-      await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-        scenario === "baseline_failure" ? "baseline unavailable" : scenario === "current_lookup_failure" ? "current PR unavailable" : "before submitting a formal review",
-      );
+      if (scenario === "closed") {
+        expect(await runtime.executeReview(reviewJob(description))).toMatchObject({ completion: { kind: "stale_request", code: "review_request_removed", retry: "none" } });
+      } else {
+        await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
+          scenario === "baseline_failure" ? "baseline unavailable" : scenario === "current_lookup_failure" ? "current PR unavailable" : "before submitting a formal review",
+        );
+      }
       expect(launched).toBe(scenario !== "baseline_failure");
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-      if (["prebaseline", "old_submission", "wrong_login", "commented", "baseline_failure"].includes(scenario)) expect(currentReads).toBe(0);
+      if (scenario === "baseline_failure") expect(currentReads).toBe(0);
     } finally {
       database.close();
     }

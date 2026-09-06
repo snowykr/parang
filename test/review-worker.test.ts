@@ -7,7 +7,7 @@ import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
-import type { ReviewExecution } from "../src/workers/scheduler.js";
+import { runOneReview, type ReviewExecution } from "../src/workers/scheduler.js";
 
 const repository = {
   id: "worker-repo",
@@ -61,6 +61,43 @@ async function until(check: () => boolean): Promise<void> {
   }
   throw new Error("condition timed out");
 }
+
+test("worker retries only the same deferred stale session and never restarts a merged terminal job", async () => {
+  const f = fixture();
+  try {
+    const queued = enqueue(f.control);
+    let attempts = 0;
+    const execute = async (job: ReviewJob): Promise<ReviewExecution> => {
+      attempts += 1;
+      expect(job.id).toBe(queued.id);
+      expect(job.headSha).toBe(queued.headSha);
+      expect(job.evidenceEpoch).toBe(queued.evidenceEpoch);
+      const detail = { phase: "controller", code: attempts === 1 ? "review_session_stale" : "review_request_removed" } as const;
+      return { detail, completion: {
+        kind: attempts === 1 ? "runtime_failure" : "stale_request",
+        code: detail.code,
+        phase: "controller",
+        retry: attempts === 1 ? "defer" : "none",
+        detail,
+        ...(attempts === 1 ? { retryNotBefore: new Date(Date.now() + 60_000).toISOString() } : {}),
+      } };
+    };
+    expect(await runOneReview(f.worker, execute)).toBeTrue();
+    expect(await runOneReview(f.worker, execute)).toBeFalse();
+    expect(attempts).toBe(1);
+    expect(f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "QUEUED", completion_code: "review_session_stale" });
+    f.controlDb.sqlite.query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?").run(new Date(Date.now() - 1_000).toISOString(), queued.id);
+    expect(await runOneReview(f.worker, execute)).toBeTrue();
+    expect(f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "CANCELLED", completion_code: "review_request_removed" });
+    expect(await runOneReview(f.worker, execute)).toBeFalse();
+    expect(attempts).toBe(2);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
 
 test("control-plane bounce and database close preserve a live worker; worker stop leaves monitoring usable", async () => {
   const f = fixture();
