@@ -1,6 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { JsonValue } from "../contracts/canonical.js";
 import type { RepositoryConfig } from "../config/types.js";
+import { classifyGhError } from "../github-user/rate-limit.js";
+import { StructuredLogger } from "../observability/logger.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 import type { DashboardCard, RetryReviewOutcome } from "../storage/repository-types.js";
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -180,6 +182,48 @@ export interface DashboardHandlerOptions {
 export type DashboardHandler = (request: Request) => Promise<Response>;
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
+const reviewLogger = new StructuredLogger();
+
+function reviewSubmissionFailure(error: unknown): Response {
+  const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
+  const code = typeof candidate?.code === "string" ? candidate.code : "";
+  const message = typeof candidate?.message === "string" ? candidate.message : "";
+  const storageBusy =
+    /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ||
+    (typeof candidate?.errno === "number" && [5, 6].includes(candidate.errno & 0xff)) ||
+    /\b(?:SQLITE_(?:BUSY|LOCKED)|database (?:is (?:locked|busy)|table is locked))\b/i.test(message);
+  const rateLimited = storageBusy ? undefined : classifyGhError(error);
+  const category = storageBusy
+    ? "local_storage_busy"
+    : rateLimited
+      ? "github_rate_limited"
+      : error instanceof TypeError
+        ? "invalid_review_request"
+        : "github_unavailable";
+  // The logger redacts known token formats, not arbitrary upstream payloads.
+  // Record only classified metadata and an exception fingerprint, never the
+  // raw error/message/stdout/stderr (which may contain credentials or PR data).
+  reviewLogger.warn("Manual review submission failed", {
+    category,
+    diagnosticId: createHash("sha256").update(`${code}\n${message}`).digest("hex"),
+    ...(storageBusy && /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ? { code } : {}),
+    ...(rateLimited === undefined ? {} : { rateLimitKind: rateLimited.kind }),
+  });
+  if (storageBusy)
+    return json(
+      { error: "Local review storage is busy. Please retry shortly.", code: "local_storage_busy", retryable: true },
+      503,
+    );
+  if (rateLimited)
+    return json(
+      { error: "GitHub rate limit reached. Please retry later.", code: "github_rate_limited", retryable: true },
+      429,
+    );
+  if (error instanceof TypeError)
+    return json({ error: "Invalid review request. Use a pull request URL for an enabled repository." }, 400);
+  return json({ error: "Unable to validate the review request with GitHub" }, 502);
+}
+
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "cache-control": "no-store",
   "content-security-policy":
@@ -642,8 +686,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         const status = typeof result === "string" ? result : result.status;
         return json(typeof result === "string" ? { status } : result, status === "accepted" ? 202 : 200);
       } catch (error) {
-        if (error instanceof TypeError) return json({ error: error.message }, 400);
-        return json({ error: "Unable to submit review to GitHub" }, 502);
+        return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/repositories") {

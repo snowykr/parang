@@ -1680,10 +1680,14 @@ test("dashboard separates invalid review requests from upstream failures", async
     });
   const invalid = handler({
     submitReview: () => {
-      throw new TypeError("Pull request URL is invalid");
+      throw new TypeError("Pull request URL is invalid: password=private");
     },
   });
-  expect((await invalid(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }))).status).toBe(400);
+  const invalidResponse = await invalid(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
+  expect(invalidResponse.status).toBe(400);
+  expect(await invalidResponse.json()).toEqual({
+    error: "Invalid review request. Use a pull request URL for an enabled repository.",
+  });
   const unavailable = handler({
     submitReview: () => {
       throw new Error("token leaked from upstream");
@@ -1691,7 +1695,56 @@ test("dashboard separates invalid review requests from upstream failures", async
   });
   const response = await unavailable(request({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }));
   expect(response.status).toBe(502);
-  expect(await response.json()).toEqual({ error: "Unable to submit review to GitHub" });
+  expect(await response.json()).toEqual({ error: "Unable to validate the review request with GitHub" });
+});
+
+test("dashboard reports SQLite contention as retryable local storage failure without exposing exceptions", async () => {
+  for (const failure of [
+    Object.assign(new Error("private SQL with password=secret"), { code: "SQLITE_BUSY" }),
+    Object.assign(new Error("private WAL path"), { errno: 517 }),
+    new Error("database is locked: private details"),
+    Object.assign(new Error("private SQL"), { code: "SQLITE_LOCKED_SHAREDCACHE" }),
+  ]) {
+    const dashboard = handler({
+      submitReview: () => {
+        throw failure;
+      },
+    });
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/reviews", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+      }),
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      error: "Local review storage is busy. Please retry shortly.",
+      code: "local_storage_busy",
+      retryable: true,
+    });
+  }
+});
+
+test("dashboard gives safe explicit GitHub rate limit feedback", async () => {
+  const dashboard = handler({
+    submitReview: () => {
+      throw new Error("API rate limit exceeded: Authorization=private");
+    },
+  });
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/reviews", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+    }),
+  );
+  expect(response.status).toBe(429);
+  expect(await response.json()).toEqual({
+    error: "GitHub rate limit reached. Please retry later.",
+    code: "github_rate_limited",
+    retryable: true,
+  });
 });
 
 test("dashboard rejects malformed controller session ids before dispatch", async () => {

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { commentReviewMarker } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -25,6 +26,7 @@ function pullRequest(number: number, state: string, headRefOid = head(String(num
   return {
     number,
     authorLogin: "author",
+    requestedReviewers: ["reviewer"],
     headRefOid,
     baseRefOid: head("b"),
     baseRefName: "main",
@@ -78,6 +80,46 @@ function gatewayFor(
     run: async (): Promise<CommandResult> => ({ exitCode: 0, stdout: "", stderr: "" }),
   };
 }
+
+test.each([
+  "qualified",
+  "not_requested",
+  "unmarked",
+  "other_author",
+  "disabled",
+] as const)("COMMENT review discovery requires self-review evidence: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
+    repositories.upsertRepository(configured);
+    const pr = {
+      ...pullRequest(1, "OPEN"),
+      authorLogin: scenario === "other_author" || scenario === "not_requested" ? "author" : "reviewer",
+      requestedReviewers: scenario === "not_requested" ? [] : ["reviewer"],
+    };
+    const published = {
+      ...review("COMMENTED", pr.headRefOid),
+      body: scenario === "unmarked" ? "A question" : commentReviewMarker(pr.headRefOid),
+    };
+    const runtime = await createProductionControlRuntime({
+      config: { ...config, repositories: [configured] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway: gatewayFor(new Map([[1, pr]]), new Map([[1, [published]]])) },
+    });
+    const observed = await runtime.discoverCompletedReviews!(configured);
+    expect(observed).toContainEqual(
+      expect.objectContaining(
+        scenario === "qualified" || scenario === "not_requested"
+          ? { status: "RESOLVED", reviewState: "COMMENTED", headSha: pr.headRefOid, verifiedCommentReview: true }
+          : { status: "STALE", staleReason: "not_resolved" },
+      ),
+    );
+  } finally {
+    database.close();
+  }
+});
 
 test("completed-review discovery is open-only except for exact-SHA merged without fix", async () => {
   const database = new ParangDatabase(":memory:");

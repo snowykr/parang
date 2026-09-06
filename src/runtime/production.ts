@@ -36,7 +36,7 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
-import { gjcReviewPolicyDigest, runGjcReviewSession } from "./gjc-review-session.js";
+import { gjcReviewPolicyDigest, isCommentReviewCompletion, runGjcReviewSession } from "./gjc-review-session.js";
 
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
@@ -130,6 +130,9 @@ export function resolveReviewRequestAuthority(
   }>,
 ): ReviewRequestAuthorityDecision {
   const viewer = input.viewerLogin.toLowerCase();
+  const effectiveReviews = input.reviews.filter(
+    (review) => review.state !== "COMMENTED" || isCommentReviewCompletion(review),
+  );
   const assigned = input.requestedPullRequests.find(
     (pullRequest) =>
       pullRequest.number === input.pullRequestNumber &&
@@ -139,7 +142,7 @@ export function resolveReviewRequestAuthority(
   if (assigned === undefined) return { kind: "not_requested", reason: "viewer_not_assigned" };
   const viewerRequests = input.requests.filter((request) => request.login.toLowerCase() === viewer);
   if (viewerRequests.length === 0) {
-    const currentHeadReviewExists = input.reviews.some(
+    const currentHeadReviewExists = effectiveReviews.some(
       (review) =>
         review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
     );
@@ -160,7 +163,7 @@ export function resolveReviewRequestAuthority(
   const latestRequest = viewerRequests.reduce((latest, request) =>
     Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
   );
-  const currentHeadReviews = input.reviews.filter(
+  const currentHeadReviews = effectiveReviews.filter(
     (review) => review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
   );
   if (currentHeadReviews.length === 0)
@@ -530,11 +533,20 @@ async function createProductionRoleRuntime(
           gateway.getPullRequestReviews!(pr),
           gateway.getPullRequestReviewRequests!(pr),
         ]);
+        const selfReview = current.authorLogin.toLowerCase() === viewerLogin;
+        const commentReviewAllowed = selfReview
+          ? repository.commentOnSelfReview !== false
+          : !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
         const latestReview = newestReviewOccurrence(
-          reviews.filter((review) => review.login.toLowerCase() === viewerLogin),
+          reviews.filter(
+            (review) =>
+              review.login.toLowerCase() === viewerLogin &&
+              (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
+                (commentReviewAllowed && isCommentReviewCompletion(review))),
+          ),
         );
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return {
@@ -577,6 +589,7 @@ async function createProductionRoleRuntime(
             headSha,
             status: "RESOLVED" as const,
             reviewState,
+            ...(reviewState === "COMMENTED" ? { verifiedCommentReview: true } : {}),
             submittedAt: latestReview.submittedAt,
           };
         }
@@ -609,6 +622,7 @@ async function createProductionRoleRuntime(
           headSha,
           status: "RESOLVED" as const,
           reviewState,
+          ...(reviewState === "COMMENTED" ? { verifiedCommentReview: true } : {}),
           submittedAt: latestReview.submittedAt,
         };
       } catch (error) {
@@ -845,6 +859,13 @@ async function createProductionRoleRuntime(
       });
       if (pr.state !== "OPEN")
         return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+      const selfReview = pr.authorLogin.toLowerCase() === viewer.login.toLowerCase();
+      if (selfReview && repository.commentOnSelfReview === false)
+        return detailFailure(
+          "self_review_unpublishable",
+          "Self-review comments are disabled for this repository.",
+          "stale_request",
+        );
       if (
         pr.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
         pr.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase() ||
@@ -862,6 +883,11 @@ async function createProductionRoleRuntime(
           "review_request_removed",
         );
       const coherent = await observeCoherentPullRequest(repository, job.pullRequestNumber, job.headSha);
+      const commentReason = selfReview
+        ? "self_authored"
+        : coherent.pullRequest.requestedReviewers.some((login) => login.toLowerCase() === viewer.login.toLowerCase())
+          ? undefined
+          : "not_requested";
       if (
         (job.observedDescriptionDigest !== undefined &&
           job.observedDescriptionDigest !== coherent.description.observedDescriptionDigest) ||
@@ -891,13 +917,17 @@ async function createProductionRoleRuntime(
       const baselineReviewIds =
         getReviews === undefined ? undefined : new Set((await getReviews(reviewRef)).map((review) => review.id));
       const baselineCapturedAt = new Date().toISOString();
+      const matchesPublicationMode = (review: PullRequestReview): boolean =>
+        commentReason === undefined
+          ? review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"
+          : isCommentReviewCompletion(review);
       const findSubmittedReview = async (): Promise<PullRequestReview | undefined> => {
         if (getReviews === undefined || baselineReviewIds === undefined) return undefined;
         for (const review of await getReviews(reviewRef)) {
           if (
             baselineReviewIds.has(review.id) ||
             review.login.toLowerCase() !== viewer.login.toLowerCase() ||
-            (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED")
+            !matchesPublicationMode(review)
           )
             continue;
           if (review.commitId.toLowerCase() === job.headSha.toLowerCase()) return review;
@@ -932,21 +962,23 @@ async function createProductionRoleRuntime(
         });
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const submittedExecution = (review: PullRequestReview): import("../workers/scheduler.js").ReviewExecution => {
-          if (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED")
-            throw new Error("Expected a formal GitHub review");
+          if (!matchesPublicationMode(review)) throw new Error("Expected an authenticated GitHub review completion");
           options.repositories.recordCompletedReviewSnapshot({
             repositoryId: repository.id,
             pullRequestNumber: job.pullRequestNumber,
             headSha: review.commitId,
             answeredHeadSha: job.headSha,
             status: "RESOLVED",
-            reviewState: review.state,
+            reviewState: review.state as CompletedReviewState,
+            ...(review.state === "COMMENTED" ? { verifiedCommentReview: true } : {}),
             submittedAt: review.submittedAt,
           });
           const detail = {
             phase: "agent",
             code: "gjc_formal_review_submitted",
             preset,
+            publicationMode: commentReason === undefined ? "formal_review" : "comment_review",
+            ...(commentReason === undefined ? {} : { commentReason }),
             pullRequestUrl,
             reviewId: review.id,
             reviewState: review.state,
@@ -1002,6 +1034,7 @@ async function createProductionRoleRuntime(
           agentDir,
           preset,
           pullRequestUrl,
+          ...(commentReason === undefined ? {} : { commentReview: { headSha: job.headSha, reason: commentReason } }),
           githubToken: credential.token,
           githubHost: identityHost,
           environment,
@@ -1013,7 +1046,10 @@ async function createProductionRoleRuntime(
         );
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<{ readonly kind: "timeout" }>((resolveTimeout) => {
-          timeoutTimer = setTimeout(() => resolveTimeout({ kind: "timeout" }), options.seams?.reviewSessionTimeoutMs ?? 30 * 60_000);
+          timeoutTimer = setTimeout(
+            () => resolveTimeout({ kind: "timeout" }),
+            options.seams?.reviewSessionTimeoutMs ?? 30 * 60_000,
+          );
         });
         try {
           const first = await Promise.race([
@@ -1025,7 +1061,12 @@ async function createProductionRoleRuntime(
           ]);
           if (first.kind === "closed" || first.kind === "timeout") {
             pollingAborter.abort();
-            reviewAborter.abort(new DOMException(first.kind === "closed" ? "pull request closed or merged" : "review session stale", "AbortError"));
+            reviewAborter.abort(
+              new DOMException(
+                first.kind === "closed" ? "pull request closed or merged" : "review session stale",
+                "AbortError",
+              ),
+            );
             await session;
             if (jobSignal?.aborted) throw jobSignal.reason;
             if (first.kind === "closed")
@@ -1035,10 +1076,23 @@ async function createProductionRoleRuntime(
             const current = await gateway.getPullRequest(reviewRef);
             if (current.state !== "OPEN")
               return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
-            const detail = { phase: "controller", code: "review_session_stale", reason: "Review session exceeded its 30 minute deadline.", preset } as const;
+            const detail = {
+              phase: "controller",
+              code: "review_session_stale",
+              reason: "Review session exceeded its 30 minute deadline.",
+              preset,
+            } as const;
             return {
               detail,
-              completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller", new Date(Date.now() + 60_000).toISOString()),
+              completion: executionCompletion(
+                job,
+                "runtime_failure",
+                detail.code,
+                detail,
+                "defer",
+                "controller",
+                new Date(Date.now() + 60_000).toISOString(),
+              ),
             };
           }
           if (first.kind === "submitted") {

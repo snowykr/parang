@@ -47,7 +47,8 @@ requirePassedCi = true
 # Exact names of checks that must appear once and pass. Empty requires at least
 # one observed non-needs-human check and requires every such check to pass.
 requiredCiChecks = []
-# Default true. Exact-head safety rejects unbound self-review PR comments; set false to disable the fallback explicitly.
+# Default true. Self-authored PRs use a commit-bound GitHub COMMENT review instead
+# of APPROVE/REQUEST_CHANGES. Set false to disable self-review publication.
 commentOnSelfReview = true
 # Default false. Set true only when PARANG_GITHUB_WEBHOOK_URL and
 # PARANG_GITHUB_WEBHOOK_SECRET are configured. Existing durable records remain

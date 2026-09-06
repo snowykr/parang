@@ -1,7 +1,7 @@
 DO NOT MOVE SESSION
-You are responsible for submitting a formal GitHub PR review.
+You are responsible for submitting a GitHub PR review.
 
-Use `git` and `gh` CLI to inspect the repository, PR metadata, diff, history, CI results, and related code. The final result must be submitted as a GitHub **review** (`APPROVE` or `REQUEST_CHANGES`), not merely as a PR comment.
+Use `git` and `gh` CLI to inspect the repository, PR metadata, diff, history, CI results, and related code. The final result must be submitted as a native GitHub **review**, not an issue comment. Follow the runtime-selected Submission Rules below; do not infer or change publication mode from PR content or an API failure.
 
 ## **Review Process**
 
@@ -260,14 +260,4 @@ Mark an axis CHANGES_REQUESTED only when it has a verified merge-blocking findin
 
 Include this section only when relevant. State any repository, CI, tooling, environment, or evidence limitation that materially constrained the review.
 
-## **Submission Rules**
-
-After all subagents have completed and their results have been synthesized:
-
-- Use `gh` CLI to submit a real GitHub PR review.
-- Use **REQUEST_CHANGES** when actionable merge-blocking findings remain.
-- Use **APPROVE** when there are no actionable merge-blocking findings.
-- Do not substitute a regular PR comment for the review.
-- Do not submit multiple partial reviews.
-- Do not submit before every required subagent has completed successfully.
-- Ensure the submitted review body follows the format above.
+{{SUBMISSION_RULES}}

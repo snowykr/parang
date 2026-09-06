@@ -9,6 +9,7 @@ function pullRequestResponse(): string {
   return JSON.stringify({
     number: 42,
     author: { login: "author" },
+    reviewRequests: [],
     headRefOid: HEAD_SHA,
     baseRefOid: BASE_SHA,
     baseRefName: "main",

@@ -25,7 +25,7 @@ export interface RepositoryConfig {
   readonly requirePassedCi?: boolean;
   /** Exact current check names which must each occur once and pass before review. */
   readonly requiredCiChecks?: readonly string[];
-  /** Whether self-review publication is requested; unbound PR comments fail closed under exact-head policy. */
+  /** Allow GJC to publish a commit-bound COMMENT review on its own PR (default true). */
   readonly commentOnSelfReview?: boolean;
 
   /** Stable identifier for the complete review policy/configuration generation. */

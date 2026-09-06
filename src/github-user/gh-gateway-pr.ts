@@ -502,12 +502,28 @@ export async function getPullRequest(run: Run, pr: PullRequestRef): Promise<Pull
     "--repo",
     repositorySlug(pr),
     "--json",
-    "number,author,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
+    "number,author,reviewRequests,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
   ]);
   const value = object(parseJson(result.stdout));
+  const requestedReviewers: string[] = [];
+  for (const entry of array(value.reviewRequests, "gh PR reviewRequests must be an array")) {
+    const reviewer = object(entry);
+    const typeName = string(reviewer.__typename, "reviewRequests.__typename");
+    if (typeName === "User") {
+      const login = string(reviewer.login, "reviewRequests.login");
+      if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login)) throw new Error("Invalid gh PR reviewRequests.login");
+      requestedReviewers.push(login);
+    } else if (typeName === "Team") {
+      const slug = string(reviewer.slug, "reviewRequests.slug");
+      if (slug.length === 0 || /\s/.test(slug)) throw new Error("Invalid gh PR reviewRequests.slug");
+    } else {
+      throw new Error(`Unsupported PR reviewRequests type ${typeName}`);
+    }
+  }
   return {
     number: number(value.number, "number"),
     authorLogin: string(object(value.author).login, "author.login"),
+    requestedReviewers,
     headRefOid: string(value.headRefOid, "headRefOid"),
     baseRefOid: string(value.baseRefOid, "baseRefOid"),
     baseRefName: string(value.baseRefName, "baseRefName"),
@@ -655,6 +671,7 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
       commitId: string(review.commit_id, "commit_id"),
       login: string(object(review.user).login, "user.login"),
       submittedAt: string(review.submitted_at, "submitted_at"),
+      ...(typeof review.body === "string" ? { body: review.body } : {}),
     };
   });
 }

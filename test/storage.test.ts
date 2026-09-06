@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -603,8 +604,8 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(74);
-  expect(migrations.at(-1)?.version).toBe(74);
+  expect(SCHEMA_VERSION).toBe(76);
+  expect(migrations.at(-1)?.version).toBe(76);
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
   expect(migrations.find((migration) => migration.version === 55)?.sql).toContain("snapshot custody quota exceeded");
@@ -1637,7 +1638,9 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     const legacy = new Database(path, { create: true, strict: true });
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
     for (const migration of migrations.slice(0, -1)) {
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
       legacy.exec(migration.sql);
+      if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
       legacy
         .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
         .run(migration.version, "2000-01-01T00:00:00.000Z");
@@ -2964,6 +2967,321 @@ test("claiming never executes queued work whose policy no longer matches the rep
         .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE repository_id = ?")
         .get(repository.id),
     ).toEqual({ state: "QUEUED" });
+  } finally {
+    database.close();
+  }
+});
+
+test("manual authority survives claiming without a reviewer-assignment row", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
+    repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+    const requestEpoch = new Date().toISOString();
+    const job = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      "a".repeat(40),
+      { ...reviewIdentity, requestEpoch },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(job?.requestEpoch).toBe(requestEpoch);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    const claim = repositories.claimNextReviewJob();
+    expect(claim?.id).toBe(job?.id);
+    expect(claim?.requestEpoch).toBe(requestEpoch);
+    expect(database.sqlite.query("SELECT request_epoch FROM review_runs WHERE job_id = ?").get(job!.id)).toEqual({
+      request_epoch: requestEpoch,
+    });
+    const refreshed = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    expect(refreshed).toMatchObject({ id: job!.id, state: "RUNNING", requestEpoch });
+    expect(repositories.hasLiveReviewClaim(claim!.id, claim!.claimToken!)).toBeTrue();
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_runs WHERE job_id = ?").get(job!.id)).toEqual({
+      count: 1,
+    });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("idle claims and heartbeats release the WAL writer with accumulated CI history", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-storage-claim-lock-"));
+  const path = join(root, "state.sqlite");
+  const worker = new ParangDatabase(path);
+  const control = new ParangDatabase(path);
+  try {
+    control.sqlite.exec("PRAGMA busy_timeout = 0; CREATE TABLE writer_probe (value INTEGER)");
+    const repositories = new Repositories(worker);
+    const controlRepositories = new Repositories(control);
+    controlRepositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
+    controlRepositories.setDashboardConcurrencyTarget(1);
+    control.transaction(() => {
+      for (let index = 0; index < 4_000; index += 1)
+        controlRepositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+    });
+    const assertOtherCanWrite = (): void => {
+      expect(worker.sqlite.inTransaction).toBeFalse();
+      expect(control.sqlite.query("INSERT INTO writer_probe VALUES (1)").run().changes).toBe(1);
+      const writer = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `import { Database } from "bun:sqlite";
+         const database = new Database(process.env.PARANG_TEST_DATABASE_PATH);
+         database.exec("PRAGMA busy_timeout = 0; INSERT INTO writer_probe VALUES (2)");
+         database.close();`,
+        ],
+        {
+          env: { ...process.env, PARANG_TEST_DATABASE_PATH: path },
+          stdout: "ignore",
+          stderr: "pipe",
+          timeout: 2_000,
+        },
+      );
+      expect(writer.exitCode).toBe(0);
+    };
+    assertOtherCanWrite();
+    const idleStartedAt = performance.now();
+    for (let poll = 0; poll < 3; poll += 1) {
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      assertOtherCanWrite();
+    }
+    expect(performance.now() - idleStartedAt).toBeLessThan(1_000);
+    const queued = controlRepositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    const failedCi = controlRepositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "FAILED");
+    control.sqlite.query("UPDATE ci_snapshots SET observed_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(failedCi);
+    // Newest insertion, not greatest observed_at or id, authorizes this head.
+    const blockedStartedAt = performance.now();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(performance.now() - blockedStartedAt).toBeLessThan(1_000);
+    assertOtherCanWrite();
+    controlRepositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+    const claimStartedAt = performance.now();
+    const claimed = repositories.claimNextReviewJob();
+    expect(performance.now() - claimStartedAt).toBeLessThan(1_000);
+    expect(claimed?.id).toBe(queued?.id);
+    if (!claimed?.claimToken) throw new Error("expected a review claim");
+    assertOtherCanWrite();
+    expect(repositories.heartbeatReviewJob(claimed.id, claimed.claimToken)).toBe("renewed");
+    assertOtherCanWrite();
+    expect(repositories.heartbeatReviewJob(claimed.id, "stale-claim")).toBe("revoked");
+    assertOtherCanWrite();
+    const waiting = controlRepositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      "b".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    expect(waiting).not.toBeNull();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    assertOtherCanWrite();
+    repositories.failReviewJob(claimed.id, claimed.claimToken, "test failure");
+    assertOtherCanWrite();
+    const next = repositories.claimNextReviewJob();
+    expect(next?.id).toBe(waiting?.id);
+    if (!next?.claimToken) throw new Error("expected waiting review claim");
+    assertOtherCanWrite();
+    control.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(next.id);
+    expect(repositories.heartbeatReviewJob(next.id, next.claimToken)).toBe("expired");
+    assertOtherCanWrite();
+  } finally {
+    control.close();
+    worker.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("empty claim polls skip writer acquisition and operator-stop history scans", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-storage-idle-history-"));
+  const path = join(root, "state.sqlite");
+  const control = new ParangDatabase(path);
+  try {
+    const repositories = new Repositories(control);
+    repositories.upsertRepository(repository);
+    repositories.setDashboardConcurrencyTarget(7);
+    control.sqlite.exec(`WITH RECURSIVE history(n) AS (
+      VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 120000
+    ) INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at)
+      SELECT 'history-' || n, 'repo-1', 7, '${"a".repeat(40)}', 'PASSED',
+        '2026-08-21T00:00:00.000Z' FROM history`);
+    control.sqlite.exec(`WITH RECURSIVE history(n) AS (
+      VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 40000
+    ) INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at)
+      SELECT 'stop-' || n, 'repo-1', 'review.operator_stopped', 'job-1',
+        '{"jobId":"job-1","pullRequestNumber":7,"headSha":"${"a".repeat(40)}","reason":"cancelled_by_dashboard"}',
+        '2026-08-21T00:00:00.000Z' FROM history`);
+    // Bound the worker process itself: a synchronous history scan cannot
+    // be interrupted by the test runner's JavaScript timeout on that thread.
+    const worker = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+       import { Repositories } from ${JSON.stringify(new URL("../src/storage/repositories.ts", import.meta.url).href)};
+       const database = new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);
+       const repositories = new Repositories(database);
+       const exec = database.sqlite.exec.bind(database.sqlite);
+       let begins = 0;
+       database.sqlite.exec = (sql, ...args) => {
+         if (sql === "BEGIN IMMEDIATE") begins++;
+         return exec(sql, ...args);
+       };
+       const startedAt = performance.now();
+       for (let poll = 0; poll < 7; poll++) {
+         if (repositories.claimNextReviewJob() !== null) throw new Error("unexpected claim");
+         if (database.sqlite.inTransaction) throw new Error("leaked transaction");
+       }
+       if (begins !== 0) throw new Error("empty poll acquired the writer " + begins + " times");
+       console.log(performance.now() - startedAt);
+       database.close();`,
+      ],
+      {
+        env: { ...process.env, PARANG_TEST_DATABASE_PATH: path },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 3_000,
+        killSignal: "SIGKILL",
+      },
+    );
+    expect(worker.exitCode).toBe(0);
+    expect(Number(worker.stdout.toString().trim())).toBeLessThan(1_000);
+  } finally {
+    control.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("a positive empty-poll probe does not bypass the atomic claim recheck", () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const exec = database.sqlite.exec.bind(database.sqlite);
+  let competingClaim: ReturnType<Repositories["claimNextReviewJob"]> = null;
+  try {
+    repositories.upsertRepository(repository);
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!queued) throw new Error("expected queued job");
+    const transactionSpy = spyOn(database.sqlite, "exec").mockImplementation((sql) => {
+      transactionSpy.mockRestore();
+      // Another worker wins after the advisory read but before acquisition.
+      competingClaim = repositories.claimNextReviewJob();
+      return exec(sql);
+    });
+    try {
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(competingClaim).toMatchObject({ id: queued.id, state: "RUNNING" });
+      expect(
+        database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ?").get(queued.id),
+      ).toEqual({ count: 1 });
+    } finally {
+      transactionSpy.mockRestore();
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("a seven-slot worker pump stops after its first empty claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const claim = spyOn(repositories, "claimNextReviewJob");
+  const stop = startReviewWorkerLifecycle(repositories, {
+    maxConcurrentReviews: 7,
+    reviewPollIntervalMs: 60_000,
+    executeReview: async () => {
+      throw new Error("empty worker must not execute a review");
+    },
+  });
+  try {
+    await stop.startupReady;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(claim).toHaveBeenCalledTimes(1);
+  } finally {
+    await stop();
+    claim.mockRestore();
+    database.close();
+  }
+});
+
+test("resolved COMMENTED self review consumes only its answered request and prevents duplicate claiming", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
+    const headSha = "a".repeat(40);
+    const requestedAt = "2026-08-21T00:00:00.000Z";
+    const submittedAt = "2026-08-21T00:01:00.000Z";
+    const request = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "webhook" as const,
+      requestedAt,
+    };
+    repositories.upsertReviewRequest(request);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity);
+    if (!queued) throw new Error("expected queued review");
+    // Only the authenticated production observer may assert RESOLVED COMMENTED.
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "COMMENTED",
+      verifiedCommentReview: true,
+      submittedAt,
+    });
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(
+      {
+        state: "COMPLETED",
+        completion_code: "remote_review_verified",
+      },
+    );
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestedAt)).toBeTrue();
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, "b".repeat(40), requestedAt)).toBeFalse();
+    expect(repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, reviewIdentity)).toBeNull();
+    repositories.upsertReviewRequest(request);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([{ headSha, reviewState: "COMMENTED" }]);
+    // An already queued delayed writer must also lose at the claim boundary.
+    database.sqlite
+      .query("UPDATE review_jobs SET state = 'QUEUED', request_authority = 'manual' WHERE id = ?")
+      .run(queued.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const newerRequestAt = "2026-08-21T00:02:00.000Z";
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, newerRequestAt)).toBeFalse();
+    repositories.upsertReviewRequest({ ...request, requestedAt: newerRequestAt });
+    expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
   } finally {
     database.close();
   }

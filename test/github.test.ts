@@ -44,6 +44,7 @@ function pullRequestResponse(overrides: Readonly<Record<string, unknown>> = {}):
   return JSON.stringify({
     number: 42,
     author: { login: "author" },
+    reviewRequests: [],
     headRefOid: HEAD_SHA,
     baseRefOid: "b".repeat(40),
     baseRefName: "main",
@@ -66,6 +67,7 @@ test("routine pull request checks use bounded REST check-runs pagination", async
         stdout: JSON.stringify({
           number: 42,
           author: { login: "author" },
+          reviewRequests: [],
           headRefOid: HEAD_SHA,
           baseRefOid: "b".repeat(40),
           baseRefName: "main",
@@ -276,6 +278,7 @@ test("pull request author data is required for self-review safety", async () => 
     exitCode: 0,
     stdout: JSON.stringify({
       number: 42,
+      reviewRequests: [],
       headRefOid: "a".repeat(40),
       baseRefOid: "b".repeat(40),
       baseRefName: "main",
@@ -290,6 +293,98 @@ test("pull request author data is required for self-review safety", async () => 
 
   await expect(gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow();
 });
+
+test("pull request metadata reads direct user review requests without additional commands", async () => {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async ({ args }) => {
+    calls.push([...args]);
+    return {
+      exitCode: 0,
+      stdout: pullRequestResponse({
+        reviewRequests: [
+          { __typename: "User", login: "reviewer" },
+          { __typename: "Team", slug: "maintainers", login: "team-is-not-a-user" },
+          { __typename: "User", login: "Another-Reviewer" },
+        ],
+      }),
+      stderr: "",
+    };
+  });
+
+  const pullRequest = await gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 });
+  expect(pullRequest.requestedReviewers).toEqual(["reviewer", "Another-Reviewer"]);
+  expect(calls).toEqual([
+    [
+      "pr",
+      "view",
+      "42",
+      "--repo",
+      "acme/widget",
+      "--json",
+      "number,author,reviewRequests,headRefOid,baseRefOid,baseRefName,title,body,state,isDraft,mergeable",
+    ],
+  ]);
+});
+
+test("pull request metadata distinguishes team-only and explicitly empty review requests from user requests", async () => {
+  for (const reviewRequests of [[], [{ __typename: "Team", slug: "maintainers" }]]) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout: pullRequestResponse({ reviewRequests }),
+      stderr: "",
+    }));
+
+    const pullRequest = await gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 });
+    expect(pullRequest.requestedReviewers).toEqual([]);
+  }
+});
+
+test("pull request metadata rejects missing or malformed review request arrays", async () => {
+  for (const reviewRequests of [undefined, null, {}, { nodes: [] }, "[]", 1]) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout: pullRequestResponse({ reviewRequests }),
+      stderr: "",
+    }));
+
+    await expect(gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow(
+      "reviewRequests must be an array",
+    );
+  }
+});
+
+test("pull request metadata rejects malformed or unrecognized review request entries", async () => {
+  for (const entry of [
+    null,
+    "reviewer",
+    [],
+    {},
+    { login: "reviewer" },
+    { __typename: "Bot", login: "reviewer" },
+    { __typename: "User" },
+    { __typename: "User", login: null },
+    { __typename: "User", login: 1 },
+    { __typename: "User", login: "" },
+    { __typename: "User", login: " " },
+    { __typename: "User", login: "reviewer " },
+    { __typename: "User", login: "two users" },
+    { __typename: "User", login: "@reviewer" },
+    { __typename: "User", login: "a".repeat(40) },
+    { __typename: "Team" },
+    { __typename: "Team", slug: null },
+    { __typename: "Team", slug: "" },
+    { __typename: "Team", slug: " " },
+  ]) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout: pullRequestResponse({ reviewRequests: [{ __typename: "User", login: "reviewer" }, entry] }),
+      stderr: "",
+    }));
+
+    await expect(gateway.getPullRequest({ owner: "acme", repo: "widget", number: 42 })).rejects.toThrow();
+  }
+});
+
 test("a rollup with no contexts is treated as an empty check list", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
     if (input.args[0] === "api" && input.args[1] === "graphql")

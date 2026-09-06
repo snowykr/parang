@@ -116,12 +116,23 @@ test("control observations survive a separate SQLite writer and converge after r
         calls.push("open");
         return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: currentHead, status: "PENDING" }];
       },
-      discoverCompletedReviews: async () => { calls.push("completed"); return []; },
+      discoverCompletedReviews: async () => {
+        calls.push("completed");
+        return [];
+      },
       refreshCi: async (_repository, pullRequestNumber, observedHead) => {
         calls.push("ci");
-        return { repositoryId: repository.id, pullRequestNumber, headSha: observedHead, status: "PASSED", running: false };
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha: observedHead,
+          status: "PASSED",
+          running: false,
+        };
       },
-      executeReview: async () => { throw new Error("control must not execute reviews"); },
+      executeReview: async () => {
+        throw new Error("control must not execute reviews");
+      },
       diagnose: ({ error }) => diagnostics.push(error instanceof Error ? error.message : String(error)),
     });
     await stop.startupReady;
@@ -144,8 +155,12 @@ test("control observations survive a separate SQLite writer and converge after r
     expect(ciIndex).toBeGreaterThan(openIndex);
     expect(completedIndex).toBeGreaterThan(ciIndex);
     expect(repositories.listOpenReviewRequests()[0]?.headSha).toBe(currentHead);
-    expect(database.sqlite.query("SELECT head_sha, status, running FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
-      head_sha: currentHead, status: "PASSED", running: 0,
+    expect(
+      database.sqlite.query("SELECT head_sha, status, running FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({
+      head_sha: currentHead,
+      status: "PASSED",
+      running: 0,
     });
     expect(repositories.dashboardStatus().cards).not.toContainEqual(expect.objectContaining({ tag: "CI RUNNING" }));
     expect(repositories.dashboardStatus().jobs).toEqual([]);
@@ -308,6 +323,7 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
       requirePassedCi: false,
     };
     repositories.upsertRepository(configured);
+    const manualDescription = createDescriptionObservationV1({ title: "Draft review", body: "Manual review body" });
     repositories.upsertReviewRequest({
       repositoryId: configured.id,
       pullRequestNumber: 4669,
@@ -316,10 +332,21 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
       requestEpoch: "2026-08-23T00:00:00Z",
       source: "poll",
     });
+    const oldJob = repositories.recordCiAndEnqueue(configured.id, 4669, headSha, "PASSED", undefined, {
+      baseSha: "b".repeat(40),
+      reviewConfigId: configured.reviewConfigId,
+      requestEpoch: "2026-08-23T00:00:00Z",
+      observedDescriptionDigest: manualDescription.observedDescriptionDigest,
+      projectionDigest: manualDescription.projection.projectionDigest,
+    });
+    expect(oldJob?.state).toBe("QUEUED");
     repositories.clearReviewRequest(configured.id, 4669, "request_not_active", headSha);
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(oldJob!.id)
+        ?.state,
+    ).toBe("CANCELLED");
     let resolved = 0;
     let discovered = 0;
-    const manualDescription = createDescriptionObservationV1({ title: "Draft review", body: "Manual review body" });
     const ingress = createReviewIngress(repositories, {
       resolvePullRequest: async (_repository: unknown, pullRequestNumber: number) => {
         resolved += 1;
@@ -363,6 +390,24 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
         )
         .get(),
     ).toEqual({ state: "QUEUED", head_sha: headSha, request_authority: "manual" });
+    const admitted = database.sqlite
+      .query<{ id: string; request_epoch: string; evidence_epoch: string; ci_fingerprint: string }, []>(
+        "SELECT id, request_epoch, evidence_epoch, ci_fingerprint FROM review_jobs",
+      )
+      .get()!;
+    expect(admitted.id).toBe(oldJob!.id);
+    expect(admitted.request_epoch).not.toBe(oldJob!.requestEpoch);
+    expect(Number.isFinite(Date.parse(admitted.request_epoch))).toBeTrue();
+    expect(admitted.evidence_epoch).not.toBe(oldJob!.evidenceEpoch);
+    expect(admitted.ci_fingerprint).toBe("f".repeat(64));
+    expect(await Promise.all([ingress.reviews.dispatch(intent), ingress.reviews.dispatch(intent)])).toEqual([
+      "duplicate",
+      "duplicate",
+    ]);
+    expect(
+      database.sqlite.query<{ request_epoch: string }, []>("SELECT request_epoch FROM review_jobs").get()
+        ?.request_epoch,
+    ).toBe(admitted.request_epoch);
     expect(
       database.sqlite
         .query<{ count: number }, [string, number, string, string]>(
@@ -394,6 +439,129 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
         .query<{ state: string }, []>("SELECT state FROM review_jobs ORDER BY requested_at DESC LIMIT 1")
         .get(),
     ).toEqual({ state: "QUEUED" });
+    expect(repositories.cancelReviewJobById(admitted.id, "request_not_active")).toBe("cancelled");
+    expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+    const retried = database.sqlite
+      .query<{ state: string; request_epoch: string; ci_fingerprint: string }, []>(
+        "SELECT state, request_epoch, ci_fingerprint FROM review_jobs",
+      )
+      .get()!;
+    expect(retried.state).toBe("QUEUED");
+    expect(retried.request_epoch).not.toBe(admitted.request_epoch);
+    expect(retried.ci_fingerprint).toBe(admitted.ci_fingerprint);
+    expect(repositories.cancelDashboardJob(admitted.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    const afterStop = { ...intent, dedupeKey: `${intent.dedupeKey}:after-stop` };
+    expect(await ingress.reviews.dispatch(afterStop)).toBe("stale");
+    expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs").get()?.state).toBe(
+      "CANCELLED",
+    );
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_ingress").get()?.count,
+    ).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("manual admission rolls back dedupe when enqueue refuses or returns terminal work", async () => {
+  for (const outcome of ["null", "CANCELLED", "FAILED", "COMPLETED"] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const configured = {
+        ...repository,
+        externalId: "acme/widget",
+        reviewConfigId: "c".repeat(64),
+        requirePassedCi: false,
+      };
+      repositories.upsertRepository(configured);
+      const description = createDescriptionObservationV1({ title: "Manual refusal", body: "Exact description" });
+      const identity = {
+        headSha,
+        baseSha: "b".repeat(40),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        intentProjection: description.projection,
+      };
+      const ingress = createReviewIngress(repositories, {
+        resolvePullRequest: async () => identity,
+        refreshCi: async () => ({
+          ...identity,
+          repositoryId: configured.id,
+          pullRequestNumber: 7,
+          reviewConfigId: configured.reviewConfigId,
+          status: "PASSED",
+        }),
+      } as never);
+      const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
+      const enqueue = repositories.enqueueReviewForPassedHead.bind(repositories);
+      repositories.enqueueReviewForPassedHead = (...args) => {
+        const job = enqueue(...args);
+        expect(job?.state).toBe("QUEUED");
+        return outcome === "null" ? null : { ...job!, state: outcome };
+      };
+      expect(await ingress.reviews.dispatch(intent)).toBe("stale");
+      expect(
+        database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_ingress").get()?.count,
+      ).toBe(0);
+      expect(
+        database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count,
+      ).toBe(0);
+      repositories.enqueueReviewForPassedHead = enqueue;
+      expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+      expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("manual admission rejects incoherent refreshed head, base, description, or target", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = {
+      ...repository,
+      externalId: "acme/widget",
+      reviewConfigId: "c".repeat(64),
+      requirePassedCi: false,
+    };
+    repositories.upsertRepository(configured);
+    const description = createDescriptionObservationV1({ title: "Current", body: "Exact description" });
+    const identity = {
+      headSha,
+      baseSha: "b".repeat(40),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    };
+    for (const mismatch of [
+      { headSha: "e".repeat(40) },
+      { baseSha: "e".repeat(40) },
+      { observedDescriptionDigest: "e".repeat(64) },
+      { repositoryId: "other" },
+      { pullRequestNumber: 8 },
+    ]) {
+      const ingress = createReviewIngress(repositories, {
+        resolvePullRequest: async () => identity,
+        refreshCi: async () => ({
+          ...identity,
+          repositoryId: configured.id,
+          pullRequestNumber: 7,
+          reviewConfigId: configured.reviewConfigId,
+          status: "PASSED",
+          ...mismatch,
+        }),
+      } as never);
+      const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
+      expect(await ingress.reviews.dispatch(intent)).toBe("stale");
+    }
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots").get()?.count,
+    ).toBe(0);
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(
+      0,
+    );
   } finally {
     database.close();
   }
@@ -2279,6 +2447,7 @@ test("production refresh persists a closed exact head without querying checks", 
             title: "",
             body: "",
             author: { login: "contributor" },
+            reviewRequests: [],
             state: "CLOSED",
             isDraft: false,
             mergeable: "MERGEABLE",

@@ -150,6 +150,18 @@ then stop the control plane, retain the database and GJC state, and deploy a
 compatible build of both roles. Start the control plane first, then the worker.
 GJC remains the sole formal-review publisher; neither role merges pull requests.
 
+Before starting GJC, fresh PR metadata selects the publication instructions.
+A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
+review request to the authenticated viewer uses a GitHub `COMMENT` review.
+A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. Missing request data
+fails closed; historical request events and the manual admission flag do not
+determine publication mode. Both modes share one review prompt with only the
+selected submission rules inserted, never conflicting appended instructions.
+GJC posts COMMENT reviews with a native `commit_id` and a Parang comment-review marker. Parang
+accepts only that authenticated, head-bound review as `COMMENTED` completion;
+ordinary discussion comments do not complete a job. Disabling the setting
+disables self-review publication, not review requests for other authors.
+
 ## Exact-head review-request authority rollout
 
 Use this sequence when changing how persistent GitHub reviewer assignments are

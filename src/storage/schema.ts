@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 74;
+export const SCHEMA_VERSION = 76;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2675,6 +2675,14 @@ WHEN NEW.state IN ('RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED
   AND NOT EXISTS (SELECT 1 FROM review_independent_publication_provenance_v1 p WHERE p.publication_intent_id = NEW.publication_intent_id AND p.publication_identity_digest = NEW.identity_digest)
 BEGIN SELECT RAISE(ABORT, 'native publication requires immutable source provenance'); END;
 `,
+  },
+  {
+    version: 75,
+    sql: `ALTER TABLE completed_review_snapshots ADD COLUMN verified_self_review INTEGER NOT NULL DEFAULT 0 CHECK (verified_self_review IN (0, 1));`,
+  },
+  {
+    version: 76,
+    sql: `ALTER TABLE completed_review_snapshots RENAME COLUMN verified_self_review TO verified_comment_review;`,
   },
 ];
 /*

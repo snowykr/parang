@@ -71,57 +71,75 @@ export function startReviewWorkerLifecycle(
       ? durable
       : configuredMaxConcurrentReviews;
   };
+  let pumping = false;
   const review = (): void => {
-    if (stopped || !ready || runtime.rateLimitGate?.isBlocked()) return;
-    while (!stopped && activeReviewWorkers < concurrencyTarget()) {
-      activeReviewWorkers += 1;
-      track(
-        (async () => {
-          try {
-            while (
-              !stopped &&
-              !runtime.rateLimitGate?.isBlocked() &&
-              activeReviewWorkers <= concurrencyTarget() &&
-              (await runOneReview(repositories, async (job) => {
-                if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
-                if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
-                  runtime.abortReviewJob?.(job.id, "review claim revoked");
-                  throw new Error(`Review job ${job.id} could not start with a live claim`);
-                }
-                const heartbeat = setInterval(() => {
-                  try {
-                    const outcome = repositories.heartbeatReviewJob(job.id, job.claimToken!);
-                    if (outcome === "renewed") return;
-                    clearInterval(heartbeat);
-                    runtime.abortReviewJob?.(
-                      job.id,
-                      outcome === "expired" ? "review lease expired" : "review claim revoked",
-                    );
-                    if (outcome === "expired")
-                      diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
-                  } catch (error) {
-                    clearInterval(heartbeat);
-                    runtime.abortReviewJob?.(job.id, "review lease lost");
-                    diagnose("review-worker", error);
-                  }
-                }, heartbeatIntervalMs);
+    if (stopped || !ready || pumping || runtime.rateLimitGate?.isBlocked()) return;
+    pumping = true;
+    track(
+      (async () => {
+        try {
+          while (!stopped && !runtime.rateLimitGate?.isBlocked() && activeReviewWorkers < concurrencyTarget()) {
+            let reportClaim!: (claimed: boolean) => void;
+            const claimReady = new Promise<boolean>((resolve) => {
+              reportClaim = resolve;
+            });
+            activeReviewWorkers += 1;
+            track(
+              (async () => {
+                let worked = false;
                 try {
-                  return await runtime.executeReview(job);
+                  worked = await runOneReview(repositories, async (job) => {
+                    // Release the pump after admission, not after model execution.
+                    reportClaim(true);
+                    if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+                    if (repositories.heartbeatReviewJob(job.id, job.claimToken) !== "renewed") {
+                      runtime.abortReviewJob?.(job.id, "review claim revoked");
+                      throw new Error(`Review job ${job.id} could not start with a live claim`);
+                    }
+                    const heartbeat = setInterval(() => {
+                      try {
+                        const outcome = repositories.heartbeatReviewJob(job.id, job.claimToken!);
+                        if (outcome === "renewed") return;
+                        clearInterval(heartbeat);
+                        runtime.abortReviewJob?.(
+                          job.id,
+                          outcome === "expired" ? "review lease expired" : "review claim revoked",
+                        );
+                        if (outcome === "expired")
+                          diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
+                      } catch (error) {
+                        clearInterval(heartbeat);
+                        runtime.abortReviewJob?.(job.id, "review lease lost");
+                        diagnose("review-worker", error);
+                      }
+                    }, heartbeatIntervalMs);
+                    try {
+                      return await runtime.executeReview(job);
+                    } finally {
+                      clearInterval(heartbeat);
+                    }
+                  });
+                  reportClaim(worked);
+                } catch (error) {
+                  reportClaim(false);
+                  diagnose("review-worker", error);
                 } finally {
-                  clearInterval(heartbeat);
+                  activeReviewWorkers -= 1;
+                  if (worked && !stopped) {
+                    await new Promise<void>((resolve) => setImmediate(resolve));
+                    review();
+                  }
                 }
-              }))
-            ) {
-              await new Promise<void>((resolve) => setImmediate(resolve));
-            }
-          } catch (error) {
-            diagnose("review-worker", error);
-          } finally {
-            activeReviewWorkers -= 1;
+              })(),
+            );
+            // One empty query ends this pump, regardless of configured capacity.
+            if (!(await claimReady)) break;
           }
-        })(),
-      );
-    }
+        } finally {
+          pumping = false;
+        }
+      })(),
+    );
   };
   const reconcileLeases = (phase: "startup" | "poll"): void => {
     if (stopped) return;

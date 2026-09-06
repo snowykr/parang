@@ -37,6 +37,7 @@ async function fixture() {
         title: "Test",
         body: "Test description",
         authorLogin: "author",
+        requestedReviewers: [],
         state: open ? "OPEN" : "CLOSED",
         isDraft: false,
         mergeable: "MERGEABLE",

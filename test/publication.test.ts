@@ -13,7 +13,13 @@ const baseSha = "b".repeat(40);
 const policyDigest = "c".repeat(64);
 const reviewConfigId = "d".repeat(64);
 const requestEpoch = "2026-08-29T00:00:00.000Z";
-const repository = { id: "repo-1", provider: "github" as const, externalId: "123", owner: "acme", name: "widget", defaultBranch: "main",
+const repository = {
+  id: "repo-1",
+  provider: "github" as const,
+  externalId: "123",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
   enabled: true,
   requirePassedCi: true,
   reviewConfigId,
@@ -21,13 +27,16 @@ const repository = { id: "repo-1", provider: "github" as const, externalId: "123
 };
 const pr = { owner: "acme", repo: "widget", number: 7, headSha };
 const description = createDescriptionObservationV1({ title: "Publication fence", body: "Exact publication authority" });
-  const ciFingerprint = sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PASSED", running: false }));
+const ciFingerprint = sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PASSED", running: false }));
 
 function descriptionIdentity() {
   return {
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
-    snapshotKey: makeDescriptionSnapshotKey({ repositoryId: repository.id, pullRequestNumber: pr.number, headSha,
+    snapshotKey: makeDescriptionSnapshotKey({
+      repositoryId: repository.id,
+      pullRequestNumber: pr.number,
+      headSha,
       baseSha,
       observedDescriptionDigest: description.observedDescriptionDigest,
     }),
@@ -47,7 +56,9 @@ function setupPublicationAuthority(repositories: Repositories) {
   repositories.insertOrGetReviewDescriptionSnapshot({
     repositoryId: repository.id,
     pullRequestNumber: pr.number,
-    headSha, baseSha, observedDescriptionDigest: description.observedDescriptionDigest,
+    headSha,
+    baseSha,
+    observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
     projection: description.projection,
   });
@@ -86,7 +97,15 @@ function v2Body(job: ReturnType<typeof setupPublicationAuthority>, verdict: "APP
 function gateway(run: GhGateway["run"]): GhGateway {
   return {
     verifyUser: async () => ({ login: "owner" }),
-    getPullRequest: async () => ({ number: pr.number, authorLogin: "another-user", headRefOid: headSha, baseRefOid: baseSha, state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+    getPullRequest: async () => ({
+      number: pr.number,
+      authorLogin: "another-user",
+      requestedReviewers: ["owner"],
+      headRefOid: headSha,
+      baseRefOid: baseSha,
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
     }),
     getPullRequestChecks: async () => [],
     run,
@@ -101,7 +120,14 @@ function dependencies(
   target: "formal_review" | "pr_comment" = "formal_review",
 ) {
   return {
-      repositories, repositoryId: repository.id, gateway: gatewayInstance, isCurrent: async () => true, pr, baseSha, body, descriptionIdentity: descriptionIdentity(),
+    repositories,
+    repositoryId: repository.id,
+    gateway: gatewayInstance,
+    isCurrent: async () => true,
+    pr,
+    baseSha,
+    body,
+    descriptionIdentity: descriptionIdentity(),
     jobId: job.id,
     jobClaimToken: job.claimToken!,
     evidenceEpoch: job.evidenceEpoch!,
@@ -111,28 +137,32 @@ function dependencies(
     policyDigest,
     channel: "ci_failure" as const,
     verifyMutationTarget: async () => target,
-    } as const;
-  }
+  } as const;
+}
 
 test("both publisher targets synchronously fence immediately before exactly one POST", async () => {
-  for (const [target, allowDraft, endpoint] of [["formal_review", false, "/pulls/7/reviews"], ["pr_comment", true, "/issues/7/comments"],
+  for (const [target, allowDraft, endpoint] of [
+    ["formal_review", false, "/pulls/7/reviews"],
+    ["pr_comment", true, "/issues/7/comments"],
   ] as const) {
     const events: string[] = [];
-      const api = gateway(async (args) => {
-        events.push(args.includes("POST") ? "post" : "read");
+    const api = gateway(async (args) => {
+      events.push(args.includes("POST") ? "post" : "read");
       expect(args[1]).toContain(endpoint);
       return { exitCode: 0, stdout: "{}", stderr: "" };
-      });
+    });
     await publishVerdict(
       api,
       "APPROVED",
       pr,
       `body\n<!-- parang:publisher-fence:${target} -->`,
       allowDraft,
-      async () => { events.push("select");
+      async () => {
+        events.push("select");
         return target;
       },
-      (selected) => { events.push(`fence:${selected}`);
+      (selected) => {
+        events.push(`fence:${selected}`);
       },
     );
     expect(events).toEqual(["select", `fence:${target}`, "post"]);
@@ -165,10 +195,12 @@ test("sealed-target reconciliation reads only that endpoint and never posts", as
   const endpoints: string[] = [];
   const body = "body\n<!-- parang:sealed-target -->";
   const api = gateway(async (args) => {
-    endpoints.push(args[1] ?? ""); return { exitCode: 0, stdout: JSON.stringify([{ body, user: { login: "owner" } }]), stderr: "" }; });
+    endpoints.push(args[1] ?? "");
+    return { exitCode: 0, stdout: JSON.stringify([{ body, user: { login: "owner" } }]), stderr: "" };
+  });
   await expect(reconcilePublishedVerdict(api, "formal_review", "APPROVED", pr, body)).resolves.toEqual({
     kind: "NOT_OBSERVED",
-      });
+  });
   expect(endpoints).toEqual(["repos/acme/widget/pulls/7/reviews"]);
 });
 
@@ -187,28 +219,29 @@ test("invalid sealed reconciliation targets fail closed before GitHub reads", as
     reads += 1;
     return { exitCode: 0, stdout: "[]", stderr: "" };
   });
-  await expect(reconcilePublishedVerdict(api, "invalid" as never, "APPROVED", pr, "body\n<!-- parang:invalid-target -->"))
-    .resolves.toMatchObject({ kind: "INCONCLUSIVE", error: { phase: "preflight" } });
+  await expect(
+    reconcilePublishedVerdict(api, "invalid" as never, "APPROVED", pr, "body\n<!-- parang:invalid-target -->"),
+  ).resolves.toMatchObject({ kind: "INCONCLUSIVE", error: { phase: "preflight" } });
   expect(reads).toBe(0);
 });
 
 test("failed currentness makes zero POST invocations", async () => {
-    const database = new ParangDatabase(":memory:");
-    try {
-      const repositories = new Repositories(database);
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
     const job = setupPublicationAuthority(repositories);
-      let posts = 0;
-      const api = gateway(async (args) => {
-        if (args.includes("POST")) posts += 1;
-        return { exitCode: 0, stdout: "{}", stderr: "" };
-      });
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
     const work = { ...dependencies(repositories, job, v2Body(job, "APPROVED"), api), isCurrent: async () => false };
     await expect(publishReview("APPROVED", work)).resolves.toMatchObject({ kind: "stale", code: "request_not_active" });
-      expect(posts).toBe(0);
+    expect(posts).toBe(0);
   } finally {
-      database.close();
-    }
-  });
+    database.close();
+  }
+});
 
 test("safe mode before the synchronous fence defers with zero POST invocations", async () => {
   const database = new ParangDatabase(":memory:");
@@ -221,7 +254,10 @@ test("safe mode before the synchronous fence defers with zero POST invocations",
       return { exitCode: 0, stdout: "{}", stderr: "" };
     });
     const work = { ...dependencies(repositories, job, v2Body(job, "APPROVED"), api), mutationAllowed: () => false };
-    await expect(publishReview("APPROVED", work)).resolves.toMatchObject({ kind: "deferred", code: "publication_prepost_transient" });
+    await expect(publishReview("APPROVED", work)).resolves.toMatchObject({
+      kind: "deferred",
+      code: "publication_prepost_transient",
+    });
     expect(posts).toBe(0);
   } finally {
     database.close();
@@ -273,45 +309,77 @@ test("post-fence AbortError cannot POST again or rematerialize when only request
     expect(
       repositories.applyPublicationReconciliationObservation({ ...reconciliation, observation: "NOT_OBSERVED" }),
     ).toBe("inconclusive");
-    database.sqlite.query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(reconciliation.actionId);
+    database.sqlite
+      .query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(reconciliation.actionId);
     const confirmedAbsence = repositories.claimPublicationReconciliationWork(1)[0];
     if (!confirmedAbsence) throw new Error("expected repeated absence reconciliation work");
-    expect(repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" })).toBe("absent");
+    expect(
+      repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" }),
+    ).toBe("absent");
     const retry = gateway(async (args) => {
       if (args.includes("POST")) posts += 1;
       return { exitCode: 0, stdout: "{}", stderr: "" };
     });
-    await expect(publishReview("APPROVED", {
+    await expect(
+      publishReview("APPROVED", {
         ...dependencies(repositories, job, body, retry),
         requestEpoch: "2026-08-30T00:00:00.000Z",
       }),
     ).resolves.toMatchObject({ kind: "stale" });
     expect(posts).toBe(1);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get(),
+    ).toEqual({
       count: 1,
     });
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get(),
+    ).toEqual({
       count: 1,
     });
-  } finally { database.close(); }
+  } finally {
+    database.close();
+  }
 });
 
 test("native authority mismatch and owner confirmation reject before intent, action, or GitHub POST", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const repositories = new Repositories(database); const job = setupPublicationAuthority(repositories);
+    const repositories = new Repositories(database);
+    const job = setupPublicationAuthority(repositories);
     const body = `Review body\n${publicationMarkerV2({ channel: "review", repositoryId: repository.id, pullRequestNumber: pr.number, headSha, baseSha, verdict: "APPROVED", evidenceEpoch: job.evidenceEpoch!, requestEpoch: job.requestEpoch!, ciFingerprint: job.ciFingerprint!, reviewConfigId, policyDigest, observedDescriptionDigest: description.observedDescriptionDigest, projectionDigest: description.projection.projectionDigest, descriptionSnapshotKey: descriptionIdentity().snapshotKey })}`;
     expect(body).toContain("<!-- parang:pub.v2:");
     let posts = 0;
-    const api = gateway(async (args) => { if (args.includes("POST")) posts += 1; return { exitCode: 0, stdout: "{}", stderr: "" }; });
+    const api = gateway(async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    });
     const invalidNative = {
-      ...dependencies(repositories, job, body, api), channel: "review" as const,
-      sourceTreeId: "tree-a", sourceSnapshotDigest: "e".repeat(64), acceptedSynthesisDigest: "f".repeat(64),
-      sourceAuthority: { schemaVersion: 1, treeId: "tree-a", sourceTreeId: "tree-b", sourceSnapshotDigest: "e".repeat(64), acceptedSynthesisDigest: "f".repeat(64), verdict: "OWNER_CONFIRMATION_REQUIRED" },
+      ...dependencies(repositories, job, body, api),
+      channel: "review" as const,
+      sourceTreeId: "tree-a",
+      sourceSnapshotDigest: "e".repeat(64),
+      acceptedSynthesisDigest: "f".repeat(64),
+      sourceAuthority: {
+        schemaVersion: 1,
+        treeId: "tree-a",
+        sourceTreeId: "tree-b",
+        sourceSnapshotDigest: "e".repeat(64),
+        acceptedSynthesisDigest: "f".repeat(64),
+        verdict: "OWNER_CONFIRMATION_REQUIRED",
+      },
     } as any;
     await expect(publishReview("APPROVED", invalidNative)).resolves.toMatchObject({ kind: "stale" });
     expect(posts).toBe(0);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get()?.count).toBe(0);
-    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get()?.count).toBe(0);
-  } finally { database.close(); }
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_publication_intents").get()
+        ?.count,
+    ).toBe(0);
+    expect(
+      database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations").get()?.count,
+    ).toBe(0);
+  } finally {
+    database.close();
+  }
 });

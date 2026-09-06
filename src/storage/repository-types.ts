@@ -767,6 +767,8 @@ export interface CompletedReviewSnapshot {
   readonly headSha: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
+  /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
+  readonly verifiedCommentReview?: boolean;
   readonly status: CompletedReviewStatus;
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
@@ -779,6 +781,8 @@ export interface CompletedReviewObservation {
   readonly headSha: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
+  /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
+  readonly verifiedCommentReview?: boolean;
   readonly status: CompletedReviewStatus;
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;

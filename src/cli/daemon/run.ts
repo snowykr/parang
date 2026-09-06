@@ -4,7 +4,11 @@ import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limi
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
-import { dispatchVerifiedChatEvent, ReviewIngressDispatcher } from "../../ingress/dispatch.js";
+import {
+  dispatchVerifiedChatEvent,
+  ReviewIngressDispatcher,
+  ReviewIngressQueueRefused,
+} from "../../ingress/dispatch.js";
 import {
   dispatchGitHubWebhookReview,
   durableGitHubTargets,
@@ -402,8 +406,13 @@ export function createReviewIngress(
   policyDigest?: string,
 ): ReviewIngress {
   const targets = durableGitHubTargets(repositories);
+  let lastManualRequestAt = 0;
   const resolver: ReviewIntentResolver = {
     async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | undefined> {
+      // A new explicit request can reopen a cancelled epoch. Keep this out of
+      // the ingress dedupe key so concurrent clicks still admit only one job.
+      const manualRequestAt = intent.headSha === undefined ? Math.max(Date.now(), lastManualRequestAt + 1) : undefined;
+      if (manualRequestAt !== undefined) lastManualRequestAt = manualRequestAt;
       const repository = repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
       const policyRepositoryConfig = policyRepository(repository);
@@ -435,6 +444,9 @@ export function createReviewIngress(
         observation?.intentProjection ?? explicit?.intentProjection ?? discovered?.intentProjection;
       if (
         !observation ||
+        observation.repositoryId !== repository.id ||
+        observation.pullRequestNumber !== intent.pullRequestNumber ||
+        observation.headSha.toLowerCase() !== headSha.toLowerCase() ||
         (intent.source !== "manual" &&
           requiresPassedCi(repository) &&
           !observation.running &&
@@ -447,10 +459,14 @@ export function createReviewIngress(
         intentProjection === undefined
       )
         return undefined;
+      const resolvedIdentity = explicit ?? discovered;
       if (
-        explicit !== undefined &&
-        (explicit.observedDescriptionDigest !== observedDescriptionDigest ||
-          explicit.projectionDigest !== projectionDigest)
+        resolvedIdentity !== undefined &&
+        ((resolvedIdentity.baseSha !== undefined &&
+          resolvedIdentity.baseSha.toLowerCase() !== observation.baseSha.toLowerCase()) ||
+          (resolvedIdentity.observedDescriptionDigest !== undefined &&
+            resolvedIdentity.observedDescriptionDigest !== observedDescriptionDigest) ||
+          (resolvedIdentity.projectionDigest !== undefined && resolvedIdentity.projectionDigest !== projectionDigest))
       )
         return undefined;
       repositories.insertOrGetReviewDescriptionSnapshot({
@@ -480,6 +496,7 @@ export function createReviewIngress(
         presetId: repository.reviewConfigId,
         pullRequestUrl: intent.pullRequestUrl,
         requestAuthority: intent.headSha === undefined ? "manual" : "assignment",
+        ...(manualRequestAt === undefined ? {} : { requestEpoch: new Date(manualRequestAt).toISOString() }),
         observedDescriptionDigest,
         projectionDigest,
         intentProjection,
@@ -492,7 +509,7 @@ export function createReviewIngress(
       repositories,
       resolver,
       queue: (request) => {
-        repositories.enqueueReviewForPassedHead(
+        const job = repositories.enqueueReviewForPassedHead(
           request.repositoryId,
           request.pullRequestNumber,
           request.headSha,
@@ -500,6 +517,7 @@ export function createReviewIngress(
             baseSha: request.baseSha,
             reviewConfigId: request.presetId,
             ...(policyDigest === undefined ? {} : { policyDigest }),
+            ...(request.requestEpoch === undefined ? {} : { requestEpoch: request.requestEpoch }),
             observedDescriptionDigest: request.observedDescriptionDigest!,
             projectionDigest: request.projectionDigest!,
           },
@@ -508,6 +526,7 @@ export function createReviewIngress(
           0,
           request.requestAuthority ?? "assignment",
         );
+        if (job?.state !== "QUEUED" && job?.state !== "RUNNING") throw new ReviewIngressQueueRefused();
       },
       ...(runtime.metrics === undefined ? {} : { metrics: runtime.metrics }),
     }),
