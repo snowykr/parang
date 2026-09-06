@@ -604,8 +604,8 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(76);
-  expect(migrations.at(-1)?.version).toBe(76);
+  expect(SCHEMA_VERSION).toBe(77);
+  expect(migrations.at(-1)?.version).toBe(77);
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
   expect(migrations.find((migration) => migration.version === 55)?.sql).toContain("snapshot custody quota exceeded");
@@ -3810,6 +3810,342 @@ test("dashboard request projection reports observed terminal CI as awaiting admi
     expect(repositories.dashboardStatus().requested).toMatchObject([
       { pullRequestNumber: 7, ciStatus: "FAILED", ciDisposition: "awaiting_admission" },
     ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard concurrency accepts zero without seeding defaults or changing its upper bounds", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    expect(repositories.dashboardStatus(0).concurrency).toEqual({ target: 0, active: 0 });
+    expect(repositories.dashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 0 });
+    expect(repositories.dashboardStatus(Number.MAX_SAFE_INTEGER).concurrency.target).toBe(Number.MAX_SAFE_INTEGER);
+    expect(repositories.getDashboardConcurrencyTarget()).toBeUndefined();
+    expect(database.sqlite.query("SELECT * FROM dashboard_settings").all()).toEqual([]);
+
+    expect(repositories.setDashboardConcurrencyTarget(0)).toBe(0);
+    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
+    expect(repositories.dashboardConcurrencyTarget()).toBe(0);
+    expect(repositories.getDashboardConcurrency()).toBe(0);
+    expect(repositories.dashboardStatus(32).concurrency.target).toBe(0);
+    expect(repositories.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 0 });
+    for (const invalid of [
+      -1,
+      0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(() => repositories.setDashboardConcurrencyTarget(invalid)).toThrow(
+        "dashboard concurrency target must be an integer between 0 and 32",
+      );
+      expect(() => repositories.setDashboardConcurrency(invalid)).toThrow(TypeError);
+      expect(() => repositories.dashboardStatus(invalid)).toThrow(
+        "default dashboard concurrency must be a nonnegative safe integer",
+      );
+      expect(() => repositories.dashboardConcurrency(invalid)).toThrow(TypeError);
+    }
+    expect(() => repositories.setDashboardConcurrencyTarget(33)).toThrow(TypeError);
+    expect(() => repositories.setDashboardConcurrency(33)).toThrow(TypeError);
+    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
+    expect(repositories.setDashboardConcurrency(32).limit).toBe(32);
+    expect(repositories.setDashboardConcurrency(1).limit).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("a fresh database retains a durable zero target and its timestamp after reopen", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-zero-concurrency-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const database = new ParangDatabase(path);
+    let setting: unknown;
+    try {
+      const repositories = new Repositories(database);
+      expect(repositories.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 0 });
+      setting = database.sqlite.query("SELECT * FROM dashboard_settings").get();
+    } finally {
+      database.close();
+    }
+    const reopened = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(reopened);
+      expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
+      expect(repositories.dashboardConcurrency(3)).toEqual({ limit: 0, active: 0, queued: 0 });
+      expect(repositories.dashboardStatus(32).concurrency).toEqual({ target: 0, active: 0 });
+      expect(reopened.sqlite.query("SELECT * FROM dashboard_settings").get()).toEqual(setting);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const authority of ["assignment", "manual"] as const) {
+  test(`zero target blocks eligible high-priority ${authority} work until positive resume`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
+      repositories.setDashboardConcurrencyTarget(0);
+      const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+      const job = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        "a".repeat(40),
+        authority === "manual" ? { ...reviewIdentity, requestEpoch: new Date().toISOString() } : reviewIdentity,
+        snapshotId,
+        authority === "manual",
+        authority === "manual" ? 100 : 0,
+        authority,
+      );
+      if (!job) throw new Error("paused review was not queued");
+      expect(repositories.setReviewPriority(job.id, 100)).toBe("updated");
+      const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+      expect(queued).toMatchObject({ state: "QUEUED", claim_token: null, started_at: null, priority: 100 });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(queued);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
+      expect(repositories.dashboardConcurrency()).toEqual({ limit: 0, active: 0, queued: 1 });
+
+      repositories.setDashboardConcurrencyTarget(1);
+      const claimed = repositories.claimNextReviewJob();
+      expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestAuthority: authority, priority: 100 });
+      expect(claimed?.claimToken).toBeDefined();
+      expect(database.sqlite.query("SELECT id, job_id, attempt, state FROM review_runs").all()).toEqual([
+        { id: claimed!.claimToken, job_id: job.id, attempt: 1, state: "RUNNING" },
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const retry of ["execution", "operator"] as const) {
+  test(`zero target lets ${retry} retry queue without starting another attempt`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
+      repositories.setDashboardConcurrencyTarget(1);
+      repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+      const running = repositories.claimNextReviewJob();
+      if (!running?.claimToken) throw new Error("initial review was not claimed");
+      repositories.setDashboardConcurrencyTarget(0);
+      if (retry === "execution") {
+        expect(repositories.retryReviewJob(running.id, running.claimToken, "transient lane failure")).toBeTrue();
+      } else {
+        repositories.failReviewJob(running.id, running.claimToken, "transient lane failure");
+        const snapshotId = repositories.recordCiSnapshot(repository.id, 7, "a".repeat(40), "PASSED");
+        expect(repositories.retryFailedReviewJob(running.id, snapshotId, 100)).toBe("requeued");
+      }
+      const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
+      expect(queued).toMatchObject({ state: "QUEUED", claim_token: null, started_at: null });
+      const runs = database.sqlite.query("SELECT * FROM review_runs ORDER BY attempt").all();
+      expect(runs).toMatchObject([{ id: running.claimToken, state: "FAILED", attempt: 1 }]);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(queued);
+      expect(database.sqlite.query("SELECT * FROM review_runs ORDER BY attempt").all()).toEqual(runs);
+
+      repositories.setDashboardConcurrencyTarget(1);
+      const resumed = repositories.claimNextReviewJob();
+      expect(resumed).toMatchObject({ id: running.id, state: "RUNNING" });
+      expect(resumed?.claimToken).not.toBe(running.claimToken);
+      expect(database.sqlite.query("SELECT id, attempt, state FROM review_runs ORDER BY attempt").all()).toEqual([
+        { id: running.claimToken, attempt: 1, state: "FAILED" },
+        { id: resumed!.claimToken, attempt: 2, state: "RUNNING" },
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("two connections order pause before new claims and drain claims committed before pause", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-zero-concurrency-ordering-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const operatorDatabase = new ParangDatabase(path);
+    try {
+      const workerDatabase = new ParangDatabase(path);
+      try {
+        const operator = new Repositories(operatorDatabase);
+        const worker = new Repositories(workerDatabase);
+        operator.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
+        const first = operator.recordCiAndEnqueue(
+          repository.id,
+          7,
+          "a".repeat(40),
+          "PASSED",
+          undefined,
+          reviewIdentity,
+        );
+        const second = operator.recordCiAndEnqueue(
+          repository.id,
+          8,
+          "a".repeat(40),
+          "PASSED",
+          undefined,
+          reviewIdentity,
+        );
+        if (!first || !second) throw new Error("ordering reviews were not queued");
+
+        operator.setDashboardConcurrencyTarget(1);
+        const exec = workerDatabase.sqlite.exec.bind(workerDatabase.sqlite);
+        let pauseWrites = 0;
+        const execSpy = spyOn(workerDatabase.sqlite, "exec").mockImplementation((sql) => {
+          if (sql === "BEGIN IMMEDIATE") {
+            // Commit the operator's pause after the candidate read but before claim authority is acquired.
+            expect(operator.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 0, queued: 2 });
+            pauseWrites += 1;
+          }
+          return exec(sql);
+        });
+        try {
+          expect(worker.claimNextReviewJob()).toBeNull();
+          expect(pauseWrites).toBe(1);
+        } finally {
+          execSpy.mockRestore();
+        }
+        expect(worker.getDashboardConcurrencyTarget()).toBe(0);
+        expect(worker.claimNextReviewJob()).toBeNull();
+        expect(workerDatabase.sqlite.query("SELECT * FROM review_runs").all()).toEqual([]);
+        operator.setDashboardConcurrencyTarget(1);
+        const running = worker.claimNextReviewJob();
+        if (!running?.claimToken) throw new Error("positive target did not resume a queued review");
+        expect(running.id).toBe(first.id);
+        expect(operator.claimNextReviewJob()).toBeNull();
+        const committed = workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
+        const queued = workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(second.id);
+        const runs = workerDatabase.sqlite.query("SELECT * FROM review_runs").all();
+
+        expect(operator.setDashboardConcurrency(0)).toEqual({ limit: 0, active: 1, queued: 1 });
+        expect(worker.dashboardConcurrency(3)).toEqual({ limit: 0, active: 1, queued: 1 });
+        expect(workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(
+          committed,
+        );
+        expect(worker.claimNextReviewJob()).toBeNull();
+        expect(workerDatabase.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+        expect(worker.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+        expect(worker.heartbeatReviewJob(running.id, running.claimToken)).toBe("renewed");
+        worker.completeReviewJob(running.id, running.claimToken, "APPROVED", { reason: "existing review drained" });
+        expect(operator.dashboardConcurrency()).toEqual({ limit: 0, active: 0, queued: 1 });
+        expect(worker.claimNextReviewJob()).toBeNull();
+        expect(workerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(second.id)).toEqual(queued);
+        expect(workerDatabase.sqlite.query("SELECT id, state FROM review_runs").all()).toEqual([
+          { id: running.claimToken, state: "COMPLETED" },
+        ]);
+
+        operator.setDashboardConcurrencyTarget(1);
+        expect(worker.claimNextReviewJob()).toMatchObject({ id: second.id, state: "RUNNING" });
+      } finally {
+        workerDatabase.close();
+      }
+    } finally {
+      operatorDatabase.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("zero target preserves same-token FINALIZING continuation without claiming queued work", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId, enabled: true });
+    repositories.setDashboardConcurrencyTarget(1);
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken || !running.evidenceEpoch) throw new Error("finalizing owner was not claimed");
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!queued) throw new Error("separate review was not queued");
+    const engineDigest = repositories.insertOrGetReviewEngineBindingComponentsV1({
+      lanePromptDigest: "1".repeat(64),
+      masterSystemPromptDigest: "2".repeat(64),
+      masterTaskPromptDigest: "3".repeat(64),
+      masterAdjudicationPromptDigest: "4".repeat(64),
+      workerToolSchemaDigest: "5".repeat(64),
+      brokerFrameSchemaDigest: "6".repeat(64),
+      hostPolicyBundleDigest: "7".repeat(64),
+    });
+    const tree = repositories.admitReviewAgentTreeV2({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: "a".repeat(40),
+      baseSha: reviewIdentity.baseSha,
+      presetId: "preset",
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      engineDigest,
+      snapshotDigest: "8".repeat(64),
+    });
+    repositories.bindReviewAgentTreeMasterV2({
+      treeId: tree.id,
+      masterSessionId: "finalizing-master",
+      statePath: "/state/finalizing-master",
+      leaseToken: tree.leaseToken!,
+      leaseEpoch: tree.leaseEpoch,
+    });
+    // Persist the exact owner and matching publication binding required by the continuation claim boundary.
+    const timestamp = new Date().toISOString();
+    const synthesisDigest = "9".repeat(64);
+    database.sqlite
+      .query(
+        "INSERT INTO review_tree_job_owners_v1 (tree_id, job_id, claim_token, claim_epoch, evidence_epoch, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(tree.id, running.id, running.claimToken, running.evidenceEpoch, running.evidenceEpoch, timestamp);
+    database.sqlite
+      .query(
+        "INSERT INTO review_tree_publication_intents_v2 (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch, request_epoch, ci_fingerprint, action_key, state, created_at, updated_at) VALUES ('paused-finalizing-intent', ?, ?, ?, ?, ?, ?, ?, 'paused-finalizing-action', 'PENDING', ?, ?)",
+      )
+      .run(
+        tree.id,
+        tree.authorityDigest,
+        tree.snapshotDigest,
+        synthesisDigest,
+        running.evidenceEpoch,
+        running.requestEpoch ?? null,
+        running.ciFingerprint ?? null,
+        timestamp,
+        timestamp,
+      );
+    database.sqlite
+      .query(
+        "UPDATE review_agent_trees_v2 SET state = 'FINALIZING', lease_token = NULL, lease_expires_at = NULL, accepted_synthesis_digest = ?, publication_intent_id = 'paused-finalizing-intent' WHERE id = ?",
+      )
+      .run(synthesisDigest, tree.id);
+    repositories.setDashboardConcurrencyTarget(0);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(running.id);
+    const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+    const queuedBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id);
+
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: running.id,
+      state: "RUNNING",
+      claimToken: running.claimToken,
+      evidenceEpoch: running.evidenceEpoch,
+    });
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(queuedBefore);
+    expect(repositories.getDashboardConcurrencyTarget()).toBe(0);
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally {
     database.close();
   }

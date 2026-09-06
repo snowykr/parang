@@ -28,13 +28,18 @@ test("GJC has one global preset and rejects per-axis execution selectors", () =>
 
 test("configuration validates the concurrent review limit", () => {
   const base = { providers: {}, repositories: [] };
+  expect(parseConfig({ ...base, maxConcurrentReviews: 0 }).maxConcurrentReviews).toBe(0);
   expect(parseConfig({ ...base, maxConcurrentReviews: 5 }).maxConcurrentReviews).toBe(5);
+  expect(loadConfigText("maxConcurrentReviews = 0\nrepositories = []\n[providers.github]").maxConcurrentReviews).toBe(
+    0,
+  );
+  expect(loadConfigText(JSON.stringify({ ...base, maxConcurrentReviews: 0 })).maxConcurrentReviews).toBe(0);
   expect(loadConfigText("maxConcurrentReviews = 2\nrepositories = []\n[providers.github]")).toMatchObject({
     maxConcurrentReviews: 2,
   });
-  for (const value of [0, -1, 1.5, "3"]) {
+  for (const value of [-1, 1.5, "3", null, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     expect(() => parseConfig({ ...base, maxConcurrentReviews: value })).toThrow(
-      "maxConcurrentReviews: must be a positive safe integer",
+      "maxConcurrentReviews: must be a non-negative safe integer",
     );
   }
 });

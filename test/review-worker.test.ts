@@ -69,6 +69,11 @@ test.each([
   ["injected lower limit", 5, 1, undefined, 1],
   ["injected higher limit", 1, 5, undefined, 5],
   ["durable dashboard override", 1, 2, 4, 4],
+  ["file zero pause", 0, undefined, undefined, 0],
+  ["injected zero pause", 5, 0, undefined, 0],
+  ["durable zero overrides positive limits", 5, 2, 0, 0],
+  ["durable positive overrides zero fallbacks", 0, 0, 2, 2],
+  ["injected positive overrides file zero", 0, 2, undefined, 2],
 ] as const)(
   "worker entrypoint honors %s",
   async (_label, fileMax, injectedMax, dashboardMax, expected) => {
@@ -102,7 +107,19 @@ const runtime = {
   diagnose: (diagnostic) => console.error(String(diagnostic.error)),
 };
 const running = runReviewWorker(process.env.CONFIG, runtime);
-await Promise.race([started.promise, running]);
+const ready = async () => {
+  // A paused worker never executes a first job. Its metrics listener proves
+  // entrypoint startup without making execution the readiness signal.
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      const response = await fetch('http://127.0.0.1:' + process.env.PARANG_WORKER_METRICS_PORT + '/metrics');
+      if (response.ok) return;
+    } catch {}
+    await Bun.sleep(5);
+  }
+  throw new Error('worker metrics listener did not start');
+};
+await Promise.race([${expected === 0 ? "ready()" : "started.promise"}, running]);
 // Hold every execution across several poll turns so starts measures concurrent admission.
 await Bun.sleep(100);
 process.kill(process.pid, "SIGTERM");
@@ -675,7 +692,9 @@ test("formal review published while a shutdown candidate exists prevents worker 
   }
 });
 
-test("durable concurrency reduction drains active claims without aborting or claiming replacements early", async () => {
+test.each([
+  0, 1,
+])("durable concurrency reduction to %i drains without aborting or claiming replacements early", async (target) => {
   const f = fixture();
   f.control.setDashboardConcurrencyTarget(2);
   enqueue(f.control, 7);
@@ -697,13 +716,21 @@ test("durable concurrency reduction drains active claims without aborting or cla
   });
   try {
     await until(() => starts.length === 2);
-    f.control.setDashboardConcurrencyTarget(1);
+    f.control.setDashboardConcurrencyTarget(target);
     releases.get(starts[0]!)!.resolve({ verdict: "APPROVED", detail: {} });
     await until(() => f.control.dashboardStatus().concurrency.active === 1);
     await Bun.sleep(20);
     expect(starts).toHaveLength(2);
     expect(aborts).toEqual([]);
     releases.get(starts[1]!)!.resolve({ verdict: "APPROVED", detail: {} });
+    if (target === 0) {
+      await until(() => f.control.dashboardStatus().concurrency.active === 0);
+      await Bun.sleep(20);
+      expect(starts).toHaveLength(2);
+      expect(f.control.dashboardStatus().queueDepth).toBe(1);
+      expect(aborts).toEqual([]);
+      f.control.setDashboardConcurrencyTarget(1);
+    }
     await until(() => starts.length === 3);
     expect(f.control.dashboardStatus().concurrency.active).toBe(1);
     releases.get(starts[2]!)!.resolve({ verdict: "APPROVED", detail: {} });
@@ -711,6 +738,69 @@ test("durable concurrency reduction drains active claims without aborting or cla
   } finally {
     for (const release of releases.values()) release.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "configured",
+  "durable",
+] as const)("%s zero pauses eligible work across polls and resumes without restart", async (source) => {
+  const f = fixture();
+  const queued = enqueue(f.control);
+  if (source === "durable") f.control.setDashboardConcurrencyTarget(0);
+  const readTarget = spyOn(f.worker, "getDashboardConcurrencyTarget");
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  const starts: string[] = [];
+  const execution = Promise.withResolvers<ReviewExecution>();
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    maxConcurrentReviews: source === "configured" ? 0 : 3,
+    reviewPollIntervalMs: 2,
+    executeReview: async (job) => {
+      starts.push(job.id);
+      return execution.promise;
+    },
+  });
+  try {
+    await stop.startupReady;
+    await until(() => readTarget.mock.calls.length >= 4);
+    expect(starts).toEqual([]);
+    expect(claim).not.toHaveBeenCalled();
+    expect(f.control.dashboardStatus().jobs).toContainEqual(
+      expect.objectContaining({ id: queued.id, state: "QUEUED" }),
+    );
+    expect(f.control.getDashboardConcurrencyTarget()).toBe(source === "durable" ? 0 : undefined);
+    expect(
+      f.workerDb.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_runs").get()?.count,
+    ).toBe(0);
+    f.control.setDashboardConcurrencyTarget(1);
+    await until(() => starts.length === 1);
+    expect(starts).toEqual([queued.id]);
+  } finally {
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    claim.mockRestore();
+    readTarget.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker rejects invalid concurrency before starting timers", () => {
+  const f = fixture();
+  try {
+    for (const value of [-1, 0.5, 33, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() =>
+        startReviewWorkerLifecycle(f.worker, {
+          maxConcurrentReviews: value,
+          executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+        }),
+      ).toThrow("maxConcurrentReviews must be an integer between 0 and 32");
+    }
+  } finally {
     f.controlDb.close();
     f.workerDb.close();
     rmSync(f.directory, { recursive: true, force: true });

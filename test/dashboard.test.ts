@@ -138,7 +138,13 @@ test("dashboard renders a request-awaiting-admission card in Queued", async () =
 });
 
 test("dashboard validates priority and concurrency mutations", async () => {
-  const dashboard = handler();
+  const writes: number[] = [];
+  const dashboard = handler({
+    setConcurrency: (value) => {
+      writes.push(value);
+      return { target: value, active: 2 };
+    },
+  });
   const request = (path: string, body: unknown) =>
     new Request(`http://localhost${path}`, {
       method: "POST",
@@ -146,11 +152,57 @@ test("dashboard validates priority and concurrency mutations", async () => {
       body: JSON.stringify(body),
     });
   expect((await dashboard(request("/dashboard/api/priority", { jobId: "job", priority: 101 }))).status).toBe(400);
-  expect((await dashboard(request("/dashboard/api/concurrency", { value: 33 }))).status).toBe(400);
-  expect(await (await dashboard(request("/dashboard/api/concurrency", { value: 2 }))).json()).toEqual({
-    target: 2,
-    active: 0,
-  });
+  for (const body of [
+    ...[-1, 33, 0.5, "0", "", null, true].map((value) => ({ value })),
+    {},
+    { value: 0, extra: true },
+  ]) {
+    const response = await dashboard(request("/dashboard/api/concurrency", body));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "value must be an integer between 0 and 32" });
+  }
+  expect(writes).toEqual([]);
+  for (const value of [0, 1, 2, 32]) {
+    const response = await dashboard(request("/dashboard/api/concurrency", { value }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ target: value, active: 2 });
+  }
+  expect(writes).toEqual([0, 1, 2, 32]);
+});
+
+test("dashboard zero concurrency write responds successfully and survives a fresh handler", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const controls: Partial<DashboardControl> = {
+      status: () => repositories.dashboardStatus(3),
+      concurrency: () => repositories.dashboardStatus(3).concurrency,
+      setConcurrency: (value) => {
+        const result = repositories.setDashboardConcurrency(value);
+        return { target: result.limit, active: result.active };
+      },
+    };
+    const response = await handler(controls)(
+      new Request("http://localhost/dashboard/api/concurrency", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ value: 0 }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ target: 0, active: 0 });
+    const refreshedDashboard = handler(controls);
+    const concurrency = await refreshedDashboard(
+      new Request("http://localhost/dashboard/api/concurrency", { headers: { authorization: auth } }),
+    );
+    expect(await concurrency.json()).toEqual({ target: 0, active: 0 });
+    const status = await refreshedDashboard(
+      new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }),
+    );
+    expect(await status.json()).toMatchObject({ concurrency: { target: 0, active: 0 } });
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", async () => {
@@ -1653,6 +1705,190 @@ test("dashboard webhook toggle is strict, same-origin, and reports convergence",
   expect(
     (await dashboard(request({ repositoryId: "repo", useWebhook: false }, { origin: "https://evil.example" }))).status,
   ).toBe(403);
+});
+
+test("dashboard concurrency save rejects blank and invalid input but sends explicit zero", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const helpersStart = script.indexOf("function say");
+  const helpersEnd = script.indexOf("function busyElement", helpersStart);
+  const saveStart = script.indexOf("$('save-concurrency').onclick");
+  const saveEnd = script.indexOf("function selectTab", saveStart);
+  if (helpersStart < 0 || helpersEnd < 0 || saveStart < 0 || saveEnd < 0)
+    throw new Error("dashboard concurrency handlers are missing");
+  expect(page).toContain('id="concurrency" type="number" min="0" max="32" step="1" required');
+
+  const input = { value: "", valueAsNumber: Number.NaN };
+  const button: { onclick?: () => Promise<void> } = {};
+  const errors: boolean[] = [];
+  const message = {
+    textContent: "",
+    classList: {
+      toggle: (_name: string, error: boolean) => errors.push(error),
+    },
+  };
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const refreshes: boolean[] = [];
+  new Function(
+    "$",
+    "fetch",
+    "refresh",
+    `${script.slice(helpersStart, helpersEnd)};const message=$('message');${script.slice(saveStart, saveEnd)}`,
+  )(
+    (id: string) => (id === "concurrency" ? input : id === "save-concurrency" ? button : message),
+    async (path: string, options: RequestInit) => {
+      requests.push({ path, options });
+      const body = JSON.parse(String(options.body)) as { value: number };
+      return Response.json({ target: body.value, active: 2 });
+    },
+    async (force: boolean) => {
+      refreshes.push(force);
+    },
+  );
+  const save = button.onclick;
+  if (save === undefined) throw new Error("dashboard concurrency save handler is missing");
+  for (const [value, valueAsNumber] of [
+    ["", Number.NaN],
+    [" ", Number.NaN],
+    ["abc", Number.NaN],
+    ["1e", Number.NaN],
+    ["0x10", Number.NaN],
+    ["-1", -1],
+    ["0.5", 0.5],
+    ["33", 33],
+    ["1e999", Number.POSITIVE_INFINITY],
+  ] as const) {
+    Object.assign(input, { value, valueAsNumber });
+    await save();
+    expect(message.textContent).toBe("Concurrency target must be an integer between 0 and 32.");
+    expect(errors.at(-1)).toBeTrue();
+    expect(requests).toEqual([]);
+    expect(refreshes).toEqual([]);
+  }
+  Object.assign(input, { value: "0", valueAsNumber: 0 });
+  await save();
+  expect(requests).toEqual([
+    {
+      path: "/dashboard/api/concurrency",
+      options: {
+        credentials: "same-origin",
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ value: 0 }),
+      },
+    },
+  ]);
+  expect(refreshes).toEqual([true]);
+  expect(errors.at(-1)).toBeFalse();
+  Object.assign(input, { value: "32", valueAsNumber: 32 });
+  await save();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]?.options.body).toBe(JSON.stringify({ value: 32 }));
+  expect(refreshes).toEqual([true, true]);
+});
+
+test("dashboard concurrency pause and drain status persists through refresh and clears on resume", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const helpersStart = script.indexOf("function say");
+  const helpersEnd = script.indexOf("function busyElement", helpersStart);
+  const drawStart = script.indexOf("function drawCards");
+  const refreshEnd = script.indexOf("function openStop", drawStart);
+  if (helpersStart < 0 || helpersEnd < 0 || drawStart < 0 || refreshEnd < 0)
+    throw new Error("dashboard status rendering is missing");
+  expect(page).toContain('aria-describedby="concurrency-status"');
+  expect(page).toContain('id="concurrency-status" role="status" aria-live="polite" aria-atomic="true"');
+
+  class FakeElement {
+    className = "";
+    textContent = "";
+    value: string | number = "";
+    open = false;
+    readonly children: FakeElement[] = [];
+    readonly classes = new Set<string>();
+    readonly classList = {
+      toggle: (name: string, enabled: boolean) => {
+        if (enabled) this.classes.add(name);
+        else this.classes.delete(name);
+      },
+    };
+    append(...children: FakeElement[]): void {
+      this.children.push(...children);
+    }
+    replaceChildren(...children: FakeElement[]): void {
+      this.children.splice(0, this.children.length, ...children);
+    }
+  }
+  const elements = new Map<string, FakeElement>();
+  const $ = (id: string): FakeElement => {
+    let element = elements.get(id);
+    if (element === undefined) {
+      element = new FakeElement();
+      elements.set(id, element);
+    }
+    return element;
+  };
+  let concurrency = { target: 0, active: 0 };
+  let failRefresh = false;
+  const refresh = new Function(
+    "$",
+    "document",
+    "state",
+    "fetch",
+    `${script.slice(helpersStart, helpersEnd)};const message=$('message');${script.slice(drawStart, refreshEnd)};return refresh;`,
+  )(
+    $,
+    { createElement: () => new FakeElement() },
+    { busy: 0, lastStatus: null, refreshPending: false, refreshSequence: 0, refreshInFlight: 0 },
+    async (path: string, options: RequestInit) => {
+      expect(path).toBe("/dashboard/api/status");
+      expect(options.method).toBe("GET");
+      if (failRefresh) throw new Error("Status unavailable");
+      return Response.json({ cards: [], concurrency });
+    },
+  ) as () => Promise<void>;
+  const status = $("concurrency-status");
+  const message = $("message");
+  await refresh();
+  expect(status.textContent).toBe("New starts paused.");
+  expect(String($("concurrency").value)).toBe("0");
+  expect(message.textContent).toMatch(/^Updated /);
+  message.textContent = "Priority updated";
+  await refresh();
+  expect(status.textContent).toBe("New starts paused.");
+  expect(message.textContent).toMatch(/^Updated /);
+
+  concurrency = { target: 0, active: 2 };
+  await refresh();
+  expect(status.textContent).toBe("New starts paused; existing reviews draining (2 active).");
+  expect($("metric-active").textContent).toBe("2");
+  await refresh();
+  expect(status.textContent).toBe("New starts paused; existing reviews draining (2 active).");
+  failRefresh = true;
+  await refresh();
+  expect(message.textContent).toBe("Status unavailable");
+  expect(message.classes.has("error")).toBeTrue();
+  expect(status.textContent).toBe("New starts paused; existing reviews draining (2 active).");
+
+  failRefresh = false;
+  concurrency = { target: 0, active: 0 };
+  await refresh();
+  expect(status.textContent).toBe("New starts paused.");
+  expect(message.classes.has("error")).toBeFalse();
+  for (const active of [0, 2]) {
+    concurrency = { target: 1, active };
+    await refresh();
+    expect(status.textContent).toBe("Concurrency target: 1.");
+    expect(status.textContent).not.toContain("paused");
+    expect(String($("concurrency").value)).toBe("1");
+    expect($("metric-active").textContent).toBe(String(active));
+  }
 });
 
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {

@@ -58,7 +58,7 @@ export interface ChatIngressConfig {
 export interface ParangConfig {
   readonly providers: Readonly<Partial<Record<ConfigProvider, ProviderConfig>>>;
   readonly repositories: readonly RepositoryConfig[];
-  /** Maximum pull-request reviews the daemon executes concurrently. Defaults to three. */
+  /** Worker concurrency fallback; defaults to three. Zero pauses new starts. A saved dashboard target takes precedence. */
   readonly maxConcurrentReviews?: number;
   readonly notifications?: NotificationConfig;
   /** Exactly one resolved global controller profile. */
