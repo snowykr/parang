@@ -1790,7 +1790,7 @@ test("dashboard concurrency save rejects blank and invalid input but sends expli
   expect(refreshes).toEqual([true, true]);
 });
 
-test("dashboard concurrency pause and drain status persists through refresh and clears on resume", async () => {
+test("dashboard refresh keeps concurrency controls compact while updating target and active count", async () => {
   const page = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
   ).text();
@@ -1802,8 +1802,14 @@ test("dashboard concurrency pause and drain status persists through refresh and 
   const refreshEnd = script.indexOf("function openStop", drawStart);
   if (helpersStart < 0 || helpersEnd < 0 || drawStart < 0 || refreshEnd < 0)
     throw new Error("dashboard status rendering is missing");
-  expect(page).toContain('aria-describedby="concurrency-status"');
-  expect(page).toContain('id="concurrency-status" role="status" aria-live="polite" aria-atomic="true"');
+  expect(page).not.toContain("concurrency-status");
+  expect(page).not.toContain("New starts paused");
+  expect(page).not.toContain("Concurrency target:");
+  const toolbar = page.match(/<div class="toolbar">([\s\S]*?)<\/div>/)?.[1];
+  expect(toolbar).toBeDefined();
+  expect(toolbar?.match(/<(label|input|button|span)\b/g)).toEqual(["<label", "<input", "<button"]);
+  expect(toolbar).toContain('class="sr-only" for="concurrency"');
+  expect(toolbar).toContain('id="save-concurrency" type="button">Apply</button>');
 
   class FakeElement {
     className = "";
@@ -1827,6 +1833,7 @@ test("dashboard concurrency pause and drain status persists through refresh and 
   }
   const elements = new Map<string, FakeElement>();
   const $ = (id: string): FakeElement => {
+    if (id === "concurrency-status") throw new Error("Removed status element must not be queried");
     let element = elements.get(id);
     if (element === undefined) {
       element = new FakeElement();
@@ -1853,40 +1860,34 @@ test("dashboard concurrency pause and drain status persists through refresh and 
       return Response.json({ cards: [], concurrency });
     },
   ) as () => Promise<void>;
-  const status = $("concurrency-status");
   const message = $("message");
   await refresh();
-  expect(status.textContent).toBe("New starts paused.");
   expect(String($("concurrency").value)).toBe("0");
   expect(message.textContent).toMatch(/^Updated /);
   message.textContent = "Priority updated";
   await refresh();
-  expect(status.textContent).toBe("New starts paused.");
   expect(message.textContent).toMatch(/^Updated /);
 
   concurrency = { target: 0, active: 2 };
   await refresh();
-  expect(status.textContent).toBe("New starts paused; existing reviews draining (2 active).");
+  expect(String($("concurrency").value)).toBe("0");
   expect($("metric-active").textContent).toBe("2");
-  await refresh();
-  expect(status.textContent).toBe("New starts paused; existing reviews draining (2 active).");
   failRefresh = true;
   await refresh();
   expect(message.textContent).toBe("Status unavailable");
   expect(message.classes.has("error")).toBeTrue();
-  expect(status.textContent).toBe("New starts paused; existing reviews draining (2 active).");
+  expect(String($("concurrency").value)).toBe("0");
+  expect($("metric-active").textContent).toBe("2");
 
   failRefresh = false;
   concurrency = { target: 0, active: 0 };
   await refresh();
-  expect(status.textContent).toBe("New starts paused.");
+  expect($("metric-active").textContent).toBe("0");
   expect(message.classes.has("error")).toBeFalse();
   for (const active of [0, 2]) {
-    concurrency = { target: 1, active };
+    concurrency = { target: 2, active };
     await refresh();
-    expect(status.textContent).toBe("Concurrency target: 1.");
-    expect(status.textContent).not.toContain("paused");
-    expect(String($("concurrency").value)).toBe("1");
+    expect(String($("concurrency").value)).toBe("2");
     expect($("metric-active").textContent).toBe(String(active));
   }
 });
