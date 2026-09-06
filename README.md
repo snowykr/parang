@@ -82,6 +82,12 @@ Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary i
 
 ## Getting started
 
+**The web dashboard is the recommended way to use Parang.** Use the terminal for the one-time installation, credentials, and service startup; then add repositories, request reviews, and manage the queue in your browser.
+
+**Install → Open the dashboard → Add a repository → Review and manage**
+
+The walkthrough below starts with no repositories configured, so you can open the dashboard before enabling any review work. CLI review commands are an optional alternative, not a prerequisite.
+
 ### Requirements
 
 - **Linux x86-64 / glibc** — the current native process implementation uses `/lib/x86_64-linux-gnu/libc.so.6`. CI runs on Ubuntu 24.04.
@@ -100,38 +106,26 @@ cd parang
 bun install --frozen-lockfile --ignore-scripts
 ```
 
-### 2. Configure a repository
+### 2. Create the service configuration
 
-This example is for a **new instance**. If you already have a configuration file, update the relevant settings rather than overwriting it. Replace `YOUR_ORG` and `YOUR_REPO` with a real repository.
+This example is for a **new instance**. If you already have a configuration file, update the relevant settings rather than overwriting it. Leave `repositories` empty: you will add your first repository through the dashboard.
 
 ```bash
 install -d -m 700 "$HOME/.config/parang" "$HOME/.local/share/parang"
 cat > "$HOME/.config/parang/config.toml" <<'TOML'
 maxConcurrentReviews = 3
+repositories = []
 
 [providers.github]
 apiUrl = "https://api.github.com"
-
-[[repositories]]
-id = "my-repository"
-provider = "github"
-externalId = "YOUR_ORG/YOUR_REPO"
-owner = "YOUR_ORG"
-name = "YOUR_REPO"
-defaultBranch = "main"
-enabled = true
-requirePassedCi = true
-requiredCiChecks = []
-commentOnSelfReview = true
-useWebhook = false
 TOML
 
 bun run cli -- config validate "$HOME/.config/parang/config.toml"
 ```
 
-This configuration uses polling only and needs no chat or webhook secrets. See the [example configuration](config/parang.example.toml) for the full set of options. Add its Slack or Discord sections only when you intend to use those integrations.
+This setup needs no chat or webhook secrets. Repositories added through the dashboard use polling by default. See the [example configuration](config/parang.example.toml) for advanced settings and file-based repository bootstrap. Add its Slack or Discord sections only when you intend to use those integrations.
 
-Repository entries supply initial registration defaults. After registration, durable management state in the database takes precedence. Use the dashboard or CLI to manage repositories and operational settings.
+Dashboard repository settings are stored durably in the database; you do not need to copy them into TOML. File-based repository entries supply initial registration defaults, but durable management state takes precedence after registration.
 
 ### 3. Set up credentials and the environment
 
@@ -170,21 +164,51 @@ To select another preset, add this table to your configuration. The name must ma
 preset = "your-configured-preset"
 ```
 
-Start the control plane first so it can prepare the database. Once the dashboard responds, start the worker. Run the commands in separate terminals.
+### 4. Start Parang and open the dashboard
+
+Start the control plane first so it can prepare the database and serve the web interface:
 
 ```bash
 # Terminal A — observation and the web interface
 bun run cli -- daemon
 ```
 
+Open **<http://127.0.0.1:8787/dashboard>** and sign in with `operator` and the dashboard password you set above. On a fresh instance, the board and repository list are empty. Both dashboard credentials must be nonempty to enable the dashboard.
+
+After confirming that the dashboard loads, start the worker in a second terminal with the same environment. Leave both processes running:
+
 ```bash
 # Terminal B — model execution
 bun run cli -- review-worker
 ```
 
-**Dashboard:** <http://127.0.0.1:8787/dashboard> · **Control metrics:** `/metrics` · **Worker metrics:** `http://127.0.0.1:8788/metrics`
+The address above is local to the Parang host. For remote access, use an authenticated HTTPS reverse proxy or a deliberately restricted private-network setup; do not expose the administrative interface without protection. See [Operations](#operations).
 
-Submit a PR URL under **Reviews → Manual review request** in the dashboard, or use the CLI from a terminal with the same environment:
+### 5. Add a repository and manage reviews in the browser
+
+1. Open **Repositories → Add repository**. For a GitHub repository such as `YOUR_ORG/YOUR_REPO`, fill in:
+
+   | Field | Example |
+   | :--- | :--- |
+   | **ID** | `my-repository` — a unique local identifier |
+   | **External ID** | `YOUR_ORG/YOUR_REPO` |
+   | **Owner** | `YOUR_ORG` |
+   | **Name** | `YOUR_REPO` |
+   | **Default branch** | `main`, or the repository's actual default branch |
+
+   Keep **Enable pull request reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
+
+2. To request a review explicitly, open **Reviews → Manual review request**, paste the full PR URL, and click **Queue review**. The PR must belong to an enabled repository you have added.
+3. Return to **Overview** to follow **Queued**, **In progress**, **Completed**, and **Inactive** cards. Use the available card controls to stop or retry work, adjust queued-job priority, or hide completed and stopped cards. You can also adjust the concurrency target here.
+
+No CLI review command is needed for this workflow. Eligible GitHub review requests are also picked up automatically for enabled repositories.
+
+> **This starts real work:** adding an enabled repository may allow the running worker to pick up existing eligible requests. **Queue review** is a real manual request, not a preview, and dashboard manual admission can bypass CI and draft admission gates. Head and policy validation, along with operator Stops, remain in force.
+
+<details>
+<summary><strong>Optional: CLI access for scripts and terminal workflows</strong></summary>
+
+The dashboard is recommended for day-to-day operation. The CLI is available when you need scripting or terminal access. Apply the same environment before running these commands:
 
 ```bash
 bun run cli -- repo list
@@ -192,9 +216,13 @@ bun run cli -- review status
 bun run cli -- review https://github.com/YOUR_ORG/YOUR_REPO/pull/123
 ```
 
-> **This starts real work:** the worker may begin reviewing immediately if an enabled repository has an eligible request. Manual submission is a real review request, not a preview. Dashboard manual admission can bypass CI and draft admission gates; CLI admission checks `requirePassedCi`. Head and policy validation, along with operator Stops, remain in force.
+CLI manual admission checks `requirePassedCi`; it is not identical to the dashboard's manual-admission path. These commands access the same durable state, not a separate queue.
+
+</details>
 
 ## Operations
+
+**Metrics:** control-plane metrics are available at `http://127.0.0.1:8787/metrics`; worker metrics are at `http://127.0.0.1:8788/metrics` with the default local setup above.
 
 ### Four things to remember
 

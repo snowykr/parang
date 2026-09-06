@@ -82,6 +82,12 @@ flowchart LR
 
 ## 시작하기
 
+**Parang은 웹 대시보드로 사용하는 것을 권장합니다.** 터미널에서는 최초 설치·인증·서비스 기동만 준비하고, 저장소 등록·리뷰 요청·큐 관리는 브라우저에서 진행하세요.
+
+**설치 → 대시보드 접속 → 저장소 등록 → 리뷰 요청과 관리**
+
+아래 안내는 저장소를 등록하지 않은 상태로 시작하므로, 리뷰 작업을 활성화하기 전에 대시보드부터 확인할 수 있습니다. CLI 리뷰 명령은 선택적인 대안이며 필수 단계가 아닙니다.
+
 ### 준비물
 
 - **Linux x86-64 / glibc** — 현재 native process 구현은 `/lib/x86_64-linux-gnu/libc.so.6`을 사용합니다. CI는 Ubuntu 24.04에서 실행됩니다.
@@ -100,38 +106,26 @@ cd parang
 bun install --frozen-lockfile --ignore-scripts
 ```
 
-### 2. 최소 설정
+### 2. 서비스 기본 설정
 
-아래 예시는 **새 인스턴스**용입니다. 기존 설정 파일이 있다면 덮어쓰지 말고 필요한 항목만 반영하세요. `YOUR_ORG`와 `YOUR_REPO`를 실제 저장소로 바꿉니다.
+아래 예시는 **새 인스턴스**용입니다. 기존 설정 파일이 있다면 덮어쓰지 말고 필요한 항목만 반영하세요. 첫 저장소는 대시보드에서 추가할 것이므로 `repositories`는 비워 둡니다.
 
 ```bash
 install -d -m 700 "$HOME/.config/parang" "$HOME/.local/share/parang"
 cat > "$HOME/.config/parang/config.toml" <<'TOML'
 maxConcurrentReviews = 3
+repositories = []
 
 [providers.github]
 apiUrl = "https://api.github.com"
-
-[[repositories]]
-id = "my-repository"
-provider = "github"
-externalId = "YOUR_ORG/YOUR_REPO"
-owner = "YOUR_ORG"
-name = "YOUR_REPO"
-defaultBranch = "main"
-enabled = true
-requirePassedCi = true
-requiredCiChecks = []
-commentOnSelfReview = true
-useWebhook = false
 TOML
 
 bun run cli -- config validate "$HOME/.config/parang/config.toml"
 ```
 
-이 구성은 polling만 사용하며 chat이나 webhook 비밀정보가 필요하지 않습니다. 전체 옵션은 [예제 설정](config/parang.example.toml)에 있습니다. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가하세요.
+이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정과 파일 기반 저장소 초기 등록은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다.
 
-저장소 항목은 최초 등록의 기본값입니다. 등록 이후에는 DB에 저장된 관리 상태가 우선하므로, 저장소 추가·삭제와 운영 설정은 Dashboard 또는 CLI로 관리합니다.
+대시보드에서 등록한 저장소 설정은 DB에 저장되므로 TOML에 다시 옮겨 적을 필요가 없습니다. 파일의 저장소 항목은 최초 등록의 기본값이며, 등록 이후에는 DB에 저장된 관리 상태가 우선합니다.
 
 ### 3. 인증과 실행 환경
 
@@ -170,21 +164,51 @@ GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
 preset = "your-configured-preset"
 ```
 
-Control plane을 먼저 시작해 DB를 준비하고, dashboard가 응답하는 것을 확인한 뒤 worker를 시작합니다. 두 명령은 각각 별도 터미널에서 실행합니다.
+### 4. Parang을 시작하고 대시보드 열기
+
+Control plane을 먼저 시작해 DB와 웹 화면을 준비합니다.
 
 ```bash
 # 터미널 A — 관찰과 웹 UI
 bun run cli -- daemon
 ```
 
+**<http://127.0.0.1:8787/dashboard>**에 접속해 사용자명 `operator`와 앞에서 설정한 대시보드 비밀번호로 로그인하세요. 새 인스턴스에서는 보드와 저장소 목록이 비어 있습니다. 대시보드를 활성화하려면 사용자명과 비밀번호가 모두 비어 있지 않아야 합니다.
+
+화면이 정상적으로 열리는 것을 확인한 뒤, 같은 환경을 적용한 두 번째 터미널에서 worker를 시작합니다. 두 프로세스는 계속 실행해 둡니다.
+
 ```bash
 # 터미널 B — 모델 실행
 bun run cli -- review-worker
 ```
 
-**Dashboard:** <http://127.0.0.1:8787/dashboard> · **Control metrics:** `/metrics` · **Worker metrics:** `http://127.0.0.1:8788/metrics`
+위 주소는 Parang이 실행되는 호스트의 로컬 주소입니다. 다른 기기에서 접속하려면 인증된 HTTPS reverse proxy나 접근이 제한된 사설 네트워크 구성을 사용하세요. 관리 화면을 보호 없이 공개하지 마세요. 자세한 내용은 [운영](#운영)을 참고하세요.
 
-Dashboard의 **Reviews → Manual review request**에서 PR URL을 접수할 수 있습니다. 같은 환경을 적용한 터미널에서는 CLI도 사용할 수 있습니다.
+### 5. 브라우저에서 저장소 등록과 리뷰 관리
+
+1. **Repositories → Add repository**를 엽니다. GitHub 저장소가 `YOUR_ORG/YOUR_REPO`라면 다음과 같이 입력합니다.
+
+   | 입력 항목 | 예시 |
+   | :--- | :--- |
+   | **ID** | `my-repository` — 중복되지 않는 로컬 식별자 |
+   | **External ID** | `YOUR_ORG/YOUR_REPO` |
+   | **Owner** | `YOUR_ORG` |
+   | **Name** | `YOUR_REPO` |
+   | **Default branch** | `main` 또는 실제 기본 브랜치 |
+
+   **Enable pull request reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
+
+2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 추가한 enabled 저장소에 속한 PR이어야 합니다.
+3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정, 완료·중단 카드 숨기기를 사용할 수 있습니다. 동시 실행 목표값도 여기서 조정합니다.
+
+이 흐름에서는 CLI 리뷰 명령이 필요하지 않습니다. enabled 저장소에 들어오는 유효한 GitHub 리뷰 요청도 자동으로 관찰·처리합니다.
+
+> **실제 동작 주의:** enabled 저장소를 추가하면 실행 중인 worker가 기존의 유효한 리뷰 요청을 처리할 수 있습니다. **Queue review**는 미리보기가 아니라 실제 수동 요청이며, 대시보드 수동 접수는 CI·draft 접수 제한을 우회할 수 있습니다. head·정책 검증과 운영자 Stop은 유지됩니다.
+
+<details>
+<summary><strong>선택 사항: 스크립트·터미널용 CLI</strong></summary>
+
+일상적인 운영에는 대시보드를 권장합니다. 스크립트나 터미널 접근이 필요한 경우 CLI를 사용할 수 있습니다. 아래 명령에는 동일한 실행 환경을 적용하세요.
 
 ```bash
 bun run cli -- repo list
@@ -192,9 +216,13 @@ bun run cli -- review status
 bun run cli -- review https://github.com/YOUR_ORG/YOUR_REPO/pull/123
 ```
 
-> **실제 동작 주의:** enabled 저장소에 유효한 리뷰 요청이 있으면 worker 시작 직후 실행될 수 있습니다. 수동 접수 역시 단순 미리보기가 아니라 실제 리뷰 요청입니다. Dashboard의 수동 접수는 CI·draft 접수 제한을 우회할 수 있으며, CLI 접수는 `requirePassedCi` 설정을 확인합니다. head·정책 검증과 운영자 Stop은 유지됩니다.
+CLI 수동 접수는 `requirePassedCi`를 확인하므로 대시보드의 수동 접수 경로와 완전히 같지는 않습니다. 별도 큐가 아니라 동일한 DB 상태를 사용합니다.
+
+</details>
 
 ## 운영
+
+**Metrics:** 위 로컬 기본 설정 기준으로 control plane은 `http://127.0.0.1:8787/metrics`, worker는 `http://127.0.0.1:8788/metrics`에서 제공합니다.
 
 ### 기억할 네 가지
 
