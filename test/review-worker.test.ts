@@ -320,6 +320,40 @@ test("worker startup terminalizes an expired interrupted claim without retrying 
   }
 });
 
+test("worker periodically terminalizes an expired interrupted claim without a restart", async () => {
+  const f = fixture();
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    reviewPollIntervalMs: 1_000,
+    leaseReconciliationIntervalMs: 2,
+  });
+  try {
+    await stop.startupReady;
+    const queued = enqueue(f.control);
+    const claimed = f.control.claimNextReviewJob();
+    expect(claimed?.id).toBe(queued.id);
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", queued.id);
+    await until(
+      () =>
+        f.controlDb.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)?.state ===
+        "FAILED",
+    );
+    expect(executions).toBe(0);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("immediate shutdown drains startup without claiming queued work", async () => {
   const f = fixture();
   enqueue(f.control);

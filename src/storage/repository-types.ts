@@ -764,6 +764,8 @@ export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** The exact review request answered when publication was bound to a newer current head. */
+  readonly answeredHeadSha?: string;
   readonly status: CompletedReviewStatus;
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;
@@ -774,6 +776,8 @@ export interface CompletedReviewObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** The exact review request answered when publication was bound to a newer current head. */
+  readonly answeredHeadSha?: string;
   readonly status: CompletedReviewStatus;
   readonly reviewState?: CompletedReviewState;
   readonly staleReason?: string;

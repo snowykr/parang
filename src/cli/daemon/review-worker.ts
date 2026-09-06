@@ -18,6 +18,7 @@ export interface ReviewWorkerRuntime {
   readonly maxConcurrentReviews?: number;
   readonly reviewPollIntervalMs?: number;
   readonly reviewHeartbeatIntervalMs?: number;
+  readonly leaseReconciliationIntervalMs?: number;
 }
 
 /** Execution owns claims, never global startup recovery or control-plane timers. */
@@ -35,6 +36,9 @@ export function startReviewWorkerLifecycle(
   const heartbeatIntervalMs = runtime.reviewHeartbeatIntervalMs ?? 10_000;
   if (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 1 || heartbeatIntervalMs > 10_000)
     throw new TypeError("reviewHeartbeatIntervalMs must be an integer between 1 and 10000");
+  const leaseReconciliationIntervalMs = runtime.leaseReconciliationIntervalMs ?? 30_000;
+  if (!Number.isSafeInteger(leaseReconciliationIntervalMs) || leaseReconciliationIntervalMs < 1)
+    throw new TypeError("leaseReconciliationIntervalMs must be a positive safe integer");
   let stopped = false;
   let ready = false;
   let activeReviewWorkers = 0;
@@ -119,7 +123,7 @@ export function startReviewWorkerLifecycle(
       );
     }
   };
-  const startupReady = Promise.resolve().then(() => {
+  const reconcileLeases = (phase: "startup" | "poll"): void => {
     if (stopped) return;
     try {
       const recovered = reconcileExpiredLeases({ repositories });
@@ -127,13 +131,17 @@ export function startReviewWorkerLifecycle(
         runtime.metrics?.allocation("reaped");
       for (let index = 0; index < (recovered.cancelledReviewSessions ?? 0); index += 1)
         runtime.metrics?.session("reaped");
-      runtime.metrics?.reconcile("startup", "success");
-      ready = true;
+      runtime.metrics?.reconcile(phase, "success");
     } catch (error) {
-      runtime.metrics?.reconcile("startup", "failure");
+      runtime.metrics?.reconcile(phase, "failure");
       diagnose("reconciliation", error);
-      throw error;
+      if (phase === "startup") throw error;
     }
+  };
+  const startupReady = Promise.resolve().then(() => {
+    if (stopped) return;
+    reconcileLeases("startup");
+    ready = true;
   });
   track(startupReady);
   track(
@@ -143,11 +151,13 @@ export function startReviewWorkerLifecycle(
     ),
   );
   const reviewTimer = setInterval(review, runtime.reviewPollIntervalMs ?? 1_000);
+  const leaseReconciliationTimer = setInterval(() => reconcileLeases("poll"), leaseReconciliationIntervalMs);
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     stopPromise ??= (async () => {
       stopped = true;
       clearInterval(reviewTimer);
+      clearInterval(leaseReconciliationTimer);
       try {
         await runtime.stopReviewRuntime?.();
       } catch (error) {

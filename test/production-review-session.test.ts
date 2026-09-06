@@ -662,7 +662,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
       const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
       const requestedAt = new Date(Date.now() - 60_000).toISOString();
       const advancedHead = "f".repeat(40);
-      const published = { ...submittedReview(91), state: reviewState, commitId: advancedHead, submittedAt: new Date().toISOString() };
+      const published = { ...submittedReview(91), state: reviewState, commitId: advancedHead };
       let launches = 0;
       let aborted = false;
       let currentHeadReads = 0;
@@ -690,6 +690,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
           },
           runReviewSession: async (input) => {
             launches += 1;
+            published.submittedAt = new Date().toISOString();
             await new Promise<void>((_resolve, reject) => input.signal!.addEventListener("abort", () => {
               aborted = true;
               reject(input.signal!.reason);
@@ -710,10 +711,9 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
       const run = database.sqlite.query<{ detail_json: string }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ?").get(queued.id)!;
       expect(JSON.parse(run.detail_json)).toMatchObject({ reviewId: 91, reviewState, submittedAt: published.submittedAt, reviewHeadSha: advancedHead, admittedHeadSha: headSha, headAdvanced: true });
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ headSha: advancedHead, reviewState }]);
+      expect(repositories.listOpenReviewRequests()).toEqual([]);
       expect(aborted).toBeTrue();
       expect(currentHeadReads).toBe(1);
-      processCiObservation(repositories, observation);
-      processCiObservation(repositories, { ...observation, headSha: advancedHead });
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launches).toBe(1);
     } finally {
@@ -722,7 +722,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
   });
 }
 
-for (const scenario of ["noncurrent", "closed", "prebaseline", "wrong_login", "commented", "baseline_failure", "current_lookup_failure"] as const) {
+for (const scenario of ["noncurrent", "closed", "prebaseline", "old_submission", "wrong_login", "commented", "baseline_failure", "current_lookup_failure"] as const) {
   test(`production rejects unqualified advanced-head publication: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -734,6 +734,7 @@ for (const scenario of ["noncurrent", "closed", "prebaseline", "wrong_login", "c
         commitId: "f".repeat(40),
         login: scenario === "wrong_login" ? "someone-else" : "reviewer",
         state: scenario === "commented" ? "COMMENTED" : "APPROVED",
+        submittedAt: scenario === "old_submission" ? "2000-01-01T00:00:00.000Z" : new Date().toISOString(),
       };
       let launched = false;
       let currentReads = 0;
@@ -748,6 +749,7 @@ for (const scenario of ["noncurrent", "closed", "prebaseline", "wrong_login", "c
         getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
         getPullRequestReviews: async () => {
           if (scenario === "baseline_failure") throw new Error("baseline unavailable");
+          if (launched && scenario !== "old_submission") published.submittedAt = new Date().toISOString();
           return launched || scenario === "prebaseline" ? [published] : [];
         },
       } as unknown as GhGateway;
@@ -768,7 +770,7 @@ for (const scenario of ["noncurrent", "closed", "prebaseline", "wrong_login", "c
       );
       expect(launched).toBe(scenario !== "baseline_failure");
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-      if (["prebaseline", "wrong_login", "commented", "baseline_failure"].includes(scenario)) expect(currentReads).toBe(0);
+      if (["prebaseline", "old_submission", "wrong_login", "commented", "baseline_failure"].includes(scenario)) expect(currentReads).toBe(0);
     } finally {
       database.close();
     }

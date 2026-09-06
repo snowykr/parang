@@ -4050,6 +4050,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       Number.isFinite(Date.parse(snapshot.submittedAt))
     ) {
       const submittedAt = snapshot.submittedAt;
+      const answeredHeadSha = snapshot.answeredHeadSha ?? snapshot.headSha;
       this.database.transaction(() => {
         // A formal review consumes only the request it answers, never a later
         // re-request. Do not cancel a running GJC turn: its review monitor owns
@@ -4063,7 +4064,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             snapshot.observedAt ?? now(),
             snapshot.repositoryId,
             snapshot.pullRequestNumber,
-            snapshot.headSha,
+            answeredHeadSha,
             submittedAt,
           );
         // Settle work which has not started, or whose successful outcome was
@@ -4079,7 +4080,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND state IN ('QUEUED', 'FAILED', 'CANCELLED')
             AND julianday(COALESCE(request_epoch, requested_at)) <= julianday(?)`)
-            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, snapshot.headSha, submittedAt);
+            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, submittedAt);
       });
     }
     return id;

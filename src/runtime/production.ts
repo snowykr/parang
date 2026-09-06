@@ -883,6 +883,7 @@ async function createProductionRoleRuntime(
       const getReviews = gateway.getPullRequestReviews;
       const baselineReviewIds =
         getReviews === undefined ? undefined : new Set((await getReviews(reviewRef)).map((review) => review.id));
+      const baselineCapturedAt = new Date().toISOString();
       const findSubmittedReview = async (): Promise<PullRequestReview | undefined> => {
         if (getReviews === undefined || baselineReviewIds === undefined) return undefined;
         for (const review of await getReviews(reviewRef)) {
@@ -893,6 +894,7 @@ async function createProductionRoleRuntime(
           )
             continue;
           if (review.commitId.toLowerCase() === job.headSha.toLowerCase()) return review;
+          if (review.submittedAt < baselineCapturedAt) continue;
           const current = await gateway.getPullRequest(reviewRef);
           if (current.state === "OPEN" && current.headRefOid.toLowerCase() === review.commitId.toLowerCase())
             return review;
@@ -929,6 +931,7 @@ async function createProductionRoleRuntime(
             repositoryId: repository.id,
             pullRequestNumber: job.pullRequestNumber,
             headSha: review.commitId,
+            answeredHeadSha: job.headSha,
             status: "RESOLVED",
             reviewState: review.state,
             submittedAt: review.submittedAt,
