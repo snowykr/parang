@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { SCHEMA_VERSION, migrations } from "./schema.js";
 
 const publicationMarkerPattern = /<!-- parang:[A-Za-z0-9._:-]+ -->/g;
@@ -9,8 +10,11 @@ export class ParangDatabase {
   private transactionDepth = 0;
 
   constructor(path: string) {
+    const created = path !== ":memory:" && !existsSync(path);
     this.sqlite = new Database(path, { create: true, strict: true });
-    this.sqlite.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    this.sqlite.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    const journalMode = this.sqlite.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode;
+    if (created || journalMode?.toLowerCase() !== "wal") this.sqlite.exec("PRAGMA journal_mode = WAL;");
     this.migrate();
   }
 
