@@ -4,6 +4,17 @@ import { existsSync } from "node:fs";
 import { SCHEMA_VERSION, migrations } from "./schema.js";
 
 const publicationMarkerPattern = /<!-- parang:[A-Za-z0-9._:-]+ -->/g;
+const transactionRetryWait = new Int32Array(new SharedArrayBuffer(4));
+
+function isSqliteBusy(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const { code, errcode, message } = error as { code?: unknown; errcode?: unknown; message?: unknown };
+  return (
+    (typeof code === "string" && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) ||
+    (typeof errcode === "number" && ((errcode & 0xff) === 5 || (errcode & 0xff) === 6)) ||
+    (typeof message === "string" && /\b(database|database table|database schema) is (locked|busy)\b/i.test(message))
+  );
+}
 
 export class ParangDatabase {
   readonly sqlite: Database;
@@ -103,10 +114,47 @@ export class ParangDatabase {
     }
   }
 
+  private beginImmediate(): void {
+    let failure: unknown;
+    try {
+      this.sqlite.exec("BEGIN IMMEDIATE");
+      return;
+    } catch (error) {
+      if (!isSqliteBusy(error)) throw error;
+      failure = error;
+    }
+
+    // Bound additional waiting after SQLite's normal busy timeout, not the body.
+    const deadline = performance.now() + 1_000;
+    const busyTimeout = this.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;
+    let delay = 10;
+    try {
+      while (true) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw failure;
+        Atomics.wait(transactionRetryWait, 0, 0, Math.min(remaining, delay * (0.5 + Math.random() * 0.5)));
+        const retryTimeout = Math.floor(deadline - performance.now());
+        if (retryTimeout <= 0) throw failure;
+        this.sqlite.exec(`PRAGMA busy_timeout = ${Math.min(busyTimeout, retryTimeout)}`);
+        try {
+          this.sqlite.exec("BEGIN IMMEDIATE");
+          return;
+        } catch (error) {
+          if (!isSqliteBusy(error)) throw error;
+          failure = error;
+        }
+        delay = Math.min(delay * 2, 100);
+      }
+    } finally {
+      this.sqlite.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
+    }
+  }
+
   transaction<T>(operation: () => T): T {
     const savepoint = `parang_tx_${this.transactionDepth}`;
     const nested = this.transactionDepth > 0;
-    this.sqlite.exec(nested ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+    if (nested) this.sqlite.exec(`SAVEPOINT ${savepoint}`);
+    else this.beginImmediate();
     this.transactionDepth += 1;
     try {
       const result = operation();

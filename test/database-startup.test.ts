@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -11,6 +11,87 @@ async function until(check: () => boolean): Promise<void> {
   }
   throw new Error("condition timed out");
 }
+
+test("a busy top-level BEGIN retries acquisition without replaying the transaction", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-database-retry-"));
+  const path = join(directory, "state.sqlite");
+  const readyPath = join(directory, "writer-ready");
+  const releasePath = join(directory, "writer-release");
+  const database = new ParangDatabase(path);
+  database.sqlite.exec("CREATE TABLE retry_probe (value INTEGER); PRAGMA busy_timeout = 10");
+  const writer = Bun.spawn(
+    [process.execPath, "-e", `import { Database } from "bun:sqlite";
+      import { existsSync, writeFileSync } from "node:fs";
+      const database = new Database(process.env.PARANG_TEST_DATABASE_PATH);
+      database.exec("BEGIN IMMEDIATE");
+      writeFileSync(process.env.PARANG_TEST_READY_PATH, "ready");
+      while (!existsSync(process.env.PARANG_TEST_RELEASE_PATH)) await Bun.sleep(5);
+      await Bun.sleep(50);
+      database.exec("COMMIT");
+      database.close();`],
+    {
+      env: { ...process.env, PARANG_TEST_DATABASE_PATH: path, PARANG_TEST_READY_PATH: readyPath, PARANG_TEST_RELEASE_PATH: releasePath },
+      stdout: "ignore",
+      stderr: "inherit",
+    },
+  );
+  const exec = database.sqlite.exec.bind(database.sqlite);
+  let beginAttempts = 0;
+  const execSpy = spyOn(database.sqlite, "exec").mockImplementation((sql) => {
+    if (sql === "BEGIN IMMEDIATE") beginAttempts += 1;
+    try {
+      return exec(sql);
+    } catch (error) {
+      if (sql === "BEGIN IMMEDIATE") writeFileSync(releasePath, "release");
+      throw error;
+    }
+  });
+  try {
+    await until(() => existsSync(readyPath));
+    let calls = 0;
+    expect(database.transaction(() => {
+      calls += 1;
+      database.sqlite.exec("INSERT INTO retry_probe VALUES (1)");
+      database.transaction(() => database.sqlite.exec("INSERT INTO retry_probe VALUES (2)"));
+      return "committed";
+    })).toBe("committed");
+    expect(beginAttempts).toBeGreaterThan(1);
+    expect(calls).toBe(1);
+    expect(database.sqlite.query("SELECT value FROM retry_probe ORDER BY value").all()).toEqual([{ value: 1 }, { value: 2 }]);
+    expect(database.sqlite.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 10 });
+    expect(await writer.exited).toBe(0);
+  } finally {
+    execSpy.mockRestore();
+    database.close();
+    writer.kill();
+    await writer.exited;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("busy transaction bodies roll back once and are never retried", () => {
+  const database = new ParangDatabase(":memory:");
+  database.sqlite.exec("CREATE TABLE retry_probe (value INTEGER)");
+  const failure = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+  let calls = 0;
+  const execSpy = spyOn(database.sqlite, "exec");
+  try {
+    expect(() => database.transaction(() => {
+      calls += 1;
+      database.sqlite.exec("INSERT INTO retry_probe VALUES (1)");
+      throw failure;
+    })).toThrow(failure);
+    expect(calls).toBe(1);
+    expect(execSpy.mock.calls.filter(([sql]) => sql === "BEGIN IMMEDIATE")).toHaveLength(1);
+    expect(execSpy.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1);
+    expect(database.sqlite.query("SELECT * FROM retry_probe").all()).toEqual([]);
+    database.transaction(() => database.sqlite.exec("INSERT INTO retry_probe VALUES (2)"));
+    expect(database.sqlite.query("SELECT value FROM retry_probe").all()).toEqual([{ value: 2 }]);
+  } finally {
+    execSpy.mockRestore();
+    database.close();
+  }
+});
 
 test("reopening an established WAL database does not wait for another writer's transaction", async () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-database-startup-"));
