@@ -40,6 +40,9 @@ import { gjcReviewPolicyDigest, runGjcReviewSession } from "./gjc-review-session
 
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
+/** Each active session makes one PR-state and one formal-review observation per interval. */
+export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
+
 function executionCompletion(
   job: {
     readonly evidenceEpoch?: string;
@@ -981,7 +984,10 @@ async function createProductionRoleRuntime(
                 pollingAborter.signal.removeEventListener("abort", finish);
                 resolveDelay();
               };
-              const timer = setTimeout(finish, options.seams?.remoteObservationIntervalMs ?? 15_000);
+              const timer = setTimeout(
+                finish,
+                options.seams?.remoteObservationIntervalMs ?? REMOTE_REVIEW_OBSERVATION_INTERVAL_MS,
+              );
               if (pollingAborter.signal.aborted) finish();
               else pollingAborter.signal.addEventListener("abort", finish, { once: true });
             });
