@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 76;
+export const SCHEMA_VERSION = 77;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2683,6 +2683,20 @@ BEGIN SELECT RAISE(ABORT, 'native publication requires immutable source provenan
   {
     version: 76,
     sql: `ALTER TABLE completed_review_snapshots RENAME COLUMN verified_self_review TO verified_comment_review;`,
+  },
+  {
+    version: 77,
+    sql: `
+CREATE TABLE dashboard_settings_v77 (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  max_concurrent_reviews INTEGER NOT NULL CHECK (max_concurrent_reviews >= 0),
+  updated_at TEXT NOT NULL
+);
+INSERT INTO dashboard_settings_v77 (id, max_concurrent_reviews, updated_at)
+  SELECT id, max_concurrent_reviews, updated_at FROM dashboard_settings;
+DROP TABLE dashboard_settings;
+ALTER TABLE dashboard_settings_v77 RENAME TO dashboard_settings;
+`,
   },
 ];
 /*

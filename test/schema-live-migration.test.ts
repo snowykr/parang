@@ -12,7 +12,7 @@ const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
 
- test("v37 reconciles duplicate live jobs with linked controller state before indexing PR liveness", async () => {
+test("v37 reconciles duplicate live jobs with linked controller state before indexing PR liveness", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v37-live-migration-"));
   const path = join(root, "parang.sqlite");
   try {
@@ -20,39 +20,223 @@ const timestamp = "2026-08-21T00:00:00.000Z";
     legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
     for (const migration of migrations.filter((candidate) => candidate.version < 37)) {
       legacy.exec(migration.sql);
-      legacy.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(migration.version, timestamp);
+      legacy
+        .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+        .run(migration.version, timestamp);
     }
-    legacy.query("INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, 'acme', 'v37', 'main', 1, 1, ?, ?)")
+    legacy
+      .query(
+        "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES (?, 'github', ?, 'acme', 'v37', 'main', 1, 1, ?, ?)",
+      )
       .run(repositoryId, "acme/v37", timestamp, timestamp);
     const insertJob = (id: string, state: "QUEUED" | "RUNNING", requestedAt: string, jobBaseSha: string): void => {
-      legacy.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, claim_token, heartbeat_at, lease_expires_at) VALUES (?, ?, 7, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(id, repositoryId, headSha, jobBaseSha, reviewConfigId, state, requestedAt, state === "RUNNING" ? requestedAt : null, state === "RUNNING" ? `${id}-claim` : null, state === "RUNNING" ? requestedAt : null, state === "RUNNING" ? "2999-01-01T00:00:00.000Z" : null);
+      legacy
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, started_at, claim_token, heartbeat_at, lease_expires_at) VALUES (?, ?, 7, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          id,
+          repositoryId,
+          headSha,
+          jobBaseSha,
+          reviewConfigId,
+          state,
+          requestedAt,
+          state === "RUNNING" ? requestedAt : null,
+          state === "RUNNING" ? `${id}-claim` : null,
+          state === "RUNNING" ? requestedAt : null,
+          state === "RUNNING" ? "2999-01-01T00:00:00.000Z" : null,
+        );
     };
     insertJob("live-old", "RUNNING", "2026-08-21T00:00:00.000Z", baseSha);
     insertJob("live-new", "QUEUED", "2026-08-21T00:01:00.000Z", "c".repeat(40));
-    legacy.query("INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES ('old-run', 'live-old', 1, 'RUNNING', ?)").run(timestamp);
-    legacy.query("INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES ('old-session', ?, 7, ?, ?, ?, 1, 'old-task', 'live-old', 'SYNTHESIZING', ?, ?)")
+    legacy
+      .query(
+        "INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES ('old-run', 'live-old', 1, 'RUNNING', ?)",
+      )
+      .run(timestamp);
+    legacy
+      .query(
+        "INSERT INTO review_sessions (id, repository_id, pull_request_number, head_sha, base_sha, preset_id, generation, task_id, job_id, state, created_at, updated_at) VALUES ('old-session', ?, 7, ?, ?, ?, 1, 'old-task', 'live-old', 'SYNTHESIZING', ?, ?)",
+      )
       .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp, timestamp);
-    legacy.query("INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, created_at, updated_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES ('old-lane', 'old-session', 1, 'A1', 1, 2, 'RUNNING', ?, ?, 'old-session-nonce', 'old-lane-nonce', ?)")
+    legacy
+      .query(
+        "INSERT INTO review_lane_allocations (id, session_id, generation, lane, attempt, max_attempts, state, created_at, updated_at, protocol_session_nonce, protocol_lane_nonce, snapshot_digest) VALUES ('old-lane', 'old-session', 1, 'A1', 1, 2, 'RUNNING', ?, ?, 'old-session-nonce', 'old-lane-nonce', ?)",
+      )
       .run(timestamp, timestamp, "d".repeat(64));
     legacy.close();
 
     const migrated = new ParangDatabase(path);
-    const oldJob = migrated.sqlite.query<{ state: string; error: string | null; completion_code: string | null; claim_token: string | null }, [string]>("SELECT state, error, completion_code, claim_token FROM review_jobs WHERE id = ?").get("live-old");
-    expect(oldJob).toEqual({ state: "CANCELLED", error: "superseded_live_job", completion_code: "head_changed", claim_token: null });
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE id = ?").get("old-run")).toEqual({ state: "CANCELLED" });
-    expect(migrated.sqlite.query<{ state: string; cancellation_reason: string | null }, [string]>("SELECT state, cancellation_reason FROM review_sessions WHERE id = ?").get("old-session")).toEqual({ state: "CANCELLED", cancellation_reason: "superseded_live_job" });
-    expect(migrated.sqlite.query<{ state: string; error: string | null }, [string]>("SELECT state, error FROM review_lane_allocations WHERE id = ?").get("old-lane")).toEqual({ state: "CANCELLED", error: "superseded_live_job" });
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get("live-new")).toEqual({ state: "CANCELLED" });
-    expect(migrated.sqlite.query<{ event_type: string; detail_json: string }, [string]>("SELECT event_type, detail_json FROM audit_log WHERE subject = ?").get("live-old")).toMatchObject({ event_type: "review.live_constraint" });
+    const oldJob = migrated.sqlite
+      .query<
+        { state: string; error: string | null; completion_code: string | null; claim_token: string | null },
+        [string]
+      >("SELECT state, error, completion_code, claim_token FROM review_jobs WHERE id = ?")
+      .get("live-old");
+    expect(oldJob).toEqual({
+      state: "CANCELLED",
+      error: "superseded_live_job",
+      completion_code: "head_changed",
+      claim_token: null,
+    });
+    expect(
+      migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE id = ?").get("old-run"),
+    ).toEqual({ state: "CANCELLED" });
+    expect(
+      migrated.sqlite
+        .query<{ state: string; cancellation_reason: string | null }, [string]>(
+          "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
+        )
+        .get("old-session"),
+    ).toEqual({ state: "CANCELLED", cancellation_reason: "superseded_live_job" });
+    expect(
+      migrated.sqlite
+        .query<{ state: string; error: string | null }, [string]>(
+          "SELECT state, error FROM review_lane_allocations WHERE id = ?",
+        )
+        .get("old-lane"),
+    ).toEqual({ state: "CANCELLED", error: "superseded_live_job" });
+    expect(
+      migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get("live-new"),
+    ).toEqual({ state: "CANCELLED" });
+    expect(
+      migrated.sqlite
+        .query<{ event_type: string; detail_json: string }, [string]>(
+          "SELECT event_type, detail_json FROM audit_log WHERE subject = ?",
+        )
+        .get("live-old"),
+    ).toMatchObject({ event_type: "review.live_constraint" });
 
-    migrated.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at) VALUES ('terminal-old', ?, 7, ?, ?, ?, 'FAILED', ?, ?)")
+    migrated.sqlite
+      .query(
+        "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at, finished_at) VALUES ('terminal-old', ?, 7, ?, ?, ?, 'FAILED', ?, ?)",
+      )
       .run(repositoryId, headSha, "d".repeat(40), reviewConfigId, timestamp, timestamp);
-    expect(migrated.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get("terminal-old")).toEqual({ state: "FAILED" });
-    expect(() => migrated.sqlite.query("INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('live-rejected', ?, 7, ?, ?, ?, 'QUEUED', ?)").run(repositoryId, headSha, "e".repeat(40), reviewConfigId, timestamp)).not.toThrow();
-    expect(migrated.sqlite.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'review_jobs_one_live_per_pull_request'").get()).toEqual({ name: "review_jobs_one_live_per_pull_request" });
+    expect(
+      migrated.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
+        .get("terminal-old"),
+    ).toEqual({ state: "FAILED" });
+    expect(() =>
+      migrated.sqlite
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('live-rejected', ?, 7, ?, ?, ?, 'QUEUED', ?)",
+        )
+        .run(repositoryId, headSha, "e".repeat(40), reviewConfigId, timestamp),
+    ).not.toThrow();
+    expect(
+      migrated.sqlite
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'review_jobs_one_live_per_pull_request'",
+        )
+        .get(),
+    ).toEqual({ name: "review_jobs_one_live_per_pull_request" });
     migrated.close();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const target of [undefined, 1, 32, 64]) {
+  test(`v77 preserves v76 dashboard target ${target ?? "absence"} and live review state`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-v77-dashboard-migration-"));
+    const path = join(root, "parang.sqlite");
+    try {
+      const legacy = new Database(path, { create: true, strict: true });
+      let settingsBefore: unknown[];
+      let jobsBefore: unknown[];
+      let runsBefore: unknown[];
+      let migrationsBefore: unknown[];
+      try {
+        // Build the historical fixture atomically instead of fsyncing every
+        // statement in all 76 migrations; the actual v77 upgrade runs on reopen.
+        legacy.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
+        legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+        for (const migration of migrations.filter((candidate) => candidate.version <= 76)) {
+          if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+          legacy.exec(migration.sql);
+          if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+          legacy
+            .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+            .run(migration.version, timestamp);
+        }
+        if (target !== undefined) {
+          legacy
+            .query("INSERT INTO dashboard_settings (id, max_concurrent_reviews, updated_at) VALUES (1, ?, ?)")
+            .run(target, timestamp);
+        }
+        legacy
+          .query(
+            "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, created_at, updated_at) VALUES ('v77-repo', 'github', 'acme/v77', 'acme', 'v77', 'main', 1, 1, ?, ?)",
+          )
+          .run(timestamp, timestamp);
+        for (const [index, state] of ["QUEUED", "RUNNING"].entries()) {
+          const running = state === "RUNNING";
+          legacy
+            .query(
+              "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at, started_at, claim_token, heartbeat_at, lease_expires_at, observed_description_digest, projection_digest, evidence_epoch) VALUES (?, 'v77-repo', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+              `v77-${state}`,
+              index + 7,
+              headSha,
+              baseSha,
+              reviewConfigId,
+              state,
+              running ? 0 : 100,
+              timestamp,
+              running ? timestamp : null,
+              running ? "v77-running-claim" : null,
+              running ? timestamp : null,
+              running ? "2999-01-01T00:00:00.000Z" : null,
+              "d".repeat(64),
+              "e".repeat(64),
+              "f".repeat(64),
+            );
+        }
+        legacy
+          .query(
+            "INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch) VALUES ('v77-running-claim', 'v77-RUNNING', 1, 'RUNNING', ?, ?)",
+          )
+          .run(timestamp, "f".repeat(64));
+        settingsBefore = legacy.query("SELECT * FROM dashboard_settings").all();
+        jobsBefore = legacy.query("SELECT * FROM review_jobs ORDER BY id").all();
+        runsBefore = legacy.query("SELECT * FROM review_runs ORDER BY id").all();
+        migrationsBefore = legacy.query("SELECT * FROM schema_migrations ORDER BY version").all();
+        expect(() => legacy.exec("INSERT OR REPLACE INTO dashboard_settings VALUES (1, 0, 'invalid')")).toThrow();
+        legacy.exec("COMMIT");
+      } finally {
+        legacy.close();
+      }
+
+      const migrated = new ParangDatabase(path);
+      try {
+        expect(migrated.sqlite.query("SELECT * FROM dashboard_settings").all()).toEqual(settingsBefore);
+        expect(migrated.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
+        expect(migrated.sqlite.query("SELECT * FROM review_runs ORDER BY id").all()).toEqual(runsBefore);
+        expect(
+          migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
+        ).toEqual(migrationsBefore);
+        expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+          version: 77,
+        });
+        migrated.sqlite
+          .query(
+            "INSERT INTO dashboard_settings (id, max_concurrent_reviews, updated_at) VALUES (1, 0, ?) ON CONFLICT(id) DO UPDATE SET max_concurrent_reviews = 0",
+          )
+          .run(timestamp);
+        expect(migrated.sqlite.query("SELECT * FROM dashboard_settings").all()).toEqual([
+          { id: 1, max_concurrent_reviews: 0, updated_at: timestamp },
+        ]);
+        expect(() => migrated.sqlite.exec("UPDATE dashboard_settings SET max_concurrent_reviews = -1")).toThrow();
+        expect(() => migrated.sqlite.exec("UPDATE dashboard_settings SET id = 2")).toThrow();
+        expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}

@@ -2197,8 +2197,8 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   setDashboardConcurrencyTarget(target: number): number {
-    if (!Number.isSafeInteger(target) || target < 1 || target > MAX_DASHBOARD_CONCURRENCY)
-      throw new TypeError(`dashboard concurrency target must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
+    if (!Number.isSafeInteger(target) || target < 0 || target > MAX_DASHBOARD_CONCURRENCY)
+      throw new TypeError(`dashboard concurrency target must be an integer between 0 and ${MAX_DASHBOARD_CONCURRENCY}`);
     const timestamp = now();
     this.database.sqlite
       .query(`INSERT INTO dashboard_settings (id, max_concurrent_reviews, updated_at)
@@ -3468,8 +3468,8 @@ export class RepositoryWork extends RepositoryLifecycle {
    * tokens and controller internals so status cannot expose execution authority.
    */
   dashboardStatus(defaultConcurrency = 3): DashboardStatus {
-    if (!Number.isSafeInteger(defaultConcurrency) || defaultConcurrency < 1)
-      throw new TypeError("default dashboard concurrency must be a positive safe integer");
+    if (!Number.isSafeInteger(defaultConcurrency) || defaultConcurrency < 0)
+      throw new TypeError("default dashboard concurrency must be a nonnegative safe integer");
     const target = this.getDashboardConcurrencyTarget() ?? defaultConcurrency;
     const rows = this.database.sqlite
       .query<

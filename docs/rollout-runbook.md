@@ -126,6 +126,26 @@ inline, dependency-free board; it polls bounded status data and provides
 priority, cancellation, and hot concurrency controls. Leave both dashboard
 variables unset when the operator UI is not required.
 
+Set the Overview concurrency target to **0** to pause new review execution, or
+POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
+authentication and same-origin requirements. Eligible queued PRs, manual
+requests, and Retry attempts remain queued; priority does not bypass the pause.
+Review executions already in progress retain their leases and finish normally;
+this is not a publication kill switch. Worker-driven recovery of expired
+`FINALIZING` reviews waits until the target is positive. A claim committed before
+the zero-setting write belongs to that draining
+population. The dashboard distinguishes fully paused from paused with reviews
+still draining, and preserves the indication after refresh. Set **1–32** to
+resume on the next worker poll (normally within one second, subject to rate
+limits and admission gates), without a restart. Discovery, CI observation,
+webhooks, lease reconciliation, and cleanup continue while paused.
+
+Concurrency precedence is the saved dashboard target, an injected runtime
+override (embedding/tests), config `maxConcurrentReviews`, then default **3**.
+The saved target, including **0**, survives process restarts. A config-only zero
+gates the worker but does not create a dashboard settings row; changing the file
+does not live-reload concurrency or override a saved positive dashboard target.
+
 An explicit dashboard/chat stop keeps the PR in **Inactive** until the operator
 uses **Retry** or **Hide stopped card**. Hiding only removes the card from the
 dashboard; it preserves the stop, request history, and published reviews. The
