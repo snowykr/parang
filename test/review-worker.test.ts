@@ -468,6 +468,16 @@ test("worker shutdown replays the same active request automatically as attempt t
       outcome_code: "claim_cancelled",
     });
     f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+    const finishedAt = f.controlDb.sqlite
+      .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
+      .get(queued.id)!.finished_at;
+    const discoveryTime = f.controlDb.sqlite.query(
+      "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
+    );
+    // Equal wall-clock milliseconds cannot prove discovery followed cancellation.
+    discoveryTime.run(finishedAt, repository.id);
+    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
+    discoveryTime.run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
     const restarted = Promise.withResolvers<ReviewJob>();
     stop = startReviewWorkerLifecycle(f.worker, {
       executeReview: async (job) => {
