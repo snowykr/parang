@@ -258,6 +258,7 @@ test("worker shutdown replays the same active request automatically as attempt t
     expect(cancelledRun).toMatchObject({
       state: "CANCELLED", attempt: 1, outcome_kind: "claim_cancelled", outcome_code: "claim_cancelled",
     });
+    f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
     const restarted = Promise.withResolvers<ReviewJob>();
     stop = startReviewWorkerLifecycle(f.worker, {
       executeReview: async (job) => {
@@ -327,7 +328,7 @@ test.each([
         break;
       case "revoked CI fingerprint":
         f.controlDb.sqlite.query("UPDATE review_jobs SET ci_fingerprint = ? WHERE id = ?")
-          .run("revoked:" + job.ciFingerprint, job.id);
+          .run(`revoked:${job.ciFingerprint}`, job.id);
         break;
       case "missing CI fingerprint":
         f.controlDb.sqlite.query("UPDATE ci_snapshots SET authorization_fingerprint = NULL").run();

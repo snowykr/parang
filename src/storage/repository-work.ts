@@ -5500,13 +5500,17 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND requests.pull_request_number = jobs.pull_request_number
           AND requests.head_sha = jobs.head_sha AND requests.request_epoch = jobs.request_epoch
           AND requests.cleared_at IS NULL
+        JOIN discovery_health AS completed_reviews ON completed_reviews.repository_id = jobs.repository_id
+          AND completed_reviews.component = 'completed_reviews'
+          AND completed_reviews.last_success_at > jobs.finished_at
         WHERE jobs.state = 'CANCELLED' AND jobs.completion_code = 'claim_cancelled'
           AND runs.state = 'CANCELLED' AND runs.outcome_kind = 'claim_cancelled'
           AND runs.outcome_code = 'claim_cancelled'
           AND CASE WHEN json_valid(runs.detail_json) THEN json_extract(runs.detail_json, '$.reason') END = 'review worker shutdown'
           AND NOT EXISTS (SELECT 1 FROM action_reservations AS actions
-            WHERE actions.owner_job_id = jobs.id
-              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))
+            WHERE actions.owner_job_id = jobs.id)
+          AND NOT EXISTS (SELECT 1 FROM review_tree_job_owners_v1 AS owners
+            WHERE owners.job_id = jobs.id)
         ORDER BY jobs.requested_at, jobs.id`)
         .all();
       let requeued = 0;
