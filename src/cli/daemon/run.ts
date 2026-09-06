@@ -180,8 +180,8 @@ interface DashboardRepositoryApi {
   };
   readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
-  readonly cancelDashboardJob?: (jobId: string, reason: string) => unknown;
-  readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
+  readonly cancelDashboardJob?: (jobId: string, reason: string, expectedAttempt?: number) => unknown;
+  readonly cancelDashboardReview?: (jobId: string, reason: string, expectedAttempt?: number) => unknown;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
   readonly setUseWebhook?: (
     repositoryId: string,
@@ -254,11 +254,11 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     const jobs = status().jobs;
     return jobs.some((job) => job.id === jobId) ? "conflict" : "not_found";
   };
-  const cancel = async (jobId: string): Promise<"cancelled" | "not_found" | "terminal"> => {
+  const cancel = async (jobId: string, expectedAttempt?: number): Promise<"cancelled" | "not_found" | "terminal"> => {
     const result =
       store.cancelDashboardJob !== undefined
-        ? store.cancelDashboardJob(jobId, "cancelled_by_dashboard")
-        : store.cancelDashboardReview?.(jobId, "cancelled_by_dashboard");
+        ? store.cancelDashboardJob(jobId, "cancelled_by_dashboard", expectedAttempt)
+        : store.cancelDashboardReview?.(jobId, "cancelled_by_dashboard", expectedAttempt);
     if (result === undefined) return "not_found";
     let outcome: "cancelled" | "not_found" | "terminal";
     let cancelledJobId: string | undefined;
@@ -331,9 +331,7 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
           }),
     },
     sessions: {
-      list: () => repositories.reviewControllerStatus(),
-      cancel: (sessionId: string) =>
-        cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_dashboard"),
+      list: () => repositories.dashboardReviewExecutions(),
     },
   };
 }

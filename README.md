@@ -201,6 +201,8 @@ The address above is local to the Parang host. For remote access, use an authent
 2. To request a review explicitly, open **Reviews → Manual review request**, paste the full PR URL, and click **Queue review**. The PR must belong to an enabled repository you have added.
 3. Return to **Overview** to follow **Queued**, **In progress**, **Completed**, and **Inactive** cards. Use the available card controls to stop or retry work, adjust queued-job priority, or hide completed and stopped cards. You can also adjust the concurrency target here.
 
+**Reviews → Review executions** shows up to 200 actual worker attempts, with active work first, rather than legacy controller-session IDs. It refreshes every five seconds while the tab is visible. Each row shows the attempt's status or safe failure reason, worker start and finish times in your browser's local time zone, and a link to the verified GitHub review when available. **Comment review** is not an approval; **Completed** without a verified result does not imply publication. Retries retain separate rows. Detailed agent/lane progress and raw logs are not available in this feed. **Stop** applies only to the displayed active attempt; queued requests remain in Overview.
+
 No CLI review command is needed for this workflow. Eligible GitHub review requests are also picked up automatically for enabled repositories.
 
 **Pause new reviews:** set the concurrency target to **0** in Overview. Eligible PRs stay queued, including manual requests and Retry; already-claimed reviews finish normally. Set it back to **1–32** to resume through the worker's regular polling, without restarting. Discovery, CI observation, webhooks, and the dashboard stay active.

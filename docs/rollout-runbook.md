@@ -126,6 +126,18 @@ inline, dependency-free board; it polls bounded status data and provides
 priority, cancellation, and hot concurrency controls. Leave both dashboard
 variables unset when the operator UI is not required.
 
+The Reviews tab's **Review executions** table reads durable `review_runs`, not
+the legacy controller-session store. It lists up to 200 worker attempts with
+active work first, exact-attempt start/finish timestamps, safe outcome summaries,
+and verified GitHub review links. Times are rendered in the browser's local time
+zone; missing terminal timestamps remain explicitly unrecorded. COMMENT reviews
+are not approvals, and execution completion alone is not publication proof.
+The visible tab polls every five seconds; a refresh failure preserves prior rows
+with a stale-data warning. `GET /dashboard/api/sessions` now returns this execution
+projection. Stop uses `POST /dashboard/api/cancel` with `{jobId, attempt}` to reject
+a stale attempt instead of stopping a newer retry; the legacy session-cancel HTTP
+route is removed. CLI/chat legacy controller administration is unchanged.
+
 Set the Overview concurrency target to **0** to pause new review execution, or
 POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
 authentication and same-origin requirements. Eligible queued PRs, manual

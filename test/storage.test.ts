@@ -3325,7 +3325,563 @@ test("SQLite repository add and remove persist across new process-style database
   }
 });
 
-test("dashboard status bounds sessions to 200 newest rows in deterministic order", () => {
+function claimDashboardExecution(repositories: Repositories, pullRequestNumber = 7) {
+  const queued = repositories.recordCiAndEnqueue(
+    repository.id,
+    pullRequestNumber,
+    "a".repeat(40),
+    "PASSED",
+    undefined,
+    reviewIdentity,
+  );
+  if (!queued) throw new Error("expected queued dashboard execution");
+  const job = repositories.claimNextReviewJob();
+  if (!job?.claimToken || job.id !== queued.id) throw new Error("expected claimed dashboard execution");
+  return { ...job, claimToken: job.claimToken };
+}
+
+test("dashboard review executions expose live runs without legacy sessions or claim authority", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = claimDashboardExecution(repositories);
+    const startedAt = "2026-09-01T12:00:00.000Z";
+    database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(startedAt, job.claimToken);
+    database.sqlite.query("UPDATE review_jobs SET started_at = NULL WHERE id = ?").run(job.id);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_sessions").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_agent_trees_v2").get()).toEqual({ count: 0 });
+    const executions = repositories.dashboardReviewExecutions();
+    expect(executions).toEqual([
+      {
+        jobId: job.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        pullRequestUrl: "https://github.com/acme/widget/pull/7",
+        headSha: "a".repeat(40),
+        attempt: 1,
+        state: "RUNNING",
+        startedAt,
+        cancellable: true,
+        summary: "Review is running.",
+      },
+    ]);
+    expect(JSON.stringify(executions)).not.toContain(job.claimToken);
+    expect(JSON.stringify(executions)).not.toContain(job.evidenceEpoch!);
+    const query = spyOn(database.sqlite, "query");
+    try {
+      repositories.dashboardReviewExecutions();
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query.mock.calls[0]?.[0]).not.toMatch(/review_sessions|review_agent_trees|completed_review_snapshots/);
+    } finally {
+      query.mockRestore();
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard review executions retain verified APPROVED, CHANGES_REQUESTED, and advanced-head COMMENTED results", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.enterprise.example" });
+    const states = ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as const;
+    for (const [index, reviewState] of states.entries()) {
+      const job = claimDashboardExecution(repositories, index + 1);
+      const reviewHeadSha = reviewState === "COMMENTED" ? "B".repeat(40) : job.headSha;
+      const submittedAt = "2026-09-01T12:00:01+01:00";
+      const detail = {
+        reviewId: index + 41,
+        reviewState,
+        reviewHeadSha,
+        submittedAt,
+        admittedHeadSha: job.headSha,
+        pullRequestUrl: "https://attacker.invalid/secret",
+        reviewUrl: "javascript:secret",
+        stdout: "secret-output",
+        stderr: "secret-error",
+      };
+      repositories.completeReviewJobAfterGjc(job.id, job.claimToken, detail, {
+        kind: "review_submitted",
+        code: "gjc_formal_review_submitted",
+        phase: "agent",
+        retry: "none",
+        detail,
+      });
+      // A later mutable PR snapshot must never rewrite this attempt's evidence.
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: index + 1,
+        headSha: "c".repeat(40),
+        status: "RESOLVED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt: "2026-09-02T00:00:00Z",
+      });
+      const execution = repositories.dashboardReviewExecutions().find((row) => row.jobId === job.id);
+      expect(execution).toMatchObject({
+        state: "COMPLETED",
+        headSha: job.headSha,
+        cancellable: false,
+        outcomeCode: "gjc_formal_review_submitted",
+        summary: "Review submitted to GitHub.",
+        result: {
+          reviewState,
+          headSha: reviewHeadSha,
+          submittedAt,
+          reviewUrl: `https://github.enterprise.example/acme/widget/pull/${index + 1}#pullrequestreview-${index + 41}`,
+        },
+      });
+      expect(JSON.stringify(execution)).not.toContain("secret");
+      expect(JSON.stringify(execution)).not.toContain(job.claimToken);
+      database.sqlite
+        .query("UPDATE review_runs SET detail_json = ? WHERE id = ?")
+        .run(JSON.stringify({ ...detail, admittedHeadSha: "d".repeat(40) }), job.claimToken);
+      expect(repositories.dashboardReviewExecutions().find((row) => row.jobId === job.id)?.headSha).toBe(
+        "d".repeat(40),
+      );
+      database.sqlite
+        .query("UPDATE review_runs SET detail_json = ? WHERE id = ?")
+        .run(JSON.stringify({ ...detail, admittedHeadSha: "secret" }), job.claimToken);
+      expect(repositories.dashboardReviewExecutions().find((row) => row.jobId === job.id)?.headSha).toBe(job.headSha);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard review executions leave missing or malformed submission evidence Completed without a result", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = claimDashboardExecution(repositories);
+    const valid = {
+      reviewId: 17,
+      reviewState: "APPROVED",
+      reviewHeadSha: job.headSha,
+      submittedAt: "2026-09-01T00:00:00Z",
+    };
+    repositories.completeReviewJobAfterGjc(job.id, job.claimToken, valid, {
+      kind: "review_submitted",
+      code: "gjc_formal_review_submitted",
+      phase: "agent",
+      retry: "none",
+      detail: valid,
+    });
+    database.sqlite.query("UPDATE review_runs SET finished_at = NULL WHERE id = ?").run(job.claimToken);
+    const malformed = [
+      null,
+      "{",
+      "null",
+      "[]",
+      "{}",
+      ...[
+        { reviewState: "DISMISSED" },
+        { reviewState: null },
+        { reviewId: 0 },
+        { reviewId: -1 },
+        { reviewId: 1.5 },
+        { reviewId: Number.MAX_SAFE_INTEGER + 1 },
+        { reviewId: "17" },
+        { reviewHeadSha: "secret" },
+        { reviewHeadSha: null },
+        { submittedAt: null },
+        { submittedAt: "not-a-date-secret" },
+        { submittedAt: "2026-02-30T00:00:00Z" },
+        { submittedAt: "2026-09-01" },
+        { submittedAt: "2026-09-01T24:00:00Z" },
+      ].map((override) => JSON.stringify({ ...valid, ...override })),
+    ];
+    for (const detail of malformed) {
+      database.sqlite.query("UPDATE review_runs SET detail_json = ? WHERE id = ?").run(detail, job.claimToken);
+      const [execution] = repositories.dashboardReviewExecutions();
+      expect(execution).toMatchObject({ state: "COMPLETED", cancellable: false });
+      expect(execution?.result).toBeUndefined();
+      expect(execution?.finishedAt).toBeUndefined();
+      expect(execution?.summary).not.toMatch(/approved/i);
+      expect(JSON.stringify(execution)).not.toContain("secret");
+    }
+    database.sqlite
+      .query(
+        "UPDATE review_runs SET detail_json = ?, outcome_kind = 'completed_publication', verdict = 'APPROVED' WHERE id = ?",
+      )
+      .run(JSON.stringify(valid), job.claimToken);
+    expect(repositories.dashboardReviewExecutions()[0]?.result).toBeUndefined();
+    for (const outcomeCode of [null, "publication_confirmed", "secret-outcome-code"]) {
+      database.sqlite
+        .query("UPDATE review_runs SET outcome_kind = 'review_submitted', outcome_code = ? WHERE id = ?")
+        .run(outcomeCode, job.claimToken);
+      const [execution] = repositories.dashboardReviewExecutions();
+      expect(execution).toMatchObject({ state: "COMPLETED", cancellable: false });
+      expect(execution?.result).toBeUndefined();
+      expect(execution?.outcomeCode).toBeUndefined();
+      expect(JSON.stringify(execution)).not.toContain("secret");
+    }
+    database.sqlite
+      .query("UPDATE review_runs SET outcome_code = 'gjc_formal_review_submitted' WHERE id = ?")
+      .run(job.claimToken);
+    database.sqlite
+      .query("UPDATE review_runs SET outcome_kind = 'review_submitted', state = 'FAILED' WHERE id = ?")
+      .run(job.claimToken);
+    expect(repositories.dashboardReviewExecutions()[0]?.result).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard review executions preserve safe failure and cancellation diagnoses without leaking payloads", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const secret = "ghp_PRIVATE_TOKEN<script>credential</script>";
+    const cases = [
+      {
+        error: `GJC review session exited with code 23: ${secret}`,
+        code: "runtime_failure",
+        expected: "gjc_exit_23",
+        summary: "GJC review process exited with code 23.",
+      },
+      {
+        error: `GJC review session exited with code 137: ${secret}`,
+        code: "retryable_lane_runtime_failure",
+        expected: "gjc_exit_137",
+        summary: "GJC review process exited with code 137.",
+      },
+      {
+        error: `GJC main turn ended before submitting a formal review: ${secret}`,
+        code: "runtime_failure",
+        expected: "gjc_no_review_submitted",
+        summary: "GJC ended without submitting a review.",
+      },
+      {
+        error: `Command timed out: ${secret}`,
+        code: "runtime_failure",
+        expected: "timeout",
+        summary: "Review execution timed out.",
+      },
+      {
+        error: `GraphQL: API rate limit exceeded ${secret}`,
+        code: "runtime_failure",
+        expected: "rate_limited",
+        summary: "Rate limiting interrupted review execution.",
+      },
+      {
+        error: `Model provider rate limit exceeded ${secret}`,
+        code: "runtime_failure",
+        expected: "rate_limited",
+        summary: "Rate limiting interrupted review execution.",
+      },
+      {
+        error: secret,
+        code: "review_session_stale",
+        expected: "review_session_stale",
+        summary: "Review execution exceeded its deadline.",
+      },
+      {
+        error: secret,
+        code: "cancelled_by_dashboard",
+        expected: "cancelled_by_dashboard",
+        summary: "Stopped from the dashboard.",
+        cancelled: true,
+      },
+      {
+        error: secret,
+        code: "cancelled_by_chat",
+        expected: "cancelled_by_chat",
+        summary: "Stopped from chat.",
+        cancelled: true,
+      },
+      {
+        error: secret,
+        code: "head_changed",
+        expected: "head_changed",
+        summary: "Pull request head changed after admission.",
+        cancelled: true,
+      },
+      {
+        error: secret,
+        code: "ci_running",
+        expected: "ci_running",
+        summary: "Review deferred while CI is running.",
+        cancelled: true,
+      },
+      { error: secret, code: secret, expected: undefined, summary: "Review execution failed." },
+      { error: secret, code: secret, expected: undefined, summary: "Review execution was cancelled.", cancelled: true },
+      {
+        error: `GJC review session exited with code 999999: ${secret}`,
+        code: secret,
+        expected: undefined,
+        summary: "Review execution failed.",
+      },
+      {
+        error: "Worker lease expired during recovery",
+        code: null,
+        expected: "lease_expired",
+        summary: "Worker lease expired before review execution completed.",
+      },
+    ];
+    for (const [index, fixture] of cases.entries()) {
+      const job = claimDashboardExecution(repositories, index + 1);
+      const detail = {
+        error: secret,
+        stdout: secret,
+        stderr: secret,
+        sessionId: secret,
+        claimToken: job.claimToken,
+        code: secret,
+      };
+      if (fixture.cancelled) repositories.cancelReviewJob(job.id, job.claimToken, fixture.error, detail);
+      else repositories.failReviewJob(job.id, job.claimToken, fixture.error, detail);
+      database.sqlite.query("UPDATE review_runs SET outcome_code = ? WHERE id = ?").run(fixture.code, job.claimToken);
+      const execution = repositories.dashboardReviewExecutions().find((row) => row.jobId === job.id);
+      expect(execution).toMatchObject({
+        state: fixture.cancelled ? "CANCELLED" : "FAILED",
+        cancellable: false,
+        summary: fixture.summary,
+      });
+      expect(execution?.outcomeCode).toBe(fixture.expected);
+      expect(execution?.result).toBeUndefined();
+      expect(execution?.summary.length).toBeLessThan(160);
+      expect(JSON.stringify(execution)).not.toContain(secret);
+      expect(JSON.stringify(execution)).not.toContain(job.claimToken);
+      expect(JSON.stringify(execution)).not.toMatch(/stdout|stderr|detail_json|sessionId|claimToken/);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard review executions isolate retry history from newer results and job timestamps", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const first = claimDashboardExecution(repositories);
+    const firstStart = "2026-09-01T00:00:00Z";
+    database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(firstStart, first.claimToken);
+    expect(
+      repositories.retryReviewJob(first.id, first.claimToken, "GJC review session exited with code 7: secret", 3),
+    ).toBeTrue();
+    const second = repositories.claimNextReviewJob();
+    if (!second?.claimToken) throw new Error("expected second dashboard execution");
+    const running = repositories.dashboardReviewExecutions();
+    expect(running.map((row) => ({ attempt: row.attempt, state: row.state, cancellable: row.cancellable }))).toEqual([
+      { attempt: 2, state: "RUNNING", cancellable: true },
+      { attempt: 1, state: "FAILED", cancellable: false },
+    ]);
+    expect(running[1]).toMatchObject({ startedAt: firstStart, outcomeCode: "gjc_exit_7" });
+    const detail = {
+      reviewId: 31,
+      reviewState: "COMMENTED",
+      reviewHeadSha: "b".repeat(40),
+      submittedAt: "2026-09-02T00:00:00Z",
+    };
+    repositories.completeReviewJobAfterGjc(second.id, second.claimToken, detail, {
+      kind: "review_submitted",
+      code: "gjc_formal_review_submitted",
+      phase: "agent",
+      retry: "none",
+      detail,
+    });
+    database.sqlite.query("UPDATE review_jobs SET started_at = NULL, finished_at = NULL WHERE id = ?").run(second.id);
+    const completed = repositories.dashboardReviewExecutions();
+    expect(completed.find((row) => row.attempt === 1)).toEqual(running[1]);
+    expect(completed.find((row) => row.attempt === 2)).toMatchObject({
+      state: "COMPLETED",
+      cancellable: false,
+      result: { reviewState: "COMMENTED" },
+    });
+    expect(completed.find((row) => row.attempt === 2)?.finishedAt).toBeDefined();
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard review executions only allow cancellation for the exact live claim and epoch", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = claimDashboardExecution(repositories);
+    const future = "2999-01-01T00:00:00Z";
+    const ownershipCases = [
+      {
+        token: "stale-token",
+        epoch: job.evidenceEpoch!,
+        request: null,
+        fingerprint: job.ciFingerprint ?? null,
+        state: "RUNNING",
+        lease: future,
+      },
+      {
+        token: job.claimToken,
+        epoch: "stale-epoch",
+        request: null,
+        fingerprint: job.ciFingerprint ?? null,
+        state: "RUNNING",
+        lease: future,
+      },
+      {
+        token: job.claimToken,
+        epoch: null,
+        request: null,
+        fingerprint: job.ciFingerprint ?? null,
+        state: "RUNNING",
+        lease: future,
+      },
+      {
+        token: job.claimToken,
+        epoch: job.evidenceEpoch!,
+        request: "stale-request",
+        fingerprint: job.ciFingerprint ?? null,
+        state: "RUNNING",
+        lease: future,
+      },
+      {
+        token: job.claimToken,
+        epoch: job.evidenceEpoch!,
+        request: null,
+        fingerprint: "stale-ci",
+        state: "RUNNING",
+        lease: future,
+      },
+      {
+        token: job.claimToken,
+        epoch: job.evidenceEpoch!,
+        request: null,
+        fingerprint: job.ciFingerprint ?? null,
+        state: "QUEUED",
+        lease: future,
+      },
+      {
+        token: job.claimToken,
+        epoch: job.evidenceEpoch!,
+        request: null,
+        fingerprint: job.ciFingerprint ?? null,
+        state: "RUNNING",
+        lease: "2000-01-01T00:00:00Z",
+      },
+      {
+        token: job.claimToken,
+        epoch: job.evidenceEpoch!,
+        request: null,
+        fingerprint: job.ciFingerprint ?? null,
+        state: "RUNNING",
+        lease: null,
+      },
+    ];
+    for (const fixture of ownershipCases) {
+      database.sqlite
+        .query(
+          "UPDATE review_jobs SET claim_token = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, state = ?, lease_expires_at = ? WHERE id = ?",
+        )
+        .run(fixture.token, fixture.epoch, fixture.request, fixture.fingerprint, fixture.state, fixture.lease, job.id);
+      expect(repositories.dashboardReviewExecutions()[0]).toMatchObject({ state: "RUNNING", cancellable: false });
+      const before = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+      expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(before);
+    }
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET claim_token = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, state = 'RUNNING', lease_expires_at = ? WHERE id = ?",
+      )
+      .run(job.claimToken, job.evidenceEpoch!, job.requestEpoch ?? null, job.ciFingerprint ?? null, future, job.id);
+    expect(repositories.dashboardReviewExecutions()[0]?.cancellable).toBeTrue();
+    database.sqlite
+      .query(
+        "INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch) VALUES (?, ?, 2, 'RUNNING', ?, ?)",
+      )
+      .run("orphaned-claim", job.id, "2026-09-01T00:00:00Z", job.evidenceEpoch!);
+    expect(repositories.dashboardReviewExecutions().find((row) => row.attempt === 2)?.cancellable).toBeFalse();
+    database.sqlite.query("UPDATE review_runs SET state = 'FAILED' WHERE id = ?").run(job.claimToken);
+    expect(repositories.dashboardReviewExecutions().every((row) => !row.cancellable)).toBeTrue();
+    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard attempt cancellation rejects stale retry controls without changing the current execution", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const first = claimDashboardExecution(repositories);
+    const displayed = repositories.dashboardReviewExecutions()[0]!;
+    expect(repositories.retryReviewJob(first.id, first.claimToken, "runtime_failure", 3)).toBeTrue();
+    expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard", displayed.attempt)).toEqual({
+      outcome: "terminal",
+    });
+    const second = repositories.claimNextReviewJob();
+    if (!second?.claimToken) throw new Error("expected retried dashboard execution");
+    const before = repositories.dashboardReviewExecutions();
+    const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id);
+    const auditBefore = database.sqlite.query("SELECT COUNT(*) AS count FROM audit_log").get();
+    for (const attempt of [displayed.attempt, 0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard", attempt)).toEqual({
+        outcome: "terminal",
+      });
+      expect(repositories.dashboardReviewExecutions()).toEqual(before);
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id)).toEqual(jobBefore);
+      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM audit_log").get()).toEqual(auditBefore);
+    }
+    expect(repositories.hasLiveReviewClaim(second.id, second.claimToken)).toBeTrue();
+    expect(repositories.cancelDashboardJob(second.id, "cancelled_by_dashboard", 2)).toEqual({
+      outcome: "cancelled",
+      jobId: second.id,
+    });
+    expect(repositories.dashboardReviewExecutions().find((row) => row.attempt === 1)).toEqual(
+      before.find((row) => row.attempt === 1),
+    );
+    expect(repositories.dashboardReviewExecutions().find((row) => row.attempt === 2)).toMatchObject({
+      state: "CANCELLED",
+      cancellable: false,
+    });
+    expect(repositories.cancelDashboardJob(second.id, "cancelled_by_dashboard", 2)).toEqual({ outcome: "terminal" });
+    expect(repositories.cancelDashboardJob("missing-job", "cancelled_by_dashboard", 1)).toEqual({
+      outcome: "not_found",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard review executions bound deterministic history to 200 rows with newest active attempts first", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = claimDashboardExecution(repositories);
+    const older = "2026-08-01T00:00:00Z";
+    const newest = "2026-09-01T00:00:00Z";
+    database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(older, job.claimToken);
+    for (let attempt = 2; attempt <= 205; attempt += 1) {
+      database.sqlite
+        .query("INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES (?, ?, ?, 'COMPLETED', ?)")
+        .run(`private-run-${attempt}`, job.id, attempt, attempt === 2 ? newest : older);
+    }
+    database.sqlite
+      .query("INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES (?, ?, 206, 'RUNNING', ?)")
+      .run("private-orphan-run", job.id, newest);
+    const rows = repositories.dashboardReviewExecutions();
+    expect(rows).toHaveLength(200);
+    expect(rows.map((row) => row.attempt)).toEqual([
+      206,
+      1,
+      2,
+      ...Array.from({ length: 197 }, (_, index) => 205 - index),
+    ]);
+    expect(repositories.dashboardReviewExecutions()).toEqual(rows);
+    expect(rows.filter((row) => row.cancellable).map((row) => row.attempt)).toEqual([1]);
+    expect(JSON.stringify(rows)).not.toContain("private-");
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy controller status bounds sessions to 200 newest rows in deterministic order", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);

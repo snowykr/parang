@@ -602,28 +602,38 @@ test("manual admission rejects a head/base-only resolution", async () => {
 
 const baseSha = "b".repeat(40);
 
-test("composed dashboard session cancellation commits before exactly one runtime abort", async () => {
+test("composed dashboard execution list uses actual runs and stops through job cancellation", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository({ ...repository, externalId: "acme/widget", reviewConfigId: "c".repeat(64) });
-    repositories.admitControllerSession(
-      { repositoryId: repository.id, pullRequestNumber: 7, headSha, baseSha, presetId: "c".repeat(64), generation: 1 },
-      "dashboard-session",
-      "dashboard-task",
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId!),
     );
-    const aborts: Array<{ readonly sessionId: string; readonly reason: string }> = [];
+    if (!queued) throw new Error("expected queued dashboard execution");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected claimed dashboard execution");
+    const aborts: Array<{ readonly jobId: string; readonly reason: string }> = [];
+    const sessionAborts: string[] = [];
     const runtime = {
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
-      abortReviewSession(sessionId: string, reason: string): void {
+      abortReviewJob(jobId: string, reason: string): void {
         const durable = database.sqlite
-          .query<{ state: string; cancellation_reason: string | null }, [string]>(
-            "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
+          .query<{ state: string; outcome_code: string | null }, [string]>(
+            "SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1",
           )
-          .get(sessionId);
-        expect(durable).toEqual({ state: "CANCELLED", cancellation_reason: reason });
-        aborts.push({ sessionId, reason });
+          .get(jobId);
+        expect(durable).toEqual({ state: "CANCELLED", outcome_code: reason });
+        aborts.push({ jobId, reason });
+      },
+      abortReviewSession(sessionId: string): void {
+        sessionAborts.push(sessionId);
       },
     };
     const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
@@ -639,15 +649,31 @@ test("composed dashboard session cancellation commits before exactly one runtime
     const sessions = controls.sessions;
     if (sessions === undefined) throw new Error("dashboard session controls are missing");
 
-    expect(await sessions.cancel("dashboard-session")).toBe("cancelled");
-    expect(aborts).toEqual([{ sessionId: "dashboard-session", reason: "cancelled_by_dashboard" }]);
-    expect(
-      database.sqlite
-        .query<{ state: string; cancellation_reason: string | null }, [string]>(
-          "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
-        )
-        .get("dashboard-session"),
-    ).toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
+    expect("cancel" in sessions).toBeFalse();
+    expect(await sessions.list()).toEqual(repositories.dashboardReviewExecutions());
+    expect(await sessions.list()).toMatchObject([{ jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true }]);
+    expect(JSON.stringify(await sessions.list())).not.toContain(claimed.claimToken);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_sessions").get()).toEqual({ count: 0 });
+    expect(repositories.retryReviewJob(claimed.id, claimed.claimToken, "runtime_failure", 3)).toBeTrue();
+    const retried = repositories.claimNextReviewJob();
+    if (!retried?.claimToken) throw new Error("expected retried dashboard execution");
+    expect(await controls.cancel(claimed.id, 1)).toBe("terminal");
+    expect(aborts).toEqual([]);
+    expect(repositories.hasLiveReviewClaim(retried.id, retried.claimToken)).toBeTrue();
+    expect(await controls.cancel(claimed.id, 2)).toBe("cancelled");
+    expect(aborts).toEqual([{ jobId: claimed.id, reason: "cancelled_by_dashboard" }]);
+    expect(sessionAborts).toEqual([]);
+    const stoppedExecutions = await sessions.list();
+    expect(stoppedExecutions.find((row) => row.attempt === 2)).toMatchObject({
+      jobId: claimed.id,
+      state: "CANCELLED",
+      cancellable: false,
+    });
+    expect(stoppedExecutions.find((row) => row.attempt === 1)).toMatchObject({
+      jobId: claimed.id,
+      state: "FAILED",
+      cancellable: false,
+    });
   } finally {
     database.close();
   }

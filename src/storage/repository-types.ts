@@ -517,6 +517,27 @@ export interface DashboardWaitingCi {
 }
 export type CompletedReviewStatus = "RESOLVED" | "STALE" | "MERGED";
 export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+/** Public per-attempt execution history; no claim or controller-session authority. */
+export interface DashboardReviewExecution {
+  readonly jobId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly pullRequestUrl: string;
+  readonly headSha: string;
+  readonly attempt: number;
+  readonly state: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly cancellable: boolean;
+  readonly outcomeCode?: string;
+  readonly summary: string;
+  readonly result?: {
+    readonly reviewState: CompletedReviewState;
+    readonly headSha: string;
+    readonly submittedAt: string;
+    readonly reviewUrl: string;
+  };
+}
 export interface DashboardCompletedReview {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;

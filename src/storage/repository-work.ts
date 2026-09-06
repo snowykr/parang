@@ -18,6 +18,7 @@ import type {
   DashboardCompletedCard,
   DashboardInactiveCard,
   DashboardQueuedCard,
+  DashboardReviewExecution,
   DashboardStatus,
   DismissCompletedCardOutcome,
   DismissMergedReviewOutcome,
@@ -215,6 +216,24 @@ type DashboardJobRow = {
   retry_not_before: string | null;
   publication_state: PublicationIntentState | null;
   publication_fenced: number;
+};
+type DashboardReviewExecutionRow = {
+  job_id: string;
+  repository_id: string;
+  pull_request_number: number;
+  owner: string;
+  name: string;
+  github_host: string | null;
+  head_sha: string;
+  attempt: number;
+  state: DashboardReviewExecution["state"];
+  started_at: string;
+  finished_at: string | null;
+  outcome_kind: string | null;
+  outcome_code: string | null;
+  error: string | null;
+  detail_json: string | null;
+  cancellable: number;
 };
 type DashboardCardJobRow = {
   id: string;
@@ -496,6 +515,133 @@ function detailRecord(value: JsonValue | undefined): Readonly<Record<string, Jso
   return value !== undefined && value !== null && !Array.isArray(value) && typeof value === "object"
     ? (value as Readonly<Record<string, JsonValue>>)
     : undefined;
+}
+
+const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
+  ["runtime_failure", "Review execution failed."],
+  ["retryable_lane_runtime_failure", "Review execution failed."],
+  ["gjc_no_review_submitted", "GJC ended without submitting a review."],
+  ["review_session_stale", "Review execution exceeded its deadline."],
+  ["timeout", "Review execution timed out."],
+  ["rate_limited", "Rate limiting interrupted review execution."],
+  ["cancelled_by_dashboard", "Stopped from the dashboard."],
+  ["cancelled_by_chat", "Stopped from chat."],
+  ["operator_stopped", "Stopped by the operator."],
+  ["claim_cancelled", "Review execution was cancelled."],
+  ["lease_expired", "Worker lease expired before review execution completed."],
+  ["superseded_evidence_epoch", "Review evidence changed; this attempt was superseded."],
+  ["head_changed", "Pull request head changed after admission."],
+  ["base_changed", "Pull request base changed after admission."],
+  ["description_changed", "Pull request description changed after admission."],
+  ["review_config_changed", "Review configuration changed after admission."],
+  ["controller_policy_changed", "Review policy changed after admission."],
+  ["request_not_active", "Review request is no longer active."],
+  ["review_request_removed", "Pull request closed, merged, or no longer requests this review."],
+  ["pull_request_closed", "Pull request was closed or merged."],
+  ["ci_running", "Review deferred while CI is running."],
+  ["ci_not_authorized", "CI no longer authorizes this review."],
+  ["self_review_unpublishable", "Self-review comments are disabled for this repository."],
+  ["owner_confirmation_required", "Review requires owner confirmation."],
+  ["publication_retry_exhausted", "Review publication retries were exhausted."],
+  ["publication_reconciliation", "Review publication requires reconciliation."],
+  ["publication_ambiguous", "Review publication could not be confirmed."],
+  ["publication_prepost_transient", "Review publication was interrupted before submission."],
+  ["publication_duplicate_active", "Another execution already owns this review publication."],
+  ["lane_exhausted", "Review execution exhausted its lane attempts."],
+]);
+
+function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcomeCode?: string; summary: string } {
+  if (row.state === "RUNNING")
+    return { summary: row.cancellable === 1 ? "Review is running." : "Running attempt no longer owns a live claim." };
+  if (row.state === "COMPLETED") {
+    return {
+      ...(row.outcome_kind === "review_submitted" && row.outcome_code === "gjc_formal_review_submitted"
+        ? { outcomeCode: "gjc_formal_review_submitted" }
+        : {}),
+      summary: "Review execution completed; verified submission details are unavailable.",
+    };
+  }
+  // Runtime failures currently retain human diagnostics, not typed GJC codes.
+  // Recognize only bounded known shapes and reconstruct all public text.
+  if (
+    row.outcome_code === null ||
+    row.outcome_code === "runtime_failure" ||
+    row.outcome_code === "retryable_lane_runtime_failure" ||
+    !DASHBOARD_EXECUTION_DIAGNOSES.has(row.outcome_code)
+  ) {
+    for (const value of [row.error, row.outcome_code]) {
+      if (value === null) continue;
+      const message = value.slice(0, TERMINAL_ERROR_LIMIT);
+      const exit = /^GJC review session exited with code (-?[1-9][0-9]{0,2})(?::|$)/.exec(message);
+      if (exit !== null && Math.abs(Number(exit[1])) <= 255) {
+        const code = Number(exit[1]);
+        return { outcomeCode: `gjc_exit_${code}`, summary: `GJC review process exited with code ${code}.` };
+      }
+      if (/^GJC main turn ended before submitting a formal review(?::|$)/.test(message))
+        return {
+          outcomeCode: "gjc_no_review_submitted",
+          summary: DASHBOARD_EXECUTION_DIAGNOSES.get("gjc_no_review_submitted")!,
+        };
+      if (/^(?:Command timed out|Review session exceeded its 30 minute deadline\.)(?::|$)/.test(message))
+        return { outcomeCode: "timeout", summary: DASHBOARD_EXECUTION_DIAGNOSES.get("timeout")! };
+      if (/rate[- ]limit(?: exceeded| gate is open)|secondary rate limit|too many requests/i.test(message))
+        return { outcomeCode: "rate_limited", summary: DASHBOARD_EXECUTION_DIAGNOSES.get("rate_limited")! };
+      if (message === "Worker lease expired during recovery")
+        return { outcomeCode: "lease_expired", summary: DASHBOARD_EXECUTION_DIAGNOSES.get("lease_expired")! };
+    }
+  }
+  const outcomeCode = [row.outcome_code, row.error].find(
+    (code) => code !== null && DASHBOARD_EXECUTION_DIAGNOSES.has(code),
+  );
+  const summary = outcomeCode == null ? undefined : DASHBOARD_EXECUTION_DIAGNOSES.get(outcomeCode);
+  return summary === undefined
+    ? { summary: row.state === "FAILED" ? "Review execution failed." : "Review execution was cancelled." }
+    : { outcomeCode: outcomeCode!, summary };
+}
+
+function validReviewSubmissionTime(value: JsonValue | undefined): value is string {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(
+      value,
+    ) ||
+    !Number.isFinite(Date.parse(value))
+  )
+    return false;
+  // Date.parse normalizes impossible calendar dates such as February 30.
+  return new Date(`${value.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === value.slice(0, 10);
+}
+
+function dashboardExecutionResult(
+  row: DashboardReviewExecutionRow,
+  pullRequestUrl: string,
+  detail: Readonly<Record<string, JsonValue>> | undefined,
+): DashboardReviewExecution["result"] {
+  if (
+    row.state !== "COMPLETED" ||
+    row.outcome_kind !== "review_submitted" ||
+    row.outcome_code !== "gjc_formal_review_submitted"
+  )
+    return undefined;
+  if (
+    detail === undefined ||
+    (detail.reviewState !== "APPROVED" &&
+      detail.reviewState !== "CHANGES_REQUESTED" &&
+      detail.reviewState !== "COMMENTED") ||
+    typeof detail.reviewId !== "number" ||
+    !Number.isSafeInteger(detail.reviewId) ||
+    detail.reviewId <= 0 ||
+    typeof detail.reviewHeadSha !== "string" ||
+    !reviewDescriptionCommitPattern.test(detail.reviewHeadSha) ||
+    !validReviewSubmissionTime(detail.submittedAt)
+  )
+    return undefined;
+  return {
+    reviewState: detail.reviewState,
+    headSha: detail.reviewHeadSha,
+    submittedAt: detail.submittedAt,
+    reviewUrl: `${pullRequestUrl}#pullrequestreview-${detail.reviewId}`,
+  };
 }
 
 const REVIEW_TREE_LANE_SET_V2 = new Set<ReviewTreeLaneV2>(REVIEW_TREE_LANES_V2);
@@ -3463,6 +3609,49 @@ export class RepositoryWork extends RepositoryLifecycle {
       });
   }
 
+  /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
+  dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
+    const rows = this.database.sqlite
+      .query<DashboardReviewExecutionRow, [string]>(`SELECT runs.job_id, jobs.repository_id,
+        jobs.pull_request_number, repositories.owner, repositories.name, repositories.github_host,
+        jobs.head_sha, runs.attempt, runs.state, runs.started_at, runs.finished_at,
+        runs.outcome_kind, runs.outcome_code, runs.error, runs.detail_json,
+        CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
+          AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
+          AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
+          AND jobs.lease_expires_at > ? THEN 1 ELSE 0 END AS cancellable
+      FROM review_runs AS runs
+      JOIN review_jobs AS jobs ON jobs.id = runs.job_id
+      JOIN repositories ON repositories.id = jobs.repository_id
+      ORDER BY CASE runs.state WHEN 'RUNNING' THEN 0 ELSE 1 END,
+        runs.started_at DESC, runs.job_id, runs.attempt DESC
+      LIMIT ${DASHBOARD_JOB_LIMIT}`)
+      .all(now());
+    return rows.map((row) => {
+      const pullRequestUrl = `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`;
+      const detail = detailRecord(parsedDetail(row.detail_json));
+      const result = dashboardExecutionResult(row, pullRequestUrl, detail);
+      const admittedHeadSha = detail?.admittedHeadSha;
+      return {
+        jobId: row.job_id,
+        repositoryId: row.repository_id,
+        pullRequestNumber: row.pull_request_number,
+        pullRequestUrl,
+        headSha:
+          typeof admittedHeadSha === "string" && reviewDescriptionCommitPattern.test(admittedHeadSha)
+            ? admittedHeadSha
+            : row.head_sha,
+        attempt: row.attempt,
+        state: row.state,
+        startedAt: row.started_at,
+        ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
+        cancellable: row.cancellable === 1,
+        ...dashboardExecutionDiagnosis(row),
+        ...(result === undefined ? {} : { result, summary: "Review submitted to GitHub." }),
+      };
+    });
+  }
+
   /**
    * A deliberately bounded, read-only dashboard projection. It excludes claim
    * tokens and controller internals so status cannot expose execution authority.
@@ -3918,7 +4107,11 @@ export class RepositoryWork extends RepositoryLifecycle {
    * Dashboard cancellation is job-led: first make the durable job terminal,
    * then the daemon may abort its in-memory execution by job identity.
    */
-  private cancelDashboardJobInternal(jobId: string, reason: string): DashboardCancellationResult {
+  private cancelDashboardJobInternal(
+    jobId: string,
+    reason: string,
+    expectedAttempt?: number,
+  ): DashboardCancellationResult {
     const cancellation = terminalError(reason);
     const code = completionCodeForReason(reason);
     return this.database.transaction(() => {
@@ -3936,6 +4129,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!existing) return { outcome: "not_found" };
       if (existing.state !== "QUEUED" && existing.state !== "RUNNING") return { outcome: "terminal" };
       const timestamp = now();
+      if (expectedAttempt !== undefined) {
+        if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) return { outcome: "terminal" };
+        const current = this.database.sqlite
+          .query<{ attempt: number }, [string, number, string]>(`SELECT runs.attempt
+            FROM review_runs AS runs JOIN review_jobs AS jobs ON jobs.id = runs.job_id
+            WHERE jobs.id = ? AND runs.attempt = ? AND runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
+              AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
+              AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
+              AND jobs.lease_expires_at > ?`)
+          .get(jobId, expectedAttempt, timestamp);
+        if (current === null) return { outcome: "terminal" };
+      }
       const updated = this.database.sqlite
         .query(`UPDATE review_jobs SET state = 'CANCELLED', finished_at = ?, error = ?, completion_code = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE id = ? AND state IN ('QUEUED', 'RUNNING')
@@ -4015,12 +4220,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.cancelDashboardJobInternal(jobId, reason).outcome;
   }
 
-  cancelDashboardJob(jobId: string, reason: string): DashboardCancellationResult {
-    return this.cancelDashboardJobInternal(jobId, reason);
+  cancelDashboardJob(jobId: string, reason: string, expectedAttempt?: number): DashboardCancellationResult {
+    return this.cancelDashboardJobInternal(jobId, reason, expectedAttempt);
   }
 
-  cancelDashboardReview(jobId: string, reason: string): DashboardCancellationResult {
-    return this.cancelDashboardJobInternal(jobId, reason);
+  cancelDashboardReview(jobId: string, reason: string, expectedAttempt?: number): DashboardCancellationResult {
+    return this.cancelDashboardJobInternal(jobId, reason, expectedAttempt);
   }
 
   recordCiSnapshot(
