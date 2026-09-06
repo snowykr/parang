@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -88,6 +91,71 @@ const reviewObservationIdentity = (
   ...reviewDescriptionIdentity,
   intentProjection: reviewDescription.projection,
   ciFingerprint: "f".repeat(64),
+});
+
+test("control observations survive a separate SQLite writer and converge after release", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-control-lock-"));
+  const database = new ParangDatabase(join(directory, "shared.sqlite"));
+  const writer = new ParangDatabase(join(directory, "shared.sqlite"));
+  const repositories = new Repositories(database);
+  const currentHead = "d".repeat(40);
+  const calls: string[] = [];
+  const diagnostics: string[] = [];
+  let stop: DaemonLifecycleStop | undefined;
+  let locked = false;
+  try {
+    repositories.upsertRepository(repository);
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true);
+    database.sqlite.exec("PRAGMA busy_timeout = 0");
+    writer.sqlite.exec("BEGIN IMMEDIATE");
+    locked = true;
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 5,
+      discoverOpenPullRequests: async () => {
+        calls.push("open");
+        return [{ repositoryId: repository.id, pullRequestNumber: 7, headSha: currentHead, status: "PENDING" }];
+      },
+      discoverCompletedReviews: async () => { calls.push("completed"); return []; },
+      refreshCi: async (_repository, pullRequestNumber, observedHead) => {
+        calls.push("ci");
+        return { repositoryId: repository.id, pullRequestNumber, headSha: observedHead, status: "PASSED", running: false };
+      },
+      executeReview: async () => { throw new Error("control must not execute reviews"); },
+      diagnose: ({ error }) => diagnostics.push(error instanceof Error ? error.message : String(error)),
+    });
+    await stop.startupReady;
+    expect(calls).toEqual(["completed", "open", "ci"]);
+    expect(diagnostics.filter((message) => message.startsWith("SQLite busy:"))).toHaveLength(3);
+    expect(repositories.listOpenReviewRequests()[0]?.headSha).toBe(headSha);
+    writer.sqlite.exec("ROLLBACK");
+    locked = false;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (repositories.listOpenReviewRequests()[0]?.headSha === currentHead) break;
+      await Bun.sleep(5);
+    }
+    await stop();
+    const periodicCalls = calls.slice(3);
+    const openIndex = periodicCalls.indexOf("open");
+    const completedIndex = periodicCalls.indexOf("completed");
+    const ciIndex = periodicCalls.indexOf("ci");
+    expect(openIndex).toBeGreaterThanOrEqual(0);
+    // Successful open discovery bootstraps this new head's CI before returning.
+    expect(ciIndex).toBeGreaterThan(openIndex);
+    expect(completedIndex).toBeGreaterThan(ciIndex);
+    expect(repositories.listOpenReviewRequests()[0]?.headSha).toBe(currentHead);
+    expect(database.sqlite.query("SELECT head_sha, status, running FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+      head_sha: currentHead, status: "PASSED", running: 0,
+    });
+    expect(repositories.dashboardStatus().cards).not.toContainEqual(expect.objectContaining({ tag: "CI RUNNING" }));
+    expect(repositories.dashboardStatus().jobs).toEqual([]);
+  } finally {
+    if (locked) writer.sqlite.exec("ROLLBACK");
+    await stop?.();
+    writer.close();
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("daemon configuration rejects removed Pi selectors", () => {

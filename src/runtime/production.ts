@@ -885,13 +885,19 @@ async function createProductionRoleRuntime(
         getReviews === undefined ? undefined : new Set((await getReviews(reviewRef)).map((review) => review.id));
       const findSubmittedReview = async (): Promise<PullRequestReview | undefined> => {
         if (getReviews === undefined || baselineReviewIds === undefined) return undefined;
-        return (await getReviews(reviewRef)).find(
-          (review) =>
-            !baselineReviewIds.has(review.id) &&
-            review.login.toLowerCase() === viewer.login.toLowerCase() &&
-            review.commitId.toLowerCase() === job.headSha.toLowerCase() &&
-            (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"),
-        );
+        for (const review of await getReviews(reviewRef)) {
+          if (
+            baselineReviewIds.has(review.id) ||
+            review.login.toLowerCase() !== viewer.login.toLowerCase() ||
+            (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED")
+          )
+            continue;
+          if (review.commitId.toLowerCase() === job.headSha.toLowerCase()) return review;
+          const current = await gateway.getPullRequest(reviewRef);
+          if (current.state === "OPEN" && current.headRefOid.toLowerCase() === review.commitId.toLowerCase())
+            return review;
+        }
+        return undefined;
       };
       const worktreeGeneration = new Date(job.requestedAt).getTime();
       if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
@@ -935,6 +941,9 @@ async function createProductionRoleRuntime(
             reviewId: review.id,
             reviewState: review.state,
             submittedAt: review.submittedAt,
+            reviewHeadSha: review.commitId,
+            admittedHeadSha: job.headSha,
+            headAdvanced: review.commitId.toLowerCase() !== job.headSha.toLowerCase(),
           } as const;
           return {
             detail,

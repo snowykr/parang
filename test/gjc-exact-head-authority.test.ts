@@ -64,6 +64,22 @@ test("latest exact-head review id wins over state and timestamp ordering", () =>
   ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "requested_after_current_head_review" });
 });
 
+test("an advanced-head publication consumes authority only on its published current head", () => {
+  const reviews = [review(91, "APPROVED", otherHead, "2026-08-24T23:00:00Z")];
+  expect(resolveReviewRequestAuthority({
+    repositoryIdentity: "acme/widget",
+    viewerLogin: "snowykr",
+    pullRequestNumber: 7,
+    headSha: otherHead,
+    requestedPullRequests: [{ ...assigned[0]!, headSha: otherHead }],
+    requests,
+    reviews,
+  })).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  // Session completion reconciles the old claimed job; global authority must
+  // not infer that an arbitrary different-head review answered that old head.
+  expect(resolve(reviews)).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "no_current_head_review" });
+});
+
 test("same-time request is not newer and malformed selected reviews fail closed", () => {
   expect(resolve([review(1, "APPROVED", head, requestAt)])).toEqual({
     kind: "not_requested",

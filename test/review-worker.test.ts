@@ -282,6 +282,17 @@ test("worker startup terminalizes an expired interrupted claim without retrying 
   f.controlDb.sqlite
     .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
     .run("2000-01-01T00:00:00.000Z", queued.id);
+  const controlStop = startDaemonLifecycle(f.control, {
+    reconciliationIntervalMs: 2,
+    refreshCi: async () => undefined,
+    executeReview: async () => { throw new Error("control must not execute reviews"); },
+  });
+  await controlStop.startupReady;
+  await Bun.sleep(10);
+  await controlStop();
+  expect(
+    f.controlDb.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id),
+  ).toEqual({ state: "RUNNING" });
   let executions = 0;
   const stop = startReviewWorkerLifecycle(f.worker, {
     executeReview: async () => {

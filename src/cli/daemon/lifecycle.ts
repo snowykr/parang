@@ -9,7 +9,6 @@ import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import type { CompletedReviewObservation, PendingCiObservation } from "../../storage/repository-types.js";
 import { REVIEW_REQUEST_RECONCILIATION_LIMIT } from "../../storage/repository-work.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
-import { reconcileExpiredLeases } from "../../workers/reconciler.js";
 import type { ReviewExecution } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
@@ -400,7 +399,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   const retainedWebhookState = webhookRefreshStates.get(runtime as object);
   if (retainedWebhookState !== undefined) retainedWebhookState.stopped = false;
   let stopped = false;
-  let reconciling = false;
   let periodicReconciliation = false;
   let refreshingCi = false;
   let discovering = false;
@@ -409,12 +407,22 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   let lastCompletedRefreshAt = 0;
   const reconciliationCadenceMs = runtime.reconciliationIntervalMs ?? 30_000;
 
+  const isSqliteBusy = (error: unknown): boolean =>
+    error instanceof Error &&
+    (/\bSQLITE_BUSY(?:_\w+)?\b/.test(String((error as Error & { code?: string }).code)) ||
+      /database is locked/i.test(error.message));
   const diagnose = (component: DaemonDiagnostic["component"], error: unknown): void => {
     if (
       stopped &&
       /database (?:has )?closed|closed database/i.test(error instanceof Error ? error.message : String(error))
     )
       return;
+    if (isSqliteBusy(error)) {
+      // Re-observe on the next turn, not by replaying partially applied writes.
+      lastOpenDiscoveryAt = 0;
+      lastCompletedRefreshAt = 0;
+      error = new Error("SQLite busy: durable observation update failed; re-observe next turn", { cause: error });
+    }
     if (runtime.diagnose) runtime.diagnose({ component, error });
     else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { component, error });
   };
@@ -440,17 +448,13 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       );
     }
   };
-  const reconcile = async (): Promise<void> => {
-    if (stopped || reconciling) return;
-    reconciling = true;
+  const observeIndependently = async (observe: () => Promise<void>): Promise<void> => {
+    if (stopped) return;
     try {
-      reconcileExpiredLeases({ repositories });
-      runtime.metrics?.reconcile("poll", "success");
+      await observe();
     } catch (error) {
-      runtime.metrics?.reconcile("poll", "failure");
+      // A failed health write must not prevent the next independent remote read.
       diagnose("reconciliation", error);
-    } finally {
-      reconciling = false;
     }
   };
   const reconcileUnrequestedReviewJobs = async (
@@ -606,6 +610,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       }
     } catch (error) {
       if (stopped) return;
+      if (isSqliteBusy(error)) {
+        runtime.metrics?.api("discover_open", "failure");
+        diagnose("reconciliation", error);
+        return;
+      }
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories())
@@ -832,6 +841,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         repositories.recordDiscoveryHealth(repository.id, "ci", "success");
     } catch (error) {
       if (stopped) return;
+      if (isSqliteBusy(error)) {
+        diagnose("reconciliation", error);
+        return;
+      }
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories())
@@ -901,6 +914,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       }
     } catch (error) {
       if (stopped) return;
+      if (isSqliteBusy(error)) {
+        runtime.metrics?.api("discover_completed", "failure");
+        diagnose("reconciliation", error);
+        return;
+      }
       const kind = transientFailureKind(error);
       if (kind) recordRateMetric(error);
       for (const repository of repositories.listEnabledRepositories())
@@ -917,26 +935,16 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     const refreshedExactHeads = new Set<string>();
     try {
       if (runtime.rateLimitGate?.isBlocked()) {
-        reconcileExpiredLeases({ repositories });
         runtime.metrics?.githubBlockedSeconds(
           Math.max(0, ((runtime.rateLimitGate.blockedUntil() ?? Date.now()) - Date.now()) / 1_000),
         );
         return;
       }
-      await reconcile();
-      if (runtime.rateLimitGate?.isBlocked()) {
-        const blockedUntil = runtime.rateLimitGate.blockedUntil();
-        runtime.metrics?.githubBlockedSeconds(
-          blockedUntil === undefined ? 0 : Math.max(0, (blockedUntil - Date.now()) / 1_000),
-        );
-        runtime.metrics?.reconcile("poll", "success");
-        return;
-      }
-      await discoverOpenPullRequests(refreshedExactHeads);
+      await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
       // A newer request/head must become a queued card before completed-review
       // discovery can retire the prior exact-head completion.
-      await refreshCompletedReviews();
-      await refreshPendingCi(refreshedExactHeads);
+      await observeIndependently(refreshCompletedReviews);
+      await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
     } catch (error) {
       // Observation and pagination failures are independently diagnosed and
       // health-recorded by their workers; they cannot revoke native custody.
@@ -946,15 +954,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     }
   };
   const startupReady = (async () => {
-    const refreshedExactHeads = new Set<string>();
-    await reconcile();
-    if (stopped) return;
-    await refreshCompletedReviews();
-    if (stopped) return;
-    await discoverOpenPullRequests(refreshedExactHeads);
-    if (stopped) return;
-    await refreshPendingCi(refreshedExactHeads);
-    if (stopped) return;
+    periodicReconciliation = true;
+    try {
+      const refreshedExactHeads = new Set<string>();
+      await observeIndependently(refreshCompletedReviews);
+      await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
+      await observeIndependently(() => refreshPendingCi(refreshedExactHeads));
+    } finally {
+      periodicReconciliation = false;
+    }
   })();
   track(startupReady);
   const reconciliationTimer = setInterval(() => {

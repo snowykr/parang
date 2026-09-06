@@ -653,6 +653,128 @@ test("production lets a long-running GJC review finish after admission", async (
   }
 });
 
+for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
+  test(`production completes the claimed old head when this session publishes ${reviewState} on the current head`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      const requestedAt = new Date(Date.now() - 60_000).toISOString();
+      const advancedHead = "f".repeat(40);
+      const published = { ...submittedReview(91), state: reviewState, commitId: advancedHead, submittedAt: new Date().toISOString() };
+      let launches = 0;
+      let aborted = false;
+      let currentHeadReads = 0;
+      repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll", requestedAt });
+      const gateway = {
+        verifyUser: async () => ({ login: "reviewer" }),
+        getPullRequest: async () => {
+          if (launches > 0) currentHeadReads += 1;
+          return { ...pullRequest, headRefOid: launches > 0 ? advancedHead : headSha };
+        },
+        getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+        listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () => launches === 0 ? [] : [published],
+      } as unknown as GhGateway;
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} }, repositories: [repository] },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews", PARANG_GJC_AGENT_DIR: "/gjc-agent" },
+        seams: {
+          gateway,
+          createWorktree: async (input) => {
+            expect(input.headSha).toBe(headSha);
+            return { path: "/reviews/pr7", cleanup: async () => {} };
+          },
+          runReviewSession: async (input) => {
+            launches += 1;
+            await new Promise<void>((_resolve, reject) => input.signal!.addEventListener("abort", () => {
+              aborted = true;
+              reject(input.signal!.reason);
+            }, { once: true }));
+            return { stdout: "", stderr: "" };
+          },
+        },
+      });
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} }, repositories: [repository] }, repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" }, seams: { gateway },
+      });
+      const observation = (await control.refreshCi(repository, 7, headSha))!;
+      const queued = processCiObservation(repositories, observation)!;
+      expect(queued.state).toBe("QUEUED");
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+      expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
+      const run = database.sqlite.query<{ detail_json: string }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ?").get(queued.id)!;
+      expect(JSON.parse(run.detail_json)).toMatchObject({ reviewId: 91, reviewState, submittedAt: published.submittedAt, reviewHeadSha: advancedHead, admittedHeadSha: headSha, headAdvanced: true });
+      expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ headSha: advancedHead, reviewState }]);
+      expect(aborted).toBeTrue();
+      expect(currentHeadReads).toBe(1);
+      processCiObservation(repositories, observation);
+      processCiObservation(repositories, { ...observation, headSha: advancedHead });
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
+      expect(launches).toBe(1);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const scenario of ["noncurrent", "closed", "prebaseline", "wrong_login", "commented", "baseline_failure", "current_lookup_failure"] as const) {
+  test(`production rejects unqualified advanced-head publication: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository(repository);
+      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+      const published = {
+        ...submittedReview(91),
+        commitId: "f".repeat(40),
+        login: scenario === "wrong_login" ? "someone-else" : "reviewer",
+        state: scenario === "commented" ? "COMMENTED" : "APPROVED",
+      };
+      let launched = false;
+      let currentReads = 0;
+      const gateway = {
+        verifyUser: async () => ({ login: "reviewer" }),
+        getPullRequest: async () => {
+          if (!launched) return pullRequest;
+          currentReads += 1;
+          if (scenario === "current_lookup_failure") throw new Error("current PR unavailable");
+          return { ...pullRequest, state: scenario === "closed" ? "CLOSED" : "OPEN", headRefOid: scenario === "noncurrent" ? "e".repeat(40) : published.commitId };
+        },
+        getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+        getPullRequestReviews: async () => {
+          if (scenario === "baseline_failure") throw new Error("baseline unavailable");
+          return launched || scenario === "prebaseline" ? [published] : [];
+        },
+      } as unknown as GhGateway;
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} }, repositories: [repository] }, repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews", PARANG_GJC_AGENT_DIR: "/gjc-agent" },
+        seams: {
+          gateway,
+          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+          runReviewSession: async () => {
+            launched = true;
+            return { stdout: "", stderr: "" };
+          },
+        },
+      });
+      await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
+        scenario === "baseline_failure" ? "baseline unavailable" : scenario === "current_lookup_failure" ? "current PR unavailable" : "before submitting a formal review",
+      );
+      expect(launched).toBe(scenario !== "baseline_failure");
+      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+      if (["prebaseline", "wrong_login", "commented", "baseline_failure"].includes(scenario)) expect(currentReads).toBe(0);
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
   const database = new ParangDatabase(":memory:");
   try {
