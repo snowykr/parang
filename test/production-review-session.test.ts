@@ -1074,6 +1074,125 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
   }
 });
 
+for (const running of [false, true]) {
+  for (const scenario of ["needs-human", "marked", "ordinary", "removed_request", "manual"] as const) {
+    test(`production CI admission and execution agree for ${scenario} ${running ? "running" : "failed"} checks`, async () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const configured = { ...repository, requirePassedCi: true };
+        repositories.upsertRepository(configured);
+        const requestedAt = new Date().toISOString();
+        if (scenario !== "manual") {
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestedAt,
+          });
+        }
+        const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+        const passed = { name: "CI", state: "success", bucket: "pass", link: null, running: false };
+        const ignored = scenario === "needs-human" || scenario === "marked" || scenario === "removed_request";
+        const adverse = {
+          name: scenario === "needs-human" || scenario === "removed_request" ? "needs-human" : "contract",
+          state: running ? "in_progress" : "failure",
+          bucket: running ? "pending" : "fail",
+          link: null,
+          running,
+          ...(scenario === "marked" ? { needsHuman: true } : {}),
+        };
+        let checks = scenario === "ordinary" ? [passed] : [passed, adverse];
+        let assigned = scenario !== "manual";
+        let worktrees = 0;
+        let launches = 0;
+        const gateway = {
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
+          listReviewRequestedPullRequests: async () =>
+            assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+          getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+          getPullRequestReviews: async () =>
+            launches === 0 ? [] : [{ ...submittedReview(91), submittedAt: new Date().toISOString() }],
+        } as unknown as GhGateway;
+        const runtime = await createProductionReviewWorkerRuntime({
+          config: { providers: { github: {} }, repositories: [configured] },
+          repositories,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "github-token",
+            PARANG_WORKSPACE_ROOT: "/reviews",
+            PARANG_GJC_AGENT_DIR: "/gjc-agent",
+          },
+          seams: {
+            gateway,
+            createWorktree: async () => {
+              worktrees += 1;
+              return { path: "/reviews/pr7", cleanup: async () => {} };
+            },
+            runReviewSession: async () => {
+              launches += 1;
+              return { stdout: "", stderr: "" };
+            },
+          },
+        });
+        const control = await createProductionControlRuntime({
+          config: { providers: { github: {} }, repositories: [configured] },
+          repositories,
+          environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+          seams: { gateway },
+        });
+        if (scenario !== "manual") {
+          const admission = await control.refreshCi(configured, 7, headSha);
+          expect(admission).toMatchObject({ status: "PASSED", running: false });
+          expect(processCiObservation(repositories, admission!)).toMatchObject({
+            state: "QUEUED",
+            requestAuthority: "assignment",
+          });
+        }
+
+        // Ordinary CI may regress after admission; execution must still recheck it.
+        checks = [passed, adverse];
+        const expectedCi = {
+          status: ignored ? "PASSED" : running ? "PENDING" : "FAILED",
+          running: !ignored && running,
+        };
+        expect(await control.refreshCi(configured, 7, headSha)).toMatchObject(expectedCi);
+        const batch = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
+        expect(batch.get(`7:${headSha}`)).toMatchObject(expectedCi);
+        if (scenario === "removed_request") assigned = false;
+
+        let execution: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
+        if (scenario === "manual") {
+          execution = await runtime.executeReview(reviewJob(description));
+        } else {
+          expect(
+            await runOneReview(repositories, async (job) => {
+              execution = await runtime.executeReview(job);
+              return execution;
+            }),
+          ).toBeTrue();
+        }
+        const shouldLaunch = scenario !== "ordinary" && scenario !== "removed_request";
+        expect(worktrees).toBe(shouldLaunch ? 1 : 0);
+        expect(launches).toBe(shouldLaunch ? 1 : 0);
+        expect(execution).toMatchObject({
+          completion: shouldLaunch
+            ? { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" }
+            : scenario === "removed_request"
+              ? { kind: "review_request_removed", code: "request_not_active", retry: "none" }
+              : running
+                ? { kind: "ci_running", code: "ci_running", retry: "defer" }
+                : { kind: "stale_request", code: "ci_not_authorized", retry: "none" },
+        });
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
 for (const bucket of ["pending", "fail", "pass"] as const) {
   test(`batch CI ${bucket} admits and completes with the execution policy`, async () => {
     const database = new ParangDatabase(":memory:");

@@ -49,7 +49,11 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     createdRuntime =
       runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));
     if (shutdown.signal.aborted) return;
-    const workerRuntime = { ...createdRuntime, metrics };
+    const workerRuntime = {
+      ...createdRuntime,
+      metrics,
+      maxConcurrentReviews: createdRuntime.maxConcurrentReviews ?? config.maxConcurrentReviews ?? 3,
+    };
     server = startWebhookServer({ hostname: "127.0.0.1", port, metrics: prometheus });
     stopLifecycle = startReviewWorkerLifecycle(repositories, workerRuntime);
     const diagnose = (component: "cleanup", error: unknown): void => workerRuntime.diagnose?.({ component, error });

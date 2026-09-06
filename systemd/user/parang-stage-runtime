@@ -19,7 +19,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$staging/app" "$staging/bin"
 cp "$bun_source" "$staging/bin/bun"
-cp -a "$source_root/src" "$source_root/contracts" "$source_root/node_modules" "$staging/app/"
+cp -a "$source_root/src" "$source_root/node_modules" "$staging/app/"
 cp "$source_root/package.json" "$source_root/bun.lock" "$source_root/tsconfig.json" "$source_root/biome.json" "$staging/app/"
 git -C "$source_root" rev-parse HEAD > "$staging/REVISION"
 # ExecStartPre runs after this role's previous cgroup has stopped. Never replace

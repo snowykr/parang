@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle, type DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
@@ -41,13 +42,13 @@ function enqueue(repositories: Repositories, number = 7): ReviewJob {
   if (!job) throw new Error("expected queued job");
   return job;
 }
-async function barrier<T>(promise: Promise<T>): Promise<T> {
+async function barrier<T>(promise: Promise<T>, timeoutMs = 2_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("barrier timed out")), 2_000);
+        timer = setTimeout(() => reject(new Error("barrier timed out")), timeoutMs);
       }),
     ]);
   } finally {
@@ -61,6 +62,89 @@ async function until(check: () => boolean): Promise<void> {
   }
   throw new Error("condition timed out");
 }
+
+test.each([
+  ["file limit below the default", 1, undefined, undefined, 1],
+  ["file limit above the default", 5, undefined, undefined, 5],
+  ["injected lower limit", 5, 1, undefined, 1],
+  ["injected higher limit", 1, 5, undefined, 5],
+  ["durable dashboard override", 1, 2, 4, 4],
+] as const)(
+  "worker entrypoint honors %s",
+  async (_label, fileMax, injectedMax, dashboardMax, expected) => {
+    const f = fixture();
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const jobs = Array.from({ length: 7 }, (_, index) => enqueue(f.control, index + 1));
+      if (dashboardMax !== undefined) f.control.setDashboardConcurrencyTarget(dashboardMax);
+      const configPath = join(f.directory, "config.toml");
+      await writeFile(configPath, `maxConcurrentReviews = ${fileMax}\nrepositories = []\n[providers.github]\n`);
+      const fixturePath = join(f.directory, "worker.ts");
+      const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+      await writeFile(
+        fixturePath,
+        `
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const started = Promise.withResolvers();
+const held = Promise.withResolvers();
+const starts = [];
+const runtime = {
+  ${injectedMax === undefined ? "" : `maxConcurrentReviews: ${injectedMax},`}
+  reviewPollIntervalMs: 20,
+  executeReview: async (job) => {
+    starts.push(job.id);
+    started.resolve();
+    await held.promise;
+    return { verdict: "APPROVED", detail: {} };
+  },
+  stopReviewRuntime: async () => { held.resolve(); },
+  isWorktreeReclaimable: () => false,
+  diagnose: (diagnostic) => console.error(String(diagnostic.error)),
+};
+const running = runReviewWorker(process.env.CONFIG, runtime);
+await Promise.race([started.promise, running]);
+// Hold every execution across several poll turns so starts measures concurrent admission.
+await Bun.sleep(100);
+process.kill(process.pid, "SIGTERM");
+await running;
+console.log(JSON.stringify(starts));
+`,
+      );
+      const portProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = portProbe.port!;
+      portProbe.stop(true);
+      const worker = Bun.spawn([process.execPath, fixturePath], {
+        env: {
+          ...process.env,
+          CONFIG: configPath,
+          PARANG_DATABASE_PATH: f.path,
+          PARANG_WORKSPACE_ROOT: join(f.directory, "workspaces"),
+          PARANG_WORKER_METRICS_PORT: String(port),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      child = worker;
+      const stdout = new Response(worker.stdout).text();
+      const stderr = new Response(worker.stderr).text();
+      expect(await barrier(worker.exited, 10_000)).toBe(0);
+      expect(await stderr).toBe("");
+      const starts: string[] = JSON.parse(await stdout);
+      expect(starts).toHaveLength(expected);
+      expect(new Set(starts).size).toBe(expected);
+      for (const id of starts) expect(jobs.some((job) => job.id === id)).toBeTrue();
+      expect(f.control.dashboardStatus().queueDepth).toBe(jobs.length - expected);
+      expect(f.control.getDashboardConcurrencyTarget()).toBe(dashboardMax);
+    } finally {
+      if (child?.exitCode === null) child.kill("SIGKILL");
+      await child?.exited;
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
 
 test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs only one claim lookup", async (state) => {
   const f = fixture();

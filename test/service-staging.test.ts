@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const script = resolve("systemd/user/parang-stage-runtime");
 
-test("staging one role never replaces the sibling runtime", () => {
+test("staging tracked source contracts never replaces the sibling runtime", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-stage-test-"));
   try {
     const source = join(root, "source");
@@ -15,11 +15,13 @@ test("staging one role never replaces the sibling runtime", () => {
     mkdirSync(tools);
     // The test checks staging ownership, not git revision discovery.
     writeFileSync(join(tools, "git"), "#!/bin/sh\nprintf 'test-revision\\n'\n", { mode: 0o755 });
-    for (const directory of ["src", "contracts", "node_modules"])
-      mkdirSync(join(source, directory), { recursive: true });
+    for (const directory of ["src/contracts", "node_modules"]) mkdirSync(join(source, directory), { recursive: true });
     for (const file of ["package.json", "bun.lock", "tsconfig.json", "biome.json"])
       writeFileSync(join(source, file), "{}\n");
     writeFileSync(join(source, "src", "version"), "first");
+    const canonicalContract = readFileSync(resolve("src/contracts/canonical.ts"), "utf8");
+    writeFileSync(join(source, "src", "contracts", "canonical.ts"), canonicalContract);
+    expect(existsSync(join(source, "contracts"))).toBe(false);
     const bun = join(root, "bun");
     writeFileSync(bun, "test executable", { mode: 0o755 });
     const env = {
@@ -29,7 +31,12 @@ test("staging one role never replaces the sibling runtime", () => {
       PARANG_RUNTIME_ROOT: runtime,
       PARANG_BUN_SOURCE: bun,
     };
-    const stage = (role: string) => execFileSync("sh", [script, role], { env });
+    const stage = (role: string) => {
+      execFileSync("sh", [script, role], { env });
+      const app = join(runtime, role, "current", "app");
+      expect(readFileSync(join(app, "src", "contracts", "canonical.ts"), "utf8")).toBe(canonicalContract);
+      expect(existsSync(join(app, "contracts"))).toBe(false);
+    };
     stage("control");
     stage("worker");
     writeFileSync(join(runtime, "worker", "current", "live-worker-marker"), "do not remove");

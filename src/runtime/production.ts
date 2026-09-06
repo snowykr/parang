@@ -899,7 +899,7 @@ async function createProductionRoleRuntime(
           "Pull request description changed after admission.",
           "stale_request",
         );
-      const checks = coherent.checks;
+      const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       if (job.requestAuthority !== "manual" && checks.some((check) => check.running === true))
         return detailFailure("ci_running", "CI is still running for this exact head.", "ci_running");
       if (job.requestAuthority !== "manual" && requiresPassedCi(repository) && !ciProofPassed(repository, checks))
