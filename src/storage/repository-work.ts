@@ -5483,6 +5483,63 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /** Replays only a proven worker shutdown, without manufacturing new admission evidence. */
+  requeueWorkerShutdownReviews(): number {
+    return this.database.transaction(() => {
+      const candidates = this.database.sqlite
+        .query<
+          { id: string; repository_id: string; pull_request_number: number; head_sha: string; request_epoch: string; ci_fingerprint: string | null; evidence_epoch: string | null },
+          []
+        >(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.request_epoch, jobs.ci_fingerprint, jobs.evidence_epoch
+        FROM review_jobs AS jobs
+        JOIN review_runs AS runs ON runs.id = (
+          SELECT latest.id FROM review_runs AS latest WHERE latest.job_id = jobs.id
+          ORDER BY latest.attempt DESC LIMIT 1
+        )
+        JOIN review_requests AS requests ON requests.repository_id = jobs.repository_id
+          AND requests.pull_request_number = jobs.pull_request_number
+          AND requests.head_sha = jobs.head_sha AND requests.request_epoch = jobs.request_epoch
+          AND requests.cleared_at IS NULL
+        WHERE jobs.state = 'CANCELLED' AND jobs.completion_code = 'claim_cancelled'
+          AND runs.state = 'CANCELLED' AND runs.outcome_kind = 'claim_cancelled'
+          AND runs.outcome_code = 'claim_cancelled'
+          AND CASE WHEN json_valid(runs.detail_json) THEN json_extract(runs.detail_json, '$.reason') END = 'review worker shutdown'
+          AND NOT EXISTS (SELECT 1 FROM action_reservations AS actions
+            WHERE actions.owner_job_id = jobs.id
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))
+        ORDER BY jobs.requested_at, jobs.id`)
+        .all();
+      let requeued = 0;
+      for (const job of candidates) {
+        const repository = this.getEnabledRepository(job.repository_id);
+        if (!repository || this.activeOperatorStopForPullRequest(job.repository_id, job.pull_request_number)) continue;
+        const current = this.database.sqlite
+          .query<{ head_sha: string; status: CiStatus; running: number; authorization_fingerprint: string | null }, [string, number]>(
+            "SELECT head_sha, status, running, authorization_fingerprint FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(job.repository_id, job.pull_request_number);
+        if (
+          !current ||
+          current.head_sha.toLowerCase() !== job.head_sha.toLowerCase() ||
+          (job.ci_fingerprint !== null && job.ci_fingerprint !== current.authorization_fingerprint) ||
+          !ciAllowsReview(requiresPassedCi(repository), current.status, current.running === 1, "assignment") ||
+          this.hasEffectiveFormalReview(job.repository_id, job.pull_request_number, job.head_sha, job.request_epoch)
+        ) continue;
+        requeued += this.database.sqlite
+          .query(`UPDATE review_jobs SET state = 'QUEUED', requested_at = ?, started_at = NULL,
+            finished_at = NULL, error = NULL, completion_code = NULL, retry_not_before = NULL,
+            heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
+          WHERE id = ? AND state = 'CANCELLED'
+            AND NOT EXISTS (SELECT 1 FROM review_jobs AS other
+              WHERE other.repository_id = review_jobs.repository_id
+                AND other.pull_request_number = review_jobs.pull_request_number
+                AND other.id <> review_jobs.id AND other.state IN ('QUEUED','RUNNING'))`)
+          .run(now(), job.id).changes;
+      }
+      return requeued;
+    });
+  }
+
   cancelReviewJob(
     jobId: string,
     claimToken: string,
