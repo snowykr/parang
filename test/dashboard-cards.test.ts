@@ -1770,6 +1770,430 @@ test("a genuinely newer request epoch supersedes the prior exact-head completion
   }
 });
 
+test("manual card change times follow enqueue, exact attempts, deferral and failure, never heartbeat or retry deadlines", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("a");
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 401, sha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      401,
+      sha,
+      identity,
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    if (!queued) throw new Error("expected manual queue");
+    const requestedAt = "2026-08-22T00:01:00.000Z";
+    const startedAt = "2026-08-22T00:02:00.000Z";
+    const deferredAt = "2026-08-22T00:03:00.000Z";
+    const restartedAt = "2026-08-22T00:04:00.000Z";
+    const failedAt = "2026-08-22T00:05:00.000Z";
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    database.sqlite.query("UPDATE review_jobs SET requested_at = ? WHERE id = ?").run(requestedAt, queued.id);
+    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: requestedAt }]);
+
+    const first = repositories.claimNextReviewJob();
+    if (!first?.claimToken) throw new Error("expected first claim");
+    database.sqlite.query("UPDATE review_jobs SET started_at = ? WHERE id = ?").run(startedAt, first.id);
+    database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(startedAt, first.claimToken);
+    expect(cards(repositories)).toMatchObject([{ kind: "RUNNING", updatedAt: startedAt }]);
+    expect(repositories.heartbeatReviewJob(first.id, first.claimToken)).toBe("renewed");
+    expect(cards(repositories)).toMatchObject([{ kind: "RUNNING", updatedAt: startedAt }]);
+
+    expect(
+      repositories.deferReviewJob(first.id, first.claimToken, completion("ci_running"), retryNotBefore),
+    ).toBeTrue();
+    database.sqlite.query("UPDATE review_runs SET finished_at = ? WHERE id = ?").run(deferredAt, first.claimToken);
+    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: deferredAt, retryNotBefore }]);
+    expect(cards(repositories)).toMatchObject([{ updatedAt: deferredAt }]);
+
+    database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(first.id);
+    repositories.recordCiSnapshot(repository.id, 401, sha, "PASSED");
+    const second = repositories.claimNextReviewJob();
+    if (!second?.claimToken) throw new Error("expected second claim");
+    database.sqlite.query("UPDATE review_jobs SET started_at = ? WHERE id = ?").run(restartedAt, second.id);
+    database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(restartedAt, second.claimToken);
+    // A historical attempt with an implausibly late finish must not own a live card.
+    database.sqlite.query("UPDATE review_runs SET finished_at = ? WHERE id = ?").run(retryNotBefore, first.claimToken);
+    expect(cards(repositories)).toMatchObject([{ kind: "RUNNING", updatedAt: restartedAt }]);
+    repositories.failReviewJob(second.id, second.claimToken, "controller_summary_rejected");
+    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE id = ?").run(failedAt, second.id);
+    database.sqlite.query("UPDATE review_runs SET finished_at = ? WHERE id = ?").run(failedAt, second.claimToken);
+    expect(cards(repositories)).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", updatedAt: failedAt }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a legitimate live CI fingerprint refresh retains the deferred attempt change time", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("a");
+    const snapshot = repositories.recordCiSnapshot(repository.id, 411, sha, "PASSED", undefined, false, "a".repeat(64));
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      411,
+      sha,
+      identity,
+      snapshot,
+      true,
+      0,
+      "manual",
+    );
+    if (!queued) throw new Error("expected manual queue");
+    const claim = repositories.claimNextReviewJob();
+    if (!claim?.claimToken) throw new Error("expected live claim");
+    const requestedAt = "2026-08-22T00:01:00.000Z",
+      startedAt = "2026-08-22T00:02:00.000Z",
+      deferredAt = "2026-08-22T00:03:00.000Z";
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ?, started_at = ? WHERE id = ?")
+      .run(requestedAt, startedAt, claim.id);
+    database.sqlite.query("UPDATE review_runs SET started_at = ? WHERE id = ?").run(startedAt, claim.claimToken);
+    expect(
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        411,
+        sha,
+        "PASSED",
+        undefined,
+        identity,
+        false,
+        false,
+        0,
+        "b".repeat(64),
+      )?.id,
+    ).toBe(claim.id);
+    const fingerprints = database.sqlite
+      .query<{ job_ci: string; run_ci: string }, [string]>(
+        "SELECT jobs.ci_fingerprint AS job_ci, runs.ci_fingerprint AS run_ci FROM review_jobs jobs JOIN review_runs runs ON runs.id=jobs.claim_token WHERE jobs.id=?",
+      )
+      .get(claim.id)!;
+    expect(fingerprints.job_ci).not.toBe(fingerprints.run_ci);
+    expect(repositories.deferReviewJob(claim.id, claim.claimToken, completion("ci_running"))).toBeTrue();
+    database.sqlite.query("UPDATE review_runs SET finished_at = ? WHERE id = ?").run(deferredAt, claim.claimToken);
+    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: deferredAt }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("long unchanged CI histories resolve the current change boundary without quadratic rescans", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b"),
+      requestedAt = "2026-08-22T00:01:00.000Z",
+      changedAt = "2026-08-22T00:02:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 412,
+      headSha: sha,
+      source: "poll",
+    });
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 412")
+      .run(requestedAt);
+    database.sqlite
+      .query(`WITH RECURSIVE sequence(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<12000)
+      INSERT INTO ci_snapshots(id,repository_id,pull_request_number,head_sha,status,running,observed_at)
+      SELECT 'long-ci-'||n,?,412,?,'PENDING',1,CASE WHEN n=1 THEN ? ELSE '2026-08-22T00:03:00.000Z' END FROM sequence`)
+      .run(repository.id, sha, changedAt);
+    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: changedAt }]);
+  } finally {
+    database.close();
+  }
+}, 5000);
+
+test("request and displayed CI changes have stable first-observed times across unchanged polling", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    const request = { repositoryId: repository.id, pullRequestNumber: 402, headSha: sha, source: "poll" as const };
+    repositories.upsertReviewRequest(request);
+    const requestedAt = "2026-08-22T00:01:00.000Z";
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 402")
+      .run(requestedAt);
+    expect(cards(repositories)).toMatchObject([{ kind: "REQUESTED_AWAITING_CI", updatedAt: requestedAt }]);
+    repositories.upsertReviewRequest(request);
+    expect(cards(repositories)).toMatchObject([{ updatedAt: requestedAt }]);
+
+    const observations = [
+      { status: "PENDING", running: false, kind: "REQUESTED_AWAITING_CI" },
+      { status: "FAILED", running: false, kind: "CI_BLOCKED" },
+      { status: "FAILED", running: true, kind: "QUEUED" },
+      { status: "PASSED", running: false, kind: "REQUESTED_AWAITING_ADMISSION" },
+      { status: "FAILED", running: false, kind: "CI_BLOCKED" },
+    ] as const;
+    for (const [index, observation] of observations.entries()) {
+      const changedAt = `2026-08-22T00:0${index + 2}:00.000Z`;
+      const snapshot = repositories.recordCiSnapshot(
+        repository.id,
+        402,
+        sha,
+        observation.status,
+        undefined,
+        observation.running,
+      );
+      database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(changedAt, snapshot);
+      expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
+      repositories.recordCiSnapshot(
+        repository.id,
+        402,
+        sha,
+        observation.status,
+        "https://example.com/check",
+        observation.running,
+        "f".repeat(64),
+      );
+      repositories.upsertReviewRequest(request);
+      expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("timestamps do not borrow from another head or a previous request's run", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const oldSnapshot = repositories.recordCiSnapshot(repository.id, 403, head("c"), "PASSED");
+    const old = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      403,
+      head("c"),
+      identity,
+      oldSnapshot,
+      true,
+      0,
+      "manual",
+    );
+    if (!old) throw new Error("expected old manual job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected old claim");
+    repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 403,
+      headSha: head("d"),
+      source: "poll",
+    });
+    const requestedAt = "2026-08-22T00:01:00.000Z";
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 403")
+      .run(requestedAt);
+    expect(cards(repositories)).toMatchObject([
+      { kind: "REQUESTED_AWAITING_CI", headSha: head("d"), updatedAt: requestedAt },
+    ]);
+
+    const retrySnapshot = repositories.recordCiSnapshot(repository.id, 404, head("e"), "PASSED");
+    const retry = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      404,
+      head("e"),
+      identity,
+      retrySnapshot,
+      true,
+      0,
+      "manual",
+    );
+    if (!retry) throw new Error("expected manual retry job");
+    const run = repositories.claimNextReviewJob();
+    if (!run?.claimToken || run.id !== retry.id) throw new Error("expected manual retry claim");
+    repositories.deferReviewJob(run.id, run.claimToken, completion("ci_running"), "2999-01-01T00:00:00.000Z");
+    database.sqlite
+      .query("UPDATE review_runs SET started_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-08-22T00:00:00.000Z", "2999-01-01T00:00:00.000Z", run.claimToken);
+    database.sqlite.query("UPDATE review_jobs SET requested_at = ? WHERE id = ?").run(requestedAt, run.id);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 404)).toMatchObject({
+      kind: "QUEUED",
+      updatedAt: requestedAt,
+    });
+    database.sqlite
+      .query("UPDATE review_runs SET started_at = ?, evidence_epoch = ? WHERE id = ?")
+      .run(requestedAt, "unrelated-epoch", run.claimToken);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 404)).toMatchObject({
+      updatedAt: requestedAt,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("operator stopped card uses the captured stop even when the job row is rewritten", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 405, head("f"), "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      405,
+      head("f"),
+      identity,
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    if (!queued) throw new Error("expected manual queue");
+    expect(repositories.cancelDashboardJob(queued.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    const stoppedAt = "2026-08-22T00:02:00.000Z";
+    database.sqlite
+      .query("UPDATE audit_log SET created_at = ? WHERE event_type = 'review.operator_stopped'")
+      .run(stoppedAt);
+    database.sqlite.query("UPDATE review_jobs SET finished_at = ? WHERE id = ?").run(stoppedAt, queued.id);
+    expect(cards(repositories)).toMatchObject([{ kind: "INACTIVE", tag: "STOPPED", updatedAt: stoppedAt }]);
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'QUEUED', finished_at = NULL, requested_at = ?, completion_code = NULL WHERE id = ?",
+      )
+      .run("2026-08-22T00:03:00.000Z", queued.id);
+    expect(cards(repositories)).toMatchObject([{ kind: "INACTIVE", tag: "STOPPED", updatedAt: stoppedAt }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("local completion uses finish time and remote submission ignores repeated observations", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 406, head("a"), "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      406,
+      head("a"),
+      identity,
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    if (!queued) throw new Error("expected manual queue");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected manual claim");
+    repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
+    const completedAt = "2026-08-22T00:03:00.000Z";
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ?, started_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-08-22T00:01:00.000Z", "2026-08-22T00:02:00.000Z", completedAt, queued.id);
+    database.sqlite
+      .query("UPDATE review_runs SET started_at = ?, finished_at = ? WHERE id = ?")
+      .run("2026-08-22T00:02:00.000Z", completedAt, claimed.claimToken);
+    expect(cards(repositories)).toMatchObject([{ kind: "COMPLETED", updatedAt: completedAt }]);
+
+    const remote = {
+      repositoryId: repository.id,
+      pullRequestNumber: 411,
+      headSha: head("a"),
+      status: "RESOLVED" as const,
+      reviewState: "CHANGES_REQUESTED" as const,
+      submittedAt: "2026-08-22T02:04:00+02:00",
+    };
+    const remoteCard = () => cards(repositories).find((card) => card.pullRequestNumber === 411);
+    repositories.recordCompletedReviewSnapshot(remote);
+    expect(remoteCard()).toMatchObject({ kind: "COMPLETED", updatedAt: "2026-08-22T00:04:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ ...remote, observedAt: "2026-08-22T00:06:00.000Z" });
+    expect(remoteCard()).toMatchObject({ updatedAt: "2026-08-22T00:04:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ ...remote, status: "MERGED", observedAt: "2026-08-22T00:07:00.000Z" });
+    expect(remoteCard()).toMatchObject({ tag: "MERGED WITHOUT FIX", updatedAt: "2026-08-22T00:07:00.000Z" });
+    repositories.recordCompletedReviewSnapshot({ ...remote, status: "MERGED", observedAt: "2026-08-22T00:08:00.000Z" });
+    expect(remoteCard()).toMatchObject({ updatedAt: "2026-08-22T00:07:00.000Z" });
+  } finally {
+    database.close();
+  }
+});
+
+test("publication cards use intent transitions, post fences and confirmation, not reconciliation leases", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const publication = publicationIdentity(407, head("b"), "7");
+    const action = materialize(repositories, publication, "timestamp publication").action;
+    const pendingAt = database.sqlite
+      .query<{ updated_at: string }, [string]>("SELECT updated_at FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId)!.updated_at;
+    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: pendingAt }]);
+    materialize(repositories, publication, "timestamp publication");
+    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: pendingAt }]);
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId);
+    if (!reservation) throw new Error("expected publication reservation");
+    expect(
+      repositories.deferPublicationReservationV2(
+        action.intentId,
+        action.actionId,
+        reservation.claimToken,
+        "2999-01-01T00:00:00.000Z",
+        "rate limited",
+      ),
+    ).toBeTrue();
+    const deferredAt = database.sqlite
+      .query<{ updated_at: string }, [string]>("SELECT updated_at FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId)!.updated_at;
+    expect(cards(repositories)).toMatchObject([{ kind: "PUBLICATION_RETRYING", updatedAt: deferredAt }]);
+    materialize(repositories, publication, "timestamp publication");
+    expect(cards(repositories)).toMatchObject([{ kind: "PUBLICATION_RETRYING", updatedAt: deferredAt }]);
+    setPublicationState(database, action, "AMBIGUOUS");
+    const fencedAt = database.sqlite
+      .query<{ post_fenced_at: string }, [string]>("SELECT post_fenced_at FROM action_reservations WHERE id = ?")
+      .get(action.actionId)!.post_fenced_at;
+    expect(cards(repositories)).toMatchObject([{ kind: "PUBLICATION_RECONCILING", updatedAt: fencedAt }]);
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET state = 'RECONCILING', updated_at = ?, reconciliation_lease_expires_at = ? WHERE id = ?",
+      )
+      .run("2999-01-01T00:00:00.000Z", "2999-01-01T00:00:00.000Z", action.actionId);
+    expect(cards(repositories)).toMatchObject([{ kind: "PUBLICATION_RECONCILING", updatedAt: fencedAt }]);
+    setPublicationState(database, action, "CONFIRMED");
+    const confirmedAt = database.sqlite
+      .query<{ confirmed_at: string }, [string]>("SELECT confirmed_at FROM action_reservations WHERE id = ?")
+      .get(action.actionId)!.confirmed_at;
+    expect(cards(repositories)).toMatchObject([{ kind: "COMPLETED", updatedAt: confirmedAt }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("missing or invalid event evidence stays absent and dates normalize without reordering cards", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    for (const number of [408, 409]) {
+      const snapshotId = repositories.recordCiSnapshot(repository.id, number, head("c"), "PASSED");
+      const queued = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        number,
+        head("c"),
+        identity,
+        snapshotId,
+        true,
+        0,
+        "manual",
+      );
+      if (!queued) throw new Error("expected manual queue");
+      database.sqlite
+        .query("UPDATE review_jobs SET requested_at = ? WHERE id = ?")
+        .run(number === 408 ? "not-a-date" : "2026-08-22T02:00:00+02:00", queued.id);
+    }
+    expect(cards(repositories).map((card) => card.pullRequestNumber)).toEqual([409, 408]);
+    expect(cards(repositories)[0]).toMatchObject({ updatedAt: "2026-08-22T00:00:00.000Z" });
+    expect(cards(repositories)[1]).not.toHaveProperty("updatedAt");
+    database.sqlite.query("UPDATE review_jobs SET requested_at = '' WHERE pull_request_number = 409").run();
+    expect(cards(repositories).every((card) => card.updatedAt === undefined)).toBeTrue();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 410,
+      headSha: head("d"),
+      source: "poll",
+    });
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = '', requested_at = 'invalid' WHERE pull_request_number = 410")
+      .run();
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 410)).not.toHaveProperty("updatedAt");
+  } finally {
+    database.close();
+  }
+});
+
 test("dashboard renderer consumes the typed card projection", async () => {
   const handler = createDashboardHandler({
     controls: {
