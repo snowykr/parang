@@ -15,6 +15,7 @@ export interface ReviewWorkerRuntime {
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly metrics?: ControlPlaneMetrics;
   readonly rateLimitGate?: RateLimitGate;
+  /** Fallback when no dashboard target is saved. Zero pauses new starts; existing reviews drain. */
   readonly maxConcurrentReviews?: number;
   readonly reviewPollIntervalMs?: number;
   readonly reviewHeartbeatIntervalMs?: number;
@@ -29,10 +30,10 @@ export function startReviewWorkerLifecycle(
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
   if (
     !Number.isSafeInteger(configuredMaxConcurrentReviews) ||
-    configuredMaxConcurrentReviews < 1 ||
+    configuredMaxConcurrentReviews < 0 ||
     configuredMaxConcurrentReviews > MAX_DASHBOARD_CONCURRENCY
   )
-    throw new TypeError(`maxConcurrentReviews must be an integer between 1 and ${MAX_DASHBOARD_CONCURRENCY}`);
+    throw new TypeError(`maxConcurrentReviews must be an integer between 0 and ${MAX_DASHBOARD_CONCURRENCY}`);
   const heartbeatIntervalMs = runtime.reviewHeartbeatIntervalMs ?? 10_000;
   if (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 1 || heartbeatIntervalMs > 10_000)
     throw new TypeError("reviewHeartbeatIntervalMs must be an integer between 1 and 10000");
@@ -66,7 +67,7 @@ export function startReviewWorkerLifecycle(
     }
     return durable !== undefined &&
       Number.isSafeInteger(durable) &&
-      durable >= 1 &&
+      durable >= 0 &&
       durable <= MAX_DASHBOARD_CONCURRENCY
       ? durable
       : configuredMaxConcurrentReviews;

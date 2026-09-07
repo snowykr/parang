@@ -1,9 +1,24 @@
-import type { ChatIngressConfig, CiSource, ConfigProvider, NotificationConfig, ParangConfig, ProviderConfig, RepositoryConfig } from "./types.js";
+import type {
+  ChatIngressConfig,
+  CiSource,
+  ConfigProvider,
+  NotificationConfig,
+  ParangConfig,
+  ProviderConfig,
+  RepositoryConfig,
+} from "./types.js";
 import { resolveGjcPreset } from "./gjc-preset.js";
 
 const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
 const CI_SOURCES: ReadonlySet<string> = new Set(["rest_check_runs", "graphql_status_check_rollup"]);
-const SECRET_KEYS = new Set(["token", "discordWebhookUrl", "slackWebhookUrl", "telegramBotToken", "signingSecret", "publicKey"]);
+const SECRET_KEYS = new Set([
+  "token",
+  "discordWebhookUrl",
+  "slackWebhookUrl",
+  "telegramBotToken",
+  "signingSecret",
+  "publicKey",
+]);
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -42,8 +57,19 @@ const noUnknownKeys = (record: UnknownRecord, allowed: readonly string[], path: 
 
 export function githubApiHost(value: string): string {
   let url: URL;
-  try { url = new URL(value); } catch { format("github.apiUrl", "must be an absolute HTTPS origin"); }
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.pathname !== "/" || url.search !== "" || url.hash !== "") {
+  try {
+    url = new URL(value);
+  } catch {
+    format("github.apiUrl", "must be an absolute HTTPS origin");
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== ""
+  ) {
     format("github.apiUrl", "must be an HTTPS origin");
   }
   return url.host === "api.github.com" ? "github.com" : url.host;
@@ -59,7 +85,24 @@ function parseProvider(value: unknown, path: string): ProviderConfig {
 export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const path = `repositories[${index}]`;
   if (!isRecord(value)) format(path, "must be an object");
-  noUnknownKeys(value, ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled", "useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"], path);
+  noUnknownKeys(
+    value,
+    [
+      "id",
+      "provider",
+      "externalId",
+      "owner",
+      "name",
+      "defaultBranch",
+      "enabled",
+      "useWebhook",
+      "ciSource",
+      "requirePassedCi",
+      "requiredCiChecks",
+      "commentOnSelfReview",
+    ],
+    path,
+  );
   const provider = stringAt(value, "provider", path);
   if (!isConfigProvider(provider)) format(`${path}.provider`, "must be a supported provider");
   const enabled = value.enabled;
@@ -67,19 +110,28 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
   const useWebhook = value.useWebhook;
   if (useWebhook !== undefined && typeof useWebhook !== "boolean") format(`${path}.useWebhook`, "must be a boolean");
   const ciSource = value.ciSource;
-  if (ciSource !== undefined && (typeof ciSource !== "string" || !CI_SOURCES.has(ciSource))) format(`${path}.ciSource`, "must be rest_check_runs or graphql_status_check_rollup");
+  if (ciSource !== undefined && (typeof ciSource !== "string" || !CI_SOURCES.has(ciSource)))
+    format(`${path}.ciSource`, "must be rest_check_runs or graphql_status_check_rollup");
   const requirePassedCi = value.requirePassedCi;
-  if (requirePassedCi !== undefined && typeof requirePassedCi !== "boolean") format(`${path}.requirePassedCi`, "must be a boolean");
+  if (requirePassedCi !== undefined && typeof requirePassedCi !== "boolean")
+    format(`${path}.requirePassedCi`, "must be a boolean");
   const commentOnSelfReview = value.commentOnSelfReview;
-  if (commentOnSelfReview !== undefined && typeof commentOnSelfReview !== "boolean") format(`${path}.commentOnSelfReview`, "must be a boolean");
+  if (commentOnSelfReview !== undefined && typeof commentOnSelfReview !== "boolean")
+    format(`${path}.commentOnSelfReview`, "must be a boolean");
   const requiredCiChecks = value.requiredCiChecks;
-  if (requiredCiChecks !== undefined && (!Array.isArray(requiredCiChecks) || requiredCiChecks.some((check) => typeof check !== "string" || check.length === 0 || check.trim() !== check) || new Set(requiredCiChecks).size !== requiredCiChecks.length)) {
+  if (
+    requiredCiChecks !== undefined &&
+    (!Array.isArray(requiredCiChecks) ||
+      requiredCiChecks.some((check) => typeof check !== "string" || check.length === 0 || check.trim() !== check) ||
+      new Set(requiredCiChecks).size !== requiredCiChecks.length)
+  ) {
     format(`${path}.requiredCiChecks`, "must be an array of unique non-empty exact check names");
   }
   const owner = stringAt(value, "owner", path);
   const name = stringAt(value, "name", path);
   const externalId = stringAt(value, "externalId", path);
-  if (externalId !== `${owner}/${name}`) format(`${path}.externalId`, "must equal the GitHub repository full_name owner/name");
+  if (externalId !== `${owner}/${name}`)
+    format(`${path}.externalId`, "must equal the GitHub repository full_name owner/name");
   return {
     id: stringAt(value, "id", path),
     provider,
@@ -91,7 +143,7 @@ export function parseRepository(value: unknown, index = 0): RepositoryConfig {
     useWebhook: useWebhook === true,
     ciSource: (ciSource ?? "rest_check_runs") as CiSource,
     requirePassedCi: requirePassedCi !== false,
-    requiredCiChecks: requiredCiChecks === undefined ? [] : requiredCiChecks as readonly string[],
+    requiredCiChecks: requiredCiChecks === undefined ? [] : (requiredCiChecks as readonly string[]),
     commentOnSelfReview: commentOnSelfReview !== false,
   };
 }
@@ -103,8 +155,10 @@ function parseNotifications(value: unknown): NotificationConfig {
   const slackWebhookUrl = optionalStringAt(value, "slackWebhookUrl", "notifications");
   const telegramBotToken = optionalStringAt(value, "telegramBotToken", "notifications");
   const telegramChatId = optionalStringAt(value, "telegramChatId", "notifications");
-  if ((telegramBotToken === undefined) !== (telegramChatId === undefined)) format("notifications", "telegramBotToken and telegramChatId must be supplied together");
-  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined && telegramBotToken === undefined) format("notifications", "must configure at least one notification target");
+  if ((telegramBotToken === undefined) !== (telegramChatId === undefined))
+    format("notifications", "telegramBotToken and telegramChatId must be supplied together");
+  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined && telegramBotToken === undefined)
+    format("notifications", "must configure at least one notification target");
   if (telegramBotToken !== undefined && telegramChatId !== undefined) {
     return {
       ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
@@ -113,8 +167,12 @@ function parseNotifications(value: unknown): NotificationConfig {
       telegramChatId,
     };
   }
-  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined) format("notifications", "must configure at least one notification target");
-  return { ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }), ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }) };
+  if (discordWebhookUrl === undefined && slackWebhookUrl === undefined)
+    format("notifications", "must configure at least one notification target");
+  return {
+    ...(discordWebhookUrl === undefined ? {} : { discordWebhookUrl }),
+    ...(slackWebhookUrl === undefined ? {} : { slackWebhookUrl }),
+  };
 }
 
 function parseGjc(value: unknown): { readonly preset: string } {
@@ -130,23 +188,37 @@ function parseGjc(value: unknown): { readonly preset: string } {
 function parseChatTarget(value: unknown, path: string, workspace: string): { readonly [key: string]: string } {
   if (!isRecord(value)) format(path, "must be an object");
   noUnknownKeys(value, [workspace, "channelId", "actorId"], path);
-  return { [workspace]: stringAt(value, workspace, path), channelId: stringAt(value, "channelId", path), actorId: stringAt(value, "actorId", path) };
+  return {
+    [workspace]: stringAt(value, workspace, path),
+    channelId: stringAt(value, "channelId", path),
+    actorId: stringAt(value, "actorId", path),
+  };
 }
 function parseIngress(value: unknown): ChatIngressConfig {
   if (!isRecord(value)) format("ingress", "must be an object");
   noUnknownKeys(value, ["discord", "slack"], "ingress");
-  if (value.discord === undefined && value.slack === undefined) format("ingress", "must configure at least one provider");
-  const discord = value.discord === undefined ? undefined : parseChatTarget(value.discord, "ingress.discord", "guildId");
+  if (value.discord === undefined && value.slack === undefined)
+    format("ingress", "must configure at least one provider");
+  const discord =
+    value.discord === undefined ? undefined : parseChatTarget(value.discord, "ingress.discord", "guildId");
   const slack = value.slack === undefined ? undefined : parseChatTarget(value.slack, "ingress.slack", "workspaceId");
   return {
-    ...(discord === undefined ? {} : { discord: { guildId: discord.guildId!, channelId: discord.channelId!, actorId: discord.actorId! } }),
-    ...(slack === undefined ? {} : { slack: { workspaceId: slack.workspaceId!, channelId: slack.channelId!, actorId: slack.actorId! } }),
+    ...(discord === undefined
+      ? {}
+      : { discord: { guildId: discord.guildId!, channelId: discord.channelId!, actorId: discord.actorId! } }),
+    ...(slack === undefined
+      ? {}
+      : { slack: { workspaceId: slack.workspaceId!, channelId: slack.channelId!, actorId: slack.actorId! } }),
   };
 }
 
 export function parseConfig(value: unknown): ParangConfig {
   if (!isRecord(value)) format("config", "must be an object");
-  noUnknownKeys(value, ["providers", "repositories", "maxConcurrentReviews", "notifications", "gjc", "ingress"], "config");
+  noUnknownKeys(
+    value,
+    ["providers", "repositories", "maxConcurrentReviews", "notifications", "gjc", "ingress"],
+    "config",
+  );
   if (!isRecord(value.providers)) format("providers", "must be an object");
   const providers: Partial<Record<ConfigProvider, ProviderConfig>> = {};
   for (const [name, provider] of Object.entries(value.providers)) {
@@ -163,12 +235,18 @@ export function parseConfig(value: unknown): ParangConfig {
     const identity = `${repository.provider}:${repository.externalId}`;
     if (identities.has(identity)) format("repositories", `contains duplicate provider/externalId ${identity}`);
     identities.add(identity);
-    if (!providers[repository.provider]) format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
+    if (!providers[repository.provider])
+      format(`repositories.${repository.id}.provider`, "has no matching provider configuration");
   }
   const notifications = value.notifications === undefined ? undefined : parseNotifications(value.notifications);
   const maxConcurrentReviews = value.maxConcurrentReviews;
-  if (maxConcurrentReviews !== undefined && (typeof maxConcurrentReviews !== "number" || !Number.isSafeInteger(maxConcurrentReviews) || maxConcurrentReviews < 1)) {
-    format("maxConcurrentReviews", "must be a positive safe integer");
+  if (
+    maxConcurrentReviews !== undefined &&
+    (typeof maxConcurrentReviews !== "number" ||
+      !Number.isSafeInteger(maxConcurrentReviews) ||
+      maxConcurrentReviews < 0)
+  ) {
+    format("maxConcurrentReviews", "must be a non-negative safe integer");
   }
   const validMaxConcurrentReviews = maxConcurrentReviews as number | undefined;
   const gjc = parseGjc(value.gjc);
@@ -187,7 +265,9 @@ export function parseConfig(value: unknown): ParangConfig {
 export function loadConfigText(text: string): ParangConfig {
   const trimmed = text.trim();
   if (trimmed.length === 0) throw new ConfigError("config is empty");
-  try { return parseConfig(JSON.parse(trimmed)); } catch (error) {
+  try {
+    return parseConfig(JSON.parse(trimmed));
+  } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
   }
   return parseConfig(parseToml(trimmed));
@@ -195,7 +275,11 @@ export function loadConfigText(text: string): ParangConfig {
 
 export async function loadConfigFile(path: string): Promise<ParangConfig> {
   let text: string;
-  try { text = await Bun.file(path).text(); } catch (error) { throw new ConfigError(`cannot read config ${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  try {
+    text = await Bun.file(path).text();
+  } catch (error) {
+    throw new ConfigError(`cannot read config ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
   return loadConfigText(text);
 }
 
@@ -265,13 +349,17 @@ function parseTomlScalar(value: string, line: number): string | boolean | number
     try {
       const parsed: unknown = JSON.parse(value);
       if (typeof parsed === "string") return parsed;
-    } catch { /* converted to a ConfigError below */ }
+    } catch {
+      /* converted to a ConfigError below */
+    }
   }
   if (value.startsWith("[") && value.endsWith("]")) {
     try {
       const parsed: unknown = JSON.parse(value);
       if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return parsed;
-    } catch { /* converted to a ConfigError below */ }
+    } catch {
+      /* converted to a ConfigError below */
+    }
   }
   format(`line ${line}`, "must be a quoted string, boolean, or string array");
 }
@@ -279,5 +367,7 @@ function parseTomlScalar(value: string, line: number): string | boolean | number
 export function redactConfig(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactConfig);
   if (!isRecord(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, SECRET_KEYS.has(key) ? "[REDACTED]" : redactConfig(item)]));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, SECRET_KEYS.has(key) ? "[REDACTED]" : redactConfig(item)]),
+  );
 }

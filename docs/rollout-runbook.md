@@ -126,6 +126,45 @@ inline, dependency-free board; it polls bounded status data and provides
 priority, cancellation, and hot concurrency controls. Leave both dashboard
 variables unset when the operator UI is not required.
 
+The Reviews tab's **Review executions** table reads durable `review_runs`, not
+the legacy controller-session store. It lists up to 200 worker attempts with
+active work first, exact-attempt start/finish timestamps, safe outcome summaries,
+and verified GitHub review links. Times are rendered in the browser's local time
+zone; missing terminal timestamps remain explicitly unrecorded. COMMENT reviews
+are not approvals, and execution completion alone is not publication proof.
+The visible tab polls every five seconds; a refresh failure preserves prior rows
+with a stale-data warning. `GET /dashboard/api/sessions` now returns this execution
+projection. Both Reviews and Overview stop running work through
+`POST /dashboard/api/cancel` with required `{jobId, attempt}`. An omitted or invalid
+attempt is rejected with 400; a stale attempt returns 409 without changing work.
+Overview cancels waiting work separately through `POST /dashboard/api/cancel-queued`
+with `{jobId, queuedAt, afterAttempt}` from the displayed card's `cancellation`
+target. This succeeds only while that exact queue timestamp and last attempt
+number remain current and the job is still unclaimed. A claim or retry invalidates
+the old target, including a retry that returns the same job to the queue. Refresh
+and confirm the current card after a conflict; neither endpoint accepts an
+unfenced job-only cancellation. Both require the existing authentication and
+same-origin checks. The legacy session-cancel HTTP route is removed; intentional
+CLI/chat/lifecycle job cancellation remains internal and unchanged.
+
+Set the Overview concurrency target to **0** to pause new review execution, or
+POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
+authentication and same-origin requirements. Eligible queued PRs, manual
+requests, and Retry attempts remain queued; priority does not bypass the pause.
+Review executions already in progress retain their leases and finish normally;
+this is not a publication kill switch. Worker-driven recovery of expired
+`FINALIZING` reviews waits until the target is positive. A claim committed before
+the zero-setting write belongs to that draining population. Set **1–32** to
+resume on the next worker poll (normally within one second, subject to rate
+limits and admission gates), without a restart. Discovery, CI observation,
+webhooks, lease reconciliation, and cleanup continue while paused.
+
+Concurrency precedence is the saved dashboard target, an injected runtime
+override (embedding/tests), config `maxConcurrentReviews`, then default **3**.
+The saved target, including **0**, survives process restarts. A config-only zero
+gates the worker but does not create a dashboard settings row; changing the file
+does not live-reload concurrency or override a saved positive dashboard target.
+
 An explicit dashboard/chat stop keeps the PR in **Inactive** until the operator
 uses **Retry** or **Hide stopped card**. Hiding only removes the card from the
 dashboard; it preserves the stop, request history, and published reviews. The

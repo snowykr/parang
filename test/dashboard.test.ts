@@ -138,7 +138,13 @@ test("dashboard renders a request-awaiting-admission card in Queued", async () =
 });
 
 test("dashboard validates priority and concurrency mutations", async () => {
-  const dashboard = handler();
+  const writes: number[] = [];
+  const dashboard = handler({
+    setConcurrency: (value) => {
+      writes.push(value);
+      return { target: value, active: 2 };
+    },
+  });
   const request = (path: string, body: unknown) =>
     new Request(`http://localhost${path}`, {
       method: "POST",
@@ -146,11 +152,57 @@ test("dashboard validates priority and concurrency mutations", async () => {
       body: JSON.stringify(body),
     });
   expect((await dashboard(request("/dashboard/api/priority", { jobId: "job", priority: 101 }))).status).toBe(400);
-  expect((await dashboard(request("/dashboard/api/concurrency", { value: 33 }))).status).toBe(400);
-  expect(await (await dashboard(request("/dashboard/api/concurrency", { value: 2 }))).json()).toEqual({
-    target: 2,
-    active: 0,
-  });
+  for (const body of [
+    ...[-1, 33, 0.5, "0", "", null, true].map((value) => ({ value })),
+    {},
+    { value: 0, extra: true },
+  ]) {
+    const response = await dashboard(request("/dashboard/api/concurrency", body));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "value must be an integer between 0 and 32" });
+  }
+  expect(writes).toEqual([]);
+  for (const value of [0, 1, 2, 32]) {
+    const response = await dashboard(request("/dashboard/api/concurrency", { value }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ target: value, active: 2 });
+  }
+  expect(writes).toEqual([0, 1, 2, 32]);
+});
+
+test("dashboard zero concurrency write responds successfully and survives a fresh handler", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const controls: Partial<DashboardControl> = {
+      status: () => repositories.dashboardStatus(3),
+      concurrency: () => repositories.dashboardStatus(3).concurrency,
+      setConcurrency: (value) => {
+        const result = repositories.setDashboardConcurrency(value);
+        return { target: result.limit, active: result.active };
+      },
+    };
+    const response = await handler(controls)(
+      new Request("http://localhost/dashboard/api/concurrency", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ value: 0 }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ target: 0, active: 0 });
+    const refreshedDashboard = handler(controls);
+    const concurrency = await refreshedDashboard(
+      new Request("http://localhost/dashboard/api/concurrency", { headers: { authorization: auth } }),
+    );
+    expect(await concurrency.json()).toEqual({ target: 0, active: 0 });
+    const status = await refreshedDashboard(
+      new Request("http://localhost/dashboard/api/status", { headers: { authorization: auth } }),
+    );
+    expect(await status.json()).toMatchObject({ concurrency: { target: 0, active: 0 } });
+  } finally {
+    database.close();
+  }
 });
 
 test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", async () => {
@@ -278,7 +330,8 @@ test("dashboard restores ordered circular card controls before the PR link", asy
     "call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}))",
   );
   expect(renderer).not.toContain("call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId}))");
-  expect(html).toContain("jsonOptions({jobId:job.jobId})");
+  expect(html).toContain("body:{jobId:job.jobId,attempt:target.attempt}");
+  expect(html).toContain("body:{jobId:job.jobId,queuedAt:target.queuedAt,afterAttempt:target.afterAttempt}");
   expect(html).toContain(
     "jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})",
   );
@@ -1475,10 +1528,6 @@ test("dashboard exposes strict administration controls and renders the PR card U
     },
     sessions: {
       list: () => [],
-      cancel: async (id): Promise<"cancelled"> => {
-        calls.push(`session:${id}`);
-        return "cancelled";
-      },
     },
   });
   const request = (path: string, method = "GET", body?: unknown) =>
@@ -1593,9 +1642,9 @@ test("dashboard exposes strict administration controls and renders the PR card U
     ).status,
   ).toBe(201);
   expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
-  expect((await dashboard(request("/dashboard/api/sessions/live/cancel", "POST", {}))).status).toBe(200);
+  expect((await dashboard(request("/dashboard/api/sessions", "GET"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
-  expect(calls).toEqual(["add:repo", "remove:repo", "session:live"]);
+  expect(calls).toEqual(["add:repo", "remove:repo"]);
 });
 
 test("dashboard require-passed-ci route validates and persists repository policy", async () => {
@@ -1655,6 +1704,191 @@ test("dashboard webhook toggle is strict, same-origin, and reports convergence",
   ).toBe(403);
 });
 
+test("dashboard concurrency save rejects blank and invalid input but sends explicit zero", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const helpersStart = script.indexOf("function say");
+  const helpersEnd = script.indexOf("function busyElement", helpersStart);
+  const saveStart = script.indexOf("$('save-concurrency').onclick");
+  const saveEnd = script.indexOf("function selectTab", saveStart);
+  if (helpersStart < 0 || helpersEnd < 0 || saveStart < 0 || saveEnd < 0)
+    throw new Error("dashboard concurrency handlers are missing");
+  expect(page).toContain('id="concurrency" type="number" min="0" max="32" step="1" required');
+
+  const input = { value: "", valueAsNumber: Number.NaN };
+  const button: { onclick?: () => Promise<void> } = {};
+  const errors: boolean[] = [];
+  const message = {
+    textContent: "",
+    classList: {
+      toggle: (_name: string, error: boolean) => errors.push(error),
+    },
+  };
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const refreshes: boolean[] = [];
+  new Function(
+    "$",
+    "fetch",
+    "refresh",
+    `${script.slice(helpersStart, helpersEnd)};const message=$('message');${script.slice(saveStart, saveEnd)}`,
+  )(
+    (id: string) => (id === "concurrency" ? input : id === "save-concurrency" ? button : message),
+    async (path: string, options: RequestInit) => {
+      requests.push({ path, options });
+      const body = JSON.parse(String(options.body)) as { value: number };
+      return Response.json({ target: body.value, active: 2 });
+    },
+    async (force: boolean) => {
+      refreshes.push(force);
+    },
+  );
+  const save = button.onclick;
+  if (save === undefined) throw new Error("dashboard concurrency save handler is missing");
+  for (const [value, valueAsNumber] of [
+    ["", Number.NaN],
+    [" ", Number.NaN],
+    ["abc", Number.NaN],
+    ["1e", Number.NaN],
+    ["0x10", Number.NaN],
+    ["-1", -1],
+    ["0.5", 0.5],
+    ["33", 33],
+    ["1e999", Number.POSITIVE_INFINITY],
+  ] as const) {
+    Object.assign(input, { value, valueAsNumber });
+    await save();
+    expect(message.textContent).toBe("Concurrency target must be an integer between 0 and 32.");
+    expect(errors.at(-1)).toBeTrue();
+    expect(requests).toEqual([]);
+    expect(refreshes).toEqual([]);
+  }
+  Object.assign(input, { value: "0", valueAsNumber: 0 });
+  await save();
+  expect(requests).toEqual([
+    {
+      path: "/dashboard/api/concurrency",
+      options: {
+        credentials: "same-origin",
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ value: 0 }),
+      },
+    },
+  ]);
+  expect(refreshes).toEqual([true]);
+  expect(errors.at(-1)).toBeFalse();
+  Object.assign(input, { value: "32", valueAsNumber: 32 });
+  await save();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]?.options.body).toBe(JSON.stringify({ value: 32 }));
+  expect(refreshes).toEqual([true, true]);
+});
+
+test("dashboard refresh keeps concurrency controls compact while updating target and active count", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const helpersStart = script.indexOf("function say");
+  const helpersEnd = script.indexOf("function busyElement", helpersStart);
+  const drawStart = script.indexOf("function drawCards");
+  const refreshEnd = script.indexOf("function openStop", drawStart);
+  if (helpersStart < 0 || helpersEnd < 0 || drawStart < 0 || refreshEnd < 0)
+    throw new Error("dashboard status rendering is missing");
+  expect(page).not.toContain("concurrency-status");
+  expect(page).not.toContain("New starts paused");
+  expect(page).not.toContain("Concurrency target:");
+  const toolbar = page.match(/<div class="toolbar">([\s\S]*?)<\/div>/)?.[1];
+  expect(toolbar).toBeDefined();
+  expect(toolbar?.match(/<(label|input|button|span)\b/g)).toEqual(["<label", "<input", "<button"]);
+  expect(toolbar).toContain('class="sr-only" for="concurrency"');
+  expect(toolbar).toContain('id="save-concurrency" type="button">Apply</button>');
+
+  class FakeElement {
+    className = "";
+    textContent = "";
+    value: string | number = "";
+    open = false;
+    readonly children: FakeElement[] = [];
+    readonly classes = new Set<string>();
+    readonly classList = {
+      toggle: (name: string, enabled: boolean) => {
+        if (enabled) this.classes.add(name);
+        else this.classes.delete(name);
+      },
+    };
+    append(...children: FakeElement[]): void {
+      this.children.push(...children);
+    }
+    replaceChildren(...children: FakeElement[]): void {
+      this.children.splice(0, this.children.length, ...children);
+    }
+  }
+  const elements = new Map<string, FakeElement>();
+  const $ = (id: string): FakeElement => {
+    if (id === "concurrency-status") throw new Error("Removed status element must not be queried");
+    let element = elements.get(id);
+    if (element === undefined) {
+      element = new FakeElement();
+      elements.set(id, element);
+    }
+    return element;
+  };
+  let concurrency = { target: 0, active: 0 };
+  let failRefresh = false;
+  const refresh = new Function(
+    "$",
+    "document",
+    "state",
+    "fetch",
+    `${script.slice(helpersStart, helpersEnd)};const message=$('message');${script.slice(drawStart, refreshEnd)};return refresh;`,
+  )(
+    $,
+    { createElement: () => new FakeElement() },
+    { busy: 0, lastStatus: null, refreshPending: false, refreshSequence: 0, refreshInFlight: 0 },
+    async (path: string, options: RequestInit) => {
+      expect(path).toBe("/dashboard/api/status");
+      expect(options.method).toBe("GET");
+      if (failRefresh) throw new Error("Status unavailable");
+      return Response.json({ cards: [], concurrency });
+    },
+  ) as () => Promise<void>;
+  const message = $("message");
+  await refresh();
+  expect(String($("concurrency").value)).toBe("0");
+  expect(message.textContent).toMatch(/^Updated /);
+  message.textContent = "Priority updated";
+  await refresh();
+  expect(message.textContent).toMatch(/^Updated /);
+
+  concurrency = { target: 0, active: 2 };
+  await refresh();
+  expect(String($("concurrency").value)).toBe("0");
+  expect($("metric-active").textContent).toBe("2");
+  failRefresh = true;
+  await refresh();
+  expect(message.textContent).toBe("Status unavailable");
+  expect(message.classes.has("error")).toBeTrue();
+  expect(String($("concurrency").value)).toBe("0");
+  expect($("metric-active").textContent).toBe("2");
+
+  failRefresh = false;
+  concurrency = { target: 0, active: 0 };
+  await refresh();
+  expect($("metric-active").textContent).toBe("0");
+  expect(message.classes.has("error")).toBeFalse();
+  for (const active of [0, 2]) {
+    concurrency = { target: 2, active };
+    await refresh();
+    expect(String($("concurrency").value)).toBe("2");
+    expect($("metric-active").textContent).toBe(String(active));
+  }
+});
+
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
   const page = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
@@ -1662,7 +1896,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(13);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
@@ -1796,7 +2030,7 @@ test("dashboard DOM stop dialog restores the initiating control focus", async ()
   expect(elements.get("stop-dialog")?.open).toBeFalse();
 });
 
-test("dashboard session cancellation durably transitions the session before aborting runtime work", async () => {
+test("dashboard execution cancellation stops the durable job and attempt", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1810,132 +2044,133 @@ test("dashboard session cancellation durably transitions the session before abor
       enabled: true,
       reviewConfigId: "c".repeat(64),
     });
-    repositories.admitControllerSession(
-      {
-        repositoryId: "repo",
-        pullRequestNumber: 7,
-        headSha: "a".repeat(40),
-        baseSha: "b".repeat(40),
-        presetId: "c".repeat(64),
-        generation: 1,
-      },
-      "dashboard-session",
-      "dashboard-task",
+    repositories.recordCiAndEnqueue(
+      "repo",
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewJobIdentity("b".repeat(40), "c".repeat(64)),
     );
-    const aborted: Array<{ sessionId: string; reason: string }> = [];
-    const events: string[] = [];
-    const runtime = {
-      abortReviewSession(sessionId: string, reason: string): void {
-        aborted.push({ sessionId, reason });
-        events.push("abort");
-      },
-    };
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("expected claimed review job");
+    const aborted: string[] = [];
     const dashboard = handler({
-      sessions: {
-        list: () => repositories.reviewControllerStatus(),
-        cancel: async (sessionId) => {
-          const cancelled = repositories.cancelReviewSession(sessionId, "cancelled_by_dashboard");
-          if (cancelled) {
-            events.push("durable");
-            runtime.abortReviewSession(sessionId, "cancelled_by_dashboard");
-          }
-          return cancelled ? "cancelled" : "not_found";
-        },
+      cancel: async (jobId, attempt) => {
+        expect(attempt).toBe(1);
+        const cancelled = repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt);
+        if (cancelled.outcome === "cancelled") {
+          expect(database.sqlite.query("SELECT state FROM review_runs WHERE job_id = ?").get(jobId)).toEqual({
+            state: "CANCELLED",
+          });
+          aborted.push(jobId);
+        }
+        return cancelled.outcome;
       },
     });
     const response = await dashboard(
-      new Request("http://localhost/dashboard/api/sessions/dashboard-session/cancel", {
+      new Request("http://localhost/dashboard/api/cancel", {
         method: "POST",
         headers: { authorization: auth, "content-type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ jobId: job.id, attempt: 1 }),
       }),
     );
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: "cancelled" });
-    expect(
-      database.sqlite
-        .query<{ state: string; cancellation_reason: string | null }, [string]>(
-          "SELECT state, cancellation_reason FROM review_sessions WHERE id = ?",
-        )
-        .get("dashboard-session"),
-    ).toEqual({ state: "CANCELLED", cancellation_reason: "cancelled_by_dashboard" });
-    expect(events).toEqual(["durable", "abort"]);
-    expect(aborted).toEqual([{ sessionId: "dashboard-session", reason: "cancelled_by_dashboard" }]);
+    expect(await response.json()).toEqual({ status: "cancelled", jobId: job.id });
+    expect(aborted).toEqual([job.id]);
   } finally {
     database.close();
   }
 });
 
-test("dashboard sessions project bounded lane diagnostics without leaking terminal error fields", async () => {
+test("attempt-less public cancellation cannot stop a newer retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
+    });
+    repositories.recordCiAndEnqueue(
+      "repo",
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewJobIdentity("b".repeat(40), "c".repeat(64)),
+    );
+    const first = repositories.claimNextReviewJob()!;
+    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    const second = repositories.claimNextReviewJob()!;
+    const before = repositories.dashboardReviewExecutions();
+    let dispatched = 0;
+    const dashboard = handler({
+      cancel: async (jobId, attempt) => {
+        dispatched++;
+        return repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt).outcome;
+      },
+    });
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/cancel", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ jobId: first.id }),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(dispatched).toBe(0);
+    expect(repositories.dashboardReviewExecutions()).toEqual(before);
+    expect(repositories.hasLiveReviewClaim(second.id, second.claimToken!)).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard execution API allowlists results and timestamps without exposing runtime authority", async () => {
+  const execution = {
+    jobId: "job-1",
+    repositoryId: "repo",
+    pullRequestNumber: 7,
+    pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    headSha: "a".repeat(40),
+    attempt: 2,
+    state: "COMPLETED" as const,
+    startedAt: "2026-09-06T10:00:00.000Z",
+    finishedAt: "2026-09-06T10:03:00.000Z",
+    cancellable: false,
+    summary: "Review submitted to GitHub.",
+    result: {
+      reviewState: "COMMENTED" as const,
+      headSha: "b".repeat(40),
+      submittedAt: "2026-09-06T10:02:59.000Z",
+      reviewUrl: "https://github.com/acme/widget/pull/7#pullrequestreview-42",
+    },
+  };
   const dashboard = handler({
     sessions: {
       list: () => [
         {
-          sessionId: "failed-session",
-          repositoryId: "repo",
-          pullRequestNumber: 7,
-          state: "FAILED",
-          lanes: [
-            {
-              lane: "A1",
-              attempt: 2,
-              maxAttempts: 2,
-              state: "FAILED",
-              terminal: true,
-              diagnostic: {
-                category: "assistant_error",
-                rootError: "Provider returned HTTP 503",
-                rootCause: "transportFailure=upstream_overloaded",
-                retryable: true,
-                evidence: "bounded terminal evidence",
-                error: "secret-token-must-not-cross-dashboard",
-              },
-            },
-          ],
+          ...execution,
+          claimToken: "private",
+          stdout: "secret",
+          detail_json: "private",
+          result: { ...execution.result, body: "private" },
         },
       ],
-      cancel: async (): Promise<"terminal"> => "terminal",
     },
   });
   const response = await dashboard(
     new Request("http://localhost/dashboard/api/sessions", { headers: { authorization: auth } }),
   );
   expect(response.status).toBe(200);
-  expect(await response.json()).toEqual([
-    {
-      sessionId: "failed-session",
-      repositoryId: "repo",
-      pullRequestNumber: 7,
-      state: "FAILED",
-      lanes: [
-        {
-          lane: "A1",
-          attempt: 2,
-          maxAttempts: 2,
-          state: "FAILED",
-          terminal: true,
-          diagnostic: {
-            category: "assistant_error",
-            rootError: "Provider returned HTTP 503",
-            rootCause: "transportFailure=upstream_overloaded",
-            retryable: true,
-            evidence: "bounded terminal evidence",
-          },
-        },
-      ],
-    },
-  ]);
-
-  const page = await (
-    await dashboard(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
-  ).text();
-  expect(page).toContain("appendFailedLaneDiagnostics");
-  expect(page).toContain("rootError");
-  expect(page).toContain("rootCause");
-  expect(page).toContain("retryable");
-  expect(page).toContain("evidence");
-  expect(page).not.toContain("secret-token-must-not-cross-dashboard");
+  expect(await response.json()).toEqual([execution]);
 });
 
 test("dashboard renders the merged-without-fix exception in Inactive", async () => {
@@ -2060,8 +2295,8 @@ test("dashboard gives safe explicit GitHub rate limit feedback", async () => {
   });
 });
 
-test("dashboard rejects malformed controller session ids before dispatch", async () => {
-  const dashboard = handler({ sessions: { list: () => [], cancel: async (): Promise<"cancelled"> => "cancelled" } });
+test("dashboard removes obsolete controller session cancellation route", async () => {
+  const dashboard = handler({ sessions: { list: () => [] } });
   const response = await dashboard(
     new Request("http://localhost/dashboard/api/sessions/bad%20id/cancel", {
       method: "POST",
@@ -2069,8 +2304,8 @@ test("dashboard rejects malformed controller session ids before dispatch", async
       body: "{}",
     }),
   );
-  expect(response.status).toBe(400);
-  expect(await response.json()).toEqual({ error: "sessionId is invalid" });
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: "not_found" });
 });
 
 test("dashboard distinguishes observed terminal CI from an unobserved request", async () => {

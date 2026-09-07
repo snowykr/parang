@@ -22,6 +22,10 @@
 # dashboard and durable queue to remain available while reconciliation waits.
 # Maximum pull-request reviews executing at once. Each review runs its five
 # analysis lanes in parallel. Set this for the host's available CPU and memory.
+# Worker range: 0..32. Zero pauses new starts without cancelling running reviews.
+# Queued/manual/retried requests wait; discovery and CI observation stay active.
+# A saved dashboard target overrides this fallback and survives restarts.
+# Use the dashboard to pause/resume a live worker; file edits require restart.
 maxConcurrentReviews = 3
 [providers.github]
 apiUrl = "https://api.github.com"

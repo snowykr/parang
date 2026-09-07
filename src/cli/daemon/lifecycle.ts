@@ -38,7 +38,7 @@ export interface DaemonRuntime {
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly reconciliationIntervalMs?: number;
   readonly reviewPollIntervalMs?: number;
-  /** Maximum exact-head reviews executed concurrently; defaults to three. */
+  /** Concurrency fallback; defaults to three. Zero pauses new starts without cancelling existing reviews. */
   readonly maxConcurrentReviews?: number;
   /** Overrides the periodic review claim heartbeat interval for worker embedding and tests (at most 10s). */
   readonly reviewHeartbeatIntervalMs?: number;

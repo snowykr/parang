@@ -180,8 +180,6 @@ interface DashboardRepositoryApi {
   };
   readonly setReviewPriority?: (jobId: string, priority: number) => unknown;
   readonly setReviewJobPriority?: (jobId: string, priority: number) => unknown;
-  readonly cancelDashboardJob?: (jobId: string, reason: string) => unknown;
-  readonly cancelDashboardReview?: (jobId: string, reason: string) => unknown;
   readonly setRequirePassedCi?: (repositoryId: string, requirePassedCi: boolean) => "updated" | "not_found";
   readonly setUseWebhook?: (
     repositoryId: string,
@@ -254,43 +252,30 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     const jobs = status().jobs;
     return jobs.some((job) => job.id === jobId) ? "conflict" : "not_found";
   };
-  const cancel = async (jobId: string): Promise<"cancelled" | "not_found" | "terminal"> => {
-    const result =
-      store.cancelDashboardJob !== undefined
-        ? store.cancelDashboardJob(jobId, "cancelled_by_dashboard")
-        : store.cancelDashboardReview?.(jobId, "cancelled_by_dashboard");
-    if (result === undefined) return "not_found";
-    let outcome: "cancelled" | "not_found" | "terminal";
-    let cancelledJobId: string | undefined;
-    let cancelledSessionId: string | undefined;
-    if (typeof result === "string") outcome = result as typeof outcome;
-    else if (typeof result === "boolean") outcome = result ? "cancelled" : "terminal";
-    else if (typeof result === "object" && result !== null && "outcome" in result) {
-      outcome = (result as { outcome: typeof outcome }).outcome;
-      cancelledJobId = (result as { jobId?: unknown }).jobId as string | undefined;
-      cancelledSessionId = (result as { sessionId?: unknown }).sessionId as string | undefined;
-    } else outcome = "terminal";
-    if (outcome === "cancelled") {
-      const abortJob = cancelledJobId ?? jobId;
+  const cancel = async (jobId: string, attempt: number): Promise<"cancelled" | "not_found" | "terminal"> => {
+    const result = repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt);
+    if (result.outcome === "cancelled") {
       try {
-        runtime.abortReviewJob?.(abortJob, "cancelled_by_dashboard");
+        runtime.abortReviewJob?.(jobId, "cancelled_by_dashboard");
       } catch (error) {
         runtime.diagnose?.({ component: "review-worker", error });
       }
-      if (cancelledSessionId !== undefined) {
+      if (result.sessionId !== undefined) {
         try {
-          runtime.abortReviewSession?.(cancelledSessionId, "cancelled_by_dashboard");
+          runtime.abortReviewSession?.(result.sessionId, "cancelled_by_dashboard");
         } catch (error) {
           runtime.diagnose?.({ component: "review-worker", error });
         }
       }
     }
-    return outcome;
+    return result.outcome;
   };
   return {
     status,
     setPriority,
     cancel,
+    cancelQueued: async (jobId, queuedAt, afterAttempt) =>
+      repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
     retry: async (jobId) => repositoryLifecycle.retryReview?.(jobId) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       store.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
@@ -331,9 +316,7 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
           }),
     },
     sessions: {
-      list: () => repositories.reviewControllerStatus(),
-      cancel: (sessionId: string) =>
-        cancelSessionDurablyAndAbort(repositories, runtime, sessionId, "cancelled_by_dashboard"),
+      list: () => repositories.dashboardReviewExecutions(),
     },
   };
 }
