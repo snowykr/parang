@@ -3340,6 +3340,35 @@ function claimDashboardExecution(repositories: Repositories, pullRequestNumber =
   return { ...job, claimToken: job.claimToken };
 }
 
+function queueDashboardJob(repositories: Repositories) {
+  const headSha = "a".repeat(40);
+  const snapshotId = repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
+  const job = repositories.enqueueReviewForPassedHead(
+    repository.id,
+    7,
+    headSha,
+    reviewIdentity,
+    snapshotId,
+    true,
+    0,
+    "manual",
+  );
+  if (!job) throw new Error("expected queued dashboard job");
+  return job;
+}
+
+function dashboardCancellationState(database: ParangDatabase) {
+  return {
+    jobs: database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all(),
+    runs: database.sqlite.query("SELECT * FROM review_runs ORDER BY id").all(),
+    audit: database.sqlite.query("SELECT * FROM audit_log ORDER BY id").all(),
+    sessions: database.sqlite.query("SELECT * FROM review_sessions ORDER BY id").all(),
+    allocations: database.sqlite.query("SELECT * FROM review_lane_allocations ORDER BY id").all(),
+    publications: database.sqlite.query("SELECT * FROM review_publication_intents ORDER BY id").all(),
+    actions: database.sqlite.query("SELECT * FROM action_reservations ORDER BY id").all(),
+  };
+}
+
 test("dashboard review executions expose live runs without legacy sessions or claim authority", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -3779,9 +3808,14 @@ test("dashboard review executions only allow cancellation for the exact live cla
         )
         .run(fixture.token, fixture.epoch, fixture.request, fixture.fingerprint, fixture.state, fixture.lease, job.id);
       expect(repositories.dashboardReviewExecutions()[0]).toMatchObject({ state: "RUNNING", cancellable: false });
-      const before = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
-      expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
-      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(before);
+      const card = repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id);
+      expect(card?.cancellation).toBeUndefined();
+      expect(card?.cancellable ?? false).toBeFalse();
+      const before = dashboardCancellationState(database);
+      expect(repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", 1)).toEqual({
+        outcome: "terminal",
+      });
+      expect(dashboardCancellationState(database)).toEqual(before);
     }
     database.sqlite
       .query(
@@ -3795,9 +3829,16 @@ test("dashboard review executions only allow cancellation for the exact live cla
       )
       .run("orphaned-claim", job.id, "2026-09-01T00:00:00Z", job.evidenceEpoch!);
     expect(repositories.dashboardReviewExecutions().find((row) => row.attempt === 2)?.cancellable).toBeFalse();
+    const card = repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id);
+    expect(card).toMatchObject({ cancellable: true, cancellation: { kind: "execution", attempt: 1 } });
+    expect(JSON.stringify(card)).not.toContain(job.claimToken);
+    expect(JSON.stringify(card)).not.toContain("orphaned-claim");
     database.sqlite.query("UPDATE review_runs SET state = 'FAILED' WHERE id = ?").run(job.claimToken);
     expect(repositories.dashboardReviewExecutions().every((row) => !row.cancellable)).toBeTrue();
-    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
+    expect(
+      repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id)?.cancellation,
+    ).toBeUndefined();
+    expect(repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
   } finally {
     database.close();
   }
@@ -3810,25 +3851,47 @@ test("dashboard attempt cancellation rejects stale retry controls without changi
     repositories.upsertRepository(repository);
     const first = claimDashboardExecution(repositories);
     const displayed = repositories.dashboardReviewExecutions()[0]!;
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === first.id)?.cancellation).toEqual({
+      kind: "execution",
+      attempt: 1,
+    });
     expect(repositories.retryReviewJob(first.id, first.claimToken, "runtime_failure", 3)).toBeTrue();
-    expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard", displayed.attempt)).toEqual({
+    expect(repositories.cancelDashboardExecution(first.id, "cancelled_by_dashboard", displayed.attempt)).toEqual({
       outcome: "terminal",
     });
     const second = repositories.claimNextReviewJob();
     if (!second?.claimToken) throw new Error("expected retried dashboard execution");
     const before = repositories.dashboardReviewExecutions();
-    const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id);
-    const auditBefore = database.sqlite.query("SELECT COUNT(*) AS count FROM audit_log").get();
-    for (const attempt of [displayed.attempt, 0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
-      expect(repositories.cancelDashboardJob(first.id, "cancelled_by_dashboard", attempt)).toEqual({
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === second.id)?.cancellation).toEqual({
+      kind: "execution",
+      attempt: 2,
+    });
+    const stateBefore = dashboardCancellationState(database);
+    expect(
+      repositories.cancelDashboardExecution(first.id, "cancelled_by_dashboard", undefined as unknown as number),
+    ).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(stateBefore);
+    for (const attempt of [
+      null,
+      "2",
+      displayed.attempt,
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(repositories.cancelDashboardExecution(first.id, "cancelled_by_dashboard", attempt as number)).toEqual({
         outcome: "terminal",
       });
       expect(repositories.dashboardReviewExecutions()).toEqual(before);
-      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id)).toEqual(jobBefore);
-      expect(database.sqlite.query("SELECT COUNT(*) AS count FROM audit_log").get()).toEqual(auditBefore);
+      expect(dashboardCancellationState(database)).toEqual(stateBefore);
     }
     expect(repositories.hasLiveReviewClaim(second.id, second.claimToken)).toBeTrue();
-    expect(repositories.cancelDashboardJob(second.id, "cancelled_by_dashboard", 2)).toEqual({
+    expect(repositories.cancelDashboardExecution(second.id, "cancelled_by_dashboard", 2)).toEqual({
       outcome: "cancelled",
       jobId: second.id,
     });
@@ -3839,12 +3902,282 @@ test("dashboard attempt cancellation rejects stale retry controls without changi
       state: "CANCELLED",
       cancellable: false,
     });
-    expect(repositories.cancelDashboardJob(second.id, "cancelled_by_dashboard", 2)).toEqual({ outcome: "terminal" });
-    expect(repositories.cancelDashboardJob("missing-job", "cancelled_by_dashboard", 1)).toEqual({
+    expect(repositories.hasLiveReviewClaim(second.id, second.claimToken)).toBeFalse();
+    expect(repositories.cancelDashboardExecution(second.id, "cancelled_by_dashboard", 2)).toEqual({
+      outcome: "terminal",
+    });
+    expect(repositories.cancelDashboardExecution("missing-job", "cancelled_by_dashboard", 1)).toEqual({
       outcome: "not_found",
     });
   } finally {
     database.close();
+  }
+});
+
+test("dashboard queued cancellation requires a complete current queue target and changes no execution history", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = queueDashboardJob(repositories);
+    const card = repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id);
+    expect(card).toMatchObject({
+      kind: "QUEUED",
+      cancellable: true,
+      cancellation: { kind: "queued", queuedAt: job.requestedAt, afterAttempt: 0 },
+    });
+    // A manual queue has no assignment timestamp; cancellation binds the job timestamp instead.
+    expect(card?.requestedAt).toBeUndefined();
+    const before = dashboardCancellationState(database);
+    expect(
+      Reflect.apply(repositories.cancelDashboardQueuedJob, repositories, [job.id, "cancelled_by_dashboard"]),
+    ).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(before);
+    for (const queuedAt of [undefined, null, "", "   ", 123]) {
+      expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", queuedAt as string, 0)).toEqual({
+        outcome: "terminal",
+      });
+      expect(dashboardCancellationState(database)).toEqual(before);
+    }
+    for (const afterAttempt of [
+      undefined,
+      null,
+      "0",
+      -1,
+      0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      1,
+    ]) {
+      expect(
+        repositories.cancelDashboardQueuedJob(
+          job.id,
+          "cancelled_by_dashboard",
+          job.requestedAt,
+          afterAttempt as number,
+        ),
+      ).toEqual({
+        outcome: "terminal",
+      });
+      expect(dashboardCancellationState(database)).toEqual(before);
+    }
+    expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", `${job.requestedAt} `, 0)).toEqual({
+      outcome: "terminal",
+    });
+    expect(repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
+    expect(dashboardCancellationState(database)).toEqual(before);
+    expect(repositories.cancelDashboardQueuedJob("missing-job", "cancelled_by_dashboard", job.requestedAt, 0)).toEqual({
+      outcome: "not_found",
+    });
+    expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", job.requestedAt, 0)).toEqual({
+      outcome: "cancelled",
+      jobId: job.id,
+    });
+    const cancelled = dashboardCancellationState(database);
+    expect(cancelled.jobs).toMatchObject([{ id: job.id, state: "CANCELLED", claim_token: null }]);
+    expect(cancelled.runs).toEqual(before.runs);
+    expect(cancelled.audit).toHaveLength(before.audit.length + 1);
+    expect(repositories.getOperatorStoppedReview(job.id)).toMatchObject({ jobId: job.id });
+    expect(
+      repositories.dashboardStatus().cards.find((candidate) => candidate.jobId === job.id)?.cancellation,
+    ).toBeUndefined();
+    expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", job.requestedAt, 0)).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(cancelled);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard queued cancellation rejects claim and retry ABA while Overview advances its queue target", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = queueDashboardJob(repositories);
+    const initial = repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation;
+    if (initial?.kind !== "queued") throw new Error("expected initial queue target");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected claimed queue job");
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation).toEqual({
+      kind: "execution",
+      attempt: 1,
+    });
+    const claimed = dashboardCancellationState(database);
+    expect(
+      repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", initial.queuedAt, initial.afterAttempt),
+    ).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(claimed);
+    expect(repositories.hasLiveReviewClaim(job.id, running.claimToken)).toBeTrue();
+    expect(repositories.retryReviewJob(job.id, running.claimToken, "runtime_failure", 3)).toBeTrue();
+    const retried = repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation;
+    expect(retried).toEqual({ kind: "queued", queuedAt: initial.queuedAt, afterAttempt: 1 });
+    if (retried?.kind !== "queued") throw new Error("expected retried queue target");
+    const requeued = dashboardCancellationState(database);
+    expect(
+      repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", initial.queuedAt, initial.afterAttempt),
+    ).toEqual({
+      outcome: "terminal",
+    });
+    expect(repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", 1)).toEqual({ outcome: "terminal" });
+    expect(dashboardCancellationState(database)).toEqual(requeued);
+
+    // A new enqueue timestamp also invalidates a target, even without an intervening attempt.
+    const nextQueuedAt = new Date(Date.parse(retried.queuedAt) + 1_000).toISOString();
+    database.sqlite.query("UPDATE review_jobs SET requested_at = ? WHERE id = ?").run(nextQueuedAt, job.id);
+    const refreshed = dashboardCancellationState(database);
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation).toEqual({
+      kind: "queued",
+      queuedAt: nextQueuedAt,
+      afterAttempt: 1,
+    });
+    expect(
+      repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", retried.queuedAt, retried.afterAttempt),
+    ).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(refreshed);
+    expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", nextQueuedAt, 1)).toEqual({
+      outcome: "cancelled",
+      jobId: job.id,
+    });
+    expect(dashboardCancellationState(database).runs).toEqual(requeued.runs);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard queued cancellation rejects a residual claim or orphan live run even with a matching generation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = queueDashboardJob(repositories);
+    database.sqlite.query("UPDATE review_jobs SET claim_token = 'residual-claim' WHERE id = ?").run(job.id);
+    const claimed = dashboardCancellationState(database);
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)).toMatchObject({
+      cancellable: false,
+    });
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation).toBeUndefined();
+    expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", job.requestedAt, 0)).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(claimed);
+    database.sqlite.query("UPDATE review_jobs SET claim_token = NULL WHERE id = ?").run(job.id);
+    database.sqlite
+      .query(
+        "INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES ('orphan-run', ?, 1, 'RUNNING', ?)",
+      )
+      .run(job.id, job.requestedAt);
+    const orphaned = dashboardCancellationState(database);
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)).toMatchObject({
+      cancellable: false,
+    });
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation).toBeUndefined();
+    expect(repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", job.requestedAt, 1)).toEqual({
+      outcome: "terminal",
+    });
+    expect(dashboardCancellationState(database)).toEqual(orphaned);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard exact execution and queue targets cannot bypass any committed publication boundary", () => {
+  for (const queued of [false, true]) {
+    for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const) {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        repositories.upsertRepository(repository);
+        const job = queueDashboardJob(repositories);
+        const running = repositories.claimNextReviewJob();
+        if (!running?.claimToken || !running.evidenceEpoch) throw new Error("expected publication owner");
+        if (queued) expect(repositories.retryReviewJob(job.id, running.claimToken, "runtime_failure", 3)).toBeTrue();
+        const displayed = repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)?.cancellation;
+        if (!displayed) throw new Error("expected unfenced cancellation target");
+        const identity: PublicationIntentV2Identity = {
+          channel: "ci_failure",
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: job.headSha,
+          baseSha: reviewIdentity.baseSha,
+          verdict: "APPROVED",
+          evidenceEpoch: running.evidenceEpoch,
+          reviewConfigId: reviewIdentity.reviewConfigId,
+          policyDigest: "f".repeat(64),
+          observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+          projectionDigest: reviewIdentity.projectionDigest,
+          descriptionSnapshotKey: makeDescriptionSnapshotKey({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: job.headSha,
+            baseSha: reviewIdentity.baseSha,
+            observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+          }),
+        };
+        const action = repositories.materializePublicationIntentV2({
+          ...identity,
+          body: `dashboard cancellation fence\n${publicationMarkerV2(identity)}`,
+        });
+        database.sqlite
+          .query(
+            "UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ? WHERE id = ?",
+          )
+          .run(job.id, running.evidenceEpoch, running.claimToken, action.actionId);
+        expect(repositories.dashboardStatus().cards.find((card) => card.jobId === job.id)).toMatchObject({
+          cancellable: true,
+          cancellation: displayed,
+        });
+        const timestamp = new Date().toISOString();
+        database.sqlite
+          .query(
+            "UPDATE action_reservations SET state = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, publication_target = 'formal_review', post_fenced_at = ?, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE NULL END, updated_at = ? WHERE id = ?",
+          )
+          .run(
+            state,
+            job.id,
+            running.evidenceEpoch,
+            running.claimToken,
+            timestamp,
+            state,
+            timestamp,
+            timestamp,
+            action.actionId,
+          );
+        const cards = repositories.dashboardStatus().cards;
+        expect(cards).toHaveLength(1);
+        expect(cards[0]?.cancellable).toBeFalse();
+        expect(cards[0]?.cancellation).toBeUndefined();
+        const before = dashboardCancellationState(database);
+        const result =
+          displayed.kind === "execution"
+            ? repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", displayed.attempt)
+            : repositories.cancelDashboardQueuedJob(
+                job.id,
+                "cancelled_by_dashboard",
+                displayed.queuedAt,
+                displayed.afterAttempt,
+              );
+        expect(result).toEqual({ outcome: "terminal" });
+        expect(dashboardCancellationState(database)).toEqual(before);
+        // A forged opposite target cannot bypass the publication fence either.
+        expect(
+          queued
+            ? repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", 1)
+            : repositories.cancelDashboardQueuedJob(job.id, "cancelled_by_dashboard", job.requestedAt, 1),
+        ).toEqual({ outcome: "terminal" });
+        expect(dashboardCancellationState(database)).toEqual(before);
+      } finally {
+        database.close();
+      }
+    }
   }
 });
 

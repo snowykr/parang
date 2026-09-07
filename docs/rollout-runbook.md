@@ -134,9 +134,18 @@ zone; missing terminal timestamps remain explicitly unrecorded. COMMENT reviews
 are not approvals, and execution completion alone is not publication proof.
 The visible tab polls every five seconds; a refresh failure preserves prior rows
 with a stale-data warning. `GET /dashboard/api/sessions` now returns this execution
-projection. Stop uses `POST /dashboard/api/cancel` with `{jobId, attempt}` to reject
-a stale attempt instead of stopping a newer retry; the legacy session-cancel HTTP
-route is removed. CLI/chat legacy controller administration is unchanged.
+projection. Both Reviews and Overview stop running work through
+`POST /dashboard/api/cancel` with required `{jobId, attempt}`. An omitted or invalid
+attempt is rejected with 400; a stale attempt returns 409 without changing work.
+Overview cancels waiting work separately through `POST /dashboard/api/cancel-queued`
+with `{jobId, queuedAt, afterAttempt}` from the displayed card's `cancellation`
+target. This succeeds only while that exact queue timestamp and last attempt
+number remain current and the job is still unclaimed. A claim or retry invalidates
+the old target, including a retry that returns the same job to the queue. Refresh
+and confirm the current card after a conflict; neither endpoint accepts an
+unfenced job-only cancellation. Both require the existing authentication and
+same-origin checks. The legacy session-cancel HTTP route is removed; intentional
+CLI/chat/lifecycle job cancellation remains internal and unchanged.
 
 Set the Overview concurrency target to **0** to pause new review execution, or
 POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal

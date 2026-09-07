@@ -330,7 +330,8 @@ test("dashboard restores ordered circular card controls before the PR link", asy
     "call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}))",
   );
   expect(renderer).not.toContain("call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId}))");
-  expect(html).toContain("jsonOptions({jobId:job.jobId,...(job.attempt===undefined?{}:{attempt:job.attempt})})");
+  expect(html).toContain("body:{jobId:job.jobId,attempt:target.attempt}");
+  expect(html).toContain("body:{jobId:job.jobId,queuedAt:target.queuedAt,afterAttempt:target.afterAttempt}");
   expect(html).toContain(
     "jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha})",
   );
@@ -1895,7 +1896,7 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   const scriptMatch = page.match(/<script>([\s\S]*)<\/script>/);
   if (!scriptMatch?.[1]) throw new Error("dashboard script is missing");
   const script = scriptMatch[1];
-  expect(script.match(/await refresh\(true\)/g)).toHaveLength(12);
+  expect(script.match(/await refresh\(true\)/g)).toHaveLength(13);
   const refreshStart = script.indexOf("async function refresh");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
@@ -2057,7 +2058,7 @@ test("dashboard execution cancellation stops the durable job and attempt", async
     const dashboard = handler({
       cancel: async (jobId, attempt) => {
         expect(attempt).toBe(1);
-        const cancelled = repositories.cancelDashboardJob(jobId, "cancelled_by_dashboard", attempt);
+        const cancelled = repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt);
         if (cancelled.outcome === "cancelled") {
           expect(database.sqlite.query("SELECT state FROM review_runs WHERE job_id = ?").get(jobId)).toEqual({
             state: "CANCELLED",
@@ -2078,6 +2079,55 @@ test("dashboard execution cancellation stops the durable job and attempt", async
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "cancelled", jobId: job.id });
     expect(aborted).toEqual([job.id]);
+  } finally {
+    database.close();
+  }
+});
+
+test("attempt-less public cancellation cannot stop a newer retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
+    });
+    repositories.recordCiAndEnqueue(
+      "repo",
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewJobIdentity("b".repeat(40), "c".repeat(64)),
+    );
+    const first = repositories.claimNextReviewJob()!;
+    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    const second = repositories.claimNextReviewJob()!;
+    const before = repositories.dashboardReviewExecutions();
+    let dispatched = 0;
+    const dashboard = handler({
+      cancel: async (jobId, attempt) => {
+        dispatched++;
+        return repositories.cancelDashboardExecution(jobId, "cancelled_by_dashboard", attempt).outcome;
+      },
+    });
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/cancel", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ jobId: first.id }),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(dispatched).toBe(0);
+    expect(repositories.dashboardReviewExecutions()).toEqual(before);
+    expect(repositories.hasLiveReviewClaim(second.id, second.claimToken!)).toBeTrue();
   } finally {
     database.close();
   }

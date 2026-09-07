@@ -333,7 +333,7 @@ test("execution cancellation rejects invalid attempts before dispatch", async ()
       },
     },
   });
-  for (const attempt of [0, -1, 1.5, "1", null, Number.MAX_SAFE_INTEGER + 1]) {
+  for (const attempt of [undefined, 0, -1, 1.5, "1", null, Number.MAX_SAFE_INTEGER + 1]) {
     const response = await handler(
       new Request("http://localhost/dashboard/api/cancel", {
         method: "POST",
@@ -344,4 +344,134 @@ test("execution cancellation rejects invalid attempts before dispatch", async ()
     expect(response.status).toBe(400);
   }
   expect(calls).toBe(0);
+});
+
+test("queued cancellation requires a separate complete queue identity and mutation guards", async () => {
+  const seen: unknown[] = [];
+  const handler = createDashboardHandler({
+    auth: { username: "operator", password: "secret" },
+    controls: {
+      ...controls,
+      cancelQueued: async (...args) => {
+        seen.push(args);
+        return "cancelled";
+      },
+    },
+  });
+  const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
+  const payload = { jobId: "job", queuedAt: "2026-09-07T00:00:00.000Z", afterAttempt: 1 };
+  const request = (body: unknown, headers: Record<string, string> = { authorization: auth }) =>
+    new Request("http://localhost/dashboard/api/cancel-queued", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  expect((await handler(request(payload, {}))).status).toBe(401);
+  expect((await handler(request(payload, { authorization: auth, origin: "https://attacker.example" }))).status).toBe(
+    403,
+  );
+  for (const body of [
+    { jobId: "job" },
+    { jobId: "job", attempt: 1 },
+    { ...payload, afterAttempt: undefined },
+    { ...payload, queuedAt: "" },
+    { ...payload, afterAttempt: -1 },
+    { ...payload, afterAttempt: 0.5 },
+    { ...payload, afterAttempt: "1" },
+    { ...payload, afterAttempt: null },
+    { ...payload, extra: true },
+  ]) {
+    expect((await handler(request(body))).status).toBe(400);
+  }
+  for (const path of ["cancel", "cancel-queued"]) {
+    expect(
+      (await handler(new Request(`http://localhost/dashboard/api/${path}`, { headers: { authorization: auth } })))
+        .status,
+    ).toBe(405);
+  }
+  expect(seen).toEqual([]);
+  expect((await handler(request(payload))).status).toBe(200);
+  expect(seen).toEqual([["job", payload.queuedAt, 1]]);
+});
+
+test("both dashboard surfaces retain the displayed cancellation identity and show stale errors", async () => {
+  const source = await script();
+  const jobs = [
+    execution,
+    { jobId: "job", kind: "RUNNING", cancellation: { kind: "execution", attempt: 1 } },
+    {
+      jobId: "job",
+      kind: "QUEUED",
+      cancellation: { kind: "queued", queuedAt: "2026-09-07T00:00:00Z", afterAttempt: 0 },
+    },
+  ];
+  for (const job of jobs) {
+    const state = { dialogJob: job as unknown };
+    const messages: Array<{ id: string; text: string; error: boolean }> = [];
+    const sent: Array<{ path: string; body: unknown }> = [];
+    const overviewMessage = { id: "overview" };
+    let fail = false;
+    let overviewRefreshes = 0;
+    let reviewRefreshes = 0;
+    const confirm = new Function(
+      "state",
+      "$",
+      "message",
+      "document",
+      "call",
+      "jsonOptions",
+      "closeStop",
+      "refresh",
+      "refreshSessions",
+      "say",
+      `${source.slice(source.indexOf("function cancellationRequest("), source.indexOf("function openStop("))};return confirmStop;`,
+    )(
+      state,
+      (id: string) => ({ id }),
+      overviewMessage,
+      { querySelector: () => ({ focus() {} }) },
+      async (path: string, options: { body: string }) => {
+        sent.push({ path, body: JSON.parse(options.body) });
+        if (fail) throw new Error("terminal");
+      },
+      (body: unknown) => ({ body: JSON.stringify(body) }),
+      () => {
+        state.dialogJob = null;
+      },
+      async () => {
+        overviewRefreshes++;
+      },
+      async () => {
+        reviewRefreshes++;
+      },
+      (node: { id: string }, text: string, error = false) => messages.push({ id: node.id, text, error }),
+    ) as () => Promise<void>;
+    await confirm();
+    expect(sent[0]).toEqual(
+      "cancellation" in job && job.cancellation.kind === "queued"
+        ? {
+            path: "/dashboard/api/cancel-queued",
+            body: { jobId: "job", queuedAt: job.cancellation.queuedAt, afterAttempt: 0 },
+          }
+        : { path: "/dashboard/api/cancel", body: { jobId: "job", attempt: 1 } },
+    );
+    expect(messages.at(-1)?.error).toBeFalse();
+    state.dialogJob = job;
+    fail = true;
+    await confirm();
+    expect(sent[1]).toEqual(sent[0]);
+    expect(messages.at(-1)).toEqual({
+      id: job === execution ? "review-message" : "overview",
+      text: "Unable to stop this work: terminal",
+      error: true,
+    });
+    expect(state.dialogJob).toBeNull();
+    expect(overviewRefreshes).toBe(2);
+    expect(reviewRefreshes).toBe(job === execution ? 2 : 0);
+    state.dialogJob = { jobId: "job", kind: "RUNNING" };
+    fail = false;
+    await confirm();
+    expect(sent).toHaveLength(2);
+    expect(messages.at(-1)?.text).toContain("Cancellation identity is missing");
+  }
 });

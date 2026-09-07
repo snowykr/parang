@@ -19,6 +19,7 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { createDashboardHandler } from "../src/http/dashboard.js";
 
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
@@ -651,7 +652,9 @@ test("composed dashboard execution list uses actual runs and stops through job c
 
     expect("cancel" in sessions).toBeFalse();
     expect(await sessions.list()).toEqual(repositories.dashboardReviewExecutions());
-    expect(await sessions.list()).toMatchObject([{ jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true }]);
+    expect(await sessions.list()).toMatchObject([
+      { jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true },
+    ]);
     expect(JSON.stringify(await sessions.list())).not.toContain(claimed.claimToken);
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_sessions").get()).toEqual({ count: 0 });
     expect(repositories.retryReviewJob(claimed.id, claimed.claimToken, "runtime_failure", 3)).toBeTrue();
@@ -674,6 +677,67 @@ test("composed dashboard execution list uses actual runs and stops through job c
       state: "FAILED",
       cancellable: false,
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("composed dashboard queued cancellation cannot follow work into an execution or retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      headSha,
+      "PASSED",
+      undefined,
+      reviewJobIdentity(baseSha, repository.reviewConfigId!),
+    )!;
+    database.sqlite.query("UPDATE review_jobs SET request_authority = 'manual' WHERE id = ?").run(job.id);
+    const aborts: string[] = [];
+    const controls = createDashboardControls(
+      repositories,
+      {
+        refreshCi: async () => undefined,
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+        abortReviewJob: (id: string) => {
+          aborts.push(id);
+        },
+      },
+      3,
+      { list: () => [], status: () => [], add: () => {}, remove: () => true },
+      {
+        targets: durableGitHubTargets(repositories),
+        reviews: new ReviewIngressDispatcher({
+          repositories,
+          resolver: { resolve: async () => undefined },
+          queue: () => {},
+        }),
+      },
+    );
+    const queued = controls.status().cards.find((row) => row.jobId === job.id)!.cancellation!;
+    if (queued.kind !== "queued") throw new Error("expected queued cancellation identity");
+    const handler = createDashboardHandler({ controls });
+    const cancelQueued = (target: typeof queued) =>
+      handler(
+        new Request("http://localhost/dashboard/api/cancel-queued", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jobId: job.id, queuedAt: target.queuedAt, afterAttempt: target.afterAttempt }),
+        }),
+      );
+    const first = repositories.claimNextReviewJob()!;
+    expect((await cancelQueued(queued)).status).toBe(409);
+    expect(repositories.hasLiveReviewClaim(first.id, first.claimToken!)).toBeTrue();
+    expect(repositories.retryReviewJob(first.id, first.claimToken!, "runtime_failure", 3)).toBeTrue();
+    expect((await cancelQueued(queued)).status).toBe(409);
+    const next = controls.status().cards.find((row) => row.jobId === job.id)!.cancellation!;
+    if (next.kind !== "queued") throw new Error("expected retried queue cancellation identity");
+    expect(next.afterAttempt).toBe(1);
+    expect((await cancelQueued(next)).status).toBe(200);
+    expect(aborts).toEqual([]);
   } finally {
     database.close();
   }
@@ -719,7 +783,7 @@ test("composed dashboard job cancellation preserves the repository store receive
         }),
       },
     );
-    expect(await controls.cancel(claimed.id)).toBe("cancelled");
+    expect(await controls.cancel(claimed.id, 1)).toBe("cancelled");
     expect(aborts).toEqual([claimed.id]);
   } finally {
     database.close();

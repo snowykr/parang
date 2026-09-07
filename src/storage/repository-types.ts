@@ -567,6 +567,10 @@ export type DashboardCardKind =
   | "COMPLETED"
   | "INACTIVE";
 
+export type DashboardCancellationTarget =
+  | { readonly kind: "execution"; readonly attempt: number }
+  | { readonly kind: "queued"; readonly queuedAt: string; readonly afterAttempt: number };
+
 export interface DashboardCardBase {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -579,6 +583,7 @@ export interface DashboardCardBase {
   readonly jobId?: string;
   readonly priority?: number;
   readonly cancellable: boolean;
+  readonly cancellation?: DashboardCancellationTarget;
   readonly retryable?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;

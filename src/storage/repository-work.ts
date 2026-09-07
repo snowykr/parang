@@ -14,6 +14,7 @@ import type {
   CompletedReviewObservation,
   CompletedReviewSnapshot,
   CompletedReviewState,
+  DashboardCancellationTarget,
   DashboardCard,
   DashboardCompletedCard,
   DashboardInactiveCard,
@@ -273,6 +274,10 @@ type DashboardCardJobRow = {
   current_policy_digest: string | null;
   live_run: number;
   live_tree: number;
+  cancellation_attempt: number | null;
+  max_attempt: number;
+  has_running_run: number;
+  publication_fenced: number;
 };
 type DashboardPublicationRow = {
   repository_id: string;
@@ -2780,7 +2785,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
     const activeStops = this.activeOperatorStops();
     const jobs = this.database.sqlite
-      .query<DashboardCardJobRow, [string]>(`WITH operator_stops AS (
+      .query<DashboardCardJobRow, [string, string]>(`WITH operator_stops AS (
         SELECT value AS job_id FROM json_each(?)
       ), relevant_job_rows AS (
         SELECT rowid FROM review_jobs WHERE state IN ('RUNNING','QUEUED')
@@ -2808,6 +2813,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest, jobs.ci_snapshot_id, jobs.request_authority,
       jobs.claim_token, jobs.lease_expires_at,
+      (SELECT runs.attempt FROM review_runs AS runs
+        WHERE runs.job_id = jobs.id AND runs.id = jobs.claim_token
+          AND runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
+          AND runs.evidence_epoch = jobs.evidence_epoch
+          AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
+          AND jobs.lease_expires_at > ?) AS cancellation_attempt,
+      (SELECT COALESCE(MAX(runs.attempt), 0) FROM review_runs AS runs WHERE runs.job_id = jobs.id) AS max_attempt,
+      EXISTS (SELECT 1 FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'RUNNING') AS has_running_run,
+      EXISTS (SELECT 1 FROM action_reservations AS actions
+        WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch
+          AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced,
       (SELECT CASE
           WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED'
           WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS'
@@ -2859,7 +2875,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         WHEN jobs.state = 'QUEUED' THEN 3
         ELSE 4
       END, jobs.rowid DESC LIMIT ${DASHBOARD_JOB_LIMIT * 5}`)
-      .all(JSON.stringify(activeStops.map((stop) => stop.jobId)));
+      .all(JSON.stringify(activeStops.map((stop) => stop.jobId)), timestamp);
     const currentCi = this.database.sqlite
       .query<DashboardCurrentCiRow, []>(`WITH current_ci_snapshots AS (
         SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
@@ -2977,14 +2993,37 @@ export class RepositoryWork extends RepositoryLifecycle {
       (job.live_run === 1 || job.live_tree === 1);
     const actionFields = (
       job: DashboardCardJobRow,
-    ): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "retryable"> => ({
-      jobId: job.id,
-      priority: job.priority,
-      cancellable: job.state === "QUEUED" || job.state === "RUNNING",
-      ...(job.state === "FAILED" && isRetryableReviewFailure(job.error ?? undefined, job.completion_code ?? undefined)
-        ? { retryable: true }
-        : {}),
-    });
+      allowCancellation = true,
+    ): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "cancellation" | "retryable"> => {
+      let cancellation: DashboardCancellationTarget | undefined;
+      if (allowCancellation && job.publication_fenced === 0) {
+        if (
+          job.cancellation_attempt !== null &&
+          Number.isSafeInteger(job.cancellation_attempt) &&
+          job.cancellation_attempt > 0
+        ) {
+          cancellation = { kind: "execution", attempt: job.cancellation_attempt };
+        } else if (
+          job.state === "QUEUED" &&
+          job.claim_token === null &&
+          job.has_running_run === 0 &&
+          job.requested_at.trim().length > 0 &&
+          Number.isSafeInteger(job.max_attempt) &&
+          job.max_attempt >= 0
+        ) {
+          cancellation = { kind: "queued", queuedAt: job.requested_at, afterAttempt: job.max_attempt };
+        }
+      }
+      return {
+        jobId: job.id,
+        priority: job.priority,
+        cancellable: cancellation !== undefined,
+        ...(cancellation === undefined ? {} : { cancellation }),
+        ...(job.state === "FAILED" && isRetryableReviewFailure(job.error ?? undefined, job.completion_code ?? undefined)
+          ? { retryable: true }
+          : {}),
+      };
+    };
     const runningCard = (job: DashboardCardJobRow, requestedAt?: string): DashboardCard => ({
       kind: "RUNNING",
       lane: "In progress",
@@ -3127,12 +3166,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         publicationState: publication.state,
         ...(job === undefined
           ? { cancellable: false }
-          : {
-              ...actionFields(job),
-              ...(publication.state === "AMBIGUOUS" || publication.state === "RECONCILING"
-                ? { cancellable: false }
-                : {}),
-            }),
+          : actionFields(
+              job,
+              publication.state !== "AMBIGUOUS" &&
+                publication.state !== "RECONCILING" &&
+                publication.state !== "COMPLETED",
+            )),
       };
       if (terminal && publication.state === "PENDING") return inactiveCard(job!, requestedAt);
       if (publication.state === "PENDING" && live)
@@ -4110,8 +4149,18 @@ export class RepositoryWork extends RepositoryLifecycle {
   private cancelDashboardJobInternal(
     jobId: string,
     reason: string,
-    expectedAttempt?: number,
+    expected?: DashboardCancellationTarget,
   ): DashboardCancellationResult {
+    if (expected?.kind === "execution" && (!Number.isSafeInteger(expected.attempt) || expected.attempt < 1))
+      return { outcome: "terminal" };
+    if (
+      expected?.kind === "queued" &&
+      (typeof expected.queuedAt !== "string" ||
+        expected.queuedAt.trim().length === 0 ||
+        !Number.isSafeInteger(expected.afterAttempt) ||
+        expected.afterAttempt < 0)
+    )
+      return { outcome: "terminal" };
     const cancellation = terminalError(reason);
     const code = completionCodeForReason(reason);
     return this.database.transaction(() => {
@@ -4129,8 +4178,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!existing) return { outcome: "not_found" };
       if (existing.state !== "QUEUED" && existing.state !== "RUNNING") return { outcome: "terminal" };
       const timestamp = now();
-      if (expectedAttempt !== undefined) {
-        if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) return { outcome: "terminal" };
+      if (expected?.kind === "execution") {
         const current = this.database.sqlite
           .query<{ attempt: number }, [string, number, string]>(`SELECT runs.attempt
             FROM review_runs AS runs JOIN review_jobs AS jobs ON jobs.id = runs.job_id
@@ -4138,7 +4186,15 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
               AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
               AND jobs.lease_expires_at > ?`)
-          .get(jobId, expectedAttempt, timestamp);
+          .get(jobId, expected.attempt, timestamp);
+        if (current === null) return { outcome: "terminal" };
+      } else if (expected?.kind === "queued") {
+        const current = this.database.sqlite
+          .query<{ id: string }, [string, string, number]>(`SELECT jobs.id FROM review_jobs AS jobs
+            WHERE jobs.id = ? AND jobs.state = 'QUEUED' AND jobs.requested_at = ? AND jobs.claim_token IS NULL
+              AND (SELECT COALESCE(MAX(runs.attempt), 0) FROM review_runs AS runs WHERE runs.job_id = jobs.id) = ?
+              AND NOT EXISTS (SELECT 1 FROM review_runs AS runs WHERE runs.job_id = jobs.id AND runs.state = 'RUNNING')`)
+          .get(jobId, expected.queuedAt, expected.afterAttempt);
         if (current === null) return { outcome: "terminal" };
       }
       const updated = this.database.sqlite
@@ -4220,12 +4276,29 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.cancelDashboardJobInternal(jobId, reason).outcome;
   }
 
+  cancelDashboardExecution(jobId: string, reason: string, attempt: number): DashboardCancellationResult {
+    return this.cancelDashboardJobInternal(jobId, reason, { kind: "execution", attempt });
+  }
+
+  cancelDashboardQueuedJob(
+    jobId: string,
+    reason: string,
+    queuedAt: string,
+    afterAttempt: number,
+  ): DashboardCancellationResult {
+    return this.cancelDashboardJobInternal(jobId, reason, { kind: "queued", queuedAt, afterAttempt });
+  }
+
   cancelDashboardJob(jobId: string, reason: string, expectedAttempt?: number): DashboardCancellationResult {
-    return this.cancelDashboardJobInternal(jobId, reason, expectedAttempt);
+    return this.cancelDashboardJobInternal(
+      jobId,
+      reason,
+      expectedAttempt === undefined ? undefined : { kind: "execution", attempt: expectedAttempt },
+    );
   }
 
   cancelDashboardReview(jobId: string, reason: string, expectedAttempt?: number): DashboardCancellationResult {
-    return this.cancelDashboardJobInternal(jobId, reason, expectedAttempt);
+    return this.cancelDashboardJob(jobId, reason, expectedAttempt);
   }
 
   recordCiSnapshot(
