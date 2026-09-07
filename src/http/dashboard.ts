@@ -1,10 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { JsonValue } from "../contracts/canonical.js";
 import type { RepositoryConfig } from "../config/types.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
-import type { DashboardCard, RetryReviewOutcome } from "../storage/repository-types.js";
+import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
 export type { DashboardCard } from "../storage/repository-types.js";
 
 /** The bounded status projection returned by the daemon's dashboard controls. */
@@ -76,35 +75,6 @@ export type DashboardReviewResult =
   | "stale"
   | { readonly status: "accepted" | "duplicate" | "stale"; readonly [key: string]: unknown };
 
-/** The bounded lane failure fields safe for dashboard presentation. */
-export interface DashboardSessionLaneDiagnostic {
-  readonly category?: string;
-  readonly rootError?: string;
-  readonly rootCause?: string;
-  readonly retryable?: boolean;
-  readonly evidence?: string;
-}
-
-export interface DashboardSession {
-  readonly sessionId: string;
-  readonly repositoryId: string;
-  readonly pullRequestNumber: number;
-  readonly headSha?: string;
-  readonly baseSha?: string;
-  readonly presetId?: string;
-  readonly generation?: number;
-  readonly state: string;
-  readonly lanes?: readonly {
-    readonly lane: string;
-    readonly attempt: number;
-    readonly maxAttempts: number;
-    readonly state: string;
-    readonly terminal: boolean;
-    /** Existing bounded diagnostic projection; other terminal fields stay server-side. */
-    readonly diagnostic?: DashboardSessionLaneDiagnostic | JsonValue;
-  }[];
-}
-
 export interface DashboardRepositoryStatus {
   readonly id: string;
   readonly enabled: boolean;
@@ -130,10 +100,7 @@ export interface DashboardRepositories {
 }
 
 export interface DashboardSessions {
-  readonly list: () => Promise<readonly DashboardSession[]> | readonly DashboardSession[];
-  readonly cancel: (
-    sessionId: string,
-  ) => Promise<"cancelled" | "not_found" | "terminal"> | "cancelled" | "not_found" | "terminal";
+  readonly list: () => Promise<readonly DashboardReviewExecution[]> | readonly DashboardReviewExecution[];
 }
 
 /**
@@ -145,7 +112,12 @@ export interface DashboardSessions {
 export interface DashboardControl {
   readonly status: () => DashboardStatus;
   readonly setPriority: (jobId: string, priority: number) => "updated" | "not_found" | "conflict";
-  readonly cancel: (jobId: string) => Promise<"cancelled" | "not_found" | "terminal">;
+  readonly cancel: (jobId: string, attempt: number) => Promise<"cancelled" | "not_found" | "terminal">;
+  readonly cancelQueued?: (
+    jobId: string,
+    queuedAt: string,
+    afterAttempt: number,
+  ) => Promise<"cancelled" | "not_found" | "terminal">;
   readonly retry?: (jobId: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
   readonly dismissMerged: (
     repositoryId: string,
@@ -405,58 +377,31 @@ function routeId(path: string, prefix: string): string | undefined {
   return value.length === 0 || value.includes("/") ? undefined : value;
 }
 
-function boundedDashboardDiagnosticText(value: unknown, maximum: number): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value.slice(0, maximum) : undefined;
-}
-
-/** Exposes only the closed, bounded lane diagnostic fields intended for operators. */
-function projectDashboardSessionDiagnostic(value: unknown): DashboardSessionLaneDiagnostic | undefined {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const source = value as Record<string, unknown>;
-  const category = boundedDashboardDiagnosticText(source.category, 128);
-  const rootError = boundedDashboardDiagnosticText(source.rootError, 512);
-  const rootCause = boundedDashboardDiagnosticText(source.rootCause, 768);
-  const evidence = boundedDashboardDiagnosticText(source.evidence, 768);
-  const retryable = typeof source.retryable === "boolean" ? source.retryable : undefined;
-  if (
-    category === undefined &&
-    rootError === undefined &&
-    rootCause === undefined &&
-    evidence === undefined &&
-    retryable === undefined
-  )
-    return undefined;
+/** Explicit allowlist: storage execution authority and raw agent output never leave this boundary. */
+function projectDashboardExecution(session: DashboardReviewExecution): DashboardReviewExecution {
   return {
-    ...(category === undefined ? {} : { category }),
-    ...(rootError === undefined ? {} : { rootError }),
-    ...(rootCause === undefined ? {} : { rootCause }),
-    ...(retryable === undefined ? {} : { retryable }),
-    ...(evidence === undefined ? {} : { evidence }),
-  };
-}
-
-function projectDashboardSession(session: DashboardSession): DashboardSession {
-  const lanes = session.lanes?.map((lane) => {
-    const diagnostic = lane.state === "FAILED" ? projectDashboardSessionDiagnostic(lane.diagnostic) : undefined;
-    return {
-      lane: lane.lane,
-      attempt: lane.attempt,
-      maxAttempts: lane.maxAttempts,
-      state: lane.state,
-      terminal: lane.terminal,
-      ...(diagnostic === undefined ? {} : { diagnostic }),
-    };
-  });
-  return {
-    sessionId: session.sessionId,
+    jobId: session.jobId,
     repositoryId: session.repositoryId,
     pullRequestNumber: session.pullRequestNumber,
-    ...(session.headSha === undefined ? {} : { headSha: session.headSha }),
-    ...(session.baseSha === undefined ? {} : { baseSha: session.baseSha }),
-    ...(session.presetId === undefined ? {} : { presetId: session.presetId }),
-    ...(session.generation === undefined ? {} : { generation: session.generation }),
+    pullRequestUrl: session.pullRequestUrl,
+    headSha: session.headSha,
+    attempt: session.attempt,
     state: session.state,
-    ...(lanes === undefined ? {} : { lanes }),
+    startedAt: session.startedAt,
+    ...(session.finishedAt === undefined ? {} : { finishedAt: session.finishedAt }),
+    cancellable: session.cancellable,
+    summary: session.summary,
+    ...(session.outcomeCode === undefined ? {} : { outcomeCode: session.outcomeCode }),
+    ...(session.result === undefined
+      ? {}
+      : {
+          result: {
+            reviewState: session.result.reviewState,
+            headSha: session.result.headSha,
+            submittedAt: session.result.submittedAt,
+            reviewUrl: session.result.reviewUrl,
+          },
+        }),
   };
 }
 
@@ -475,12 +420,13 @@ function renderDashboard(): string {
 .card-actions select.select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 17px) center,calc(100% - 12px) center;background-size:5px 5px;background-repeat:no-repeat}
 @media (forced-colors: active){.card-actions select.select{appearance:auto;background-image:none}}
 .toggle-switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none}.toggle-switch input{appearance:none;width:38px;height:22px;margin:0;padding:2px;border:1px solid #3b3e46;border-radius:999px;background:#24262c;display:inline-flex;align-items:center;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease}.toggle-switch input::after{content:"";width:16px;height:16px;border-radius:50%;background:#a0a0a8;box-shadow:0 1px 3px #0009;transform:translateX(0);transition:transform .16s ease,background-color .16s ease}.toggle-switch input:checked{border-color:#828fff;background:#5e6ad2;box-shadow:0 0 0 1px #828fff33}.toggle-switch input:checked::after{background:#fff;transform:translateX(16px)}.toggle-switch input:disabled{cursor:not-allowed;opacity:.55}.toggle-switch:has(input:disabled){cursor:not-allowed;color:var(--muted)}
+.table-wrap table{font-size:13px}.table-wrap th,.table-wrap td,.table-wrap td *{font-size:inherit}.execution-table{min-width:850px}.execution-table th{white-space:nowrap}.execution-table td{vertical-align:top}.execution-table td:first-child{min-width:180px}.execution-table .execution-status{min-width:260px;max-width:440px}.execution-table a{color:var(--ink);text-decoration:none}.execution-table a:hover{text-decoration:underline}.execution-meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere}.execution-summary{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere}.execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}.execution-time time{display:block}.chip.execution-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:0.01ms!important}}
 </style></head><body><main>
 <header class="topbar"><div><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v3H8v4h8v3H8v6H5V4Zm10 0h4v3h-4V4Z"/></svg></span><span>Parang control center</span></div><p class="subhead">Review operations at a glance</p></div></header>
 <nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Repositories</button></nav>
 <section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div><div class="metric-note">running now</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div><div class="metric-note">awaiting review</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div><div class="metric-note">current-head reviews</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div><div class="metric-note">inactive lane</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Target"><button class="secondary" id="save-concurrency" type="button">Apply</button></div></div><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div id="board" class="board" aria-live="polite"></div></section>
-<section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Controller sessions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><div id="sessions" class="table-wrap"><div class="empty">Loading sessions…</div></div></section>
+<section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Review executions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><p class="inline-message">Latest 200 execution attempts. Queued requests appear in Overview. Times use your browser's local time zone.</p><p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p><div id="sessions" class="table-wrap"><div class="empty">Loading review executions…</div></div></section>
 <section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label">ID<input class="field" name="id" required pattern="[A-Za-z0-9._-]{1,128}"></label><label class="form-label">External ID<input class="field" name="externalId" required placeholder="org/repository"></label><label class="form-label">Owner<input class="field" name="owner" required></label><label class="form-label">Name<input class="field" name="name" required></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
@@ -500,9 +446,30 @@ document.addEventListener('focusin',enterBusy);document.addEventListener('focuso
 function renderTypedCard(item){const el=document.createElement('article');el.className='card';const title=document.createElement('div');title.className='card-title';const copy=document.createElement('div');const pr=document.createElement('div');pr.className='pr';pr.textContent='#'+String(item.pullRequestNumber??'—');const repo=document.createElement('div');repo.className='repo';repo.textContent=String(item.repositoryId??'Unknown repository');const subline=document.createElement('div');subline.className='card-subline';if(item.authorLogin){const author=document.createElement('span');author.textContent='@'+String(item.authorLogin).replace(/^@/,'');subline.append(author)}if(item.kind==='COMPLETED'&&item.submittedAt){const reviewed=new Date(item.submittedAt);if(!Number.isNaN(reviewed.getTime())){const stamp=document.createElement('span');stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);subline.append(stamp)}}copy.append(pr);if(subline.childNodes.length)copy.append(subline);copy.append(repo);const dot=document.createElement('span');dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');dot.setAttribute('aria-hidden','true');title.append(copy,dot);const topActions=document.createElement('div');topActions.className='card-top-actions';const iconSvg=pathData=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d',pathData);svg.append(path);return svg};const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{const button=document.createElement('button');button.className=className;button.type='button';button.title=titleText;button.setAttribute('aria-label',ariaLabel);button.append(iconSvg(pathData));button.onclick=onclick;return button};const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));topActions.append(stop)}if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{try{await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(retry)}if(item.kind==='COMPLETED'&&item.mergedWithoutFix){const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));topActions.append(dismiss)}if(item.kind==='COMPLETED'&&item.lane==='Completed'){const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hide)}if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hideStopped)}const link=document.createElement('a');link.className='icon-button pr-link-button';link.href=item.pullRequestUrl;link.target='_blank';link.rel='noopener noreferrer';link.title='Open pull request';link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');linkSvg.setAttribute('viewBox','0 0 24 24');linkSvg.setAttribute('aria-hidden','true');const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');linkSvg.append(linkPath);link.append(linkSvg);topActions.append(link);title.append(topActions);el.append(title);const meta=document.createElement('div');meta.className='card-meta';const chip=document.createElement('span');chip.className='chip';chip.textContent=String(item.kind==='QUEUED'?item.gate.tag:item.tag);if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');if(item.kind==='RUNNING'||(item.kind==='QUEUED'&&(item.gate.kind==='CI_RUNNING'||item.kind==='REQUESTED_AWAITING_CI'||item.kind==='REQUESTED_AWAITING_ADMISSION'||item.kind==='CI_BLOCKED')))chip.classList.add('verdict-ci');meta.append(chip);if(item.headSha){const sha=document.createElement('span');sha.className='chip';sha.textContent=String(item.headSha).slice(0,8);meta.append(sha)}el.append(meta);const text=item.kind==='QUEUED'?item.gate.copy:item.copy;if(text&&item.lane!=='Completed'&&!redundantCardCopy.has(String(text))){const note=document.createElement('div');note.className='inline-message';note.textContent=String(text);el.append(note)}if(item.kind==='INACTIVE'&&item.reason){const reason=document.createElement('div');reason.className='inline-message error';reason.textContent=String(item.reason);el.append(reason)}if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&item.retryNotBefore){const retryAt=document.createElement('div');retryAt.className='metric-note';retryAt.textContent='Retry after '+String(item.retryNotBefore);el.append(retryAt)}if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){const actions=document.createElement('div');actions.className='card-actions';const select=document.createElement('select');select.className='select';select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));[['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;if(Number(item.priority)===Number(value))option.selected=true;select.append(option)});select.onchange=async()=>{try{await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));say(message,'Priority updated');await refresh(true)}catch(error){say(message,error.message,true)}};actions.append(select);el.append(actions)}return el}
 function drawCards(status){state.lastStatus=status;const cards=status.cards,groups=new Map([['In progress',[]],['Queued',[]],['Completed',[]],['Inactive',[]]]);cards.forEach(item=>{const lane=groups.get(item.lane);if(lane)lane.push(item)});const board=$('board');board.replaceChildren();groups.forEach((items,name)=>{const lane=document.createElement('section');lane.className='lane';const head=document.createElement('div');head.className='lane-head';const label=document.createElement('span');label.textContent=name;const count=document.createElement('span');count.className='lane-count';count.textContent=String(items.length);head.append(label,count);lane.append(head);if(items.length===0){const empty=document.createElement('div');empty.className='empty';empty.textContent='Nothing here';lane.append(empty)}else items.forEach(item=>lane.append(renderTypedCard(item)));board.append(lane)});const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;say(message,'Updated '+new Date().toLocaleTimeString())}
 async function refresh(force=false){if(!force&&(state.busy||$('stop-dialog').open||$('dismiss-dialog').open)){state.refreshPending=true;return}if(!force&&state.refreshInFlight!==0)return;state.refreshPending=false;const requestSequence=state.refreshSequence+1;state.refreshSequence=requestSequence;state.refreshInFlight=requestSequence;try{const status=await call('/dashboard/api/status',{method:'GET'});if(requestSequence===state.refreshSequence)drawCards(status)}catch(error){if(requestSequence===state.refreshSequence)say(message,error.message,true)}finally{if(state.refreshInFlight===requestSequence)state.refreshInFlight=0}}
-function openStop(job){state.dialogJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('stop-copy').textContent='Stop review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This durable action also aborts active runtime work.';const dialog=$('stop-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('stop-close').focus(),0)}
+function cancellationRequest(job){
+  const target=job.cancellation||(job.state==='RUNNING'?{kind:'execution',attempt:job.attempt}:null);
+  if(target?.kind==='execution'&&Number.isSafeInteger(target.attempt)&&target.attempt>0)
+    return {path:'/dashboard/api/cancel',body:{jobId:job.jobId,attempt:target.attempt}};
+  if(target?.kind==='queued'&&typeof target.queuedAt==='string'&&target.queuedAt.length>0&&Number.isSafeInteger(target.afterAttempt)&&target.afterAttempt>=0)
+    return {path:'/dashboard/api/cancel-queued',body:{jobId:job.jobId,queuedAt:target.queuedAt,afterAttempt:target.afterAttempt}};
+  throw new Error('Cancellation identity is missing. Refresh the dashboard before stopping work.');
+}
+async function confirmStop(){
+  const job=state.dialogJob;if(!job)return;
+  const fromReviews=job.attempt!==undefined;
+  try{
+    const request=cancellationRequest(job);await call(request.path,jsonOptions(request.body));closeStop();
+    await refresh(true);
+    if(fromReviews){await refreshSessions(true);document.querySelector('[data-tab=reviews]').focus()}
+    say(fromReviews?$('review-message'):message,'Review stopped');
+  }catch(error){
+    closeStop();await refresh(true);if(fromReviews)await refreshSessions(true);
+    say(fromReviews?$('review-message'):message,'Unable to stop this work: '+error.message,true);
+  }
+}
+function openStop(job){state.dialogJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('stop-copy').textContent='Stop review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? '+(job.cancellation?.kind==='queued'?'Only this queued request will be cancelled. If it starts or is retried, refresh and try again.':'Only the displayed execution attempt will be stopped.');const dialog=$('stop-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('stop-close').focus(),0)}
 function closeStop(){state.dialogJob=null;const dialog=$('stop-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
-$('stop-close').onclick=closeStop;$('stop-dialog').addEventListener('cancel',event=>{event.preventDefault();closeStop()});$('stop-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('stop-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('stop-confirm').onclick=async()=>{const job=state.dialogJob;if(!job)return;try{await call('/dashboard/api/cancel',jsonOptions({jobId:job.jobId}));closeStop();say(message,'Review stopped');await refresh(true)}catch(error){say(message,error.message,true)}};function openDismiss(job){state.dismissJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('dismiss-copy').textContent='Dismiss merged review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This hides this exact merged evidence epoch until GitHub records new evidence.';const dialog=$('dismiss-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('dismiss-close').focus(),0)}
+$('stop-close').onclick=closeStop;$('stop-dialog').addEventListener('cancel',event=>{event.preventDefault();closeStop()});$('stop-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('stop-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('stop-confirm').onclick=confirmStop;function openDismiss(job){state.dismissJob=job;state.focusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;$('dismiss-copy').textContent='Dismiss merged review '+String(job.repositoryId)+' #'+String(job.pullRequestNumber)+'? This hides this exact merged evidence epoch until GitHub records new evidence.';const dialog=$('dismiss-dialog');if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');setTimeout(()=>$('dismiss-close').focus(),0)}
 function closeDismiss(){state.dismissJob=null;const dialog=$('dismiss-dialog');if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');const focusReturn=state.focusReturn;state.focusReturn=null;if(focusReturn&&focusReturn.isConnected)focusReturn.focus();else document.querySelector('.tab[aria-selected="true"]')?.focus();if(state.refreshPending&&state.busy===0){state.refreshPending=false;void refresh()}}
 $('dismiss-close').onclick=closeDismiss;$('dismiss-dialog').addEventListener('cancel',event=>{event.preventDefault();closeDismiss()});$('dismiss-dialog').addEventListener('keydown',event=>{if(event.key!=='Tab')return;const focusables=Array.from($('dismiss-dialog').querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter(node=>!node.disabled);if(!focusables.length)return;const first=focusables[0],last=focusables[focusables.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}});$('dismiss-confirm').onclick=async()=>{const job=state.dismissJob;if(!job)return;try{await call('/dashboard/api/dismiss',jsonOptions({repositoryId:job.repositoryId,pullRequestNumber:job.pullRequestNumber,headSha:job.headSha}));closeDismiss();say(message,'Merged review dismissed');await refresh(true)}catch(error){closeDismiss();say(message,error.message,true);await refresh(true)}};
 $('save-concurrency').onclick=async()=>{const input=$('concurrency'),value=input.valueAsNumber;if(input.value.trim()===''||!Number.isSafeInteger(value)||value<0||value>32){say(message,'Concurrency target must be an integer between 0 and 32.',true);return}try{const result=await call('/dashboard/api/concurrency',jsonOptions({value}));say(message,result.active>result.target?'Target saved; active reviews will drain.':'Concurrency updated');await refresh(true)}catch(error){say(message,error.message,true)}};
@@ -512,11 +479,70 @@ $('review-form').onsubmit=async event=>{event.preventDefault();const url=$('revi
 function rows(value){if(Array.isArray(value))return value;if(value&&Array.isArray(value.repositories))return value.repositories;return []}
 async function refreshRepositories(){const root=$('repositories');try{const [list,status]=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);const repos=rows(list),statuses=new Map(rows(status).map(item=>[item.id,item]));if(!repos.length){root.innerHTML='<div class="empty">No repositories configured.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Repository</th><th>State</th><th>Queued</th><th>Pending CI</th><th data-policy-heading="true">Require passed CI</th><th data-webhook-heading="true">Webhook</th><th></th></tr></thead>';const body=document.createElement('tbody');repos.forEach(repo=>{const row=document.createElement('tr'),state= statuses.get(repo.id);const name=document.createElement('td'),nameValue=document.createElement('span');nameValue.className='repo-name';nameValue.textContent=String(repo.externalId||repo.id);name.append(nameValue);const stateCell=document.createElement('td');stateCell.textContent=repo.enabled===false?'Disabled':'Enabled';const queued=document.createElement('td');queued.textContent=String(state?.queuedReviews??0);const pending=document.createElement('td');pending.textContent=String(state?.pendingCi??0);const action=document.createElement('td');const button=document.createElement('button');button.className=repo.enabled===false?'secondary small-button':'danger small-button';button.textContent=repo.enabled===false?'Enable':'Disable';button.onclick=async()=>{if(repo.enabled===false){say($('repository-message'),'Enable is available through the CLI policy flow.');return}try{await call('/dashboard/api/repositories/'+encodeURIComponent(repo.id),{method:'DELETE'});say($('repository-message'),'Repository disabled.');await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};action.append(button);const policyCell=document.createElement('td');policyCell.dataset.policyCell='true';const webhookCell=document.createElement('td');webhookCell.dataset.webhookCell='true';row.append(name,stateCell,queued,pending,policyCell,webhookCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
 $('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const body={id:String(form.get('id')||''),provider:'github',externalId:String(form.get('externalId')||''),owner:String(form.get('owner')||''),name:String(form.get('name')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');event.currentTarget.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
-function appendFailedLaneDiagnostics(cell,session){const lanes=Array.isArray(session.lanes)?session.lanes:[];lanes.forEach(lane=>{if(String(lane.state).toUpperCase()!=='FAILED')return;const diagnostic=lane&&lane.diagnostic;if(!diagnostic||typeof diagnostic!=='object'||Array.isArray(diagnostic))return;const root=document.createElement('div');root.className='inline-message error';const heading=document.createElement('div');heading.textContent='Lane '+String(lane.lane)+' failed';root.append(heading);[['category','Category'],['rootError','Root error'],['rootCause','Root cause'],['retryable','Retryable'],['evidence','Evidence']].forEach(([key,label])=>{const value=diagnostic[key];if(typeof value!=='string'&&typeof value!=='boolean')return;const detail=document.createElement('div');detail.textContent=label+': '+String(value);root.append(detail)});cell.append(root)})}
-async function refreshSessions(){const root=$('sessions');try{const sessions=rows(await call('/dashboard/api/sessions',{method:'GET'}));if(!sessions.length){root.innerHTML='<div class="empty">No controller sessions.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Session</th><th>Pull request</th><th>State</th><th></th></tr></thead>';const body=document.createElement('tbody');sessions.forEach(session=>{const row=document.createElement('tr'),name=document.createElement('td'),label=document.createElement('span');label.className='session-name';label.textContent=String(session.sessionId);name.append(label);const pr=document.createElement('td');pr.textContent=String(session.repositoryId)+' #'+String(session.pullRequestNumber);const stateCell=document.createElement('td');stateCell.textContent=String(session.state);appendFailedLaneDiagnostics(stateCell,session);const action=document.createElement('td');if(['ADMITTED','SYNTHESIZING'].includes(String(session.state))){const button=document.createElement('button');button.className='danger small-button';button.textContent='Stop';button.onclick=async()=>{try{await call('/dashboard/api/sessions/'+encodeURIComponent(session.sessionId)+'/cancel',jsonOptions({}));say($('review-message'),'Session stopped.');await refreshSessions()}catch(error){say($('review-message'),error.message,true)}};action.append(button)}row.append(name,pr,stateCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
+function executionTime(value){
+  const date=typeof value==='string'&&value.length?new Date(value):null;
+  if(!date||!Number.isFinite(date.getTime()))return null;
+  const time=document.createElement('time');time.dateTime=date.toISOString();time.title=date.toISOString();
+  time.textContent=new Intl.DateTimeFormat(undefined,{year:'numeric',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',timeZoneName:'short'}).format(date);
+  return time;
+}
+function executionLink(text,url,focusKey){
+  const link=document.createElement('a');link.textContent=text;
+  link.setAttribute('data-execution-focus',focusKey);
+  try{const target=new URL(url);if(target.protocol==='https:'&&!target.username&&!target.password){link.href=target.href;link.target='_blank';link.rel='noopener noreferrer'}}catch{}
+  return link;
+}
+function renderExecutionTable(sessions){
+  if(!sessions.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='No review executions yet. Queued requests appear in Overview.';return empty}
+  const table=document.createElement('table');table.className='execution-table';table.setAttribute('aria-label','Review execution history');
+  table.innerHTML='<thead><tr><th scope="col">Pull request</th><th scope="col">Status / result</th><th scope="col">Started</th><th scope="col">Finished</th><th scope="col">Actions</th></tr></thead>';
+  const body=document.createElement('tbody');
+  sessions.forEach(session=>{
+    const row=document.createElement('tr'),pr=document.createElement('td');
+    pr.append(executionLink(String(session.repositoryId)+' #'+String(session.pullRequestNumber),session.pullRequestUrl,JSON.stringify([session.jobId,session.attempt,'pr'])));
+    const meta=document.createElement('div');meta.className='execution-meta';meta.textContent='Attempt '+String(session.attempt)+' · '+String(session.headSha).slice(0,8);pr.append(meta);
+    const status=document.createElement('td');status.className='execution-status';const chip=document.createElement('span');chip.className='chip';
+    const result=session.state==='COMPLETED'?session.result:undefined;
+    const labels={RUNNING:'In progress',COMPLETED:'Completed',FAILED:'Failed',CANCELLED:'Cancelled',APPROVED:'Approved',CHANGES_REQUESTED:'Changes requested',COMMENTED:'Comment review'};
+    chip.textContent=labels[result?.reviewState||session.state]||'Unknown state';
+    if(result?.reviewState==='APPROVED')chip.classList.add('verdict-approved');
+    else if(result?.reviewState==='CHANGES_REQUESTED')chip.classList.add('verdict-changes');
+    else if(session.state==='FAILED')chip.classList.add('execution-failed');
+    else if(session.state==='RUNNING')chip.classList.add('verdict-ci');
+    status.append(chip);const summary=document.createElement('div');summary.className='execution-summary';summary.textContent=session.summary;status.append(summary);
+    if(result){
+      const review=document.createElement('div');review.className='execution-meta';review.append(executionLink('View submitted review',result.reviewUrl,JSON.stringify([session.jobId,session.attempt,'review'])));
+      if(result.headSha!==session.headSha){const head=document.createElement('div');head.textContent='Reviewed head '+String(result.headSha).slice(0,8);review.append(head)}
+      status.append(review);
+    }
+    const started=document.createElement('td');started.className='execution-time';const start=executionTime(session.startedAt);if(start)started.append(start);else started.textContent='Not recorded';
+    const finished=document.createElement('td');finished.className='execution-time';const end=executionTime(session.finishedAt);if(end)finished.append(end);else finished.textContent=session.state==='RUNNING'?'In progress':'Not recorded';
+    const action=document.createElement('td');
+    if(session.state==='RUNNING'&&session.cancellable===true){const stop=document.createElement('button');stop.type='button';stop.className='danger small-button';stop.textContent='Stop';stop.setAttribute('data-execution-focus',JSON.stringify([session.jobId,session.attempt,'stop']));stop.setAttribute('aria-label','Stop review '+String(session.repositoryId)+' #'+String(session.pullRequestNumber));stop.onclick=()=>openStop(session);action.append(stop)}
+    row.append(pr,status,started,finished,action);body.append(row);
+  });table.append(body);return table;
+}
+const sessionRefresh={sequence:0,inFlight:0};
+async function refreshSessions(force=false){
+  if(!force&&(sessionRefresh.inFlight||state.busy||$('stop-dialog').open||$('dismiss-dialog').open))return;
+  const sequence=++sessionRefresh.sequence;sessionRefresh.inFlight=sequence;
+  try{
+    const sessions=await call('/dashboard/api/sessions',{method:'GET'});
+    if(sequence!==sessionRefresh.sequence)return;
+    if(!Array.isArray(sessions))throw new Error('Invalid review execution response');
+    if(!force&&($('stop-dialog').open||$('dismiss-dialog').open))return;
+    const root=$('sessions'),focused=document.activeElement;
+    const focusKey=root.contains(focused)?focused.getAttribute('data-execution-focus'):null;
+    root.replaceChildren(renderExecutionTable(sessions));
+    if(focusKey){const replacement=Array.from(root.querySelectorAll('[data-execution-focus]')).find(node=>node.getAttribute('data-execution-focus')===focusKey);(replacement||$('refresh-sessions')).focus({preventScroll:true})}
+    say($('sessions-message'),'Updated '+new Date().toLocaleTimeString()+' · refreshes every 5 seconds');
+  }catch(error){if(sequence===sessionRefresh.sequence)say($('sessions-message'),'Unable to refresh review executions. Displayed data may be out of date. '+error.message,true)}
+  finally{if(sessionRefresh.inFlight===sequence)sessionRefresh.inFlight=0}
+}
+function pollSessions(){if(!document.hidden&&document.querySelector('[data-panel="reviews"]').classList.contains('active'))void refreshSessions()}
 
 new MutationObserver(()=>relabelPriorityOptions($('board'))).observe($('board'),{childList:true,subtree:true});
-$('refresh-sessions').onclick=refreshSessions;refresh();setInterval(refresh,5000);
+$('refresh-sessions').onclick=()=>refreshSessions(true);refresh();setInterval(refresh,5000);setInterval(pollSessions,5000);
 async function syncRepositoryPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos;try{repos=rows(await call('/dashboard/api/repositories',{method:'GET'}))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-policy-heading]')){const heading=document.createElement('th');heading.dataset.policyHeading='true';heading.textContent='Require passed CI';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-policy-cell]');if(!cell||cell.querySelector('[data-require-passed-ci]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.requirePassedCi!==false;input.dataset.requirePassedCi='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Require passed CI for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let policyBusy=false;input.onchange=async()=>{if(policyBusy){input.checked=!input.checked;return}policyBusy=true;const value=input.checked;input.disabled=true;try{await call('/dashboard/api/repositories/require-passed-ci',jsonOptions({repositoryId:String(repo.id),requirePassedCi:value}));say($('repository-message'),value?'Reviews now require completed passing CI.':'Completed CI failures may proceed.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{policyBusy=false;input.disabled=false}}})}
 async function syncWebhookPolicies(){const root=$('repositories'),table=root.querySelector('table'),body=table&&table.querySelector('tbody');if(!body)return;let repos,statuses;try{const result=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);repos=rows(result[0]);statuses=new Map(rows(result[1]).map(item=>[item.id,item]))}catch{return}const headingRow=table.querySelector('thead tr');if(headingRow&&!headingRow.querySelector('[data-webhook-heading]')){const heading=document.createElement('th');heading.dataset.webhookHeading='true';heading.textContent='Webhook';headingRow.insertBefore(heading,headingRow.lastElementChild)}repos.forEach((repo,index)=>{const row=body.children[index],cell=row&&row.querySelector('[data-webhook-cell]');if(!cell||cell.querySelector('[data-use-webhook]'))return;const label=document.createElement('label');label.className='check toggle-switch';const input=document.createElement('input');input.type='checkbox';input.checked=repo.useWebhook===true;input.dataset.useWebhook='true';input.dataset.repositoryId=String(repo.id);input.setAttribute('aria-label','Use webhook acceleration for '+String(repo.externalId||repo.id));label.append(input);cell.append(label);let busy=false;input.onchange=async()=>{if(busy){input.checked=!input.checked;return}busy=true;const value=input.checked;input.disabled=true;try{const result=await call('/dashboard/api/repositories/use-webhook',jsonOptions({repositoryId:String(repo.id),useWebhook:value}));say($('repository-message'),result.status==='pending'?'Webhook change is converging; polling remains active.':value?'Webhook acceleration enabled.':'Polling-only mode enabled.');await refresh(true)}catch(error){input.checked=!value;say($('repository-message'),error.message,true)}finally{busy=false;input.disabled=false}}})}
 const baseRefreshRepositories=refreshRepositories;refreshRepositories=async()=>{await baseRefreshRepositories();await syncRepositoryPolicies();await syncWebhookPolicies();await refresh(true)};$('refresh-repositories').onclick=refreshRepositories;selectTab(location.hash.slice(1)||'overview',false);
@@ -550,6 +576,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     if (path === "/dashboard/api/status")
       return request.method === "GET" ? json(options.controls.status()) : apiMethodNotAllowed("GET");
     if (path === "/dashboard/api/concurrency" && request.method === "GET") return json(options.controls.concurrency());
+    if ((path === "/dashboard/api/cancel" || path === "/dashboard/api/cancel-queued") && request.method !== "POST")
+      return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/retry" && request.method !== "POST") return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/dismiss-stopped" && request.method !== "POST") return apiMethodNotAllowed("POST");
     if (request.method !== "GET" && request.method !== "POST" && request.method !== "DELETE")
@@ -573,7 +601,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     if (path === "/dashboard/api/sessions" && request.method === "GET") {
       if (options.controls.sessions === undefined) return json({ error: "session_adapter_unavailable" }, 503);
       const sessions = await options.controls.sessions.list();
-      return json(sessions.map(projectDashboardSession));
+      return json(sessions.map(projectDashboardExecution));
     }
     if (path === "/dashboard/api/dismiss" && request.method !== "POST") return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/dismiss-completed" && request.method !== "POST") return apiMethodNotAllowed("POST");
@@ -604,8 +632,32 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/cancel") {
-      if (!exactKeys(body, ["jobId"]) || !validJobId(body.jobId)) return json({ error: "jobId is required" }, 400);
-      const result = await options.controls.cancel(body.jobId);
+      if (
+        !exactKeys(body, ["jobId", "attempt"]) ||
+        !validJobId(body.jobId) ||
+        typeof body.attempt !== "number" ||
+        !Number.isSafeInteger(body.attempt) ||
+        body.attempt < 1
+      )
+        return json({ error: "jobId and a positive integer attempt are required" }, 400);
+      const result = await options.controls.cancel(body.jobId, body.attempt);
+      return result === "cancelled"
+        ? json({ status: result, jobId: body.jobId })
+        : json({ error: result }, result === "not_found" ? 404 : 409);
+    }
+    if (path === "/dashboard/api/cancel-queued") {
+      if (options.controls.cancelQueued === undefined)
+        return json({ error: "queued_cancellation_adapter_unavailable" }, 503);
+      if (
+        !exactKeys(body, ["jobId", "queuedAt", "afterAttempt"]) ||
+        !validJobId(body.jobId) ||
+        !validText(body.queuedAt, 64) ||
+        typeof body.afterAttempt !== "number" ||
+        !Number.isSafeInteger(body.afterAttempt) ||
+        body.afterAttempt < 0
+      )
+        return json({ error: "jobId, queuedAt and a nonnegative integer afterAttempt are required" }, 400);
+      const result = await options.controls.cancelQueued(body.jobId, body.queuedAt, body.afterAttempt);
       return result === "cancelled"
         ? json({ status: result, jobId: body.jobId })
         : json({ error: result }, result === "not_found" ? 404 : 409);
@@ -743,17 +795,6 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
             result === "pending" ? 202 : 200,
           )
         : json({ error: result }, 404);
-    }
-    const sessionCancel = path.match(/^\/dashboard\/api\/sessions\/([^/]+)\/cancel$/);
-    if (sessionCancel !== null) {
-      if (options.controls.sessions === undefined) return json({ error: "session_adapter_unavailable" }, 503);
-      if (!exactKeys(body, [])) return json({ error: "request body must be an empty object" }, 400);
-      const sessionId = sessionCancel[1]!;
-      if (!validId(sessionId)) return json({ error: "sessionId is invalid" }, 400);
-      const result = await options.controls.sessions.cancel(sessionId);
-      return result === "cancelled"
-        ? json({ status: result })
-        : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     return json({ error: "not_found" }, 404);
   };

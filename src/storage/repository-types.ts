@@ -517,6 +517,27 @@ export interface DashboardWaitingCi {
 }
 export type CompletedReviewStatus = "RESOLVED" | "STALE" | "MERGED";
 export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+/** Public per-attempt execution history; no claim or controller-session authority. */
+export interface DashboardReviewExecution {
+  readonly jobId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly pullRequestUrl: string;
+  readonly headSha: string;
+  readonly attempt: number;
+  readonly state: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly cancellable: boolean;
+  readonly outcomeCode?: string;
+  readonly summary: string;
+  readonly result?: {
+    readonly reviewState: CompletedReviewState;
+    readonly headSha: string;
+    readonly submittedAt: string;
+    readonly reviewUrl: string;
+  };
+}
 export interface DashboardCompletedReview {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -546,6 +567,10 @@ export type DashboardCardKind =
   | "COMPLETED"
   | "INACTIVE";
 
+export type DashboardCancellationTarget =
+  | { readonly kind: "execution"; readonly attempt: number }
+  | { readonly kind: "queued"; readonly queuedAt: string; readonly afterAttempt: number };
+
 export interface DashboardCardBase {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -558,6 +583,7 @@ export interface DashboardCardBase {
   readonly jobId?: string;
   readonly priority?: number;
   readonly cancellable: boolean;
+  readonly cancellation?: DashboardCancellationTarget;
   readonly retryable?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
