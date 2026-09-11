@@ -6,12 +6,16 @@ import { bunCommandRunner } from "../runtime/production.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 import { manualGitHubReviewIntent } from "../ingress/github.js";
-import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
+import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { randomUUID } from "node:crypto";
-import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
-import type { RetryReviewOutcome } from "../storage/repository-types.js";
+import { gjcReviewPolicyDigest, isCommentReviewCompletion } from "../runtime/gjc-review-session.js";
+import type {
+  OperatorFailedReviewAdmission,
+  OperatorRetryableFailedReview,
+  RetryReviewOutcome,
+} from "../storage/repository-types.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -80,11 +84,16 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const requestReview = async (
     pullRequestUrl: string,
     stopped?: { readonly jobId: string; readonly stopToken: string },
+    failed?: OperatorRetryableFailedReview,
   ): Promise<{ review: string; retryOutcome?: RetryReviewOutcome }> => {
     let resolvedCiFingerprint: string | undefined;
+    let failedAdmission: OperatorFailedReviewAdmission | undefined;
+    let persistFailedObservation: (() => void) | undefined;
     let retryOutcome: RetryReviewOutcome | undefined;
     let queued = false;
-    const manualRequestEpoch = new Date().toISOString();
+    const manualRequestEpoch = new Date(
+      failed === undefined ? Date.now() : Math.max(Date.now(), Date.parse(failed.requestEpoch) + 1),
+    ).toISOString();
     const policyDigest = gjcReviewPolicyDigest();
     const targets = options.repositories.listRepositories().map((repository) => ({
       id: repository.id,
@@ -103,6 +112,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
           const initial = await options.gateway.getPullRequest(pr);
           if (initial.state !== "OPEN") return undefined;
+          if (
+            failed !== undefined &&
+            (request.repositoryId !== failed.repositoryId ||
+              request.pullRequestNumber !== failed.pullRequestNumber ||
+              initial.headRefOid.toLowerCase() !== failed.headSha.toLowerCase())
+          )
+            return undefined;
           if (
             repository.ciSource === "graphql_status_check_rollup" &&
             options.gateway.getPullRequestGraphQlChecks === undefined
@@ -142,7 +158,94 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           const pullRequest = coherent.pullRequest;
           const checks = coherent.checks;
           if (pullRequest.state !== "OPEN") return undefined;
+          if (
+            failed !== undefined &&
+            (pullRequest.headRefOid.toLowerCase() !== failed.headSha.toLowerCase() ||
+              pullRequest.authorLogin.toLowerCase() !== initial.authorLogin.toLowerCase() ||
+              pullRequest.requestedReviewers
+                .map((login) => login.toLowerCase())
+                .sort()
+                .join("\n") !==
+                initial.requestedReviewers
+                  .map((login) => login.toLowerCase())
+                  .sort()
+                  .join("\n"))
+          )
+            return undefined;
           if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
+          if (failed !== undefined) {
+            if (options.gateway.getPullRequestReviews === undefined)
+              throw new Error("GitHub review history is required for failed review retry");
+            const viewer = await options.gateway.verifyUser(options.expectedLogin);
+            if (typeof viewer.login !== "string" || viewer.login.trim().length === 0)
+              throw new Error("Authenticated GitHub viewer is required for failed review retry");
+            const login = viewer.login.toLowerCase();
+            const selfReview = pullRequest.authorLogin.toLowerCase() === login;
+            const viewerRequested = pullRequest.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login);
+            // Retrying an assignment cannot turn its removal into COMMENT-mode
+            // authority. The final PR read below must retain this reviewer set.
+            if (failed.requestAuthority === "assignment" && (selfReview || !viewerRequested)) return undefined;
+            if (selfReview && repository.commentOnSelfReview === false) return undefined;
+            const commentReviewAllowed = selfReview ? repository.commentOnSelfReview !== false : !viewerRequested;
+            // Match production completion semantics: native formal verdicts or
+            // authorized, marker-verified COMMENT reviews only. PENDING is not
+            // submitted; DISMISSED supersedes an older verdict. Unreadable
+            // history and invalid submitted timestamps never imply absence.
+            const exactReviews = (await options.gateway.getPullRequestReviews(pr)).filter(
+              (review) =>
+                review.login.toLowerCase() === login && review.commitId.toLowerCase() === failed.headSha.toLowerCase(),
+            );
+            if (
+              exactReviews.some(
+                (review) =>
+                  !["APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED", "PENDING"].includes(review.state) ||
+                  (review.state !== "PENDING" && !Number.isFinite(Date.parse(review.submittedAt))),
+              )
+            )
+              throw new Error("GitHub review state or timestamp is invalid");
+            const reviews = exactReviews.filter(
+              (review) =>
+                ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
+                (commentReviewAllowed && isCommentReviewCompletion(review)),
+            );
+            const latest = [...reviews].sort(
+              (left, right) => Date.parse(right.submittedAt) - Date.parse(left.submittedAt) || right.id - left.id,
+            )[0];
+            // Compare with the captured request, NOT the newly generated manual
+            // epoch, which would otherwise hide an uncertain prior publication.
+            // GitHub timestamps have second precision; same-second evidence is
+            // ambiguous and must not authorize a duplicate review.
+            if (
+              latest !== undefined &&
+              latest.state !== "DISMISSED" &&
+              Date.parse(latest.submittedAt) >= Math.floor(Date.parse(failed.requestEpoch) / 1_000) * 1_000
+            )
+              return undefined;
+            const confirmed = await options.gateway.getPullRequest(pr);
+            if (
+              confirmed.state !== "OPEN" ||
+              confirmed.isDraft !== pullRequest.isDraft ||
+              confirmed.headRefOid.toLowerCase() !== pullRequest.headRefOid.toLowerCase() ||
+              confirmed.baseRefOid.toLowerCase() !== pullRequest.baseRefOid.toLowerCase() ||
+              confirmed.authorLogin.toLowerCase() !== pullRequest.authorLogin.toLowerCase() ||
+              confirmed.requestedReviewers
+                .map((reviewer) => reviewer.toLowerCase())
+                .sort()
+                .join("\n") !==
+                pullRequest.requestedReviewers
+                  .map((reviewer) => reviewer.toLowerCase())
+                  .sort()
+                  .join("\n") ||
+              typeof confirmed.title !== "string" ||
+              typeof confirmed.body !== "string"
+            )
+              return undefined;
+            if (
+              createDescriptionObservationV1({ title: confirmed.title, body: confirmed.body })
+                .observedDescriptionDigest !== coherent.description.observedDescriptionDigest
+            )
+              return undefined;
+          }
           const status = ciStatus(repository, checks);
           const observation = {
             repositoryId: repository.id,
@@ -161,24 +264,36 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             pullRequest.baseRefOid,
             checks,
           );
-          options.repositories.insertOrGetReviewDescriptionSnapshot({
-            repositoryId: observation.repositoryId,
-            pullRequestNumber: observation.pullRequestNumber,
-            headSha: observation.headSha,
-            baseSha: observation.baseSha,
-            observedDescriptionDigest: observation.observedDescriptionDigest,
-            projectionDigest: observation.projectionDigest,
-            projection: observation.intentProjection,
-          });
-          options.repositories.recordCiSnapshot(
-            observation.repositoryId,
-            observation.pullRequestNumber,
-            observation.headSha,
-            observation.status,
-            undefined,
-            false,
-            resolvedCiFingerprint,
-          );
+          const persistObservation = () => {
+            options.repositories.insertOrGetReviewDescriptionSnapshot({
+              repositoryId: observation.repositoryId,
+              pullRequestNumber: observation.pullRequestNumber,
+              headSha: observation.headSha,
+              baseSha: observation.baseSha,
+              observedDescriptionDigest: observation.observedDescriptionDigest,
+              projectionDigest: observation.projectionDigest,
+              projection: observation.intentProjection,
+            });
+            options.repositories.recordCiSnapshot(
+              observation.repositoryId,
+              observation.pullRequestNumber,
+              observation.headSha,
+              observation.status,
+              undefined,
+              false,
+              resolvedCiFingerprint,
+            );
+          };
+          if (failed === undefined) persistObservation();
+          else {
+            failedAdmission = {
+              ...observation,
+              policyDigest,
+              requestEpoch: manualRequestEpoch,
+              ciFingerprint: resolvedCiFingerprint,
+            };
+            persistFailedObservation = persistObservation;
+          }
           return {
             repositoryId: repository.id,
             pullRequestNumber: request.pullRequestNumber,
@@ -215,7 +330,17 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             0,
             "manual",
           );
-        if (stopped === undefined) {
+        if (failed !== undefined) {
+          if (failedAdmission === undefined || persistFailedObservation === undefined)
+            throw new ReviewIngressQueueRefused();
+          const persistObservation = persistFailedObservation;
+          retryOutcome = options.repositories.retryOperatorFailedReview(failed, failedAdmission, () => {
+            persistObservation();
+            return enqueue();
+          });
+          queued = retryOutcome === "requeued";
+          if (!queued) throw new ReviewIngressQueueRefused();
+        } else if (stopped === undefined) {
           const job = enqueue();
           queued = job?.state === "QUEUED" || job?.state === "RUNNING";
         } else {
@@ -232,8 +357,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   };
   const retryReview = async (jobId: string): Promise<RetryReviewOutcome> => {
     const stopped = options.repositories.getOperatorStoppedReview(jobId);
-    if (stopped === undefined) return "terminal";
-    const result = await requestReview(stopped.pullRequestUrl, stopped);
+    if (stopped !== undefined) {
+      const result = await requestReview(stopped.pullRequestUrl, stopped);
+      return result.retryOutcome ?? "blocked_stale";
+    }
+    const failed = options.repositories.getOperatorRetryableFailedReview(jobId);
+    if (failed === undefined) return "terminal";
+    const result = await requestReview(failed.pullRequestUrl, undefined, failed);
     return result.retryOutcome ?? "blocked_stale";
   };
   const ensureWebhookEvents = async (repository: RepositoryConfig): Promise<void> => {

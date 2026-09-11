@@ -9,7 +9,11 @@ import {
 import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
 import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import {
-  type AcceptedReviewTreePublicationAuthorityV1,
+  buildQualityPublicationBody,
+  type PublishedQualityAuthority,
+  publishedQualityAuthoritySchema,
+} from "../review/review-publication-authority.js";
+import {
   type PublicationDescriptionIdentityInput,
   type PublicationIntentV2Identity,
   PublicationIdentityConflictError,
@@ -58,12 +62,8 @@ export type PublicationOutcome =
       readonly detail?: JsonValue;
     };
 
-export type PublicationSourceAuthorityV1 = AcceptedReviewTreePublicationAuthorityV1 & {
-  readonly sourceTreeId: string;
-  readonly sourceSnapshotDigest: string;
-};
-
 class PublicationMutationDisabledError extends Error {}
+class PublicationAuthorityMismatchError extends Error {}
 
 interface PublicationDependenciesBase {
   readonly repositories: PublicationStoreV2;
@@ -99,17 +99,15 @@ export type PublicationDependencies = PublicationDependenciesBase &
     | {
         readonly channel: "review";
         /** Immutable host-derived authority for a native review publication. */
-        readonly sourceAuthority: PublicationSourceAuthorityV1;
-        readonly sourceTreeId: string;
-        readonly sourceSnapshotDigest: string;
-        readonly acceptedSynthesisDigest: string;
+        readonly sourceAuthority: PublishedQualityAuthority;
+        readonly sourceQualityRunId: string;
+        readonly sourceSealDigest: string;
       }
     | {
         readonly channel: "ci_failure";
         readonly sourceAuthority?: never;
-        readonly sourceTreeId?: never;
-        readonly sourceSnapshotDigest?: never;
-        readonly acceptedSynthesisDigest?: never;
+        readonly sourceQualityRunId?: never;
+        readonly sourceSealDigest?: never;
       }
   );
 
@@ -202,21 +200,21 @@ export async function publishReview(
     };
   }
   if (dependencies.channel === "review") {
-    const authority = dependencies.sourceAuthority;
-    if (authority === undefined)
+    const parsed = publishedQualityAuthoritySchema.safeParse(dependencies.sourceAuthority);
+    if (!parsed.success)
       return {
         kind: "stale",
         code: "publication_authority_mismatch",
         detail: { phase: "publication", code: "missing_source_authority" },
       };
+    const authority = parsed.data;
     if (
-      String(verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-      String(authority.verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-      authority.verdict !== verdict ||
-      dependencies.sourceTreeId !== authority.sourceTreeId ||
-      authority.treeId !== authority.sourceTreeId ||
-      dependencies.sourceSnapshotDigest !== authority.sourceSnapshotDigest ||
-      dependencies.acceptedSynthesisDigest !== authority.acceptedSynthesisDigest
+      authority.identity.verdict !== verdict ||
+      dependencies.sourceQualityRunId !== authority.qualityRunId ||
+      dependencies.sourceSealDigest !== authority.sealDigest ||
+      dependencies.jobId !== authority.owner.jobId ||
+      dependencies.jobClaimToken !== authority.owner.jobClaimToken ||
+      dependencies.evidenceEpoch !== authority.owner.jobEpoch
     ) {
       return {
         kind: "stale",
@@ -229,9 +227,8 @@ export async function publishReview(
       };
     }
   } else if (
-    dependencies.sourceTreeId !== undefined ||
-    dependencies.sourceSnapshotDigest !== undefined ||
-    dependencies.acceptedSynthesisDigest !== undefined ||
+    dependencies.sourceQualityRunId !== undefined ||
+    dependencies.sourceSealDigest !== undefined ||
     dependencies.sourceAuthority !== undefined
   ) {
     return {
@@ -267,21 +264,6 @@ export async function publishReview(
       },
     };
   }
-  try {
-    if (!(await dependencies.isCurrent())) {
-      const code = await staleCode(dependencies, "request_not_active");
-      return { kind: "stale", code, detail: { phase: "publication", code } };
-    }
-  } catch (error) {
-    return transientFailure(error)
-      ? transientOutcome(error)
-      : {
-          kind: "deferred",
-          error,
-          code: "publication_prepost_transient",
-          detail: { phase: "publication", code: "publication_prepost_transient", error: boundedError(error) },
-        };
-  }
   const identity: PublicationIntentV2Identity = {
     channel: dependencies.channel,
     repositoryId: dependencies.repositoryId,
@@ -306,14 +288,18 @@ export async function publishReview(
     readonly body?: string;
   };
   try {
+    if (
+      dependencies.channel === "review" &&
+      dependencies.body !== buildQualityPublicationBody(dependencies.sourceAuthority)
+    )
+      throw new PublicationIdentityConflictError();
     action = store.materializePublicationIntentV2({
       ...identity,
       body: dependencies.body,
       ...(dependencies.channel === "review"
         ? {
-            sourceTreeId: dependencies.sourceAuthority.sourceTreeId,
-            sourceSnapshotDigest: dependencies.sourceAuthority.sourceSnapshotDigest,
-            acceptedSynthesisDigest: dependencies.sourceAuthority.acceptedSynthesisDigest,
+            sourceQualityRunId: dependencies.sourceAuthority.qualityRunId,
+            sourceSealDigest: dependencies.sourceAuthority.sealDigest,
             sourceAuthority: dependencies.sourceAuthority,
           }
         : {}),
@@ -325,6 +311,23 @@ export async function publishReview(
       code: "publication_authority_mismatch",
       detail: { phase: "publication", code: "publication_authority_mismatch", error: boundedError(error) },
     };
+  }
+  // Local seal/body validation and materialization precede network freshness checks,
+  // so a transient observation failure cannot strand a completed analysis without publication work.
+  try {
+    if (!(await dependencies.isCurrent())) {
+      const code = await staleCode(dependencies, "request_not_active");
+      return { kind: "stale", code, detail: { phase: "publication", code } };
+    }
+  } catch (error) {
+    return transientFailure(error)
+      ? transientOutcome(error)
+      : {
+          kind: "deferred",
+          error,
+          code: "publication_prepost_transient",
+          detail: { phase: "publication", code: "publication_prepost_transient", error: boundedError(error) },
+        };
   }
   const owner =
     dependencies.jobId === undefined || dependencies.jobClaimToken === undefined
@@ -364,6 +367,8 @@ export async function publishReview(
   const beforePost = (target: PublicationTarget): void => {
     if (dependencies.mutationAllowed?.() === false)
       throw new PublicationMutationDisabledError("Publication disabled by native custody safe mode");
+    if (dependencies.channel === "review" && target !== dependencies.sourceAuthority.publicationTarget)
+      throw new PublicationAuthorityMismatchError("Publication target differs from its sealed mode");
     if (
       !store.fencePublicationV2({
         intentId: action.intentId,
@@ -379,13 +384,26 @@ export async function publishReview(
     fencedTarget = target;
   };
   try {
+    const verifySealedMutationTarget: MutationTargetVerifier = async () => {
+      if (dependencies.channel === "review") {
+        const viewer = await dependencies.gateway.verifyUser();
+        if (viewer.login.toLowerCase() !== dependencies.sourceAuthority.viewerLogin.toLowerCase())
+          throw new PublicationAuthorityMismatchError("Publication viewer differs from its sealed admission");
+      }
+      const target = await verifyMutationTarget();
+      if (dependencies.channel === "review" && target !== dependencies.sourceAuthority.publicationTarget)
+        throw new PublicationAuthorityMismatchError("Publication target differs from its sealed mode");
+      return target;
+    };
     const publication = await publishVerdict(
       dependencies.gateway,
       verdict,
       dependencies.pr,
       effectiveBody,
-      dependencies.allowCommentTarget ?? false,
-      verifyMutationTarget,
+      dependencies.channel === "review"
+        ? dependencies.sourceAuthority.publicationTarget === "comment_review"
+        : (dependencies.allowCommentTarget ?? false),
+      verifySealedMutationTarget,
       beforePost,
     );
     if (
@@ -410,7 +428,16 @@ export async function publishReview(
       store.markPublicationPostAmbiguousV2(action.intentId, action.actionId, fencedTarget, detail);
       return { kind: "ambiguous", error, code: "publication_ambiguous", detail };
     }
-    if (error instanceof PublicationMutationDisabledError) {
+    const cause = error instanceof PublicationFailure ? error.cause : error;
+    if (cause instanceof PublicationAuthorityMismatchError) {
+      store.releasePublicationReservationV2(action.intentId, action.actionId, reservation.claimToken);
+      return {
+        kind: "stale",
+        code: "publication_authority_mismatch",
+        detail: { phase: "publication", code: "publication_authority_mismatch", error: boundedError(error) },
+      };
+    }
+    if (cause instanceof PublicationMutationDisabledError) {
       store.releasePublicationReservationV2(action.intentId, action.actionId, reservation.claimToken);
       return {
         kind: "deferred",

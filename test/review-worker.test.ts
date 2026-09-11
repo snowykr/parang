@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { startDaemonLifecycle, type DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { runOneReview, type ReviewExecution } from "../src/workers/scheduler.js";
@@ -233,48 +234,434 @@ test("worker pump fills concurrent slots and refills a completion without waitin
   }
 });
 
-test("worker retries only the same deferred stale session and never restarts a merged terminal job", async () => {
+test.each([
+  "configured",
+  "durable",
+] as const)("%s zero concurrency still polls publication without starting analysis", async (source) => {
   const f = fixture();
+  const queued = enqueue(f.control);
+  if (source === "durable") f.control.setDashboardConcurrencyTarget(0);
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  let executions = 0;
+  let publications = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    maxConcurrentReviews: source === "configured" ? 0 : 3,
+    reviewPollIntervalMs: 2,
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    runPublicationCycle: async () => {
+      publications += 1;
+    },
+  });
+  try {
+    await stop.startupReady;
+    await until(() => publications >= 4);
+    expect(executions).toBe(0);
+    expect(claim).not.toHaveBeenCalled();
+    expect(f.controlDb.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "QUEUED",
+      claim_token: null,
+    });
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_runs").get()).toEqual({ count: 0 });
+  } finally {
+    await stop();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("publication remains single-flight across polls while analysis capacity is saturated", async () => {
+  const f = fixture();
+  enqueue(f.control, 7);
+  enqueue(f.control, 8);
+  const execution = Promise.withResolvers<ReviewExecution>();
+  const firstPublication = Promise.withResolvers<void>();
+  const secondPublication = Promise.withResolvers<void>();
+  const readTarget = spyOn(f.worker, "getDashboardConcurrencyTarget");
+  let executions = 0;
+  let publications = 0;
+  let activePublications = 0;
+  let peakPublications = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    maxConcurrentReviews: 1,
+    reviewPollIntervalMs: 2,
+    executeReview: async () => {
+      executions += 1;
+      return execution.promise;
+    },
+    runPublicationCycle: async () => {
+      publications += 1;
+      activePublications += 1;
+      peakPublications = Math.max(peakPublications, activePublications);
+      try {
+        await (publications === 1 ? firstPublication.promise : secondPublication.promise);
+      } finally {
+        activePublications -= 1;
+      }
+    },
+  });
+  try {
+    await stop.startupReady;
+    await until(() => publications === 1 && executions === 1);
+    let polls = readTarget.mock.calls.length;
+    await until(() => readTarget.mock.calls.length >= polls + 4);
+    expect(publications).toBe(1);
+    expect(activePublications).toBe(1);
+    firstPublication.resolve();
+    await until(() => publications === 2);
+    polls = readTarget.mock.calls.length;
+    await until(() => readTarget.mock.calls.length >= polls + 4);
+    expect(publications).toBe(2);
+    expect(peakPublications).toBe(1);
+    expect(executions).toBe(1);
+    expect(f.control.dashboardStatus().concurrency.active).toBe(1);
+    expect(f.control.dashboardStatus().queueDepth).toBe(1);
+  } finally {
+    const stopping = stop();
+    firstPublication.resolve();
+    secondPublication.resolve();
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stopping;
+    readTarget.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker stop joins a held publication cycle and never schedules another", async () => {
+  const f = fixture();
+  const publication = Promise.withResolvers<void>();
+  let publications = 0;
+  let executions = 0;
+  let runtimeStops = 0;
+  let stopped = false;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    maxConcurrentReviews: 0,
+    reviewPollIntervalMs: 2,
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    runPublicationCycle: async () => {
+      publications += 1;
+      await publication.promise;
+    },
+    stopReviewRuntime: async () => {
+      runtimeStops += 1;
+    },
+  });
+  try {
+    await until(() => publications === 1);
+    const stopping = stop();
+    expect(stop()).toBe(stopping);
+    void stopping.then(() => {
+      stopped = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(runtimeStops).toBe(1);
+    expect(stopped).toBeFalse();
+    publication.resolve();
+    await barrier(stopping);
+    expect(stopped).toBeTrue();
+    await Bun.sleep(20);
+    expect(publications).toBe(1);
+    expect(executions).toBe(0);
+  } finally {
+    publication.resolve();
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("publication pauses behind the rate-limit gate and resumes without analysis capacity", async () => {
+  const f = fixture();
+  const queued = enqueue(f.control);
+  const rateLimitGate = new RateLimitGate();
+  rateLimitGate.recordBlocked("rest_primary", Date.now() + 60_000);
+  const isBlocked = spyOn(rateLimitGate, "isBlocked");
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  let executions = 0;
+  let publications = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    maxConcurrentReviews: 0,
+    rateLimitGate,
+    reviewPollIntervalMs: 2,
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    runPublicationCycle: async () => {
+      publications += 1;
+    },
+  });
+  try {
+    await stop.startupReady;
+    await until(() => isBlocked.mock.calls.length >= 8);
+    expect(publications).toBe(0);
+    rateLimitGate.recordSuccess();
+    await until(() => publications >= 2);
+    expect(executions).toBe(0);
+    expect(claim).not.toHaveBeenCalled();
+    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)).toEqual({
+      state: "QUEUED",
+    });
+  } finally {
+    await stop();
+    isBlocked.mockRestore();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "throw",
+  "reject",
+] as const)("publication hook %s is diagnosed without reexecuting failed analysis", async (failure) => {
+  const f = fixture();
+  const queued = enqueue(f.control);
+  const claimed = f.control.claimNextReviewJob()!;
+  f.control.failReviewJob(queued.id, claimed.claimToken!, "model failed", { sourceEvidence: "retained analysis" });
+  const failedJob = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id);
+  const failedRuns = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(queued.id);
+  const failureError = new Error("publication unavailable");
+  const diagnostics: unknown[] = [];
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  let executions = 0;
+  let publications = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    reviewPollIntervalMs: 2,
+    executeReview: async () => {
+      executions += 1;
+      return { verdict: "APPROVED", detail: {} };
+    },
+    runPublicationCycle: () => {
+      publications += 1;
+      if (publications !== 1) return Promise.resolve();
+      if (failure === "throw") throw failureError;
+      return Promise.reject(failureError);
+    },
+    diagnose: (diagnostic) => {
+      diagnostics.push(diagnostic);
+    },
+  });
+  try {
+    await stop.startupReady;
+    await until(() => publications >= 3 && claim.mock.calls.length >= 4);
+    await stop();
+    expect(diagnostics).toEqual([{ component: "review-worker", error: failureError }]);
+    expect(executions).toBe(0);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(failedJob);
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual(failedRuns);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    await stop();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "none",
+  "defer",
+] as const)("returned runtime failure with %s retry never receives a fresh review budget", async (retry) => {
+  const f = fixture();
+  let stop: DaemonLifecycleStop | undefined;
+  const claim = spyOn(f.worker, "claimNextReviewJob");
   try {
     const queued = enqueue(f.control);
     let attempts = 0;
+    const detail = {
+      phase: "controller",
+      code: retry === "defer" ? "review_session_stale" : "runtime_failure",
+      sourceEvidence: { artifactSha256: "e".repeat(64), jobId: queued.id },
+    } as const;
     const execute = async (job: ReviewJob): Promise<ReviewExecution> => {
       attempts += 1;
       expect(job.id).toBe(queued.id);
       expect(job.headSha).toBe(queued.headSha);
       expect(job.evidenceEpoch).toBe(queued.evidenceEpoch);
-      const detail = {
-        phase: "controller",
-        code: attempts === 1 ? "review_session_stale" : "review_request_removed",
-      } as const;
       return {
-        detail,
+        detail: { ignored: "completion detail is authoritative" },
         completion: {
-          kind: attempts === 1 ? "runtime_failure" : "stale_request",
+          kind: "runtime_failure",
           code: detail.code,
           phase: "controller",
-          retry: attempts === 1 ? "defer" : "none",
+          retry,
           detail,
-          ...(attempts === 1 ? { retryNotBefore: new Date(Date.now() + 60_000).toISOString() } : {}),
+          ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+          ...(retry === "defer" ? { retryNotBefore: "2000-01-01T00:00:00.000Z" } : {}),
         },
       };
     };
     expect(await runOneReview(f.worker, execute)).toBeTrue();
+    const failedJob = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id);
+    const failedRuns = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(queued.id);
+    expect(failedJob).toMatchObject({
+      state: "FAILED",
+      error: detail.code,
+      completion_code: detail.code,
+      retry_not_before: null,
+      claim_token: null,
+      evidence_epoch: queued.evidenceEpoch,
+    });
+    expect(failedRuns).toHaveLength(1);
+    expect(failedRuns[0]).toMatchObject({
+      state: "FAILED",
+      attempt: 1,
+      outcome_kind: "runtime_failure",
+      outcome_code: detail.code,
+      evidence_epoch: queued.evidenceEpoch,
+    });
+    const retained = f.controlDb.sqlite
+      .query<{ detail_json: string }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ?")
+      .get(queued.id)!;
+    expect(JSON.parse(retained.detail_json)).toEqual(detail);
     expect(await runOneReview(f.worker, execute)).toBeFalse();
+    claim.mockClear();
+    stop = startReviewWorkerLifecycle(f.worker, { executeReview: execute, reviewPollIntervalMs: 2 });
+    await stop.startupReady;
+    await until(() => claim.mock.calls.length >= 4);
+    await stop();
     expect(attempts).toBe(1);
-    expect(
-      f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
-    ).toEqual({ state: "QUEUED", completion_code: "review_session_stale" });
-    f.controlDb.sqlite
-      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
-      .run(new Date(Date.now() - 1_000).toISOString(), queued.id);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(failedJob);
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual(failedRuns);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    await stop?.();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "publication_pending",
+  "publication_ambiguous",
+] as const)("%s releases analysis ownership and later publication reads retained evidence without execution", async (code) => {
+  const f = fixture();
+  let stop: DaemonLifecycleStop | undefined;
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  try {
+    const queued = enqueue(f.control);
+    let executions = 0;
+    const detail = {
+      phase: "publication",
+      code,
+      sourceEvidence: { artifactSha256: "e".repeat(64), jobId: queued.id, findings: ["retained finding"] },
+    } as const;
+    const execute = async (job: ReviewJob): Promise<ReviewExecution> => {
+      executions += 1;
+      return {
+        verdict: "APPROVED",
+        detail: { ignored: "completion detail is authoritative" },
+        completion: {
+          kind: "publication_reconciliation",
+          code,
+          phase: "publication",
+          retry: "publication",
+          detail,
+          ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+        },
+      };
+    };
+    expect(await runOneReview(f.worker, execute)).toBeTrue();
+    const failedJob = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id);
+    const failedRuns = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(queued.id);
+    expect(failedJob).toMatchObject({
+      state: "FAILED",
+      completion_code: code,
+      error: code,
+      retry_not_before: null,
+      claim_token: null,
+      lease_expires_at: null,
+    });
+    expect(failedRuns).toHaveLength(1);
+    expect(failedRuns[0]).toMatchObject({
+      state: "FAILED",
+      attempt: 1,
+      outcome_kind: "publication_reconciliation",
+      outcome_code: code,
+      phase: "publication",
+      evidence_epoch: queued.evidenceEpoch,
+    });
+    expect(f.control.claimNextReviewJob()).toBeNull();
+    expect(await runOneReview(f.worker, execute)).toBeFalse();
+    claim.mockClear();
+    const reconciledSources: unknown[] = [];
+    stop = startReviewWorkerLifecycle(f.worker, {
+      maxConcurrentReviews: 3,
+      executeReview: execute,
+      reviewPollIntervalMs: 2,
+      runPublicationCycle: async () => {
+        // The hermetic publisher consumes the original run, not a new SDK execution.
+        const source = f.workerDb.sqlite
+          .query<{ id: string; detail_json: string }, [string]>(
+            "SELECT id, detail_json FROM review_runs WHERE job_id = ?",
+          )
+          .get(queued.id)!;
+        reconciledSources.push({ runId: source.id, detail: JSON.parse(source.detail_json) });
+      },
+    });
+    await stop.startupReady;
+    await until(() => reconciledSources.length >= 3 && claim.mock.calls.length >= 4);
+    await stop();
+    expect(executions).toBe(1);
+    const source = f.controlDb.sqlite
+      .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id = ?")
+      .get(queued.id)!;
+    for (const reconciled of reconciledSources) expect(reconciled).toEqual({ runId: source.id, detail });
+    expect(f.control.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(failedJob);
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual(failedRuns);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+  } finally {
+    await stop?.();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("worker never restarts a terminal job after the review request is removed", async () => {
+  const f = fixture();
+  try {
+    const queued = enqueue(f.control);
+    let attempts = 0;
+    const execute = async (): Promise<ReviewExecution> => {
+      attempts += 1;
+      const detail = { phase: "controller", code: "review_request_removed" } as const;
+      return {
+        detail,
+        completion: { kind: "stale_request", code: detail.code, phase: "controller", retry: "none", detail },
+      };
+    };
     expect(await runOneReview(f.worker, execute)).toBeTrue();
     expect(
       f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
-    ).toEqual({ state: "CANCELLED", completion_code: "review_request_removed" });
+    ).toEqual({
+      state: "CANCELLED",
+      completion_code: "review_request_removed",
+    });
     expect(await runOneReview(f.worker, execute)).toBeFalse();
-    expect(attempts).toBe(2);
-    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(attempts).toBe(1);
+    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual([
+      { attempt: 1 },
+    ]);
   } finally {
     f.controlDb.close();
     f.workerDb.close();
@@ -455,7 +842,7 @@ test("failed and generic claim cancellations remain terminal across worker resta
   }
 });
 
-test("worker shutdown replays the same active request automatically as attempt two", async () => {
+test("worker shutdown preserves the cancelled attempt and never grants the active request a second execution", async () => {
   const f = fixture();
   f.control.upsertReviewRequest({
     repositoryId: repository.id,
@@ -467,8 +854,11 @@ test("worker shutdown replays the same active request automatically as attempt t
   const queued = enqueue(f.control, 5338);
   const started = Promise.withResolvers<ReviewJob>();
   const execution = Promise.withResolvers<ReviewExecution>();
+  let executions = 0;
+  const claim = spyOn(f.worker, "claimNextReviewJob");
   let stop = startReviewWorkerLifecycle(f.worker, {
     executeReview: async (job) => {
+      executions += 1;
       started.resolve(job);
       return execution.promise;
     },
@@ -484,6 +874,23 @@ test("worker shutdown replays the same active request automatically as attempt t
       outcome_kind: "claim_cancelled",
       outcome_code: "claim_cancelled",
     });
+    const cancelledJob = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id);
+    expect(cancelledJob).toMatchObject({
+      state: "CANCELLED",
+      completion_code: "claim_cancelled",
+      claim_token: null,
+      evidence_epoch: first.evidenceEpoch,
+      request_epoch: first.requestEpoch,
+      ci_fingerprint: first.ciFingerprint,
+    });
+    const retained = f.controlDb.sqlite
+      .query<{ detail_json: string }, [string]>("SELECT detail_json FROM review_runs WHERE id = ?")
+      .get(first.claimToken!)!;
+    expect(JSON.parse(retained.detail_json)).toEqual({
+      phase: "operator",
+      code: "claim_cancelled",
+      reason: "review worker shutdown",
+    });
     f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
     const finishedAt = f.controlDb.sqlite
       .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
@@ -491,150 +898,32 @@ test("worker shutdown replays the same active request automatically as attempt t
     const discoveryTime = f.controlDb.sqlite.query(
       "UPDATE discovery_health SET last_success_at = ? WHERE repository_id = ? AND component = 'completed_reviews'",
     );
-    // Equal wall-clock milliseconds cannot prove discovery followed cancellation.
-    discoveryTime.run(finishedAt, repository.id);
-    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
+    // Even fresher discovery and the same active request do not authorize another analysis.
     discoveryTime.run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
-    const restarted = Promise.withResolvers<ReviewJob>();
+    claim.mockClear();
     stop = startReviewWorkerLifecycle(f.worker, {
-      executeReview: async (job) => {
-        restarted.resolve(job);
+      executeReview: async () => {
+        executions += 1;
         return { verdict: "APPROVED", detail: {} };
       },
+      reviewPollIntervalMs: 2,
     });
-    const second = await barrier(restarted.promise);
+    await stop.startupReady;
+    await until(() => claim.mock.calls.length >= 4);
     await stop();
-    expect(second).toMatchObject({
-      id: queued.id,
-      headSha: first.headSha,
-      baseSha: first.baseSha,
-      evidenceEpoch: first.evidenceEpoch,
-      requestEpoch: first.requestEpoch,
-      ciFingerprint: first.ciFingerprint,
-      reviewConfigId: first.reviewConfigId,
-    });
-    expect(second.claimToken).not.toBe(first.claimToken);
-    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE id = ?").get(second.claimToken!)).toEqual({
-      attempt: 2,
-    });
+    expect(executions).toBe(1);
+    expect(f.control.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(cancelledJob);
+    expect(f.controlDb.sqlite.query("SELECT attempt FROM review_runs WHERE job_id = ?").all(queued.id)).toEqual([
+      { attempt: 1 },
+    ]);
     expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(first.claimToken!)).toEqual(
       cancelledRun,
     );
-    expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
   } finally {
     execution.resolve({ verdict: "APPROVED", detail: {} });
     await stop();
-    f.controlDb.close();
-    f.workerDb.close();
-    rmSync(f.directory, { recursive: true, force: true });
-  }
-});
-
-test.each([
-  "missing request",
-  "cleared request",
-  "new request epoch",
-  "changed head",
-  "running CI",
-  "failed CI",
-  "disabled repository",
-  "generic cancellation",
-  "malformed detail",
-  "different outcome",
-  "newer run",
-  "changed CI fingerprint",
-  "revoked CI fingerprint",
-  "missing CI fingerprint",
-  "queued sibling",
-  "running sibling",
-])("shutdown replay refuses %s without changing history", (blocker) => {
-  const f = fixture();
-  try {
-    f.control.upsertReviewRequest({
-      repositoryId: repository.id,
-      pullRequestNumber: 5338,
-      headSha: "a".repeat(40),
-      requestedAt: "2026-09-01T00:00:00.000Z",
-      source: "poll",
-    });
-    const job = enqueue(f.control, 5338);
-    const claimed = f.control.claimNextReviewJob()!;
-    const detail = { phase: "operator", code: "claim_cancelled", reason: "review worker shutdown" } as const;
-    f.control.cancelReviewJob(job.id, claimed.claimToken!, "claim_cancelled", detail, {
-      kind: "claim_cancelled",
-      code: "claim_cancelled",
-      detail,
-      retry: "none",
-      phase: "operator",
-    });
-    switch (blocker) {
-      case "missing request":
-        f.controlDb.sqlite.query("DELETE FROM review_requests").run();
-        break;
-      case "cleared request":
-        f.controlDb.sqlite.query("UPDATE review_requests SET cleared_at = '2026-09-02T00:00:00.000Z'").run();
-        break;
-      case "new request epoch":
-        f.controlDb.sqlite.query("UPDATE review_requests SET request_epoch = '2026-09-02T00:00:00.000Z'").run();
-        break;
-      case "changed head":
-        f.control.recordCiSnapshot(repository.id, 5338, "d".repeat(40), "PASSED");
-        break;
-      case "running CI":
-        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "PASSED", undefined, true);
-        break;
-      case "failed CI":
-        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "FAILED");
-        break;
-      case "changed CI fingerprint":
-        f.control.recordCiSnapshot(repository.id, 5338, job.headSha, "PASSED", undefined, false, "e".repeat(64));
-        break;
-      case "revoked CI fingerprint":
-        f.controlDb.sqlite
-          .query("UPDATE review_jobs SET ci_fingerprint = ? WHERE id = ?")
-          .run(`revoked:${job.ciFingerprint}`, job.id);
-        break;
-      case "missing CI fingerprint":
-        f.controlDb.sqlite.query("UPDATE ci_snapshots SET authorization_fingerprint = NULL").run();
-        break;
-      case "disabled repository":
-        f.control.upsertRepository({ ...repository, enabled: false });
-        break;
-      case "queued sibling":
-      case "running sibling": {
-        const sibling = enqueue(f.control, 5339);
-        if (blocker === "running sibling") expect(f.control.claimNextReviewJob()?.id).toBe(sibling.id);
-        f.controlDb.sqlite
-          .query("UPDATE review_jobs SET pull_request_number = 5338, head_sha = ? WHERE id = ?")
-          .run("d".repeat(40), sibling.id);
-        break;
-      }
-      case "generic cancellation":
-        f.controlDb.sqlite
-          .query("UPDATE review_runs SET detail_json = ?")
-          .run(JSON.stringify({ reason: "review claim revoked" }));
-        break;
-      case "malformed detail":
-        f.controlDb.sqlite.query("UPDATE review_runs SET detail_json = 'not json'").run();
-        break;
-      case "different outcome":
-        f.controlDb.sqlite.query("UPDATE review_runs SET outcome_code = 'operator_stopped'").run();
-        break;
-      case "newer run":
-        f.controlDb.sqlite
-          .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, outcome_kind, outcome_code, detail_json)
-          VALUES ('newer-run', ?, 2, 'CANCELLED', ?, 'claim_cancelled', 'claim_cancelled', ?)`)
-          .run(job.id, "2026-09-02T00:00:00.000Z", JSON.stringify({ reason: "review claim revoked" }));
-        break;
-    }
-    const before = f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
-    const runs = f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id);
-    expect(f.worker.requeueWorkerShutdownReviews()).toBe(0);
-    expect(f.controlDb.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(before);
-    expect(f.controlDb.sqlite.query("SELECT * FROM review_runs WHERE job_id = ? ORDER BY attempt").all(job.id)).toEqual(
-      runs,
-    );
-  } finally {
+    claim.mockRestore();
     f.controlDb.close();
     f.workerDb.close();
     rmSync(f.directory, { recursive: true, force: true });
@@ -890,14 +1179,18 @@ test("worker periodically terminalizes an expired interrupted claim without a re
   }
 });
 
-test("immediate shutdown drains startup without claiming queued work", async () => {
+test("immediate shutdown drains startup without claiming queued work or starting publication", async () => {
   const f = fixture();
   enqueue(f.control);
   let executions = 0;
+  let publications = 0;
   const stop = startReviewWorkerLifecycle(f.worker, {
     executeReview: async () => {
       executions += 1;
       return { verdict: "APPROVED", detail: {} };
+    },
+    runPublicationCycle: async () => {
+      publications += 1;
     },
     reviewPollIntervalMs: 1,
   });
@@ -905,6 +1198,7 @@ test("immediate shutdown drains startup without claiming queued work", async () 
     await stop();
     await stop.startupReady;
     expect(executions).toBe(0);
+    expect(publications).toBe(0);
     expect(f.control.dashboardStatus().jobs).toContainEqual(expect.objectContaining({ state: "QUEUED" }));
   } finally {
     await stop();
@@ -914,10 +1208,11 @@ test("immediate shutdown drains startup without claiming queued work", async () 
   }
 });
 
-test("startup reconciliation failure cannot claim work, and shutdown drains startup", async () => {
+test("startup reconciliation failure cannot claim work or publish, and shutdown drains startup", async () => {
   const f = fixture();
   enqueue(f.control);
   let executions = 0;
+  let publications = 0;
   f.worker.reconcileExpiredLeases = () => {
     throw new Error("storage unavailable");
   };
@@ -925,6 +1220,9 @@ test("startup reconciliation failure cannot claim work, and shutdown drains star
     executeReview: async () => {
       executions += 1;
       return { verdict: "APPROVED", detail: {} };
+    },
+    runPublicationCycle: async () => {
+      publications += 1;
     },
     diagnose: () => {},
     reviewPollIntervalMs: 2,
@@ -934,6 +1232,7 @@ test("startup reconciliation failure cannot claim work, and shutdown drains star
     await expect(stop.startupReady).rejects.toThrow("storage unavailable");
     await Bun.sleep(10);
     expect(executions).toBe(0);
+    expect(publications).toBe(0);
     expect(f.control.dashboardStatus().concurrency.active).toBe(0);
     await stop();
   } finally {

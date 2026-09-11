@@ -1,0 +1,21 @@
+diff --git a/src/providers/pi-native-client.ts b/src/providers/pi-native-client.ts
+index c2d521b934b8f2c9f9f232f8f6f1fd171e8a464e..83f49c04e0dc9e041c4919109cfe3c03c01d6530 100644
+--- a/src/providers/pi-native-client.ts
++++ b/src/providers/pi-native-client.ts
+@@ -26,6 +26,7 @@ import type {
+ 	SimpleStreamOptions,
+ } from "../types";
+ import { AssistantMessageEventStream } from "../utils/event-stream";
++import { toolWireSchema } from "../utils/schema";
+ 
+ /**
+  * Fields that must not cross the wire — either non-serializable (functions,
+@@ -64,7 +65,7 @@ function buildWireContext(context: Context): Context {
+ 		tools: context.tools.map(tool => ({
+ 			name: tool.name,
+ 			description: tool.description,
+-			parameters: tool.parameters,
++			parameters: toolWireSchema(tool),
+ 			...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+ 			...(tool.customFormat !== undefined ? { customFormat: tool.customFormat } : {}),
+ 			...(tool.customWireName !== undefined ? { customWireName: tool.customWireName } : {}),

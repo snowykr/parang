@@ -1,4 +1,6 @@
 import { realpath } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { verifyReviewWorkerRuntime } from "../../scripts/stage-review-test-runtime.js";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
@@ -34,6 +36,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
   };
   shutdown.signal.addEventListener("abort", stop);
   try {
+    const verifiedRuntimeDigest = runtime
+      ? undefined
+      : verifyReviewWorkerRuntime(fileURLToPath(new URL("../../", import.meta.url))).outputTreeSha256;
     const config = await loadConfigFile(configPath);
     const databasePath = await realpath(requiredEnvironment("PARANG_DATABASE_PATH"));
     const workspaceRoot = requiredEnvironment("PARANG_WORKSPACE_ROOT");
@@ -47,7 +52,14 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const prometheus = new PrometheusMetrics();
     const metrics = new ControlPlaneMetrics(prometheus);
     createdRuntime =
-      runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));
+      runtime ??
+      (await createProductionReviewWorkerRuntime({
+        config,
+        configPath,
+        repositories,
+        metrics,
+        verifiedRuntimeDigest: verifiedRuntimeDigest!,
+      }));
     if (shutdown.signal.aborted) return;
     const workerRuntime = {
       ...createdRuntime,

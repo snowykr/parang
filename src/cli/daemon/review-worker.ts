@@ -9,6 +9,7 @@ import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
 
 export interface ReviewWorkerRuntime {
   readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
+  readonly runPublicationCycle?: () => Promise<void>;
   readonly abortReviewJob?: (jobId: string, reason: string) => void;
   readonly stopReviewRuntime?: () => Promise<void>;
   readonly isWorktreeReclaimable?: (name: string) => boolean;
@@ -73,6 +74,19 @@ export function startReviewWorkerLifecycle(
       : configuredMaxConcurrentReviews;
   };
   let pumping = false;
+  let publishing = false;
+  const publication = (): void => {
+    if (stopped || !ready || publishing || !runtime.runPublicationCycle || runtime.rateLimitGate?.isBlocked()) return;
+    publishing = true;
+    track(
+      Promise.resolve()
+        .then(() => runtime.runPublicationCycle!())
+        .catch((error) => diagnose("review-worker", error))
+        .finally(() => {
+          publishing = false;
+        }),
+    );
+  };
   const review = (): void => {
     if (stopped || !ready || pumping || runtime.rateLimitGate?.isBlocked()) return;
     pumping = true;
@@ -160,17 +174,22 @@ export function startReviewWorkerLifecycle(
   const startupReady = Promise.resolve().then(() => {
     if (stopped) return;
     reconcileLeases("startup");
-    repositories.requeueWorkerShutdownReviews();
     ready = true;
   });
   track(startupReady);
   track(
     startupReady.then(
-      () => review(),
+      () => {
+        review();
+        publication();
+      },
       () => {},
     ),
   );
-  const reviewTimer = setInterval(review, runtime.reviewPollIntervalMs ?? 1_000);
+  const reviewTimer = setInterval(() => {
+    review();
+    publication();
+  }, runtime.reviewPollIntervalMs ?? 1_000);
   const leaseReconciliationTimer = setInterval(() => reconcileLeases("poll"), leaseReconciliationIntervalMs);
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {

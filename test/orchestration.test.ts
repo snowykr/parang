@@ -249,7 +249,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
     database.close();
   }
 });
-test("a submitted GJC review completes the job without inventing a verdict", async () => {
+test("claimed publication without a durable confirmed action cannot complete a job", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -264,40 +264,35 @@ test("a submitted GJC review completes the job without inventing a verdict", asy
     });
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
     const completion = {
-      kind: "review_submitted",
-      code: "gjc_formal_review_submitted",
-      detail: { phase: "agent", code: "gjc_formal_review_submitted" },
+      kind: "completed_publication",
+      code: "publication_confirmed",
+      detail: { phase: "publication", code: "publication_confirmed" },
       retry: "none",
-      phase: "agent",
+      phase: "publication",
     } as const;
-    expect(
-      await runOneReview(repositories, async () => ({
+    await expect(
+      runOneReview(repositories, async () => ({
+        verdict: "APPROVED",
         detail: completion.detail,
         completion,
       })),
-    ).toBeTrue();
+    ).rejects.toThrow("completed publication has no exact confirmed action proof");
     expect(
       database.sqlite
         .query<{ state: string; completion_code: string | null }, [string]>(
           "SELECT state, completion_code FROM review_jobs WHERE id = ?",
         )
         .get(job.id),
-    ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
+    ).toEqual({ state: "FAILED", completion_code: "runtime_failure" });
     expect(
       database.sqlite
         .query<{ state: string; verdict: string | null }, [string]>(
           "SELECT state, verdict FROM review_runs WHERE job_id = ?",
         )
         .get(job.id),
-    ).toEqual({ state: "COMPLETED", verdict: null });
-    for (const status of ["PENDING", "PASSED"] as const) {
-      const next = processCiObservation(repositories, {
-        ...sealedObservation(repositories, status),
-        ciFingerprint: "f".repeat(64),
-      });
-      expect(next?.state).toBe("COMPLETED");
-      expect(repositories.claimNextReviewJob()).toBeNull();
-    }
+    ).toEqual({ state: "FAILED", verdict: null });
+    const next = processCiObservation(repositories, sealedObservation(repositories, "PASSED"));
+    expect(next?.state).toBe("FAILED");
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();

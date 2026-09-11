@@ -29,5 +29,9 @@
     "@gajae-code/ai": "0.16.0",
     "@gajae-code/coding-agent": "0.16.0",
     "@gajae-code/utils": "0.16.0"
+  },
+  "patchedDependencies": {
+    "@gajae-code/coding-agent@0.16.0": "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
+    "@gajae-code/ai@0.16.0": "patches/@gajae-code%2Fai@0.16.0.patch"
   }
 }

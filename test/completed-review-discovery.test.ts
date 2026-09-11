@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -21,6 +21,12 @@ const repository = {
 const config = { providers: { github: {} }, repositories: [repository] };
 const reviewAt = "2026-08-20T00:01:00.000Z";
 const requestAt = "2026-08-19T00:01:00.000Z";
+
+function forbiddenAnalysis() {
+  return mock(async () => {
+    throw new Error("Completed-review discovery must not launch quality analysis");
+  });
+}
 
 function pullRequest(number: number, state: string, headRefOid = head(String(number % 10))): PullRequestData {
   return {
@@ -161,19 +167,19 @@ test("completed-review discovery is open-only except for exact-SHA merged withou
       [7, [head("7")]],
       [9, [head("9")]],
     ]);
+    const runQualityReview = forbiddenAnalysis();
     const runtime = await createProductionControlRuntime({
       config,
       repositories,
       environment: { PARANG_GITHUB_USER_TOKEN: "test-token", PARANG_WORKSPACE_ROOT: "/tmp/parang-discovery-test" },
       seams: {
         gateway: gatewayFor(pullRequests, reviews, commits),
-        runReviewSession: async () => {
-          throw new Error("discovery test must not launch review sessions");
-        },
+        runQualityReview,
       },
     });
 
     const observations = await runtime.discoverCompletedReviews?.(repository);
+    expect(runQualityReview).not.toHaveBeenCalled();
     expect(observations).toEqual(
       expect.arrayContaining([
         {
@@ -274,6 +280,7 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
     repositories.upsertRepository(repository);
     const pullRequests = new Map<number, PullRequestData>([[11, pullRequest(11, "OPEN", head("1"))]]);
     const reviews = new Map<number, readonly PullRequestReview[]>([[11, [review("APPROVED", head("1"))]]]);
+    const runQualityReview = forbiddenAnalysis();
     const runtime = await createProductionControlRuntime({
       config,
       repositories,
@@ -283,9 +290,7 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
       },
       seams: {
         gateway: gatewayFor(pullRequests, reviews, new Map(), new Map([[11, undefined]])),
-        runReviewSession: async () => {
-          throw new Error("discovery test must not launch review sessions");
-        },
+        runQualityReview,
       },
     });
     await expect(runtime.discoverCompletedReviews?.(repository)).resolves.toEqual(
@@ -300,6 +305,7 @@ test("consumed exact-head request remains RESOLVED without a newer request", asy
         },
       ]),
     );
+    expect(runQualityReview).not.toHaveBeenCalled();
   } finally {
     database.close();
   }
@@ -423,6 +429,7 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
     const pullRequests = new Map<number, PullRequestData>();
     for (let number = 1; number <= 100; number += 1) pullRequests.set(number, pullRequest(number, "OPEN"));
     pullRequests.set(closedNumber, pullRequest(closedNumber, "CLOSED", closedHead));
+    const runQualityReview = forbiddenAnalysis();
     const runtime = await createProductionControlRuntime({
       config,
       repositories,
@@ -432,9 +439,7 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
       },
       seams: {
         gateway: gatewayFor(pullRequests, new Map()),
-        runReviewSession: async () => {
-          throw new Error("discovery test must not launch review sessions");
-        },
+        runQualityReview,
       },
     });
 
@@ -449,6 +454,7 @@ test("retained completed reviews are revalidated before the open-PR discovery ca
         },
       ]),
     );
+    expect(runQualityReview).not.toHaveBeenCalled();
   } finally {
     database.close();
   }

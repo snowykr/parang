@@ -28,7 +28,7 @@ Parang keeps that operational state in SQLite. It checks GitHub publication evid
 | Capability | What it does |
 | :--- | :--- |
 | **Request to publication** | Observes review requests, PR heads, and CI, then queues eligible work. |
-| **Multi-perspective GJC review** | Subagents cover five review axes; GJC synthesizes and publishes one consolidated review. |
+| **Multi-perspective GJC review** | One native GJC main session coordinates reviewers, a separate omission sweep, and independent candidate verification; Parang publishes the sealed result. |
 | **Commit-bound decisions** | Validates requests, policy, CI, and publication against the relevant head. Stale observations do not authorize new work. |
 | **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Restarting one does not require restarting the other. |
 | **Operator controls** | Stop, explicit Retry, priorities, concurrency adjustments, and hiding completed or stopped cards. |
@@ -45,7 +45,9 @@ flowchart LR
     CP <--> DB[(SQLite · WAL)]
     DB <--> WK[Review worker]
     WK --> GJC[GJC · Review and synthesis]
-    GJC --> RV[GitHub native review]
+    GJC --> SEAL[Validated sealed result]
+    SEAL --> PUB[Parang host publisher]
+    PUB --> RV[GitHub native review]
     RV --> CP
     CP --> OUT[Dashboard · Metrics · Notifications]
 ```
@@ -53,13 +55,13 @@ flowchart LR
 | Process | Responsibilities | Command |
 | :--- | :--- | :--- |
 | **Control plane** | PR, CI, and publication observation; admission; dashboard; ingress; notifications | `bun run cli -- daemon` |
-| **Review worker** | Durable claims, GJC execution, heartbeats, and workspace cleanup | `bun run cli -- review-worker` |
+| **Review worker** | Durable claims, native GJC analysis, host-only publication, heartbeats, and cleanup | `bun run cli -- review-worker` from a verified staged release |
 
 Both processes share the database and configuration. Run one control plane and one worker per database. A file lock rejects a second worker.
 
 ### Review coverage
 
-The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.
+The production [review prompt](src/runtime/gjc-quality-review-prompt.txt) covers the following concerns through native task delegation, not a fixed five-worker layout. These are coverage requirements, not finding quotas: it asks for **real defects supported by evidence**, not a complaint for every category.
 
 | Axis | What it examines |
 | :--- | :--- |
@@ -68,6 +70,10 @@ The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes.
 | **Security & Trust** | Authentication, authorization, secrets, and input or execution boundaries |
 | **Verification & CI** | Meaningful tests, edge cases, and CI for the reviewed head |
 | **Context & Platform** | Integration with the surrounding system, deployment, and platform assumptions |
+
+Every review requires initial scope coverage and a **separate omission sweep covering the entire scope**, even when no candidate defects were found. Every reportable candidate version needs an explicitly assigned verifier distinct from its discoverer. One native main session preserves evidence, counterevidence, dispositions, and append-only revisions; it does not replace the native task, recovery, or IRC lifecycle.
+
+Analysis uses a frozen corpus of full relevant code, head/base/merge-base history, consumers, and exact-head CI evidence. It is static: reviewers cannot execute PR code, tests, builds, hooks, or arbitrary commands. Missing evidence, failed work, invalid results, or incomplete cleanup do not become a clean review: **nothing is published**.
 
 ### Publication mode is selected before execution
 
@@ -78,7 +84,11 @@ The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes.
 | Another author's PR without a current review request to the viewer | A `COMMENT` review with a textual verdict |
 | The viewer's own PR with `commentOnSelfReview = false` | Self-review publication is not allowed |
 
-Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary issue comment. GJC is the sole publisher; Parang does not post a separate fallback comment. If request metadata cannot be verified, the runtime does not guess a publication mode.
+Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary issue comment. **Parang's host publisher alone** submits to GitHub's `/pulls/{number}/reviews` endpoint with the exact `commit_id`. The GJC main session and every child have neither publisher credentials nor publication tools; there is no fallback issue comment. If request metadata cannot be verified, the runtime does not guess a publication mode.
+
+Initial production admission is immutable: it binds the claim, head/base, request and description evidence, policy/CI, authenticated viewer, publication mode, model profile, prompt, and verified runtime identity. Sealing cannot add or replace that authority. Before and after the publication fence, recovery can only handle the same sealed body under its original authority. An uncertain POST permits read-only reconciliation, not another analysis run or a blind repost.
+
+This describes the production contract wired into the source, **not confirmation that an existing installation has deployed it**. The isolated no-post CLI remains a separate evaluation entrypoint; passing tests establishes neither review-accuracy gains nor completion of a live rollout or PR pilot.
 
 ## Getting started
 
@@ -93,10 +103,12 @@ The walkthrough below starts with no repositories configured, so you can open th
 - **Linux x86-64 / glibc** — the current native process implementation uses `/lib/x86_64-linux-gnu/libc.so.6`. CI runs on Ubuntu 24.04.
 - **Bun 1.3.14** — the version pinned in CI.
 - **Git and GitHub CLI (`gh`)**
+- **Bubblewrap (`bwrap`)** with working unprivileged namespace isolation for the confined analysis child
 - A **GitHub user token** that can access the target repositories and publish reviews
-- A **dedicated GJC state directory** with provider credentials and the selected model preset configured
+- A **private, service-owned `models.yml`** with explicit provider definitions, model credentials, and all review-role mappings
+- A **verified staged worker bundle**, including the supported pinned SDK patches
 
-The GJC executable is included as a project dependency. Follow the [GJC documentation](https://github.com/Yeachan-Heo/gajae-code#readme) for model authentication and preset setup. GitHub authentication and model-provider authentication are separate.
+The native GJC SDK is included as a project dependency. Production does not launch a credentialed GJC CLI or use ambient interactive GJC authentication. GitHub and model-provider credentials stay on the Parang host, separate from the confined main session and children. See the [credential contract](docs/rollout-runbook.md#credentials).
 
 ### 1. Install
 
@@ -105,6 +117,8 @@ git clone https://github.com/snowykr/parang.git
 cd parang
 bun install --frozen-lockfile --ignore-scripts
 ```
+
+Use a fresh, independent checkout for installation. Never run a dependency install or patch the source dependency tree while a GJC session or service is using it. Worker staging below copies dependencies into a separate directory and applies only supported, verified patches there.
 
 ### 2. Create the service configuration
 
@@ -129,7 +143,7 @@ Dashboard repository settings are stored durably in the database; you do not nee
 
 ### 3. Set up credentials and the environment
 
-Apply the same environment in **both execution terminals**. For production, use a dedicated service account and a protected environment file.
+Apply the service environment in **both Parang execution terminals**, never to an interactive GJC session. For production, use a dedicated service account and a protected environment file. Only the worker host needs model-provider credentials.
 
 ```bash
 export PARANG_CONFIG_PATH="$HOME/.config/parang/config.toml"
@@ -151,13 +165,9 @@ printf '\n'
 export PARANG_DASHBOARD_PASSWORD
 ```
 
-Before starting the worker, use the following command to configure model authentication and presets **in that dedicated directory**. When `[gjc]` is omitted, the default preset is `review-luna`.
+Before starting the worker, create `$PARANG_GJC_AGENT_DIR/models.yml` as a service-owned regular file with mode `0600`, inside the `0700` directory. Do not use symlinks or hard links. Define the selected providers and exact model selectors, with explicit mappings for **`default`, `executor`, `architect`, `planner`, and `critic`**. Providers requiring authentication need explicit model-only `apiKey` values or `apiKeyEnv` references whose values are available to the worker host. Executable credential commands, ambient OAuth/login state, publisher-token references, and implicit role/model selection are not supported. Do not commit this file or copy it into a staged bundle.
 
-```bash
-GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
-```
-
-To select another preset, add this table to your configuration. The name must match a preset actually configured in the dedicated GJC directory.
+When `[gjc]` is omitted, the selected profile name is `review-luna`; its complete definition must still exist in `models.yml`. To select another profile, add this table to your configuration:
 
 ```toml
 [gjc]
@@ -175,12 +185,17 @@ bun run cli -- daemon
 
 Open **<http://127.0.0.1:8787/dashboard>** and sign in with `operator` and the dashboard password you set above. On a fresh instance, the board and repository list are empty. Both dashboard credentials must be nonempty to enable the dashboard.
 
-After confirming that the dashboard loads, start the worker in a second terminal with the same environment. Leave both processes running:
+After confirming that the dashboard loads, stage and start the worker in a second Parang terminal with the same service environment. Run the staging command from the source checkout; it creates a separate manifest-bound release without installing into the source dependency tree:
 
 ```bash
-# Terminal B — model execution
-bun run cli -- review-worker
+# Terminal B — verified worker staging, then model execution and host publication
+PARANG_SOURCE_ROOT="$PWD" PARANG_BUN_SOURCE="$(command -v bun)" \
+  sh systemd/user/parang-stage-runtime worker
+"$HOME/.local/share/parang/runtime/worker/current/bin/bun" run \
+  --cwd "$HOME/.local/share/parang/runtime/worker/current/app" src/cli/bin.ts review-worker
 ```
+
+Leave both processes running. The worker verifies its complete staged inventory and SDK patches **before opening the database**. An unstaged source checkout is not a production worker bundle. Keep each release at its verified realpath; do not copy or rename it after verification. See the [runbook](docs/rollout-runbook.md#verified-worker-bundle) for system-service staging and rollback.
 
 The address above is local to the Parang host. For remote access, use an authenticated HTTPS reverse proxy or a deliberately restricted private-network setup; do not expose the administrative interface without protection. See [Operations](#operations).
 
@@ -239,11 +254,15 @@ CLI manual admission checks `requirePassedCi`; it is not identical to the dashbo
 **1. Stop and Hide are different.**\
 Stop is durable PR-scoped state that blocks automatic execution. Restarts, new commits, and CI changes do not release it. Hide only removes the card; the stop and review history remain intact. Only an explicit Retry validates fresh evidence and releases the Stop.
 
+Failed executions with `runtime_failure` also expose **Retry** when no newer execution or publication blocks them. Retry rechecks GitHub, the current head, policy and CI, then queues a fresh manual attempt while preserving the failed run. Existing or uncertain publication prevents a retry; failures are never automatically replayed.
+
 **2. Changing the model preset does not require a worker restart.**\
 The worker rereads `gjc.preset` when an execution starts. Queued jobs use the new value; running jobs keep the value captured at launch. Replace the configuration file atomically. This behavior is limited to the preset, not a hot reload of the entire configuration.
 
 **3. A heartbeat is not a progress report.**\
-Sessions have a default 30-minute execution limit. While a session runs, PR state and review publication are checked every minute by default. Closed or merged PRs are not retried. Timeouts and verified worker shutdowns have narrowly qualified retry paths; generic failures and uncertain publication are not blindly replayed. Actual termination time depends on cancellation handling and remote API responses.
+Each analysis has **60 minutes from the original claim**, including preparation, native recovery, at most two meaning-preserving format repairs across the whole run, and cleanup. Native revisions are append-only and never reset the deadline or repair budget. Deadline expiry and worker shutdown do not automatically replay analysis. A later eligible operator Retry is a new attempt; publication-only recovery retains the already sealed body, and uncertain publication allows only read-only reconciliation.
+
+Private analysis, production-admission, final-result, and comparison-report artifacts have a **30-day retention period**; artifact expiry is independent of checkout cleanup. Public status exposes safe identifiers and outcomes, not raw analysis, evidence, model configuration, or credentials.
 
 **4. The dashboard is an administrative interface.**\
 Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=true` removes Basic authentication. In this mode, **restrict listener binding and network access yourself**. Review execution handles untrusted code and model inputs, so isolate the host and account accordingly.
@@ -268,7 +287,7 @@ systemctl --user enable --now parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
-Do not run foreground processes and services for the same roles simultaneously. The control plane and worker are staged into separate runtime directories.
+Do not run foreground processes and services for the same roles simultaneously. The control plane and worker are staged into separate runtime directories. Worker staging calls `stageReviewWorkerRuntime` and `verifyReviewWorkerRuntime`, records its inventory/patch receipt, and atomically updates `current` to a verified stable release while retaining previous releases for rollback. It does not install dependencies into the source checkout. A service restart interrupts active analyses; it is not an analysis-retry command.
 
 ```bash
 systemctl --user restart parang.service               # Restart only the web interface and observation

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 77;
+export const SCHEMA_VERSION = 81;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2696,6 +2696,282 @@ INSERT INTO dashboard_settings_v77 (id, max_concurrent_reviews, updated_at)
   SELECT id, max_concurrent_reviews, updated_at FROM dashboard_settings;
 DROP TABLE dashboard_settings;
 ALTER TABLE dashboard_settings_v77 RENAME TO dashboard_settings;
+`,
+  },
+  {
+    version: 78,
+    sql: `
+CREATE TABLE review_quality_runs (
+  run_id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL CHECK (mode IN ('baseline', 'improved')),
+  status TEXT NOT NULL CHECK (status IN ('RUNNING', 'SEALED_NO_POST', 'FAILED', 'CANCELLED', 'INCOMPLETE')),
+  started_at INTEGER NOT NULL,
+  deadline_at INTEGER NOT NULL CHECK (deadline_at = started_at + 3600000),
+  terminal_at INTEGER,
+  purge_after INTEGER,
+  purged_at INTEGER,
+  retry_of TEXT REFERENCES review_quality_runs(run_id),
+  snapshot_json TEXT,
+  snapshot_digest TEXT NOT NULL,
+  root_agent_id TEXT,
+  root_session_id TEXT,
+  basis_sequence INTEGER NOT NULL DEFAULT 0,
+  basis_digest TEXT NOT NULL,
+  record_count INTEGER NOT NULL DEFAULT 0 CHECK (record_count BETWEEN 0 AND 8192),
+  record_bytes INTEGER NOT NULL DEFAULT 0 CHECK (record_bytes BETWEEN 0 AND 67108864),
+  lineage_bytes INTEGER NOT NULL DEFAULT 0 CHECK (lineage_bytes BETWEEN 0 AND 67108864),
+  repair_count INTEGER NOT NULL DEFAULT 0 CHECK (repair_count BETWEEN 0 AND 2),
+  current_attempt_id TEXT,
+  reason TEXT,
+  usage_json TEXT,
+  result_digest TEXT,
+  CHECK ((status = 'RUNNING' AND terminal_at IS NULL AND purge_after IS NULL) OR
+    (status <> 'RUNNING' AND terminal_at IS NOT NULL AND purge_after = terminal_at + 2592000000))
+);
+CREATE INDEX review_quality_runs_retention ON review_quality_runs(purge_after) WHERE purged_at IS NULL;
+CREATE TABLE review_quality_records (
+  run_id TEXT NOT NULL REFERENCES review_quality_runs(run_id),
+  sequence INTEGER NOT NULL CHECK (sequence BETWEEN 1 AND 8192),
+  agent_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  task_depth INTEGER NOT NULL CHECK (task_depth >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('evidence', 'final', 'control')),
+  payload_json TEXT NOT NULL,
+  native_lineage_json TEXT,
+  digest TEXT NOT NULL,
+  bytes INTEGER NOT NULL CHECK (bytes BETWEEN 1 AND 8388608),
+  quality_id TEXT,
+  quality_json TEXT,
+  PRIMARY KEY (run_id, sequence),
+  UNIQUE (run_id, session_id, tool_call_id),
+  UNIQUE (run_id, quality_id)
+);
+CREATE TABLE review_quality_attempts (
+  run_id TEXT NOT NULL REFERENCES review_quality_runs(run_id),
+  attempt_id TEXT NOT NULL,
+  revision_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('initial', 'format_repair', 'native_revision')),
+  state TEXT NOT NULL CHECK (state IN ('issued', 'provisional', 'rejected', 'invalidated', 'sealed')),
+  issued_at INTEGER NOT NULL,
+  basis_sequence INTEGER NOT NULL,
+  permit_json TEXT NOT NULL,
+  control_sequence INTEGER,
+  final_sequence INTEGER,
+  receipt_json TEXT,
+  errors_json TEXT,
+  PRIMARY KEY (run_id, attempt_id),
+  UNIQUE (run_id, control_sequence),
+  FOREIGN KEY (run_id, control_sequence) REFERENCES review_quality_records(run_id, sequence),
+  FOREIGN KEY (run_id, final_sequence) REFERENCES review_quality_records(run_id, sequence)
+);
+CREATE TABLE review_quality_results (
+  run_id TEXT PRIMARY KEY REFERENCES review_quality_runs(run_id),
+  attempt_id TEXT NOT NULL,
+  sealed_at INTEGER NOT NULL,
+  final_json TEXT NOT NULL,
+  native_completion_json TEXT NOT NULL,
+  body TEXT NOT NULL,
+  body_digest TEXT NOT NULL,
+  displayed_finding_ids_json TEXT NOT NULL,
+  source_candidate_ids_json TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  FOREIGN KEY (run_id, attempt_id) REFERENCES review_quality_attempts(run_id, attempt_id)
+);
+CREATE TRIGGER review_quality_records_immutable BEFORE UPDATE ON review_quality_records
+BEGIN SELECT RAISE(ABORT, 'Review quality records are immutable'); END;
+CREATE TRIGGER review_quality_results_immutable BEFORE UPDATE ON review_quality_results
+BEGIN SELECT RAISE(ABORT, 'Review quality results are immutable'); END;
+CREATE TRIGGER review_quality_records_retained BEFORE DELETE ON review_quality_records
+WHEN (SELECT purged_at FROM review_quality_runs WHERE run_id = OLD.run_id) IS NULL
+BEGIN SELECT RAISE(ABORT, 'Review quality records require terminal retention expiry'); END;
+CREATE TRIGGER review_quality_results_retained BEFORE DELETE ON review_quality_results
+WHEN (SELECT purged_at FROM review_quality_runs WHERE run_id = OLD.run_id) IS NULL
+BEGIN SELECT RAISE(ABORT, 'Review quality results require terminal retention expiry'); END;
+`,
+  },
+  {
+    version: 79,
+    sql: `
+ALTER TABLE review_quality_runs ADD COLUMN production_admission_digest TEXT
+  CHECK (production_admission_digest IS NULL OR
+    (length(production_admission_digest) = 64 AND production_admission_digest NOT GLOB '*[^0-9a-f]*'));
+CREATE TRIGGER review_quality_run_purpose_immutable BEFORE UPDATE OF production_admission_digest ON review_quality_runs
+WHEN NEW.production_admission_digest IS NOT OLD.production_admission_digest
+BEGIN SELECT RAISE(ABORT, 'Quality run admission purpose is immutable'); END;
+CREATE TABLE review_quality_production_admissions (
+  quality_run_id TEXT PRIMARY KEY REFERENCES review_quality_runs(run_id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL,
+  job_claim_token TEXT NOT NULL UNIQUE,
+  evidence_epoch TEXT NOT NULL,
+  snapshot_digest TEXT NOT NULL,
+  admission_digest TEXT NOT NULL,
+  admission_json TEXT,
+  admitted_at INTEGER NOT NULL,
+  purged_at INTEGER,
+  CHECK ((purged_at IS NULL AND admission_json IS NOT NULL) OR (purged_at IS NOT NULL AND admission_json IS NULL))
+);
+CREATE INDEX review_quality_production_admissions_job ON review_quality_production_admissions(job_id, evidence_epoch);
+CREATE TRIGGER review_quality_admission_initial_only BEFORE INSERT ON review_quality_production_admissions
+WHEN NOT EXISTS (SELECT 1 FROM review_quality_runs run WHERE run.run_id = NEW.quality_run_id
+  AND run.mode = 'improved' AND run.status = 'RUNNING' AND run.purged_at IS NULL
+  AND run.production_admission_digest = NEW.admission_digest AND run.snapshot_digest = NEW.snapshot_digest)
+BEGIN SELECT RAISE(ABORT, 'Production admission requires an initially bound improved run'); END;
+CREATE TRIGGER review_quality_admission_immutable BEFORE UPDATE ON review_quality_production_admissions
+WHEN NEW.quality_run_id <> OLD.quality_run_id OR NEW.job_id <> OLD.job_id
+  OR NEW.job_claim_token <> OLD.job_claim_token OR NEW.evidence_epoch <> OLD.evidence_epoch
+  OR NEW.snapshot_digest <> OLD.snapshot_digest OR NEW.admission_digest <> OLD.admission_digest
+  OR NEW.admitted_at <> OLD.admitted_at OR OLD.purged_at IS NOT NULL
+  OR NEW.admission_json IS NOT NULL OR NEW.purged_at IS NULL
+  OR NOT EXISTS (SELECT 1 FROM review_quality_runs run WHERE run.run_id = OLD.quality_run_id
+    AND run.status <> 'RUNNING' AND run.purged_at = NEW.purged_at AND run.purge_after <= NEW.purged_at)
+BEGIN SELECT RAISE(ABORT, 'Production admission is immutable except terminal retention purge'); END;
+CREATE TRIGGER review_quality_admission_tombstone BEFORE DELETE ON review_quality_production_admissions
+BEGIN SELECT RAISE(ABORT, 'Production admission claim tombstones must be retained'); END;
+`,
+  },
+  {
+    version: 80,
+    sql: `
+DROP TRIGGER review_publication_intents_v51_channel_provenance;
+DROP TRIGGER action_reservations_v51_require_native_provenance;
+DROP TRIGGER action_reservations_v49_monotonic;
+DROP INDEX action_reservations_reconciliation;
+DROP INDEX action_reservations_owner;
+ALTER TABLE review_unfenced_publication_recoveries_v1 RENAME TO review_unfenced_publication_recoveries_before_quality;
+ALTER TABLE action_reservations RENAME TO action_reservations_before_quality;
+CREATE TABLE action_reservations (
+  id TEXT PRIMARY KEY, publication_intent_id TEXT NOT NULL UNIQUE, identity_digest TEXT NOT NULL UNIQUE CHECK (length(identity_digest) = 64 AND identity_digest NOT GLOB '*[^0-9a-f]*'),
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE, pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0), head_sha TEXT NOT NULL, action_key TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PENDING','DEFERRED','RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT','RELEASED')),
+  publication_target TEXT CHECK (publication_target IS NULL OR publication_target IN ('formal_review','comment_review','pr_comment')), claim_token TEXT, reserved_at TEXT, post_fenced_at TEXT, confirmed_at TEXT, absent_at TEXT, released_at TEXT, heartbeat_at TEXT, lease_expires_at TEXT,
+  owner_job_id TEXT REFERENCES review_jobs(id) ON DELETE SET NULL, owner_job_epoch TEXT CHECK (owner_job_epoch IS NULL OR (length(owner_job_epoch) = 64 AND owner_job_epoch NOT GLOB '*[^0-9a-f]*')), owner_claim_token TEXT, reconciliation_token TEXT UNIQUE, reconciliation_lease_expires_at TEXT, detail_json TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(repository_id, pull_request_number, head_sha, action_key), FOREIGN KEY (publication_intent_id, identity_digest, action_key) REFERENCES review_publication_intents(id, identity_digest, action_key) ON DELETE RESTRICT,
+  CHECK ((state IN ('PENDING','DEFERRED','RESERVED','RELEASED') AND publication_target IS NULL) OR (state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') AND publication_target IS NOT NULL))
+);
+INSERT INTO action_reservations SELECT * FROM action_reservations_before_quality;
+DROP TABLE action_reservations_before_quality;
+CREATE TABLE review_unfenced_publication_recoveries_v1 (
+  action_id TEXT PRIMARY KEY REFERENCES action_reservations(id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE CASCADE,
+  attempted_at TEXT NOT NULL
+);
+INSERT INTO review_unfenced_publication_recoveries_v1 SELECT * FROM review_unfenced_publication_recoveries_before_quality;
+DROP TABLE review_unfenced_publication_recoveries_before_quality;
+CREATE INDEX action_reservations_reconciliation ON action_reservations(state, reconciliation_lease_expires_at, updated_at);
+CREATE INDEX action_reservations_owner ON action_reservations(owner_job_id, owner_job_epoch, state);
+CREATE TRIGGER action_reservations_quality_no_issue_insert BEFORE INSERT ON action_reservations
+WHEN NEW.publication_target = 'pr_comment'
+BEGIN SELECT RAISE(ABORT, 'Issue comment mutation is obsolete'); END;
+CREATE TRIGGER action_reservations_quality_no_issue_update BEFORE UPDATE OF publication_target ON action_reservations
+WHEN NEW.publication_target = 'pr_comment' AND OLD.publication_target IS NOT NEW.publication_target
+BEGIN SELECT RAISE(ABORT, 'Issue comment mutation is obsolete'); END;
+CREATE TRIGGER action_reservations_v49_monotonic BEFORE UPDATE ON action_reservations
+WHEN NEW.publication_intent_id <> OLD.publication_intent_id OR NEW.identity_digest <> OLD.identity_digest OR NEW.repository_id <> OLD.repository_id OR NEW.pull_request_number <> OLD.pull_request_number OR NEW.head_sha <> OLD.head_sha OR NEW.action_key <> OLD.action_key
+ OR (OLD.state NOT IN ('PENDING','DEFERRED') AND OLD.owner_job_id IS NOT NULL AND (NEW.owner_job_id IS NOT OLD.owner_job_id OR NEW.owner_job_epoch IS NOT OLD.owner_job_epoch OR NEW.owner_claim_token IS NOT OLD.owner_claim_token))
+ OR (OLD.publication_target IS NOT NULL AND NEW.publication_target IS NOT OLD.publication_target)
+ OR (OLD.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') AND NEW.state IN ('PENDING','DEFERRED','RESERVED'))
+ OR (OLD.state IN ('CONFIRMED','ABSENT','RELEASED') AND NEW.state <> OLD.state)
+BEGIN SELECT RAISE(ABORT, 'Publication action is monotonic'); END;
+CREATE TRIGGER review_publication_intents_quality_source_only BEFORE INSERT ON review_publication_intents
+WHEN NEW.source_tree_id IS NOT NULL OR NEW.source_snapshot_digest IS NOT NULL OR NEW.accepted_synthesis_digest IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'Tree publication authority is obsolete'); END;
+CREATE TABLE review_quality_publication_sources (
+  publication_intent_id TEXT PRIMARY KEY REFERENCES review_publication_intents(id) ON DELETE RESTRICT,
+  quality_run_id TEXT NOT NULL REFERENCES review_quality_runs(run_id) ON DELETE RESTRICT,
+  seal_digest TEXT NOT NULL, admission_digest TEXT NOT NULL, body_digest TEXT NOT NULL,
+  target TEXT NOT NULL CHECK (target IN ('formal_review','comment_review')),
+  comment_reason TEXT CHECK (comment_reason IN ('self_authored','not_requested')),
+  viewer_login TEXT NOT NULL, source_json TEXT CHECK (source_json IS NULL OR json_valid(source_json)), created_at TEXT NOT NULL, purged_at INTEGER,
+  CHECK ((purged_at IS NULL AND source_json IS NOT NULL) OR (purged_at IS NOT NULL AND source_json IS NULL)),
+  CHECK ((target = 'comment_review') = (comment_reason IS NOT NULL))
+);
+CREATE TRIGGER review_quality_publication_source_insert BEFORE INSERT ON review_quality_publication_sources
+WHEN NOT EXISTS (SELECT 1 FROM review_publication_intents intent
+ JOIN review_quality_runs run ON run.run_id = NEW.quality_run_id AND run.status = 'SEALED_NO_POST'
+ JOIN review_quality_results result ON result.run_id = run.run_id
+ JOIN review_quality_production_admissions admission ON admission.quality_run_id = run.run_id
+ WHERE intent.id = NEW.publication_intent_id AND intent.channel = 'review'
+ AND result.digest = NEW.seal_digest AND run.production_admission_digest = NEW.admission_digest
+ AND admission.admission_digest = NEW.admission_digest AND admission.purged_at IS NULL
+ AND intent.body_digest = NEW.body_digest
+ AND json_extract(admission.admission_json, '$.publicationTarget') = NEW.target
+ AND json_extract(admission.admission_json, '$.admittedViewerLogin') = NEW.viewer_login
+ AND json_extract(admission.admission_json, '$.commentReason') IS NEW.comment_reason)
+BEGIN SELECT RAISE(ABORT, 'Publication source requires sealed production quality authority'); END;
+CREATE TRIGGER review_quality_publication_source_no_update BEFORE UPDATE ON review_quality_publication_sources
+WHEN NEW.publication_intent_id <> OLD.publication_intent_id OR NEW.quality_run_id <> OLD.quality_run_id
+ OR NEW.seal_digest <> OLD.seal_digest OR NEW.admission_digest <> OLD.admission_digest OR NEW.body_digest <> OLD.body_digest
+ OR NEW.target <> OLD.target OR NEW.comment_reason IS NOT OLD.comment_reason OR NEW.viewer_login <> OLD.viewer_login
+ OR NEW.created_at <> OLD.created_at OR OLD.purged_at IS NOT NULL OR NEW.source_json IS NOT NULL OR NEW.purged_at IS NULL
+ OR NOT EXISTS (SELECT 1 FROM review_quality_runs run WHERE run.run_id = OLD.quality_run_id AND run.status <> 'RUNNING'
+   AND run.purge_after <= NEW.purged_at)
+BEGIN SELECT RAISE(ABORT, 'Quality publication source is immutable'); END;
+CREATE TRIGGER review_quality_publication_source_no_delete BEFORE DELETE ON review_quality_publication_sources
+BEGIN SELECT RAISE(ABORT, 'Quality publication source is immutable'); END;
+CREATE TRIGGER action_reservations_quality_require_source BEFORE UPDATE OF state ON action_reservations
+WHEN NEW.state IN ('RESERVED','POST_FENCED') AND EXISTS (
+ SELECT 1 FROM review_publication_intents intent WHERE intent.id = NEW.publication_intent_id AND intent.channel = 'review')
+ AND NOT EXISTS (SELECT 1 FROM review_quality_publication_sources source WHERE source.publication_intent_id = NEW.publication_intent_id AND source.purged_at IS NULL)
+BEGIN SELECT RAISE(ABORT, 'Publication requires immutable quality source'); END;
+ALTER TABLE review_publication_intents ADD COLUMN quality_purged_at INTEGER;
+DROP TRIGGER review_publication_intents_v49_immutable;
+CREATE TRIGGER review_publication_intents_v49_immutable BEFORE UPDATE ON review_publication_intents
+WHEN NEW.identity_digest <> OLD.identity_digest OR NEW.channel <> OLD.channel OR NEW.repository_id <> OLD.repository_id OR NEW.pull_request_number <> OLD.pull_request_number OR NEW.head_sha <> OLD.head_sha OR NEW.base_sha <> OLD.base_sha OR NEW.verdict <> OLD.verdict OR NEW.evidence_epoch <> OLD.evidence_epoch
+ OR NEW.request_epoch IS NOT OLD.request_epoch OR NEW.ci_fingerprint IS NOT OLD.ci_fingerprint OR NEW.review_config_id <> OLD.review_config_id OR NEW.policy_digest <> OLD.policy_digest
+ OR NEW.observed_description_digest <> OLD.observed_description_digest OR NEW.projection_digest <> OLD.projection_digest OR NEW.description_snapshot_key <> OLD.description_snapshot_key
+ OR NEW.action_key <> OLD.action_key OR NEW.marker <> OLD.marker OR NEW.body_digest <> OLD.body_digest
+ OR NEW.source_tree_id IS NOT OLD.source_tree_id OR NEW.source_snapshot_digest IS NOT OLD.source_snapshot_digest OR NEW.accepted_synthesis_digest IS NOT OLD.accepted_synthesis_digest
+ OR ((NEW.body <> OLD.body OR NEW.quality_purged_at IS NOT OLD.quality_purged_at) AND NOT (
+   OLD.quality_purged_at IS NULL AND NEW.quality_purged_at IS NOT NULL AND NEW.body = '' AND EXISTS (
+    SELECT 1 FROM review_quality_publication_sources source JOIN review_quality_runs run ON run.run_id = source.quality_run_id
+    WHERE source.publication_intent_id = OLD.id AND source.purged_at IS NULL AND run.status <> 'RUNNING'
+      AND run.purge_after <= NEW.quality_purged_at)))
+BEGIN SELECT RAISE(ABORT, 'Publication identity is immutable except private retention expiry'); END;
+`,
+  },
+  {
+    version: 81,
+    sql: `
+CREATE TABLE review_quality_secret_omissions (
+  run_id TEXT NOT NULL REFERENCES review_quality_runs(run_id) ON DELETE RESTRICT,
+  sequence INTEGER NOT NULL CHECK (sequence BETWEEN 1 AND 8192),
+  agent_id TEXT NOT NULL CHECK (length(agent_id) BETWEEN 1 AND 256),
+  session_id TEXT NOT NULL CHECK (length(session_id) BETWEEN 1 AND 256),
+  tool_call_id TEXT NOT NULL CHECK (length(tool_call_id) BETWEEN 1 AND 256),
+  kind TEXT NOT NULL CHECK (kind IN ('evidence', 'final', 'control')),
+  payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64 AND payload_digest NOT GLOB '*[^0-9a-f]*'),
+  omissions_json TEXT NOT NULL CHECK (json_valid(omissions_json) AND length(CAST(omissions_json AS BLOB)) <= 67108864
+    AND json_type(omissions_json, '$.payloadBytes') = 'integer'
+    AND json_extract(omissions_json, '$.payloadBytes') BETWEEN 1 AND 8388608
+    AND json_type(omissions_json, '$.omissions') = 'array'
+    AND json_array_length(omissions_json, '$.omissions') BETWEEN 1 AND 8192
+    AND json_type(omissions_json, '$.omissionLimitExceeded') IN ('true', 'false')
+    AND json_type(omissions_json, '$.retainedCount') = 'integer'
+    AND json_extract(omissions_json, '$.retainedCount') = json_array_length(omissions_json, '$.omissions')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, sequence),
+  UNIQUE (run_id, session_id, tool_call_id)
+);
+CREATE TRIGGER review_quality_secret_omissions_initial BEFORE INSERT ON review_quality_secret_omissions
+WHEN NOT EXISTS (SELECT 1 FROM review_quality_runs run WHERE run.run_id = NEW.run_id
+  AND run.status = 'RUNNING' AND run.purged_at IS NULL
+  AND run.root_agent_id IS NOT NULL AND run.root_session_id IS NOT NULL
+  AND NEW.created_at >= run.started_at AND NEW.created_at < run.deadline_at
+  AND NEW.sequence = run.record_count + 1
+  AND run.record_bytes + json_extract(NEW.omissions_json, '$.payloadBytes') <= 67108864
+  AND run.record_count + (SELECT count(*) FROM review_quality_secret_omissions WHERE run_id = NEW.run_id) < 8192
+  AND (SELECT COALESCE(sum(length(CAST(omissions_json AS BLOB)) + 4096), 0) FROM review_quality_secret_omissions
+    WHERE run_id = NEW.run_id) + length(CAST(NEW.omissions_json AS BLOB)) + 4096 <= 67108864)
+  OR EXISTS (SELECT 1 FROM review_quality_records record WHERE record.run_id = NEW.run_id
+    AND (record.sequence = NEW.sequence OR (record.session_id = NEW.session_id AND record.tool_call_id = NEW.tool_call_id)))
+BEGIN SELECT RAISE(ABORT, 'Secret omission requires a bounded active native source'); END;
+CREATE TRIGGER review_quality_secret_omissions_immutable BEFORE UPDATE ON review_quality_secret_omissions
+BEGIN SELECT RAISE(ABORT, 'Review secret omissions are immutable'); END;
+CREATE TRIGGER review_quality_secret_omissions_retained BEFORE DELETE ON review_quality_secret_omissions
+WHEN NOT EXISTS (SELECT 1 FROM review_quality_runs run WHERE run.run_id = OLD.run_id
+  AND run.status <> 'RUNNING' AND run.purged_at IS NOT NULL AND run.purge_after <= run.purged_at)
+BEGIN SELECT RAISE(ABORT, 'Review secret omissions require terminal retention expiry'); END;
 `,
   },
 ];

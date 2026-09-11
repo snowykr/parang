@@ -30,11 +30,18 @@ export class ParangDatabase {
   }
 
   private migrate(): void {
-    this.sqlite.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
-    const applied = this.sqlite.query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version").all();
+    this.sqlite.exec(
+      "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+    );
+    const applied = this.sqlite
+      .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
+      .all();
     const appliedVersions = new Set(applied.map((row) => row.version));
     const expectedVersions = migrations.map((migration) => migration.version);
-    if (expectedVersions.length !== SCHEMA_VERSION || expectedVersions.some((version, index) => version !== index + 1)) {
+    if (
+      expectedVersions.length !== SCHEMA_VERSION ||
+      expectedVersions.some((version, index) => version !== index + 1)
+    ) {
       throw new Error("Schema migrations must be contiguous and match SCHEMA_VERSION");
     }
     if (applied.some((row, index) => row.version !== index + 1 || row.version > SCHEMA_VERSION)) {
@@ -42,13 +49,14 @@ export class ParangDatabase {
     }
     for (const migration of migrations) {
       if (appliedVersions.has(migration.version)) continue;
-      const rewritesSchema = migration.version === 72;
+      const rewritesSchema = migration.version === 72 || migration.version === 80;
       if (rewritesSchema) this.sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
       try {
         this.transaction(() => {
           this.sqlite.exec(migration.sql);
           if (migration.version === 49) this.sealLegacyPublicationForensics();
-          this.sqlite.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          this.sqlite
+            .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
             .run(migration.version, new Date().toISOString());
         });
       } finally {
@@ -60,7 +68,16 @@ export class ParangDatabase {
   private sealLegacyPublicationForensics(): void {
     const rows = this.sqlite
       .query<
-        { id: string; legacy_action_id: string | null; legacy_intent_id: string | null; legacy_job_id: string | null; job_snapshot_json: string | null; action_snapshot_json: string | null; intent_snapshot_json: string | null; classification: string },
+        {
+          id: string;
+          legacy_action_id: string | null;
+          legacy_intent_id: string | null;
+          legacy_job_id: string | null;
+          job_snapshot_json: string | null;
+          action_snapshot_json: string | null;
+          intent_snapshot_json: string | null;
+          classification: string;
+        },
         []
       >(
         "SELECT id, legacy_action_id, legacy_intent_id, legacy_job_id, job_snapshot_json, action_snapshot_json, intent_snapshot_json, classification FROM legacy_publication_forensics_v49",
@@ -80,10 +97,12 @@ export class ParangDatabase {
       const body = typeof intent?.body === "string" ? intent.body : undefined;
       const markers = body?.match(publicationMarkerPattern) ?? [];
       const bodyDigest = body === undefined ? null : createHash("sha256").update(body).digest("hex");
-      const markerDigest =
-        markers.length === 1 ? createHash("sha256").update(markers[0]!).digest("hex") : null;
+      const markerDigest = markers.length === 1 ? createHash("sha256").update(markers[0]!).digest("hex") : null;
       const detail = action?.detail;
-      const proof = detail !== null && typeof detail === "object" && !Array.isArray(detail) ? detail as Record<string, unknown> : undefined;
+      const proof =
+        detail !== null && typeof detail === "object" && !Array.isArray(detail)
+          ? (detail as Record<string, unknown>)
+          : undefined;
       const target =
         proof?.publicationTarget === "formal_review" || proof?.publicationTarget === "pr_comment"
           ? proof.publicationTarget
@@ -93,18 +112,27 @@ export class ParangDatabase {
       let classification = row.classification;
       const exactEvidence =
         job?.id === row.legacy_job_id &&
-        action?.id === row.legacy_action_id && intent?.id === row.legacy_intent_id &&
-        action?.job_id === row.legacy_job_id && intent?.job_id === row.legacy_job_id &&
-        action?.action_key === intent?.action_key && action?.evidence_epoch === intent?.evidence_epoch &&
+        action?.id === row.legacy_action_id &&
+        intent?.id === row.legacy_intent_id &&
+        action?.job_id === row.legacy_job_id &&
+        intent?.job_id === row.legacy_job_id &&
+        action?.action_key === intent?.action_key &&
+        action?.evidence_epoch === intent?.evidence_epoch &&
         action?.evidence_epoch === job?.evidence_epoch &&
-        action?.repository_id === intent?.repository_id && action?.pull_request_number === intent?.pull_request_number &&
-        action?.repository_id === job?.repository_id && action?.pull_request_number === job?.pull_request_number &&
-        action?.head_sha === intent?.head_sha && action?.head_sha === job?.head_sha &&
-        intent?.base_sha === job?.base_sha && intent?.review_config_id === job?.review_config_id &&
-        intent?.policy_digest === job?.policy_digest && markerDigest !== null && proof?.markerDigest === markerDigest &&
-        proof?.verdict === intent?.verdict && target !== null;
-      if (action?.state === "AMBIGUOUS" && exactEvidence)
-        classification = "LEGACY_READ_ONLY_RECONCILING";
+        action?.repository_id === intent?.repository_id &&
+        action?.pull_request_number === intent?.pull_request_number &&
+        action?.repository_id === job?.repository_id &&
+        action?.pull_request_number === job?.pull_request_number &&
+        action?.head_sha === intent?.head_sha &&
+        action?.head_sha === job?.head_sha &&
+        intent?.base_sha === job?.base_sha &&
+        intent?.review_config_id === job?.review_config_id &&
+        intent?.policy_digest === job?.policy_digest &&
+        markerDigest !== null &&
+        proof?.markerDigest === markerDigest &&
+        proof?.verdict === intent?.verdict &&
+        target !== null;
+      if (action?.state === "AMBIGUOUS" && exactEvidence) classification = "LEGACY_READ_ONLY_RECONCILING";
       else if (classification !== "LEGACY_PRE_FENCE_RETIRED") classification = "LEGACY_PUBLICATION_UNPROVABLE";
       this.sqlite
         .query(

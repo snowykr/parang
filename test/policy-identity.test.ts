@@ -4,7 +4,7 @@ import { seedRepositoryPolicies } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { ParangConfig } from "../src/config/types.js";
 import {
-  GJC_REVIEW_PROMPT_DIGEST,
+  GJC_QUALITY_REVIEW_PROMPT_DIGEST,
   gjcReviewPolicyBinding,
   gjcReviewPolicyDigest,
 } from "../src/runtime/gjc-review-session.js";
@@ -21,9 +21,9 @@ const repository = {
   enabled: true,
 };
 
-test("policy identity binds the exact single-turn prompt and protocol", () => {
+test("policy identity binds the exact native quality prompt and protocol", () => {
   const binding = gjcReviewPolicyBinding();
-  expect(binding).toEqual({ protocol: "gjc-single-turn-v1", promptDigest: GJC_REVIEW_PROMPT_DIGEST });
+  expect(binding).toEqual({ protocol: "gjc-native-quality-v1", promptDigest: GJC_QUALITY_REVIEW_PROMPT_DIGEST });
   const expected = sha256Hex(
     canonicalizeJson({
       repository: {

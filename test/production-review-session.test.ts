@@ -1,22 +1,41 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import type { RepositoryConfig } from "../src/config/types.js";
+import { canonicalJsonSha256, sha256Hex } from "../src/contracts/canonical.js";
+import type { GhGateway, PullRequestCheck, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { publishVerdict, reconcilePublishedVerdict } from "../src/github-user/publisher.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
-import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
-import { gjcReviewPolicyDigest, commentReviewMarker } from "../src/runtime/gjc-review-session.js";
+import {
+  buildQualityPublicationBody,
+  publishedQualityAuthoritySchema,
+  type PublishedQualityAuthority,
+} from "../src/review/review-publication-authority.js";
+import {
+  createProductionControlRuntime,
+  createProductionReviewWorkerRuntime,
+  type ProductionRuntimeOptions,
+} from "../src/runtime/production.js";
+import { ciAuthorizationFingerprint, isNeedsHuman } from "../src/runtime/production-command.js";
+import { commentReviewMarker, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import type { QualityTestReviewInput, QualityTestReviewOutput } from "../src/runtime/quality-test-runner.js";
+import type { ReviewAnalysisModel } from "../src/runtime/review-analysis-process.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { assertReviewCompletion } from "../src/storage/repository-types.js";
+import { ReviewQualityStore } from "../src/storage/review-quality-store.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
-const headSha = "a".repeat(40);
-const baseSha = "b".repeat(40);
-const reviewConfigId = "c".repeat(64);
-
-const repository = {
+const headSha = "a".repeat(40),
+  baseSha = "b".repeat(40),
+  mergeBaseSha = "c".repeat(40);
+const runtimeDigest = "d".repeat(64),
+  sealDigest = "e".repeat(64);
+const configured = {
   id: "repo-1",
   provider: "github" as const,
   externalId: "acme/widget",
@@ -24,11 +43,10 @@ const repository = {
   name: "widget",
   defaultBranch: "main",
   enabled: true,
-  reviewConfigId,
   requirePassedCi: false,
+  commentOnSelfReview: true,
 };
-
-const pullRequest = {
+const initialPr = {
   number: 7,
   headRefOid: headSha,
   baseRefOid: baseSha,
@@ -37,1313 +55,1318 @@ const pullRequest = {
   body: "Review body",
   authorLogin: "contributor",
   requestedReviewers: ["reviewer"],
-  state: "OPEN" as const,
+  state: "OPEN",
   isDraft: false,
-  mergeable: "MERGEABLE" as const,
+  mergeable: "MERGEABLE",
 };
+const sealedBody = "## Verdict\n\n**APPROVED**\n\nThe complete host fixture review body.\n";
+const model: ReviewAnalysisModel = {
+  provider: "fixture",
+  model: {
+    id: "model",
+    name: "Fixture",
+    api: "openai-responses",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 8192,
+  },
+};
+const check = (name: string, bucket: string, running = false): PullRequestCheck => ({
+  name,
+  state: bucket,
+  bucket,
+  running,
+  link: null,
+  workflow: null,
+});
 
-function reviewJob(description: ReturnType<typeof createDescriptionObservationV1>): ReviewJob {
-  return {
-    id: "job-1",
-    repositoryId: repository.id,
-    pullRequestNumber: 7,
-    headSha,
-    baseSha,
-    reviewConfigId,
-    state: "RUNNING",
-    priority: 0,
-    requestedAt: "2026-09-03T00:00:00.000Z",
-    evidenceEpoch: "evidence-1",
-    policyDigest: gjcReviewPolicyDigest(),
-    observedDescriptionDigest: description.observedDescriptionDigest,
-    projectionDigest: description.projection.projectionDigest,
-    requestAuthority: "manual",
-    claimToken: "claim-1",
+/** Only host routing is simulated. Actual admission/failure rows are real; these maps cannot establish a native seal or durable publication. */
+class HostAuthorityStore extends ReviewQualityStore {
+  readonly authorities = new Map<string, PublishedQualityAuthority>();
+  override readPublicationAuthority(runId: string, digest: string): PublishedQualityAuthority | null {
+    const value = this.authorities.get(runId);
+    return value?.sealDigest === digest ? value : super.readPublicationAuthority(runId, digest);
+  }
+}
+class HostRepositories extends Repositories {
+  readonly confirmations = new Map<string, NonNullable<ReturnType<Repositories["getQualityPublicationState"]>>>();
+  readonly materializations: Parameters<Repositories["materializePublicationIntentV2"]>[0][] = [];
+  constructor(
+    database: ParangDatabase,
+    readonly quality: HostAuthorityStore,
+  ) {
+    super(database);
+  }
+  override getQualityReviewStore() {
+    return this.quality;
+  }
+  override materializePublicationIntentV2(input: Parameters<Repositories["materializePublicationIntentV2"]>[0]) {
+    const authority = input.sourceAuthority;
+    if (!authority) throw new Error("Host materialization requires its captured quality source");
+    expect(input).toEqual({
+      ...authority.identity,
+      body: buildQualityPublicationBody(authority),
+      sourceQualityRunId: authority.qualityRunId,
+      sourceSealDigest: authority.sealDigest,
+      sourceAuthority: authority,
+    });
+    expect(
+      new ReviewQualityStore(this.database).readPublicationAuthority(authority.qualityRunId, authority.sealDigest),
+    ).toBeNull();
+    this.materializations.push(input);
+    return {
+      intentId: "host-fixture-intent",
+      actionId: "host-fixture-action",
+      identityDigest: canonicalJsonSha256(JSON.parse(JSON.stringify(input))),
+      body: input.body,
+    };
+  }
+  override getQualityPublicationState(runId: string, digest: string) {
+    return this.confirmations.get(`${runId}:${digest}`) ?? super.getQualityPublicationState(runId, digest);
+  }
+}
+
+async function fixture(options: { configFile?: boolean; repository?: Partial<RepositoryConfig> } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "parang-production-regressions-"));
+  const modelDir = join(root, "models"),
+    configPath = join(root, "config.json");
+  await mkdir(modelDir, { mode: 0o700 });
+  await writeFile(join(modelDir, "models.yml"), "fixture: model-only-config\n", { mode: 0o600 });
+  const database = new ParangDatabase(":memory:");
+  const quality = new HostAuthorityStore(database),
+    repositories = new HostRepositories(database, quality);
+  const saved = { ...configured, ...options.repository };
+  const config = { providers: { github: {} }, repositories: [saved], gjc: { preset: "review-luna" } };
+  const repository = { ...saved, reviewConfigId: policyReviewConfigId(saved, config.providers) };
+  repositories.upsertRepository(repository);
+  const registry = new PrometheusMetrics();
+  const state = {
+    pr: { ...initialPr } as PullRequestData,
+    checks: [] as PullRequestCheck[],
+    viewer: "reviewer",
+    assigned: true,
+    requestAt: new Date(Date.now() - 60_000).toISOString(),
+    remoteReviews: [] as PullRequestReview[],
+    remoteReads: 0,
+    prReads: 0,
+    qualityCalls: 0,
+    worktrees: 0,
+    worktreeCloses: 0,
+    modelCloses: 0,
+    publications: 0,
+    fences: 0,
+    failure: false,
+    missingAuthority: false,
+    failWorktree: false,
+    failCleanup: false,
+    failModels: false,
+    failNative: false,
+    verdict: "APPROVED" as "APPROVED" | "CHANGES_REQUESTED",
+    preparedPath: "",
+    jobs: [] as ReviewJob[],
+    inputs: [] as QualityTestReviewInput[],
+    posts: [] as (readonly string[])[],
+    records: [] as unknown[],
+    afterQuality: async (_input: QualityTestReviewInput) => {},
+    beforePublication: async (_body: string) => {},
+    beforeWorktree: async () => {},
+    beforeCleanup: async () => {},
   };
-}
-
-function executionConfigText(preset: string): string {
-  const { reviewConfigId: _reviewConfigId, ...savedRepository } = repository;
-  return JSON.stringify({ providers: { github: {} }, repositories: [savedRepository], gjc: { preset } });
-}
-
-function submittedReview(id: number): PullRequestReview {
-  return {
-    id,
-    state: "APPROVED",
-    commitId: headSha,
-    login: "reviewer",
-    submittedAt: "2026-09-05T09:00:00.000Z",
+  const writePreset = (preset: string) => writeFile(configPath, JSON.stringify({ ...config, gjc: { preset } }));
+  if (options.configFile) await writePreset("review-luna");
+  const gateway: GhGateway = {
+    verifyUser: async () => ({ login: state.viewer }),
+    getPullRequest: async () => {
+      state.prReads++;
+      return state.pr;
+    },
+    getPullRequestChecks: async () => state.checks,
+    getCoherentPullRequestObservation: async () => ({
+      pullRequest: state.pr,
+      checks: state.checks,
+      description: createDescriptionObservationV1({ title: state.pr.title!, body: state.pr.body! }),
+    }),
+    listReviewRequestedPullRequests: async () =>
+      state.assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+    getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: state.requestAt }],
+    getPullRequestReviews: async () => {
+      state.remoteReads++;
+      return state.remoteReviews;
+    },
+    run: async (args) => {
+      expect(args[0]).toBe("api");
+      expect(args[1]).toBe("repos/acme/widget/pulls/7/reviews");
+      if (args.includes("POST")) {
+        expect(state.fences).toBe(state.posts.length + 1);
+        state.posts.push(args);
+      } else expect(args).toContain("GET");
+      return { exitCode: 0, stdout: JSON.stringify(state.records), stderr: "" };
+    },
   };
-}
-
-for (const scenario of ["self", "not_requested", "unmarked", "other_author", "wrong_head", "disabled"] as const) {
-  test(`self-review COMMENT completion qualification: ${scenario}`, async () => {
-    const database = new ParangDatabase(":memory:");
-    try {
-      const repositories = new Repositories(database);
-      const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
-      repositories.upsertRepository(configured);
-      const current = {
-        ...pullRequest,
-        authorLogin: scenario === "other_author" || scenario === "not_requested" ? "contributor" : "reviewer",
-        requestedReviewers: scenario === "not_requested" ? ["someone-else"] : ["reviewer"],
-      };
-      const description = createDescriptionObservationV1({ title: current.title, body: current.body });
-      let launches = 0;
-      const published = {
-        ...submittedReview(92),
-        state: "COMMENTED",
-        commitId: scenario === "wrong_head" ? "d".repeat(40) : headSha,
-        body: scenario === "unmarked" ? "Ordinary discussion" : `Review result\n${commentReviewMarker(headSha)}`,
-      };
-      const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [configured] },
-        repositories,
-        environment: {
-          PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
+  const seams: NonNullable<ProductionRuntimeOptions["seams"]> = {
+    gateway,
+    createWorktree: async (input) => {
+      state.worktrees++;
+      expect(input.headSha).toBe(headSha);
+      expect(input.baseSha).toBe(baseSha);
+      expect(input.credential.token).toBe("HOST_ONLY_TOKEN");
+      await state.beforeWorktree();
+      if (state.failWorktree) throw new Error("Preparation failed");
+      return {
+        path: join(root, "worktree"),
+        cleanup: async () => {
+          await state.beforeCleanup();
+          state.worktreeCloses++;
+          if (state.failCleanup) throw new Error("Worktree cleanup failed");
         },
-        seams: {
-          gateway: {
-            verifyUser: async () => ({ login: "reviewer" }),
-            getPullRequest: async () => current,
-            getCoherentPullRequestObservation: async () => ({ pullRequest: current, checks: [], description }),
-            getPullRequestReviews: async () => (launches === 0 ? [] : [published]),
-            run: async () => {
-              throw new Error("Parang must not publish");
+      };
+    },
+    createFrozenCorpus: async (input) => {
+      state.preparedPath = input.destinationDirectory;
+      expect(input).toMatchObject({
+        repositoryId: repository.id,
+        headSha,
+        baseSha,
+        mergeBaseSha,
+        ci: { head: headSha, checks: state.checks },
+      });
+      expect((await lstat(state.preparedPath)).mode & 0o777).toBe(0o700);
+      const corpusDirectory = join(state.preparedPath, "frozen");
+      await mkdir(corpusDirectory, { mode: 0o700 });
+      await writeFile(join(corpusDirectory, "manifest.json"), JSON.stringify({ headSha, baseSha, mergeBaseSha }));
+      return {
+        version: 1,
+        repositoryId: repository.id,
+        headSha,
+        baseSha,
+        mergeBaseSha,
+        staticCI: input.ci,
+        objectIds: [headSha, baseSha, mergeBaseSha],
+        corpusDirectory,
+        gitDirectory: join(corpusDirectory, "objects.git"),
+        manifestPath: join(corpusDirectory, "manifest.json"),
+        manifestDigest: "f".repeat(64),
+      };
+    },
+    openProfileHost: async (_directory, yaml, preset) => {
+      expect(yaml).toBe("fixture: model-only-config\n");
+      const profiles = {
+        profiles: {
+          [preset]: {
+            required_providers: ["fixture"],
+            model_mapping: {
+              default: "fixture/model",
+              executor: "fixture/model",
+              architect: "fixture/model",
+              planner: "fixture/model",
+              critic: "fixture/model",
             },
-          } as unknown as GhGateway,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
-          runReviewSession: async (input) => {
-            launches += 1;
-            published.submittedAt = new Date().toISOString();
-            expect(input.commentReview).toEqual(
-              scenario === "other_author"
-                ? undefined
-                : {
-                    headSha,
-                    reason: scenario === "not_requested" ? "not_requested" : "self_authored",
-                  },
-            );
-            return { stdout: "Review submitted", stderr: "" };
           },
+        },
+      };
+      let closed = false;
+      return {
+        models: [model],
+        defaultModel: { provider: "fixture", id: "model" },
+        profiles,
+        modelConfigurationDigest: sha256Hex(yaml),
+        invoke: () => {
+          throw new Error("This host fixture must not invoke a model");
+        },
+        close: async () => {
+          if (!closed) {
+            state.modelCloses++;
+            closed = true;
+          }
+          if (state.failModels) throw new Error("Model cleanup failed");
+        },
+      };
+    },
+    runQualityReview: async (input) => {
+      state.qualityCalls++;
+      state.inputs.push(input);
+      const admission = input.productionAdmission;
+      if (!admission) throw new Error("Production admission is required");
+      const job = state.jobs.find((item) => item.id === admission.jobId && item.claimToken === admission.jobClaimToken);
+      if (!job) throw new Error("Analysis is not bound to the exact claimed job");
+      const { startedAt } = repositories.getQualityReviewClaim(job);
+      expect(input).toMatchObject({
+        store: quality,
+        mode: "improved",
+        preparationStartedAt: startedAt,
+        scope: ["entire admitted PR and all affected consumers"],
+      });
+      expect(admission).toMatchObject({
+        jobId: job.id,
+        jobClaimToken: job.claimToken,
+        evidenceEpoch: job.evidenceEpoch,
+        requestAuthority: job.requestAuthority,
+        requestEpoch: job.requestEpoch,
+        ciFingerprint: job.ciFingerprint,
+        observedCiFingerprint: ciAuthorizationFingerprint(
+          repository,
+          headSha,
+          baseSha,
+          state.checks.filter((item) => !isNeedsHuman(item)),
+        ),
+        reviewConfigId: job.reviewConfigId,
+        policyDigest: job.policyDigest,
+        runtimeDigest,
+        claimStartedAt: startedAt,
+        requestedPreset: input.preset,
+        profileDigest: canonicalJsonSha256(JSON.parse(JSON.stringify(input.profiles))),
+      });
+      expect(input).not.toHaveProperty("githubToken");
+      expect(input).not.toHaveProperty("environment");
+      expect(input).not.toHaveProperty("runner");
+      expect(JSON.stringify(input.models)).not.toContain("HOST_ONLY_TOKEN");
+      expect(state.worktreeCloses).toBe(state.qualityCalls);
+      expect(await Bun.file(input.corpus.manifestPath).exists()).toBeTrue();
+      const run = quality.createRun({
+        mode: input.mode,
+        productionAdmission: admission,
+        preparationStartedAt: startedAt,
+        snapshot: {
+          version: 1,
+          repositoryId: repository.id,
+          prNumber: 7,
+          headSha,
+          baseSha,
+          mergeBaseSha,
+          corpusDigest: input.corpus.manifestDigest,
+          allowedCommitIds: [headSha, baseSha, mergeBaseSha],
+          scope: [...input.scope],
         },
       });
-      if (scenario === "self" || scenario === "not_requested") {
-        repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
-        const requestEpoch = new Date().toISOString();
-        const queued = repositories.enqueueReviewForPassedHead(
-          repository.id,
-          7,
+      await state.afterQuality(input);
+      quality.finish(run.runId, "FAILED", state.failure ? "native_failed" : "host_routing_fixture_not_a_native_seal");
+      if (state.failNative) throw new Error("Native analysis failed without a result");
+      await input.closeModelHost!();
+      if (state.failure) return { run: quality.getRun(run.runId), result: null };
+      const parsed = publishedQualityAuthoritySchema.parse({
+        qualityRunId: run.runId,
+        sealDigest,
+        snapshotDigest: run.snapshotDigest,
+        admissionDigest: "1".repeat(64),
+        body: sealedBody,
+        bodyDigest: sha256Hex(sealedBody),
+        owner: { jobId: job.id, jobClaimToken: job.claimToken!, jobEpoch: job.evidenceEpoch! },
+        viewerLogin: admission.admittedViewerLogin,
+        publicationTarget: admission.publicationTarget,
+        ...(admission.commentReason ? { commentReason: admission.commentReason } : {}),
+        identity: {
+          channel: "review",
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
           headSha,
-          { ...reviewJob(description), requestEpoch },
-          undefined,
-          true,
-          0,
-          "manual",
-        );
-        expect(queued).not.toBeNull();
-        let result: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
-        expect(
-          await runOneReview(repositories, async (job) => {
-            result = await runtime.executeReview(job);
-            return result;
-          }),
-        ).toBeTrue();
-        expect(result).toMatchObject({
-          completion: {
-            kind: "review_submitted",
-            retry: "none",
-            detail: {
-              reviewState: "COMMENTED",
-              reviewId: 92,
-              publicationMode: "comment_review",
-              commentReason: scenario === "self" ? "self_authored" : "not_requested",
-            },
+          baseSha,
+          verdict: state.verdict,
+          evidenceEpoch: job.evidenceEpoch,
+          requestEpoch: job.requestEpoch,
+          ciFingerprint: job.ciFingerprint,
+          reviewConfigId: job.reviewConfigId,
+          policyDigest: job.policyDigest,
+          ...admission.description,
+        },
+      });
+      const { requestEpoch, ciFingerprint, ...identity } = parsed.identity;
+      const authority: PublishedQualityAuthority = {
+        ...parsed,
+        identity: {
+          ...identity,
+          ...(requestEpoch === undefined ? {} : { requestEpoch }),
+          ...(ciFingerprint === undefined ? {} : { ciFingerprint }),
+        },
+      };
+      if (!state.missingAuthority) quality.authorities.set(run.runId, authority);
+      // No native lineage is invented: accessing it would prove this orchestration-only fixture is being misused.
+      const output: QualityTestReviewOutput = {
+        run: { ...quality.getRun(run.runId), status: "SEALED_NO_POST", reason: null },
+        result: {
+          runId: run.runId,
+          attemptId: "host-fixture",
+          sealedAt: Date.now(),
+          digest: sealDigest,
+          body: sealedBody,
+          bodyDigest: authority.bodyDigest,
+          final: null,
+          displayedFindingIds: [],
+          sourceCandidateIds: [],
+          get nativeCompletion(): never {
+            throw new Error("Host routing fixture is not native completion evidence");
           },
-        });
-        expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([
-          { status: "RESOLVED", reviewState: "COMMENTED", headSha },
-        ]);
-        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
-          state: "COMPLETED",
-        });
-        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha, requestEpoch)).toBeTrue();
-        expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
-        expect(launches).toBe(1);
-      } else if (scenario === "disabled") {
-        expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
-          completion: { code: "self_review_unpublishable", retry: "none" },
-        });
-        expect(launches).toBe(0);
-      } else {
-        await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-          "before submitting a formal review",
-        );
-        expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-      }
-    } finally {
+        },
+      };
+      return output;
+    },
+    publishReview: async (verdict, input) => {
+      state.publications++;
+      if (input.channel !== "review") throw new Error("Only quality review publication is expected");
+      const authority = quality.readPublicationAuthority(input.sourceQualityRunId, input.sourceSealDigest);
+      expect(authority).not.toBeNull();
+      expect(input.sourceAuthority).toEqual(authority!);
+      expect(input.body).toBe(buildQualityPublicationBody(authority!));
+      expect(input.body.startsWith(sealedBody)).toBeTrue();
+      expect(input).toMatchObject({
+        pr: { headSha },
+        jobId: authority!.owner.jobId,
+        jobClaimToken: authority!.owner.jobClaimToken,
+        evidenceEpoch: authority!.owner.jobEpoch,
+        sourceSealDigest: sealDigest,
+      });
+      expect(repositories.materializations.at(-1)?.sourceAuthority).toEqual(authority!);
+      expect(state.modelCloses).toBe(state.qualityCalls);
+      expect(await Bun.file(join(state.preparedPath, "frozen", "manifest.json")).exists()).toBeFalse();
+      await state.beforePublication(input.body);
+      if (!(await input.isCurrent())) return { kind: "stale", code: (await input.currentDisposition!())! };
+      const publication = await publishVerdict(
+        gateway,
+        verdict,
+        input.pr,
+        input.body,
+        input.allowCommentTarget === true,
+        input.verifyMutationTarget,
+        (target) => {
+          expect(target).toBe(authority!.publicationTarget);
+          expect(input.mutationAllowed!()).toBeTrue();
+          state.fences++;
+        },
+      );
+      repositories.confirmations.set(`${input.sourceQualityRunId}:${input.sourceSealDigest}`, {
+        state: "CONFIRMED",
+        intentId: "host-fixture-intent",
+        actionId: "host-fixture-action",
+      });
+      return { kind: "published", code: "publication_confirmed", publication };
+    },
+  };
+  const common = {
+    config,
+    repositories,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "HOST_ONLY_TOKEN",
+      PARANG_WORKSPACE_ROOT: root,
+      PARANG_GJC_AGENT_DIR: modelDir,
+    },
+    seams,
+  };
+  const runtime = await createProductionReviewWorkerRuntime({
+    ...common,
+    ...(options.configFile ? { configPath } : {}),
+    verifiedRuntimeDigest: runtimeDigest,
+    metrics: new ControlPlaneMetrics(registry),
+    runner: async (request) => {
+      expect(request.command).toBe("/usr/bin/git");
+      expect(JSON.stringify(request.env)).not.toContain("HOST_ONLY_TOKEN");
+      expect(request.env).not.toHaveProperty("GH_TOKEN");
+      const job = state.jobs.at(-1)!;
+      expect(request.deadlineMs).toBe(repositories.getQualityReviewClaim(job).startedAt + 60 * 60_000);
+      return {
+        exitCode: 0,
+        stdout: request.args.includes("merge-base") ? mergeBaseSha : request.args.at(-1)!.slice(0, 40),
+        stderr: "",
+      };
+    },
+  });
+  const control = await createProductionControlRuntime(common);
+  async function queue(authority: "manual" | "assignment" = "manual", policyDigest = gjcReviewPolicyDigest()) {
+    if (authority === "assignment")
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        requestedAt: state.requestAt,
+        source: "poll",
+      });
+    const observation = (await control.refreshCi(repository, 7, headSha, authority === "manual"))!;
+    if (authority === "assignment")
+      return processCiObservation(repositories, { ...observation, policyDigest, reviewRequestAt: state.requestAt })!;
+    const snapshotId = repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      observation.status,
+      undefined,
+      observation.running,
+      observation.ciFingerprint,
+    );
+    return repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      {
+        baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest,
+        requestEpoch: state.requestAt,
+        ciFingerprint: observation.ciFingerprint!,
+        observedDescriptionDigest: observation.observedDescriptionDigest!,
+        projectionDigest: observation.projectionDigest!,
+      },
+      snapshotId,
+      true,
+      0,
+      "manual",
+    )!;
+  }
+  const claim = async (authority: "manual" | "assignment" = "manual") => {
+    expect(await queue(authority)).not.toBeNull();
+    const job = repositories.claimNextReviewJob();
+    if (!job) throw new Error("Fixture job was not claimed");
+    state.jobs.push(job);
+    return job;
+  };
+  return {
+    root,
+    configPath,
+    repository,
+    database,
+    repositories,
+    quality,
+    state,
+    gateway,
+    runtime,
+    control,
+    registry,
+    writePreset,
+    queue,
+    claim,
+    async close() {
+      await runtime.stopReviewRuntime?.();
       database.close();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+for (const target of ["self", "not_requested", "formal"] as const) {
+  test(`host publication selects native exact-head ${target} review after model cleanup`, async () => {
+    const f = await fixture();
+    try {
+      f.state.pr = {
+        ...f.state.pr,
+        authorLogin: target === "self" ? "reviewer" : "contributor",
+        requestedReviewers: target === "not_requested" ? [] : ["reviewer"],
+      };
+      const result = await f.runtime.executeReview(await f.claim());
+      expect(result.completion).toMatchObject({
+        kind: "completed_publication",
+        code: "publication_confirmed",
+        retry: "none",
+        phase: "publication",
+      });
+      expect(f.state.posts).toHaveLength(1);
+      expect(f.state.posts[0]).toContain(`event=${target === "formal" ? "APPROVE" : "COMMENT"}`);
+      expect(f.state.posts[0]).toContain(`commit_id=${headSha}`);
+      expect(f.state.inputs[0]!.productionAdmission!.commentReason).toBe(
+        target === "formal" ? undefined : target === "self" ? "self_authored" : "not_requested",
+      );
+      expect(f.state.remoteReads).toBe(3);
+      expect(f.state.qualityCalls).toBe(1);
+      for (const key of ["refreshCi", "refreshCiBatch", "discoverOpenPullRequests", "discoverCompletedReviews"])
+        expect(key in f.runtime).toBeFalse();
+      // This fixture never records actual publication authority or silently heals a job from remote observations.
+      expect(f.repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+    } finally {
+      await f.close();
     }
   });
 }
 
-test("production detects the submitted formal review and terminates the GJC session", async () => {
-  const database = new ParangDatabase(":memory:");
+test.each([
+  "wrong_head",
+  "wrong_viewer",
+  "unmarked",
+  "ordinary_comment",
+  "exact",
+] as const)("native COMMENT reconciliation requires the exact sealed body/head/viewer: %s", async (scenario) => {
+  const f = await fixture();
   try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let reviewReads = 0;
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({
-        pullRequest,
-        checks: [],
-        description,
-      }),
-      getPullRequestReviews: async () => {
-        reviewReads += 1;
-        return reviewReads === 1
-          ? []
-          : [
-              {
-                id: 91,
-                state: "CHANGES_REQUESTED",
-                commitId: headSha,
-                login: "reviewer",
-                submittedAt: "2026-09-03T00:01:00.000Z",
-              },
-            ];
-      },
-      run: async () => {
-        throw new Error("Parang must not publish the GJC-owned review");
-      },
-    } as unknown as GhGateway;
-    let sessionInput:
-      | Parameters<
-          NonNullable<
-            NonNullable<Parameters<typeof createProductionReviewWorkerRuntime>[0]["seams"]>["runReviewSession"]
-          >
-        >[0]
-      | undefined;
-    let cleaned = false;
-    let sessionAborted = false;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway,
-        createWorktree: async () => ({
-          path: "/reviews/acme-widget-pr7-g1",
-          cleanup: async () => {
-            cleaned = true;
-            throw new Error("simulated cleanup failure");
-          },
-        }),
-        runReviewSession: async (input) => {
-          sessionInput = input;
-          if (input.signal === undefined) throw new Error("review session signal is missing");
-          await new Promise<void>((_resolve, reject) => {
-            input.signal!.addEventListener(
-              "abort",
-              () => {
-                sessionAborted = true;
-                reject(input.signal!.reason);
-              },
-              { once: true },
-            );
-          });
-          return { stdout: "", stderr: "" };
+    f.state.pr = { ...f.state.pr, authorLogin: "reviewer" };
+    await f.runtime.executeReview(await f.claim());
+    const authority = [...f.quality.authorities.values()][0]!,
+      body = buildQualityPublicationBody(authority);
+    f.state.records = [
+      [
+        {
+          body: scenario === "unmarked" ? sealedBody : body,
+          commit_id: scenario === "wrong_head" ? "f".repeat(40) : headSha,
+          user: { login: scenario === "wrong_viewer" ? "someone-else" : "reviewer" },
+          state: scenario === "ordinary_comment" ? "APPROVED" : "COMMENTED",
         },
-      },
-    });
-    const job = reviewJob(description);
-
-    expect("refreshCi" in runtime).toBeFalse();
-    expect("refreshCiBatch" in runtime).toBeFalse();
-    expect("discoverOpenPullRequests" in runtime).toBeFalse();
-    expect("discoverCompletedReviews" in runtime).toBeFalse();
-    expect(reviewReads).toBe(0);
-    const execution = runtime.executeReview(job);
-    expect(await execution).toMatchObject({
-      completion: {
-        kind: "review_submitted",
-        code: "gjc_formal_review_submitted",
-        retry: "none",
-        phase: "agent",
-        detail: { reviewId: 91, preset: "review-luna" },
-      },
-    });
-    expect(sessionInput).toMatchObject({
-      cwd: "/reviews/acme-widget-pr7-g1",
-      agentDir: "/gjc-agent",
-      preset: "review-luna",
-      pullRequestUrl: "https://github.com/acme/widget/pull/7",
-      githubToken: "github-token",
-      githubHost: "github.com",
-    });
-    expect(sessionAborted).toBeTrue();
-    expect(cleaned).toBeTrue();
+      ],
+    ];
+    const before = f.state.posts.length;
+    const observed = await reconcilePublishedVerdict(
+      f.gateway,
+      "comment_review",
+      "APPROVED",
+      { owner: "acme", repo: "widget", number: 7, headSha },
+      body,
+    );
+    expect(observed.kind).toBe(scenario === "exact" ? "MATCH" : "NOT_OBSERVED");
+    expect(f.state.posts).toHaveLength(before);
   } finally {
-    database.close();
-  }
-});
-
-test("worker protects preparation and pending cleanup from the workspace janitor", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const job = reviewJob(description);
-    const name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
-    let launched = false;
-    let prepared!: () => void;
-    let cleanupStarted!: () => void;
-    let releasePreparation!: () => void;
-    let releaseCleanup!: () => void;
-    const preparing = new Promise<void>((resolve) => {
-      prepared = resolve;
-    });
-    const cleaning = new Promise<void>((resolve) => {
-      cleanupStarted = resolve;
-    });
-    const preparation = new Promise<void>((resolve) => {
-      releasePreparation = resolve;
-    });
-    const cleanup = new Promise<void>((resolve) => {
-      releaseCleanup = resolve;
-    });
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway: {
-          verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-          getPullRequestReviews: async () => (launched ? [submittedReview(99)] : []),
-        } as unknown as GhGateway,
-        createWorktree: async () => {
-          prepared();
-          await preparation;
-          return {
-            path: `/reviews/${name}`,
-            cleanup: async () => {
-              cleanupStarted();
-              await cleanup;
-            },
-          };
-        },
-        runReviewSession: async () => {
-          launched = true;
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-    const execution = runtime.executeReview(job);
-    await preparing;
-    expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
-    releasePreparation();
-    await cleaning;
-    expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
-    releaseCleanup();
-    expect(await execution).toMatchObject({ completion: { kind: "review_submitted" } });
-    expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
-  } finally {
-    database.close();
-  }
-});
-
-test("failed worktree preparation releases janitor ownership after rejection settles", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const job = reviewJob(description);
-    const name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
-      repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews" },
-      seams: {
-        gateway: {
-          verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-          getPullRequestReviews: async () => [],
-        } as unknown as GhGateway,
-        createWorktree: async () => {
-          expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
-          throw new Error("preparation failed");
-        },
-      },
-    });
-    await expect(runtime.executeReview(job)).rejects.toThrow("preparation failed");
-    expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
-  } finally {
-    database.close();
+    await f.close();
   }
 });
 
 test.each([
-  "timeout",
-  "submitted_at_timeout",
-  "MERGED",
-  "CLOSED",
-] as const)("production bounds a live review session: %s", async (scenario) => {
-  const database = new ParangDatabase(":memory:");
+  "APPROVED",
+  "CHANGES_REQUESTED",
+] as const)("an external advanced-head %s cannot complete the old claim", async (verdict) => {
+  const f = await fixture();
   try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let launched = false;
-    let aborted = false;
-    let cleaned = false;
-    let remoteReads = 0;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        reviewSessionTimeoutMs: 25,
-        remoteObservationIntervalMs: 2,
-        gateway: {
-          verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => {
-            if (launched) remoteReads += 1;
-            return {
-              ...pullRequest,
-              state:
-                launched && remoteReads > 1 && (scenario === "MERGED" || scenario === "CLOSED") ? scenario : "OPEN",
-            };
-          },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-          getPullRequestReviews: async () =>
-            aborted && scenario === "submitted_at_timeout" ? [submittedReview(101)] : [],
-          run: async () => {
-            throw new Error("Parang must not publish");
-          },
-        } as unknown as GhGateway,
-        createWorktree: async () => ({
-          path: "/reviews/pr7",
-          cleanup: async () => {
-            cleaned = true;
-          },
+    f.state.verdict = verdict;
+    f.state.afterQuality = async () => {
+      f.state.pr = { ...f.state.pr, headRefOid: "f".repeat(40) };
+      f.state.remoteReviews = [
+        { id: 91, state: verdict, commitId: "f".repeat(40), login: "reviewer", submittedAt: new Date().toISOString() },
+      ];
+    };
+    expect((await f.runtime.executeReview(await f.claim())).completion).toMatchObject({
+      kind: "stale_request",
+      code: "head_changed",
+      retry: "none",
+    });
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.remoteReads).toBe(1);
+    expect(f.state.qualityCalls).toBe(1);
+    expect(f.repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test.each([
+  "none",
+  "current",
+  "old_submission",
+  "prebaseline",
+  "wrong_viewer",
+  "comment",
+  "unreadable",
+] as const)("no-post failure never becomes completion from external evidence: %s", async (scenario) => {
+  const f = await fixture();
+  try {
+    f.state.failure = true;
+    f.state.remoteReviews =
+      scenario === "none"
+        ? []
+        : [
+            {
+              id: 91,
+              state: scenario === "comment" ? "COMMENTED" : "APPROVED",
+              commitId: headSha,
+              login: scenario === "wrong_viewer" ? "other" : "reviewer",
+              submittedAt: scenario === "old_submission" ? "2000-01-01T00:00:00.000Z" : new Date().toISOString(),
+              body: commentReviewMarker(headSha),
+            },
+          ];
+    if (scenario === "current") {
+      const published = f.state.remoteReviews;
+      f.state.remoteReviews = [];
+      f.state.afterQuality = async () => {
+        f.state.remoteReviews = published;
+      };
+    }
+    if (scenario === "unreadable")
+      f.gateway.getPullRequestReviews = async () => {
+        f.state.remoteReads++;
+        throw new Error("Remote baseline unavailable");
+      };
+    const queued = await f.queue();
+    const blocked = scenario === "prebaseline";
+    const unreadable = scenario === "unreadable";
+    const code = blocked ? "request_not_active" : unreadable ? "quality_runtime_failed" : "quality_review_incomplete";
+    expect(
+      await runOneReview(f.repositories, async (job) => {
+        f.state.jobs.push(job);
+        const result = await f.runtime.executeReview(job);
+        expect(() => assertReviewCompletion(result.completion!)).not.toThrow();
+        expect(result.completion).toMatchObject({
+          kind: blocked ? "stale_request" : "runtime_failure",
+          code,
+          retry: "none",
+        });
+        expect(result.verdict).toBeUndefined();
+        return result;
+      }),
+    ).toBeTrue();
+    expect(
+      f.database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+    ).toEqual({ state: blocked ? "CANCELLED" : "FAILED", completion_code: code });
+    expect(f.database.sqlite.query("SELECT status, reason FROM review_quality_runs").all()).toEqual(
+      blocked || unreadable ? [] : [{ status: "FAILED", reason: "native_failed" }],
+    );
+    expect(f.database.sqlite.query("SELECT count(*) AS count FROM review_quality_results").get()).toEqual({ count: 0 });
+    expect(f.database.sqlite.query("SELECT count(*) AS count FROM review_quality_production_admissions").get()).toEqual(
+      { count: blocked || unreadable ? 0 : 1 },
+    );
+    expect(f.quality.authorities.size).toBe(0);
+    expect(f.state.publications).toBe(0);
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.remoteReads).toBe(1);
+    expect(await runOneReview(f.repositories, f.runtime.executeReview)).toBeFalse();
+    expect(f.state.qualityCalls).toBe(blocked || unreadable ? 0 : 1);
+    expect(f.repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test.each([
+  "head",
+  "base",
+  "CLOSED",
+  "MERGED",
+  "description",
+  "viewer",
+  "draft",
+  "target",
+  "ci_changed",
+  "removed_request",
+  "new_request",
+  "durable_epoch",
+  "revoked_claim",
+] as const)("host publication revalidates authority after analysis: %s", async (scenario) => {
+  const f = await fixture();
+  try {
+    const assignment = ["removed_request", "new_request", "durable_epoch"].includes(scenario);
+    const job = await f.claim(assignment ? "assignment" : "manual");
+    f.state.afterQuality = async () => {
+      if (scenario === "head") f.state.pr = { ...f.state.pr, headRefOid: "f".repeat(40) };
+      if (scenario === "base") f.state.pr = { ...f.state.pr, baseRefOid: "f".repeat(40) };
+      if (scenario === "CLOSED" || scenario === "MERGED") f.state.pr = { ...f.state.pr, state: scenario };
+      if (scenario === "description") f.state.pr = { ...f.state.pr, body: "A new security requirement" };
+      if (scenario === "viewer") f.state.viewer = "different-viewer";
+      if (scenario === "draft") f.state.pr = { ...f.state.pr, isDraft: true };
+      if (scenario === "target") f.state.pr = { ...f.state.pr, requestedReviewers: [] };
+      if (scenario === "ci_changed") f.state.checks = [check("new-check", "pass")];
+      if (scenario === "removed_request") f.state.assigned = false;
+      if (scenario === "new_request") f.state.requestAt = new Date(Date.parse(f.state.requestAt) + 1000).toISOString();
+      if (scenario === "durable_epoch")
+        f.database.sqlite.query("UPDATE review_requests SET request_epoch = ?").run("new-durable-epoch");
+      if (scenario === "revoked_claim")
+        f.database.sqlite.query("UPDATE review_jobs SET claim_token = ? WHERE id = ?").run("revoked", job.id);
+    };
+    const code =
+      scenario === "head"
+        ? "head_changed"
+        : scenario === "base"
+          ? "base_changed"
+          : scenario === "description"
+            ? "description_changed"
+            : scenario === "viewer" || scenario === "target"
+              ? "publication_authority_mismatch"
+              : scenario === "ci_changed"
+                ? "ci_not_authorized"
+                : "request_not_active";
+    expect((await f.runtime.executeReview(job)).completion).toMatchObject({
+      kind: "stale_request",
+      code,
+      retry: "none",
+    });
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.fences).toBe(0);
+    expect(f.state.qualityCalls).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("changing sealed body bytes cannot pass host publication preflight", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const readAuthority = f.quality.readPublicationAuthority.bind(f.quality);
+    f.quality.readPublicationAuthority = (runId, digest) => {
+      const authority = readAuthority(runId, digest);
+      return authority === null ? null : { ...authority, body: `${authority.body}Unsealed addition` };
+    };
+    expect((await f.runtime.executeReview(job)).completion).toMatchObject({
+      kind: "runtime_failure",
+      code: "sealed_publication_failed",
+      retry: "none",
+    });
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.fences).toBe(0);
+    expect(f.state.qualityCalls).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test.each([
+  "claimToken",
+  "id",
+  "evidenceEpoch",
+  "headSha",
+  "baseSha",
+  "requestEpoch",
+  "ciFingerprint",
+  "observedDescriptionDigest",
+  "projectionDigest",
+] as const)("a caller cannot substitute the claimed %s", async (field) => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const result = await f.runtime.executeReview({ ...job, [field]: "f".repeat(field.endsWith("Sha") ? 40 : 64) });
+    expect(result.completion?.kind).toBe("runtime_failure");
+    expect(result.verdict).toBeUndefined();
+    expect(f.state.worktrees).toBe(0);
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test.each([
+  "expired",
+  "native_failed",
+  "within_budget",
+] as const)("original 60-minute claim budget includes preparation: %s", async (scenario) => {
+  const f = await fixture();
+  try {
+    const job = await f.claim(),
+      startedAt = Date.now() - (scenario === "expired" ? 61 : 41) * 60_000;
+    f.database.sqlite
+      .query("UPDATE review_jobs SET started_at = ? WHERE id = ?")
+      .run(new Date(startedAt).toISOString(), job.id);
+    f.database.sqlite
+      .query("UPDATE review_runs SET started_at = ? WHERE id = ?")
+      .run(new Date(startedAt).toISOString(), job.claimToken!);
+    f.state.failNative = scenario === "native_failed";
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion).toMatchObject({
+      kind: scenario === "within_budget" ? "completed_publication" : "runtime_failure",
+      code:
+        scenario === "expired"
+          ? "review_deadline_expired"
+          : scenario === "native_failed"
+            ? "quality_runtime_failed"
+            : "publication_confirmed",
+      retry: "none",
+    });
+    expect(f.state.qualityCalls).toBe(scenario === "expired" ? 0 : 1);
+    expect(f.state.posts).toHaveLength(scenario === "within_budget" ? 1 : 0);
+    if (scenario !== "expired") {
+      expect(f.state.inputs[0]!.preparationStartedAt).toBe(startedAt);
+      expect(f.database.sqlite.query("SELECT started_at, deadline_at, status FROM review_quality_runs").get()).toEqual({
+        started_at: startedAt,
+        deadline_at: startedAt + 60 * 60_000,
+        status: "FAILED",
+      });
+      expect(f.state.modelCloses).toBe(1);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("an unreadable exact-head observation after analysis cannot authorize publication", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    f.state.afterQuality = async () => {
+      f.gateway.getCoherentPullRequestObservation = async () => {
+        throw new Error("Current PR unavailable");
+      };
+    };
+    expect((await f.runtime.executeReview(job)).completion).toMatchObject({
+      kind: "runtime_failure",
+      code: "sealed_publication_failed",
+      retry: "none",
+    });
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.qualityCalls).toBe(1);
+    expect(f.quality.authorities.size).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("worker protects both pending preparation and cleanup from the janitor", async () => {
+  const f = await fixture();
+  const preparing = Promise.withResolvers<void>(),
+    releasePreparation = Promise.withResolvers<void>();
+  const cleaning = Promise.withResolvers<void>(),
+    releaseCleanup = Promise.withResolvers<void>();
+  let execution: ReturnType<typeof f.runtime.executeReview> | undefined;
+  try {
+    const job = await f.claim(),
+      name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    f.state.beforeWorktree = async () => {
+      preparing.resolve();
+      await releasePreparation.promise;
+    };
+    f.state.beforeCleanup = async () => {
+      cleaning.resolve();
+      await releaseCleanup.promise;
+    };
+    execution = f.runtime.executeReview(job);
+    const endedEarly = execution.then(() => {
+      throw new Error("Execution ended before the expected workspace gate");
+    });
+    await Promise.race([preparing.promise, endedEarly]);
+    expect(f.runtime.isWorktreeReclaimable!(name)).toBeFalse();
+    releasePreparation.resolve();
+    await Promise.race([cleaning.promise, endedEarly]);
+    expect(f.runtime.isWorktreeReclaimable!(name)).toBeFalse();
+    expect(f.state.qualityCalls).toBe(0);
+    releaseCleanup.resolve();
+    expect((await execution).completion?.kind).toBe("completed_publication");
+    expect(f.runtime.isWorktreeReclaimable!(name)).toBeTrue();
+  } finally {
+    releasePreparation.resolve();
+    releaseCleanup.resolve();
+    await execution;
+    await f.close();
+  }
+});
+
+test.each([
+  "preparation",
+  "worktree_cleanup",
+  "model_cleanup",
+  "missing_authority",
+  "self_disabled",
+] as const)("host failures cannot publish and release workspace ownership: %s", async (scenario) => {
+  const f = await fixture({ repository: { commentOnSelfReview: scenario !== "self_disabled" } });
+  try {
+    if (scenario === "self_disabled") f.state.pr = { ...f.state.pr, authorLogin: "reviewer" };
+    f.state.failWorktree = scenario === "preparation";
+    f.state.failCleanup = scenario === "worktree_cleanup";
+    f.state.failModels = scenario === "model_cleanup";
+    f.state.missingAuthority = scenario === "missing_authority";
+    const job = await f.claim(),
+      name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe(
+      scenario === "self_disabled"
+        ? "self_review_unpublishable"
+        : scenario === "preparation"
+          ? "quality_runtime_failed"
+          : scenario === "missing_authority"
+            ? "sealed_publication_failed"
+            : "quality_cleanup_failed",
+    );
+    expect(result.verdict).toBeUndefined();
+    expect(f.state.posts).toEqual([]);
+    expect(f.runtime.isWorktreeReclaimable!(name)).toBeTrue();
+  } finally {
+    await f.close();
+  }
+});
+
+test("production reloads the preset for each explicitly requested analysis and records both metrics", async () => {
+  const f = await fixture({ configFile: true });
+  try {
+    f.state.failure = true;
+    for (const preset of ["review-luna", "prxy-cdx-eco"]) {
+      await f.writePreset(preset);
+      f.state.requestAt = new Date(Date.parse(f.state.requestAt) + 1000).toISOString();
+      await f.queue();
+      expect(
+        await runOneReview(f.repositories, async (job) => {
+          f.state.jobs.push(job);
+          const result = await f.runtime.executeReview(job);
+          expect(result).toMatchObject({ detail: { preset }, completion: { detail: { preset } } });
+          return result;
         }),
-        runReviewSession: async ({ signal }) => {
-          launched = true;
-          await new Promise<void>((_resolve, reject) =>
-            signal!.addEventListener(
-              "abort",
-              () => {
-                aborted = true;
-                reject(signal!.reason);
-              },
-              { once: true },
+      ).toBeTrue();
+    }
+    expect(f.state.inputs.map((input) => input.preset)).toEqual(["review-luna", "prxy-cdx-eco"]);
+    expect(f.registry.render()).toContain('parang_preset_runs_total{preset="review-luna"} 1');
+    expect(f.registry.render()).toContain('parang_preset_runs_total{preset="prxy-cdx-eco"} 1');
+  } finally {
+    await f.close();
+  }
+});
+
+test.each([
+  "before_analysis",
+  "during_analysis",
+] as const)("a preset-only edit preserves admission but never changes a pending analysis: %s", async (scenario) => {
+  const f = await fixture({ configFile: true });
+  try {
+    const job = await f.claim("assignment"),
+      epoch = job.evidenceEpoch;
+    if (scenario === "before_analysis") await f.writePreset("prxy-cdx-eco");
+    else
+      f.state.afterQuality = async (input) => {
+        expect(input.preset).toBe("review-luna");
+        await f.writePreset("prxy-cdx-eco");
+      };
+    const result = await f.runtime.executeReview(job);
+    expect(f.state.inputs[0]!.productionAdmission!.evidenceEpoch).toBe(epoch!);
+    expect(f.state.inputs[0]!.preset).toBe(scenario === "before_analysis" ? "prxy-cdx-eco" : "review-luna");
+    expect(result.completion?.code).toBe(
+      scenario === "before_analysis" ? "publication_confirmed" : "review_config_changed",
+    );
+    expect(f.state.posts).toHaveLength(scenario === "before_analysis" ? 1 : 0);
+    expect(f.state.qualityCalls).toBe(1);
+    expect(f.quality.authorities.size).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test.each([
+  "malformed",
+  "unreadable",
+  "policy_changed",
+] as const)("invalid execution configuration never falls back to a stale preset: %s", async (scenario) => {
+  const f = await fixture({ configFile: true });
+  try {
+    const job = await f.claim(),
+      reads = f.state.prReads;
+    if (scenario === "malformed") await writeFile(f.configPath, '{"gjc":');
+    else if (scenario === "unreadable") await rm(f.configPath);
+    else
+      await writeFile(
+        f.configPath,
+        JSON.stringify({ providers: { github: {} }, repositories: [{ ...configured, requirePassedCi: true }] }),
+      );
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe(
+      scenario === "policy_changed" ? "review_config_changed" : "quality_runtime_failed",
+    );
+    expect(f.state.prReads).toBe(reads);
+    expect(f.state.worktrees).toBe(0);
+    expect(f.state.qualityCalls).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const running of [false, true])
+  for (const scenario of ["needs-human", "marked", "ordinary", "removed_request", "manual"] as const) {
+    test(`CI admission and execution agree for ${scenario} ${running ? "running" : "failed"} checks`, async () => {
+      const f = await fixture({ repository: { requirePassedCi: true } });
+      try {
+        const passed = check("CI", "pass"),
+          adverse = {
+            ...check(
+              scenario === "needs-human" || scenario === "removed_request" ? "needs-human" : "contract",
+              running ? "pending" : "fail",
+              running,
+            ),
+            ...(scenario === "marked" ? { needsHuman: true } : {}),
+          };
+        f.state.checks = scenario === "ordinary" ? [passed] : [passed, adverse];
+        const job = await f.claim(scenario === "manual" ? "manual" : "assignment");
+        f.state.checks = [passed, adverse];
+        const ignored = isNeedsHuman(adverse),
+          expected = { status: ignored ? "PASSED" : running ? "PENDING" : "FAILED", running: !ignored && running };
+        expect(await f.control.refreshCi(f.repository, 7, headSha)).toMatchObject(expected);
+        expect(
+          (await f.control.refreshCiBatch!(f.repository, [{ pullRequestNumber: 7, headSha }])).get(`7:${headSha}`),
+        ).toMatchObject(expected);
+        if (scenario === "removed_request") f.state.assigned = false;
+        const result = await f.runtime.executeReview(job),
+          launch = scenario !== "ordinary" && scenario !== "removed_request";
+        expect(result.completion?.code).toBe(
+          launch
+            ? "publication_confirmed"
+            : scenario === "removed_request"
+              ? "request_not_active"
+              : running
+                ? "ci_running"
+                : "ci_not_authorized",
+        );
+        expect(f.state.qualityCalls).toBe(launch ? 1 : 0);
+        expect(f.state.worktrees).toBe(launch ? 1 : 0);
+        expect(f.state.posts).toHaveLength(launch ? 1 : 0);
+        if (launch)
+          expect(f.state.inputs[0]!.productionAdmission!.ciFingerprint).toBe(
+            ciAuthorizationFingerprint(
+              f.repository,
+              headSha,
+              baseSha,
+              f.state.checks.filter((item) => !isNeedsHuman(item)),
             ),
           );
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-    const started = Date.now();
-    const result = await runtime.executeReview(reviewJob(description));
-    expect(aborted).toBeTrue();
-    expect(cleaned).toBeTrue();
-    if (scenario === "timeout") {
-      expect(result).toMatchObject({
-        completion: { kind: "runtime_failure", code: "review_session_stale", retry: "defer", phase: "controller" },
-      });
-      expect(Date.parse(result.completion!.retryNotBefore!)).toBeGreaterThanOrEqual(started + 60_000);
-    } else if (scenario === "submitted_at_timeout") {
-      expect(result).toMatchObject({ completion: { kind: "review_submitted", retry: "none" } });
-      expect(repositories.listOpenCompletedReviewSnapshots()).toHaveLength(1);
-    } else {
-      expect(result).toMatchObject({
-        completion: { kind: "stale_request", code: "review_request_removed", retry: "none" },
-      });
-      expect(result.completion!.retryNotBefore).toBeUndefined();
-      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-    }
-  } finally {
-    database.close();
-  }
-});
-
-test("production rejects a completed GJC turn without a formal review", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-      getPullRequestReviews: async () => [],
-    } as unknown as GhGateway;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
-        runReviewSession: async () => ({ stdout: "review was not submitted", stderr: "" }),
-      },
-    });
-
-    expect(
-      await runtime.executeReview({ ...reviewJob(description), id: "stale-config", reviewConfigId: "d".repeat(64) }),
-    ).toMatchObject({ detail: { preset: "review-luna" }, completion: { detail: { preset: "review-luna" } } });
-    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-      "GJC main turn ended before submitting a formal review: review was not submitted",
-    );
-  } finally {
-    database.close();
-  }
-});
-
-test("production reloads the execution preset for each review", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-reload-"));
-  const configPath = join(root, "config.json");
-  const database = new ParangDatabase(":memory:");
-  try {
-    await writeFile(configPath, executionConfigText("review-luna"));
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let reviews: PullRequestReview[] = [];
-    let nextReviewId = 90;
-    const presets: string[] = [];
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-      getPullRequestReviews: async () => reviews,
-    } as unknown as GhGateway;
-    const registry = new PrometheusMetrics();
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      configPath,
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      metrics: new ControlPlaneMetrics(registry),
-      seams: {
-        gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
-        runReviewSession: async ({ preset }) => {
-          presets.push(preset);
-          reviews = [submittedReview(++nextReviewId)];
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-
-    const first = await runtime.executeReview(reviewJob(description));
-    expect(first).toMatchObject({
-      detail: { preset: "review-luna" },
-      completion: { detail: { preset: "review-luna" } },
-    });
-    await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
-    const second = await runtime.executeReview({
-      ...reviewJob(description),
-      id: "job-2",
-      requestedAt: "2026-09-04T00:00:00.000Z",
-    });
-    expect(second).toMatchObject({
-      detail: { preset: "prxy-cdx-eco" },
-      completion: { detail: { preset: "prxy-cdx-eco" } },
-    });
-    expect(presets).toEqual(["review-luna", "prxy-cdx-eco"]);
-    expect(registry.render()).toContain('parang_preset_runs_total{preset="review-luna"} 1');
-    expect(registry.render()).toContain('parang_preset_runs_total{preset="prxy-cdx-eco"} 1');
-  } finally {
-    database.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("production pins a loaded preset while its GJC turn is pending", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-pending-"));
-  const configPath = join(root, "config.json");
-  const database = new ParangDatabase(":memory:");
-  try {
-    await writeFile(configPath, executionConfigText("review-luna"));
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let reviews: PullRequestReview[] = [];
-    let resolveSession!: () => void;
-    let signalAborted = false;
-    let sessionReleased = false;
-    let resolveSessionStarted!: () => void;
-    const sessionStarted = new Promise<void>((resolve) => {
-      resolveSessionStarted = resolve;
-    });
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-      getPullRequestReviews: async () => reviews,
-    } as unknown as GhGateway;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      configPath,
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
-        runReviewSession: async ({ preset, signal }) => {
-          expect(preset).toBe("review-luna");
-          resolveSessionStarted();
-          if (signal !== undefined)
-            signal.addEventListener(
-              "abort",
-              () => {
-                if (!sessionReleased) signalAborted = true;
-              },
-              { once: true },
-            );
-          await new Promise<void>((resolve) => {
-            resolveSession = resolve;
-          });
-          reviews = [submittedReview(91)];
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-    const execution = runtime.executeReview(reviewJob(description));
-    await sessionStarted;
-    await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
-    sessionReleased = true;
-    resolveSession();
-    const result = await execution;
-    expect(result).toMatchObject({
-      detail: { preset: "review-luna" },
-      completion: { detail: { preset: "review-luna" } },
-    });
-    expect(signalAborted).toBeFalse();
-  } finally {
-    database.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("production rejects malformed or unreadable execution config without stale preset fallback", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-invalid-"));
-  const configPath = join(root, "config.json");
-  const database = new ParangDatabase(":memory:");
-  try {
-    await writeFile(configPath, executionConfigText("review-luna"));
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let pullRequestReads = 0;
-    let worktreeCreates = 0;
-    let sessionLaunches = 0;
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => {
-        pullRequestReads += 1;
-        return pullRequest;
-      },
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-      getPullRequestReviews: async () => [],
-    } as unknown as GhGateway;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      configPath,
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway,
-        createWorktree: async () => {
-          worktreeCreates += 1;
-          return { path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} };
-        },
-        runReviewSession: async () => {
-          sessionLaunches += 1;
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-    await writeFile(configPath, '{"gjc":');
-    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow();
-    await rm(configPath);
-    await expect(runtime.executeReview({ ...reviewJob(description), id: "job-unreadable" })).rejects.toThrow();
-    expect(pullRequestReads).toBe(0);
-    expect(worktreeCreates).toBe(0);
-    expect(sessionLaunches).toBe(0);
-  } finally {
-    database.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("production keeps queued admission identity stable across a preset-only edit", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-production-preset-queue-"));
-  const configPath = join(root, "config.json");
-  const database = new ParangDatabase(":memory:");
-  try {
-    await writeFile(configPath, executionConfigText("review-luna"));
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const requestedAt = "2026-09-05T08:00:00.000Z";
-    repositories.upsertReviewRequest({
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha,
-      source: "poll",
-      requestedAt,
-    });
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
-    let reviews: PullRequestReview[] = [];
-    let launches = 0;
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => checks,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
-      listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
-      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-      getPullRequestReviews: async () => reviews,
-    } as unknown as GhGateway;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      configPath,
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
-        runReviewSession: async ({ preset }) => {
-          launches += 1;
-          expect(preset).toBe("prxy-cdx-eco");
-          reviews = [submittedReview(91)];
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-    const control = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository] },
-      repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
-      seams: { gateway },
-    });
-    const observation = await control.refreshCi(repository, 7, headSha);
-    expect(observation?.policyDigest).toBe(gjcReviewPolicyDigest());
-    const queued = processCiObservation(repositories, {
-      ...observation!,
-      reviewRequestAt: requestedAt,
-      policyDigest: gjcReviewPolicyDigest(),
-    });
-    expect(queued).toMatchObject({ state: "QUEUED", policyDigest: gjcReviewPolicyDigest() });
-    await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
-    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
-    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt });
-    expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
-    expect(launches).toBe(1);
-  } finally {
-    database.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("production lets a long-running GJC review finish after admission", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    let pullRequestReads = 0;
-    let reviewReads = 0;
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getPullRequest: async () => {
-        pullRequestReads += 1;
-        return pullRequestReads === 1 ? pullRequest : { ...pullRequest, headRefOid: "f".repeat(40) };
-      },
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-      getPullRequestReviews: async () => {
-        reviewReads += 1;
-        return reviewReads === 1
-          ? []
-          : [
-              {
-                id: 91,
-                state: "APPROVED",
-                commitId: headSha,
-                login: "reviewer",
-                submittedAt: "2026-09-05T07:00:00.000Z",
-              },
-            ];
-      },
-    } as unknown as GhGateway;
-    const runtime = await createProductionReviewWorkerRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: {
-        gateway,
-        createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-g1", cleanup: async () => {} }),
-        runReviewSession: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 25));
-          return { stdout: "", stderr: "" };
-        },
-      },
-    });
-
-    expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
-      completion: { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" },
-    });
-    expect(pullRequestReads).toBeGreaterThanOrEqual(2);
-  } finally {
-    database.close();
-  }
-});
-
-for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
-  test(`production completes the claimed old head when this session publishes ${reviewState} on the current head`, async () => {
-    const database = new ParangDatabase(":memory:");
-    try {
-      const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
-      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const requestedAt = new Date(Date.now() - 60_000).toISOString();
-      const advancedHead = "f".repeat(40);
-      const published = { ...submittedReview(91), state: reviewState, commitId: advancedHead };
-      let launches = 0;
-      let aborted = false;
-      let currentHeadReads = 0;
-      repositories.upsertReviewRequest({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        source: "poll",
-        requestedAt,
-      });
-      const gateway = {
-        verifyUser: async () => ({ login: "reviewer" }),
-        getPullRequest: async () => {
-          if (launches > 0) currentHeadReads += 1;
-          return { ...pullRequest, headRefOid: launches > 0 ? advancedHead : headSha };
-        },
-        getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-        listReviewRequestedPullRequests: async () => [
-          { number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] },
-        ],
-        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-        getPullRequestReviews: async () => (launches === 0 ? [] : [published]),
-      } as unknown as GhGateway;
-      const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
-        repositories,
-        environment: {
-          PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
-        },
-        seams: {
-          gateway,
-          createWorktree: async (input) => {
-            expect(input.headSha).toBe(headSha);
-            return { path: "/reviews/pr7", cleanup: async () => {} };
-          },
-          runReviewSession: async (input) => {
-            launches += 1;
-            published.submittedAt = new Date().toISOString();
-            await new Promise<void>((_resolve, reject) =>
-              input.signal!.addEventListener(
-                "abort",
-                () => {
-                  aborted = true;
-                  reject(input.signal!.reason);
-                },
-                { once: true },
-              ),
-            );
-            return { stdout: "", stderr: "" };
-          },
-        },
-      });
-      const control = await createProductionControlRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
-        repositories,
-        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
-        seams: { gateway },
-      });
-      const observation = (await control.refreshCi(repository, 7, headSha))!;
-      const queued = processCiObservation(repositories, observation)!;
-      expect(queued.state).toBe("QUEUED");
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-      expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
-      ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
-      const run = database.sqlite
-        .query<{ detail_json: string }, [string]>("SELECT detail_json FROM review_runs WHERE job_id = ?")
-        .get(queued.id)!;
-      expect(JSON.parse(run.detail_json)).toMatchObject({
-        reviewId: 91,
-        reviewState,
-        submittedAt: published.submittedAt,
-        reviewHeadSha: advancedHead,
-        admittedHeadSha: headSha,
-        headAdvanced: true,
-      });
-      expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ headSha: advancedHead, reviewState }]);
-      expect(repositories.listOpenReviewRequests()).toEqual([]);
-      expect(aborted).toBeTrue();
-      expect(currentHeadReads).toBeGreaterThanOrEqual(1);
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
-      expect(launches).toBe(1);
-    } finally {
-      database.close();
-    }
-  });
-}
-
-for (const scenario of [
-  "noncurrent",
-  "closed",
-  "prebaseline",
-  "old_submission",
-  "wrong_login",
-  "commented",
-  "baseline_failure",
-  "current_lookup_failure",
-] as const) {
-  test(`production rejects unqualified advanced-head publication: ${scenario}`, async () => {
-    const database = new ParangDatabase(":memory:");
-    try {
-      const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
-      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const published = {
-        ...submittedReview(91),
-        commitId: "f".repeat(40),
-        login: scenario === "wrong_login" ? "someone-else" : "reviewer",
-        state: scenario === "commented" ? "COMMENTED" : "APPROVED",
-        submittedAt: scenario === "old_submission" ? "2000-01-01T00:00:00.000Z" : new Date().toISOString(),
-      };
-      let launched = false;
-      let currentReads = 0;
-      const gateway = {
-        verifyUser: async () => ({ login: "reviewer" }),
-        getPullRequest: async () => {
-          if (!launched) return pullRequest;
-          currentReads += 1;
-          if (scenario === "current_lookup_failure") throw new Error("current PR unavailable");
-          return {
-            ...pullRequest,
-            state: scenario === "closed" ? "CLOSED" : "OPEN",
-            headRefOid: scenario === "noncurrent" ? "e".repeat(40) : published.commitId,
-          };
-        },
-        getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
-        getPullRequestReviews: async () => {
-          if (scenario === "baseline_failure") throw new Error("baseline unavailable");
-          if (launched && scenario !== "old_submission") published.submittedAt = new Date().toISOString();
-          return launched || scenario === "prebaseline" ? [published] : [];
-        },
-      } as unknown as GhGateway;
-      const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
-        repositories,
-        environment: {
-          PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
-        },
-        seams: {
-          gateway,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
-          runReviewSession: async () => {
-            launched = true;
-            return { stdout: "", stderr: "" };
-          },
-        },
-      });
-      if (scenario === "closed") {
-        expect(await runtime.executeReview(reviewJob(description))).toMatchObject({
-          completion: { kind: "stale_request", code: "review_request_removed", retry: "none" },
-        });
-      } else {
-        await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow(
-          scenario === "baseline_failure"
-            ? "baseline unavailable"
-            : scenario === "current_lookup_failure"
-              ? "current PR unavailable"
-              : "before submitting a formal review",
-        );
+      } finally {
+        await f.close();
       }
-      expect(launched).toBe(scenario !== "baseline_failure");
-      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
-      if (scenario === "baseline_failure") expect(currentReads).toBe(0);
-    } finally {
-      database.close();
-    }
-  });
-}
-
-test("production isolates a drifting PR from the remaining CI refresh batch", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    repositories.upsertRepository(repository);
-    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
-      getCoherentPullRequestObservation: async (input: { number: number }) => {
-        if (input.number === 7) throw new CoherentPullRequestObservationError("expected_head_mismatch");
-        return { pullRequest: { ...pullRequest, number: 8 }, checks: [], description };
-      },
-    } as unknown as GhGateway;
-    const runtime = await createProductionControlRuntime({
-      config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
-      repositories,
-      environment: {
-        PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
-        PARANG_GJC_AGENT_DIR: "/gjc-agent",
-      },
-      seams: { gateway },
     });
+  }
 
-    const refreshed = await runtime.refreshCiBatch!(repository, [
+test("a drifting PR does not prevent the remaining CI batch from refreshing", async () => {
+  const f = await fixture();
+  try {
+    f.gateway.getCoherentPullRequestObservation = async (pr) => {
+      if (pr.number === 7) throw new CoherentPullRequestObservationError("expected_head_mismatch");
+      return {
+        pullRequest: { ...initialPr, number: 8 },
+        checks: [],
+        description: createDescriptionObservationV1({ title: initialPr.title, body: initialPr.body }),
+      };
+    };
+    const batch = await f.control.refreshCiBatch!(f.repository, [
       { pullRequestNumber: 7, headSha },
       { pullRequestNumber: 8, headSha },
     ]);
-    expect(refreshed.get(`7:${headSha}`)).toBeUndefined();
-    expect(refreshed.get(`8:${headSha}`)).toMatchObject({ pullRequestNumber: 8, headSha });
+    expect(batch.get(`7:${headSha}`)).toBeUndefined();
+    expect(batch.get(`8:${headSha}`)).toMatchObject({ pullRequestNumber: 8, headSha });
   } finally {
-    database.close();
+    await f.close();
   }
 });
 
-for (const running of [false, true]) {
-  for (const scenario of ["needs-human", "marked", "ordinary", "removed_request", "manual"] as const) {
-    test(`production CI admission and execution agree for ${scenario} ${running ? "running" : "failed"} checks`, async () => {
-      const database = new ParangDatabase(":memory:");
-      try {
-        const repositories = new Repositories(database);
-        const configured = { ...repository, requirePassedCi: true };
-        repositories.upsertRepository(configured);
-        const requestedAt = new Date().toISOString();
-        if (scenario !== "manual") {
-          repositories.upsertReviewRequest({
-            repositoryId: repository.id,
-            pullRequestNumber: 7,
-            headSha,
-            source: "poll",
-            requestedAt,
-          });
-        }
-        const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-        const passed = { name: "CI", state: "success", bucket: "pass", link: null, running: false };
-        const ignored = scenario === "needs-human" || scenario === "marked" || scenario === "removed_request";
-        const adverse = {
-          name: scenario === "needs-human" || scenario === "removed_request" ? "needs-human" : "contract",
-          state: running ? "in_progress" : "failure",
-          bucket: running ? "pending" : "fail",
-          link: null,
-          running,
-          ...(scenario === "marked" ? { needsHuman: true } : {}),
-        };
-        let checks = scenario === "ordinary" ? [passed] : [passed, adverse];
-        let assigned = scenario !== "manual";
-        let worktrees = 0;
-        let launches = 0;
-        const gateway = {
-          verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
-          listReviewRequestedPullRequests: async () =>
-            assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
-          getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-          getPullRequestReviews: async () =>
-            launches === 0 ? [] : [{ ...submittedReview(91), submittedAt: new Date().toISOString() }],
-        } as unknown as GhGateway;
-        const runtime = await createProductionReviewWorkerRuntime({
-          config: { providers: { github: {} }, repositories: [configured] },
-          repositories,
-          environment: {
-            PARANG_GITHUB_USER_TOKEN: "github-token",
-            PARANG_WORKSPACE_ROOT: "/reviews",
-            PARANG_GJC_AGENT_DIR: "/gjc-agent",
-          },
-          seams: {
-            gateway,
-            createWorktree: async () => {
-              worktrees += 1;
-              return { path: "/reviews/pr7", cleanup: async () => {} };
-            },
-            runReviewSession: async () => {
-              launches += 1;
-              return { stdout: "", stderr: "" };
-            },
-          },
-        });
-        const control = await createProductionControlRuntime({
-          config: { providers: { github: {} }, repositories: [configured] },
-          repositories,
-          environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
-          seams: { gateway },
-        });
-        if (scenario !== "manual") {
-          const admission = await control.refreshCi(configured, 7, headSha);
-          expect(admission).toMatchObject({ status: "PASSED", running: false });
-          expect(processCiObservation(repositories, admission!)).toMatchObject({
-            state: "QUEUED",
-            requestAuthority: "assignment",
-          });
-        }
-
-        // Ordinary CI may regress after admission; execution must still recheck it.
-        checks = [passed, adverse];
-        const expectedCi = {
-          status: ignored ? "PASSED" : running ? "PENDING" : "FAILED",
-          running: !ignored && running,
-        };
-        expect(await control.refreshCi(configured, 7, headSha)).toMatchObject(expectedCi);
-        const batch = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
-        expect(batch.get(`7:${headSha}`)).toMatchObject(expectedCi);
-        if (scenario === "removed_request") assigned = false;
-
-        let execution: Awaited<ReturnType<typeof runtime.executeReview>> | undefined;
-        if (scenario === "manual") {
-          execution = await runtime.executeReview(reviewJob(description));
-        } else {
-          expect(
-            await runOneReview(repositories, async (job) => {
-              execution = await runtime.executeReview(job);
-              return execution;
-            }),
-          ).toBeTrue();
-        }
-        const shouldLaunch = scenario !== "ordinary" && scenario !== "removed_request";
-        expect(worktrees).toBe(shouldLaunch ? 1 : 0);
-        expect(launches).toBe(shouldLaunch ? 1 : 0);
-        expect(execution).toMatchObject({
-          completion: shouldLaunch
-            ? { kind: "review_submitted", code: "gjc_formal_review_submitted", retry: "none" }
-            : scenario === "removed_request"
-              ? { kind: "review_request_removed", code: "request_not_active", retry: "none" }
-              : running
-                ? { kind: "ci_running", code: "ci_running", retry: "defer" }
-                : { kind: "stale_request", code: "ci_not_authorized", retry: "none" },
-        });
-      } finally {
-        database.close();
-      }
+test.each([
+  "pending",
+  "fail",
+  "pass",
+] as const)("batch %s preserves policy recovery and consumed/fresh request lifetime without remote completion authority", async (bucket) => {
+  const f = await fixture();
+  try {
+    f.state.checks = [check("CI", bucket)];
+    f.state.failure = true;
+    f.repositories.upsertReviewRequest({
+      repositoryId: f.repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: f.state.requestAt,
     });
+    const observation = (await f.control.refreshCiBatch!(f.repository, [{ pullRequestNumber: 7, headSha }])).get(
+      `7:${headSha}`,
+    )!;
+    expect(observation.policyDigest).toBe(gjcReviewPolicyDigest());
+    expect(observation.policyDigest).toBe((await f.control.refreshCi(f.repository, 7, headSha))!.policyDigest);
+    expect(await f.control.discoverOpenPullRequests!(f.repository)).toMatchObject([
+      { policyDigest: observation.policyDigest },
+    ]);
+    const poisoned = processCiObservation(f.repositories, { ...observation, policyDigest: "c".repeat(64) })!;
+    expect(
+      await runOneReview(f.repositories, async (job) => {
+        f.state.jobs.push(job);
+        return f.runtime.executeReview(job);
+      }),
+    ).toBeTrue();
+    expect(
+      f.database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "controller_policy_changed" });
+    expect(f.state.qualityCalls).toBe(0);
+    const recovered = processCiObservation(f.repositories, observation);
+    expect(recovered).toMatchObject({ id: poisoned.id, state: "QUEUED", policyDigest: observation.policyDigest });
+    expect(recovered?.evidenceEpoch).not.toBe(poisoned.evidenceEpoch);
+    expect(
+      await runOneReview(f.repositories, async (job) => {
+        f.state.jobs.push(job);
+        return f.runtime.executeReview(job);
+      }),
+    ).toBeTrue();
+    expect(f.state.qualityCalls).toBe(1);
+    expect(
+      f.database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned.id),
+    ).toEqual({ state: "FAILED", completion_code: "quality_review_incomplete" });
+    const completed = {
+      repositoryId: f.repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "RESOLVED" as const,
+      reviewState: "APPROVED" as const,
+      submittedAt: new Date().toISOString(),
+    };
+    f.repositories.recordCompletedReviewSnapshot(completed);
+    expect(f.database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(poisoned.id)).not.toEqual({
+      state: "COMPLETED",
+    });
+    expect(f.repositories.listOpenReviewRequests(f.repository.id)).toEqual([]);
+    f.repositories.upsertReviewRequest({
+      repositoryId: f.repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: f.state.requestAt,
+    });
+    for (const status of ["PENDING", "FAILED", "PASSED"] as const) {
+      processCiObservation(f.repositories, { ...observation, status, ciFingerprint: "f".repeat(64) });
+      expect(f.repositories.claimNextReviewJob()).toBeNull();
+    }
+    f.database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(poisoned.id);
+    expect(f.repositories.claimNextReviewJob()).toBeNull();
+    f.database.sqlite
+      .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = 'request_not_active' WHERE id = ?")
+      .run(poisoned.id);
+    f.repositories.recordCompletedReviewSnapshot(completed);
+    expect(f.database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(poisoned.id)).toEqual({
+      state: "CANCELLED",
+    });
+    const nextRequest = new Date(Date.parse(completed.submittedAt) + 1000).toISOString();
+    f.repositories.upsertReviewRequest({
+      repositoryId: f.repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: nextRequest,
+    });
+    expect(processCiObservation(f.repositories, { ...observation, reviewRequestAt: nextRequest })?.state).toBe(
+      "QUEUED",
+    );
+    f.repositories.recordCompletedReviewSnapshot(completed);
+    expect(f.repositories.listOpenReviewRequests(f.repository.id)).toHaveLength(1);
+    expect(f.repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", requestEpoch: nextRequest });
+  } finally {
+    await f.close();
   }
-}
+});
 
-for (const bucket of ["pending", "fail", "pass"] as const) {
-  test(`batch CI ${bucket} admits and completes with the execution policy`, async () => {
-    const database = new ParangDatabase(":memory:");
+const manualHistoryCases = [
+  "formal",
+  "comment",
+  "other_head",
+  "other_viewer",
+  "invalid_timestamp",
+  "invalid_comment_timestamp",
+  "dismissed",
+  "pending",
+  "unmarked_comment",
+  "unauthorized_comment",
+  "older_review",
+  "same_second",
+  "invalid_epoch",
+] as const;
+for (const phase of ["admission", "before_post"] as const) {
+  test.each([...manualHistoryCases])(`manual effective review guard ${phase}: %s`, async (scenario) => {
+    const f = await fixture();
     try {
-      const repositories = new Repositories(database);
-      repositories.upsertRepository(repository);
-      const preset = "prxy-cdx-eco";
-      const requestedAt = new Date().toISOString();
-      repositories.upsertReviewRequest({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        source: "poll",
-        requestedAt,
-      });
-      const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const checks = [{ name: "CI", state: bucket, bucket, link: null, running: false }];
-      let launched = 0;
-      const gateway = {
-        verifyUser: async () => ({ login: "reviewer" }),
-        getPullRequest: async () => pullRequest,
-        getCoherentPullRequestObservation: async () => ({ pullRequest, checks, description }),
-        listReviewRequestedPullRequests: async () => [
-          { number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] },
-        ],
-        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
-        getPullRequestReviews: async () =>
-          launched === 0
-            ? []
-            : [
-                {
-                  id: 91,
-                  state: "APPROVED",
-                  commitId: headSha,
-                  login: "reviewer",
-                  submittedAt: new Date().toISOString(),
-                },
-              ],
-      } as unknown as GhGateway;
-      const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [repository], gjc: { preset } },
-        repositories,
-        environment: {
-          PARANG_GITHUB_USER_TOKEN: "github-token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
-          PARANG_GJC_AGENT_DIR: "/gjc-agent",
-        },
-        seams: {
-          gateway,
-          createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
-          runReviewSession: async (input) => {
-            expect(input.preset).toBe(preset);
-            launched += 1;
-            return { stdout: "", stderr: "" };
-          },
-        },
-      });
-      const control = await createProductionControlRuntime({
-        config: { providers: { github: {} }, repositories: [repository] },
-        repositories,
-        environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
-        seams: { gateway },
-      });
-      const batch = await control.refreshCiBatch!(repository, [{ pullRequestNumber: 7, headSha }]);
-      const observation = batch.get(`7:${headSha}`)!;
-      const single = await control.refreshCi(repository, 7, headSha);
-      expect(observation.policyDigest).toBe(gjcReviewPolicyDigest());
-      expect(observation.policyDigest).toBe(single?.policyDigest);
-      expect(observation.policyDigest).not.toBe(reviewConfigId);
-      expect(await control.discoverOpenPullRequests!(repository)).toMatchObject([
-        { pullRequestNumber: 7, policyDigest: observation.policyDigest },
-      ]);
-
-      // Reproduce an already rejected job carrying the substituted repository
-      // hash, then recover it via the same fresh observation as the daemon.
-      const poisoned = processCiObservation(repositories, { ...observation, policyDigest: reviewConfigId });
-      expect(poisoned?.state).toBe("QUEUED");
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-      expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
-      ).toMatchObject({
-        state: "CANCELLED",
-        completion_code: "controller_policy_changed",
-      });
-      expect(launched).toBe(0);
-
-      const recovered = processCiObservation(repositories, observation);
-      expect(recovered).toMatchObject({
-        id: poisoned!.id,
-        state: "QUEUED",
-        policyDigest: gjcReviewPolicyDigest(),
-      });
-      expect(recovered?.evidenceEpoch).not.toBe(poisoned?.evidenceEpoch);
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
-      expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
-      ).toMatchObject({
-        state: "COMPLETED",
-        completion_code: "gjc_formal_review_submitted",
-      });
-      processCiObservation(repositories, observation);
-      expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
-      expect(launched).toBe(1);
-      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
-      expect(repositories.dashboardStatus().cards).toMatchObject([
-        { kind: "COMPLETED", reviewState: "APPROVED", headSha, completionSource: "REMOTE_VERIFIED" },
-      ]);
-      // Lagging discovery may still report the consumed assignment. Neither
-      // new CI evidence nor that old request can authorize another review.
-      repositories.upsertReviewRequest({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        source: "poll",
-        requestedAt,
-      });
-      for (const status of ["PENDING", "FAILED", "PASSED"] as const) {
-        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) });
-        expect(repositories.claimNextReviewJob()).toBeNull();
+      const epoch = "2026-09-01T12:00:01.750Z";
+      f.state.requestAt = epoch;
+      f.state.assigned = false;
+      const commentMode = ["comment", "invalid_comment_timestamp", "unmarked_comment"].includes(scenario);
+      f.state.pr = {
+        ...f.state.pr,
+        authorLogin: commentMode ? "reviewer" : "contributor",
+        requestedReviewers: commentMode ? [] : ["reviewer"],
+      };
+      const submittedAt =
+        scenario === "older_review"
+          ? "2026-09-01T12:00:00.999Z"
+          : scenario === "same_second"
+            ? "2026-09-01T12:00:01.000Z"
+            : scenario === "invalid_timestamp" || scenario === "invalid_comment_timestamp"
+              ? "invalid"
+              : "2026-09-01T12:00:02.000Z";
+      const review: PullRequestReview = {
+        id: 91,
+        state:
+          scenario === "pending"
+            ? "PENDING"
+            : commentMode || scenario === "unauthorized_comment"
+              ? "COMMENTED"
+              : "APPROVED",
+        commitId: scenario === "other_head" ? "f".repeat(40) : headSha,
+        login: scenario === "other_viewer" ? "other" : "reviewer",
+        submittedAt,
+        body: scenario === "unmarked_comment" ? "Ordinary discussion" : `Review\n${commentReviewMarker(headSha)}`,
+      };
+      const history =
+        scenario === "dismissed"
+          ? [review, { ...review, id: 92, state: "DISMISSED", submittedAt: "2026-09-01T12:00:03.000Z" }]
+          : [review];
+      const job = await f.claim("manual");
+      if (phase === "admission") f.state.remoteReviews = scenario === "invalid_epoch" ? [] : history;
+      else
+        f.state.afterQuality = async () => {
+          f.state.remoteReviews = scenario === "invalid_epoch" ? [] : history;
+          // A later observed request must not rebase this admitted manual request.
+          f.state.requestAt = "2026-09-01T12:00:04.000Z";
+        };
+      if (scenario === "invalid_epoch") {
+        if (phase === "admission") f.state.jobs[f.state.jobs.length - 1] = { ...job, requestEpoch: "invalid" };
+        else
+          f.state.afterQuality = async (input) => {
+            input.productionAdmission!.manualRequestEpoch = "invalid";
+          };
       }
-      // Simulate the already-corrupted rows seen in production, including a
-      // duplicate queued by an old daemon. Claim must never promote it.
-      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(poisoned!.id);
-      expect(repositories.claimNextReviewJob()).toBeNull();
-      database.sqlite
-        .query("UPDATE review_jobs SET state = 'CANCELLED', completion_code = 'request_not_active' WHERE id = ?")
-        .run(poisoned!.id);
-      const completed = repositories.listOpenCompletedReviewSnapshots()[0]!;
-      repositories.recordCompletedReviewSnapshot(completed);
-      expect(
-        database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id = ?").get(poisoned!.id),
-      ).toEqual({ state: "COMPLETED", completion_code: "gjc_formal_review_submitted" });
-      expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
-
-      const nextRequest = new Date(Date.parse(completed.submittedAt!) + 1_000).toISOString();
-      repositories.upsertReviewRequest({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        source: "poll",
-        requestedAt: nextRequest,
-      });
-      expect(processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest })?.state).toBe(
-        "QUEUED",
+      const result = await f.runtime.executeReview(
+        scenario === "invalid_epoch" && phase === "admission" ? { ...job, requestEpoch: "invalid" } : job,
       );
-      // Late discovery of the older review cannot consume a fresh request.
-      repositories.recordCompletedReviewSnapshot(completed);
-      expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
-      expect(repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", requestEpoch: nextRequest });
+      expect(() => assertReviewCompletion(result.completion!)).not.toThrow();
+      const invalid = ["invalid_timestamp", "invalid_comment_timestamp", "invalid_epoch"].includes(scenario);
+      const blocked = invalid || ["formal", "comment", "same_second"].includes(scenario);
+      if (blocked) {
+        expect(result.verdict).toBeUndefined();
+        expect(result.completion?.kind).not.toBe("completed_publication");
+        if (!invalid)
+          expect(result.completion).toMatchObject({ kind: "stale_request", code: "request_not_active", retry: "none" });
+        expect(f.state.posts).toHaveLength(0);
+        expect(f.state.qualityCalls).toBe(phase === "admission" ? 0 : 1);
+      } else {
+        expect(result.completion?.kind).toBe("completed_publication");
+        expect(f.state.posts).toHaveLength(1);
+        expect(f.state.qualityCalls).toBe(1);
+      }
+      if (phase === "before_post" && scenario !== "invalid_epoch")
+        expect(f.state.inputs[0]!.productionAdmission!.manualRequestEpoch).toBe(epoch);
+      expect(f.state.remoteReads).toBeGreaterThanOrEqual(scenario === "invalid_epoch" ? 0 : 1);
     } finally {
-      database.close();
+      await f.close();
     }
   });
 }
+
+test("manual pre-POST guard refuses an unfenced remote review with the exact pending body and marker", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim("manual");
+    f.state.beforePublication = async (body) => {
+      f.state.remoteReviews = [
+        {
+          id: 99,
+          state: "APPROVED",
+          commitId: headSha,
+          login: "reviewer",
+          submittedAt: new Date().toISOString(),
+          body,
+        },
+      ];
+    };
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion).toMatchObject({ kind: "stale_request", code: "request_not_active", retry: "none" });
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.fences).toBe(0);
+    expect(f.repositories.confirmations.size).toBe(0);
+    expect(f.state.qualityCalls).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("claimed CI-running execution is a valid terminal completion and never receives a fresh analysis budget", async () => {
+  const f = await fixture({ repository: { requirePassedCi: true } });
+  try {
+    f.state.checks = [check("CI", "pass")];
+    const queued = await f.queue("assignment");
+    expect(
+      await runOneReview(f.repositories, async (job) => {
+        f.state.jobs.push(job);
+        f.state.checks = [check("CI", "pending", true)];
+        const result = await f.runtime.executeReview(job);
+        expect(result.completion).toMatchObject({ kind: "ci_running", code: "ci_running", retry: "defer" });
+        expect(() => assertReviewCompletion(result.completion!)).not.toThrow();
+        return result;
+      }),
+    ).toBeTrue();
+    expect(
+      f.database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "ci_running" });
+    expect(
+      f.database.sqlite
+        .query("SELECT state, outcome_kind, outcome_code FROM review_runs WHERE job_id = ?")
+        .get(queued.id),
+    ).toEqual({ state: "CANCELLED", outcome_kind: "ci_running", outcome_code: "ci_running" });
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.worktrees).toBe(0);
+    expect(await runOneReview(f.repositories, f.runtime.executeReview)).toBeFalse();
+  } finally {
+    await f.close();
+  }
+});

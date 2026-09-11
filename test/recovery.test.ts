@@ -308,7 +308,7 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       .run(action.intentId, action.identityDigest);
     database.sqlite
       .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'pr_comment', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'comment_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
       )
       .run(at, at, action.actionId, action.intentId, action.identityDigest);
     const work = repositories.claimPublicationReconciliationWork(1)[0];
@@ -371,8 +371,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
-  expect(environment).toContain("PARANG_GJC_CLI=");
-  expect(environment).toContain("one `gjc");
+  expect(environment).not.toContain("PARANG_GJC_CLI=");
+  expect(environment).toContain("models.yml");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(service).not.toContain("GJC_CODING_AGENT_DIR");
   expect(worker).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
@@ -387,7 +387,6 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_WORKSPACE_ROOT",
     "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_GJC_AGENT_DIR",
-    "PARANG_GJC_CLI",
     "PARANG_WORKER_METRICS_PORT",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",

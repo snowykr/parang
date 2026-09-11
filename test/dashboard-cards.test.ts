@@ -1647,7 +1647,7 @@ test("cards include the observed pull request author handle", () => {
   }
 });
 
-test("manual summary rejection remains an inactive retryable card", () => {
+test("manual summary rejection remains inactive without operator retry", () => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("e");
@@ -1682,6 +1682,117 @@ test("manual summary rejection remains an inactive retryable card", () => {
     const failed = cards(repositories).filter((card) => card.pullRequestNumber === 38);
     expect(failed).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", reason: "controller_summary_rejected" }]);
     expect(failed[0]).not.toHaveProperty("retryable");
+    expect(repositories.getOperatorRetryableFailedReview(claimed.id)).toBeUndefined();
+    expect(repositories.dashboardStatus().jobs.find((job) => job.id === claimed.id)).not.toHaveProperty("retryable");
+    expect(repositories.dashboardReviewExecutions()[0]).not.toHaveProperty("retryable");
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("manual runtime failure remains inactive without an active request (cleared=%s)", (cleared) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("a");
+    const requestEpoch = "2026-09-01T00:00:00.000Z";
+    if (cleared) {
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 139,
+        headSha: sha,
+        source: "poll",
+        requestedAt: requestEpoch,
+      });
+      repositories.clearReviewRequest(repository.id, 139, "review_request_removed", sha);
+    }
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 139, sha, "PASSED");
+    repositories.enqueueReviewForPassedHead(
+      repository.id,
+      139,
+      sha,
+      { ...identity, requestEpoch },
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    const claimed = repositories.claimNextReviewJob()!;
+    const detail = { code: "runtime_failure", error: "upstream_server_error: adapter_eof" };
+    repositories.failReviewJob(claimed.id, claimed.claimToken!, detail.error, detail, {
+      kind: "runtime_failure",
+      code: "runtime_failure",
+      phase: "controller",
+      retry: "none",
+      detail,
+    });
+    expect(repositories.listOpenReviewRequests()).toEqual([]);
+    expect(cards(repositories)).toMatchObject([
+      { kind: "INACTIVE", tag: "FAILED", jobId: claimed.id, retryable: true },
+    ]);
+    expect(repositories.getOperatorRetryableFailedReview(claimed.id)).toMatchObject({ requestAuthority: "manual" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("runtime failure retry flags agree across cards, jobs, and latest attempt without poll admission", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("a");
+    const requestEpoch = "2026-09-01T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 138,
+      headSha: sha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    database.sqlite
+      .query(`INSERT INTO review_description_snapshots
+      (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at)
+      VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`)
+      .run(
+        repository.id,
+        138,
+        sha,
+        baseSha,
+        identity.observedDescriptionDigest,
+        identity.projectionDigest,
+        requestEpoch,
+      );
+    repositories.recordCiAndEnqueue(repository.id, 138, sha, "PASSED", undefined, { ...identity, requestEpoch });
+    const claimed = repositories.claimNextReviewJob()!;
+    const detail = { code: "runtime_failure", error: "upstream_server_error: adapter_eof" };
+    repositories.failReviewJob(claimed.id, claimed.claimToken!, detail.error, detail, {
+      kind: "runtime_failure",
+      code: "runtime_failure",
+      phase: "controller",
+      retry: "none",
+      detail,
+    });
+    for (let poll = 0; poll < 2; poll++) {
+      expect(cards(repositories)).toMatchObject([{ kind: "INACTIVE", tag: "FAILED", retryable: true }]);
+      expect(repositories.dashboardStatus().jobs).toMatchObject([{ id: claimed.id, retryable: true }]);
+      expect(repositories.dashboardReviewExecutions()).toMatchObject([
+        { attempt: 1, state: "FAILED", retryable: true },
+      ]);
+      repositories.recordCiAndEnqueue(repository.id, 138, sha, "PASSED", undefined, { ...identity, requestEpoch });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    }
+    const publication = materialize(
+      repositories,
+      publicationIdentity(138, sha, "a"),
+      "same-head unresolved publication",
+    );
+    setPublicationState(database, publication.action, "AMBIGUOUS");
+    expect(repositories.getOperatorRetryableFailedReview(claimed.id)).toBeUndefined();
+    expect(cards(repositories).some((card) => card.retryable === true)).toBeFalse();
+    expect(repositories.dashboardStatus().jobs.find((job) => job.id === claimed.id)).not.toHaveProperty("retryable");
+    expect(repositories.dashboardReviewExecutions()[0]).not.toHaveProperty("retryable");
   } finally {
     database.close();
   }

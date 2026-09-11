@@ -390,6 +390,7 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
     startedAt: session.startedAt,
     ...(session.finishedAt === undefined ? {} : { finishedAt: session.finishedAt }),
     cancellable: session.cancellable,
+    ...(session.retryable === true ? { retryable: true } : {}),
     summary: session.summary,
     ...(session.outcomeCode === undefined ? {} : { outcomeCode: session.outcomeCode }),
     ...(session.result === undefined

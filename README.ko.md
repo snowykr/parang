@@ -28,7 +28,7 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | 기능 | 실제로 하는 일 |
 | :--- | :--- |
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
-| **다각도 GJC 리뷰** | 서브에이전트가 다섯 검토 축을 나눠 살펴보고, GJC가 하나의 리뷰로 종합해 게시합니다. |
+| **다각도 GJC 리뷰** | 하나의 native GJC main 세션이 검토·별도 누락 점검·후보별 독립 검증을 조율하고, Parang이 봉인된 결과를 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
 | **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 한쪽의 재시작이 다른 쪽의 재시작을 요구하지 않습니다. |
 | **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
@@ -45,7 +45,9 @@ flowchart LR
     CP <--> DB[(SQLite · WAL)]
     DB <--> WK[Review worker]
     WK --> GJC[GJC · 검토 및 종합]
-    GJC --> RV[GitHub native review]
+    GJC --> SEAL[검증 및 봉인된 결과]
+    SEAL --> PUB[Parang host publisher]
+    PUB --> RV[GitHub native review]
     RV --> CP
     CP --> OUT[Dashboard · Metrics · 알림]
 ```
@@ -53,13 +55,13 @@ flowchart LR
 | 프로세스 | 책임 | 실행 명령 |
 | :--- | :--- | :--- |
 | **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `bun run cli -- daemon` |
-| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `bun run cli -- review-worker` |
+| **Review worker** | durable claim, native GJC 분석, host 전용 게시, heartbeat, 정리 | 검증된 staged release에서 `bun run cli -- review-worker` |
 
 두 프로세스는 같은 DB와 설정을 사용합니다. DB 하나당 control plane 하나와 worker 하나를 운영하며, 중복 worker는 파일 잠금으로 차단합니다.
 
 ### 검토 범위
 
-기본 [리뷰 프롬프트](src/runtime/gjc-review-prompt.txt)는 다음 다섯 축을 다룹니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
+운영용 [리뷰 프롬프트](src/runtime/gjc-quality-review-prompt.txt)는 고정된 5개 worker가 아니라 native task 위임으로 다음 관점을 다룹니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
 
 | 축 | 확인하는 것 |
 | :--- | :--- |
@@ -68,6 +70,10 @@ flowchart LR
 | **Security & Trust** | 인증·인가, 비밀정보, 입력과 실행 권한의 경계 |
 | **Verification & CI** | 테스트의 실효성, 경계 조건, 해당 head의 CI |
 | **Context & Platform** | 기존 시스템과의 연결, 배포·플랫폼 적합성 |
+
+모든 리뷰는 초기 범위 검토와 **전체 범위를 다루는 별도 누락 점검**을 완료해야 합니다. 결함 후보가 없어도 생략하지 않습니다. 최종 결과에 포함될 후보의 각 버전은 발견자와 다른 검증자에게 명시적으로 배정해 독립 검증합니다. 하나의 native main 세션이 근거·반증·판정과 추가 전용 revision 이력을 보존하며, native task·복구·IRC의 수명주기를 별도 스케줄러로 대체하지 않습니다.
+
+분석은 관련 전체 코드, head/base/merge-base 이력, 소비 지점, 해당 head의 CI 증거를 동결한 corpus로 수행합니다. 정적 검토만 허용하며 PR 코드·테스트·빌드·hook·임의 명령을 실행하지 않습니다. 필수 증거 누락, 작업 실패, 잘못된 결과 또는 불완전한 정리를 깨끗한 리뷰로 처리하지 않습니다. 이 경우 **아무것도 게시하지 않습니다**.
 
 ### 게시 방식은 시작 전에 결정합니다
 
@@ -78,7 +84,11 @@ flowchart LR
 | 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과 |
 | 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
-여기서 `COMMENT`는 일반 이슈 댓글이 아니라 **커밋에 연결된 GitHub native review**입니다. 게시자는 GJC 하나뿐이며, Parang이 별도 댓글로 우회 게시하지 않습니다. 요청 메타데이터를 확인할 수 없으면 임의로 게시 방식을 선택하지 않습니다.
+여기서 `COMMENT`는 일반 이슈 댓글이 아니라 **커밋에 연결된 GitHub native review**입니다. **Parang host publisher만** 정확한 `commit_id`로 GitHub의 `/pulls/{number}/reviews` endpoint에 게시합니다. GJC main 세션과 모든 자식에는 게시 자격 증명과 게시 도구가 없으며, 일반 이슈 댓글로 우회하지 않습니다. 요청 메타데이터를 확인할 수 없으면 임의로 게시 방식을 선택하지 않습니다.
+
+최초 운영 admission은 불변입니다. claim, head/base, 요청·설명 증거, 정책·CI, 인증된 사용자, 게시 방식, 모델 profile, prompt, 검증된 runtime 식별자를 묶으며, 결과 봉인 시 이 권한을 추가하거나 바꿀 수 없습니다. 게시 fence 전후의 복구는 원래 권한에 연결된 동일한 봉인 본문만 다룹니다. POST 결과가 불확실하면 읽기 전용 대조만 허용하며, 분석 재실행이나 무조건 재게시로 해결하지 않습니다.
+
+이는 소스에 연결된 운영 계약이며, **기존 설치에 새 버전이 배포됐다는 확인이 아닙니다**. 격리된 no-post CLI는 별도 평가 진입점으로 유지합니다. 테스트 통과는 리뷰 정확도 향상, 실제 배포 완료 또는 PR pilot 완료의 증거가 아닙니다.
 
 ## 시작하기
 
@@ -93,10 +103,12 @@ flowchart LR
 - **Linux x86-64 / glibc** — 현재 native process 구현은 `/lib/x86_64-linux-gnu/libc.so.6`을 사용합니다. CI는 Ubuntu 24.04에서 실행됩니다.
 - **Bun 1.3.14** — CI에 고정된 버전입니다.
 - **Git + GitHub CLI (`gh`)**
+- 격리된 분석 자식을 위한 비특권 namespace 격리가 동작하는 **Bubblewrap (`bwrap`)**
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**
-- 사용할 모델의 인증 정보와 프리셋이 설정된 **전용 GJC 상태 디렉터리**
+- 제공자 정의·모델 인증·모든 리뷰 역할의 명시적 매핑을 담은 **서비스 소유의 비공개 `models.yml`**
+- 지원하는 고정 SDK patch를 포함한 **검증된 staged worker bundle**
 
-GJC 실행 파일은 프로젝트 의존성에 포함됩니다. 모델 인증과 프리셋 설정은 [GJC 문서](https://github.com/Yeachan-Heo/gajae-code#readme)를 따릅니다. GitHub 로그인과 모델 제공자 로그인은 별개입니다.
+Native GJC SDK는 프로젝트 의존성에 포함됩니다. 운영 경로는 인증된 GJC CLI를 실행하거나 기존 대화형 GJC 로그인 상태를 사용하지 않습니다. GitHub와 모델 제공자 자격 증명은 Parang host에만 두고 격리된 main 세션·자식과 분리합니다. [인증 계약](docs/rollout-runbook.md#credentials)을 참고하세요.
 
 ### 1. 설치
 
@@ -105,6 +117,8 @@ git clone https://github.com/snowykr/parang.git
 cd parang
 bun install --frozen-lockfile --ignore-scripts
 ```
+
+설치는 새 독립 checkout에서 진행합니다. GJC 세션이나 서비스가 사용하는 소스 의존성 트리에는 실행 중 의존성 설치나 patch를 적용하지 마세요. 아래 worker staging은 별도 디렉터리로 의존성을 복사한 뒤 지원하는 patch만 적용·검증합니다.
 
 ### 2. 서비스 기본 설정
 
@@ -129,7 +143,7 @@ bun run cli -- config validate "$HOME/.config/parang/config.toml"
 
 ### 3. 인증과 실행 환경
 
-아래 환경을 **두 실행 터미널에 동일하게 적용**합니다. 운영 시에는 서비스 전용 계정과 보호된 환경 파일을 사용하세요.
+아래 서비스 환경을 **두 Parang 실행 터미널에 동일하게 적용**하되, 대화형 GJC 세션에는 전달하지 않습니다. 운영 시에는 서비스 전용 계정과 보호된 환경 파일을 사용하세요. 모델 제공자 자격 증명은 worker host에만 필요합니다.
 
 ```bash
 export PARANG_CONFIG_PATH="$HOME/.config/parang/config.toml"
@@ -151,13 +165,9 @@ printf '\n'
 export PARANG_DASHBOARD_PASSWORD
 ```
 
-Worker를 시작하기 전에 아래 명령으로 **그 전용 디렉터리의** GJC 모델 인증·프리셋 설정을 마칩니다. `[gjc]`를 생략하면 기본 프리셋은 `review-luna`입니다.
+Worker를 시작하기 전에 `0700` 전용 디렉터리 안에 `$PARANG_GJC_AGENT_DIR/models.yml`을 서비스 소유의 `0600` 일반 파일로 준비합니다. symlink와 hard link는 사용하지 않습니다. 사용할 제공자와 정확한 모델 선택자를 정의하고 **`default`, `executor`, `architect`, `planner`, `critic`** 역할을 모두 명시적으로 매핑합니다. 인증이 필요한 제공자는 모델 전용 `apiKey` 값 또는 worker host 환경에서 값이 제공되는 `apiKeyEnv` 참조가 필요합니다. 실행형 인증 명령, 기존 OAuth·로그인 상태, 게시 토큰 참조, 암묵적인 역할·모델 선택은 지원하지 않습니다. 이 파일을 commit하거나 staged bundle에 넣지 마세요.
 
-```bash
-GJC_CODING_AGENT_DIR="$PARANG_GJC_AGENT_DIR" ./node_modules/.bin/gjc
-```
-
-다른 프리셋을 사용하려면 설정 파일에 다음 테이블을 추가합니다. 이름은 전용 GJC 디렉터리에 실제로 설정된 프리셋과 일치해야 합니다.
+`[gjc]`를 생략하면 선택하는 profile 이름은 `review-luna`이며, 이 경우에도 `models.yml`에 완전한 정의가 있어야 합니다. 다른 profile을 선택하려면 설정 파일에 다음 테이블을 추가합니다.
 
 ```toml
 [gjc]
@@ -175,12 +185,17 @@ bun run cli -- daemon
 
 **<http://127.0.0.1:8787/dashboard>**에 접속해 사용자명 `operator`와 앞에서 설정한 대시보드 비밀번호로 로그인하세요. 새 인스턴스에서는 보드와 저장소 목록이 비어 있습니다. 대시보드를 활성화하려면 사용자명과 비밀번호가 모두 비어 있지 않아야 합니다.
 
-화면이 정상적으로 열리는 것을 확인한 뒤, 같은 환경을 적용한 두 번째 터미널에서 worker를 시작합니다. 두 프로세스는 계속 실행해 둡니다.
+화면이 정상적으로 열리는 것을 확인한 뒤, 같은 서비스 환경을 적용한 두 번째 Parang 터미널에서 worker를 staging하고 시작합니다. 소스 checkout에서 staging 명령을 실행하면 소스 의존성 트리에 설치하지 않고 manifest에 연결된 별도 release를 만듭니다.
 
 ```bash
-# 터미널 B — 모델 실행
-bun run cli -- review-worker
+# 터미널 B — 검증된 worker staging 후 모델 실행과 host 게시
+PARANG_SOURCE_ROOT="$PWD" PARANG_BUN_SOURCE="$(command -v bun)" \
+  sh systemd/user/parang-stage-runtime worker
+"$HOME/.local/share/parang/runtime/worker/current/bin/bun" run \
+  --cwd "$HOME/.local/share/parang/runtime/worker/current/app" src/cli/bin.ts review-worker
 ```
+
+두 프로세스는 계속 실행해 둡니다. Worker는 **DB를 열기 전에** staged inventory 전체와 SDK patch를 검증합니다. staging하지 않은 소스 checkout은 운영 worker bundle이 아닙니다. 검증한 release의 실제 경로를 유지하고 이후에 복사하거나 이름을 바꾸지 마세요. 시스템 서비스 staging과 rollback은 [운영 가이드](docs/rollout-runbook.md#verified-worker-bundle)를 참고하세요.
 
 위 주소는 Parang이 실행되는 호스트의 로컬 주소입니다. 다른 기기에서 접속하려면 인증된 HTTPS reverse proxy나 접근이 제한된 사설 네트워크 구성을 사용하세요. 관리 화면을 보호 없이 공개하지 마세요. 자세한 내용은 [운영](#운영)을 참고하세요.
 
@@ -239,11 +254,15 @@ CLI 수동 접수는 `requirePassedCi`를 확인하므로 대시보드의 수동
 **1. Stop과 Hide는 다릅니다.**\
 Stop은 해당 PR의 자동 실행을 막는 durable 상태입니다. 재시작·새 커밋·CI 변경으로 풀리지 않습니다. Hide는 카드만 치우며, 중단 상태와 리뷰 이력은 보존합니다. 명시적 Retry만 새 증거를 확인하고 Stop을 해제합니다.
 
+`runtime_failure`로 실패한 실행도 더 새로운 실행이나 게시 기록이 막고 있지 않으면 **Retry**를 제공합니다. GitHub의 현재 head·정책·CI와 기존 게시 여부를 다시 확인한 뒤 새 수동 실행을 큐에 넣으며, 이전 실패 이력은 보존합니다. 이미 게시됐거나 게시 결과가 불확실한 경우에는 재시도하지 않고, 실패를 자동 반복 실행하지 않습니다.
+
 **2. 모델 설정 변경에 worker 재시작은 필요 없습니다.**\
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.
 
 **3. Heartbeat는 진행률이 아닙니다.**\
-세션에는 기본 30분 실행 제한이 있고, 실행 중 PR 상태·리뷰 게시를 기본 1분 간격으로 확인합니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 제한시간 초과와 검증된 worker shutdown에는 제한적인 재시도 경로가 있지만, 일반 오류나 불확실한 게시는 무조건 재실행하지 않습니다. 종료 시간은 취소 처리와 원격 API 응답에 영향을 받습니다.
+분석 제한은 **최초 claim부터 60분**이며 준비, native 복구, 전체 실행에 걸쳐 최대 두 번의 의미 보존 형식 수정, 정리를 포함합니다. Native revision은 추가 전용이며 deadline이나 수정 예산을 초기화하지 않습니다. 제한시간 초과와 worker shutdown은 분석을 자동 재실행하지 않습니다. 이후 조건을 충족하는 운영자 Retry는 별도 시도입니다. 게시 전용 복구는 이미 봉인된 본문을 유지하고, 불확실한 게시는 읽기 전용 대조만 허용합니다.
+
+비공개 분석·운영 admission·최종 결과·비교 보고서에는 **30일 보존 기간**을 적용하며 checkout 정리와 독립적으로 만료됩니다. 공개 상태에는 안전한 식별자와 결과만 노출하고 원본 분석·증거·모델 설정·자격 증명을 노출하지 않습니다.
 
 **4. Dashboard는 관리 인터페이스입니다.**\
 공개 노출 시 HTTPS와 인증을 사용하세요. `PARANG_DASHBOARD_TRUST_TAILNET=true`는 Basic 인증을 제거합니다. 이 모드를 사용할 때는 **리스너 바인딩과 네트워크 접근 제어를 직접 제한**해야 합니다. 리뷰 대상 코드와 모델 실행은 신뢰할 수 없는 입력을 다루므로, 호스트와 계정도 그에 맞게 분리하세요.
@@ -268,7 +287,7 @@ systemctl --user enable --now parang.service
 systemctl --user enable --now parang-review-worker.service
 ```
 
-직접 띄운 foreground 프로세스와 서비스를 중복 실행하지 마세요. Control과 worker는 별도 runtime 디렉터리로 staging됩니다.
+직접 띄운 foreground 프로세스와 서비스를 중복 실행하지 마세요. Control과 worker는 별도 runtime 디렉터리로 staging됩니다. Worker staging은 `stageReviewWorkerRuntime`과 `verifyReviewWorkerRuntime`으로 inventory·patch 증거를 기록하고, 검증된 고정 release를 가리키도록 `current`를 원자적으로 갱신하며 이전 release는 rollback용으로 보존합니다. 소스 checkout에는 의존성을 설치하지 않습니다. 서비스 재시작은 실행 중 분석을 중단하며 분석 재시도 명령이 아닙니다.
 
 ```bash
 systemctl --user restart parang.service               # 웹·관찰만 재시작

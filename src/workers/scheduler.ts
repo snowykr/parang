@@ -54,13 +54,14 @@ export async function runOneReview(
         if (result.verdict === "OWNER_CONFIRMATION_REQUIRED")
           repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
         else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail);
-      } else if (result.completion.kind === "review_submitted") {
-        repositories.completeReviewJobAfterGjc(job.id, job.claimToken, durableDetail, result.completion);
       } else if (result.completion.kind === "completed_publication") {
         if (result.verdict === undefined) throw new Error("Published review completion is missing its verdict");
         repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
-      } else if (result.completion.kind === "ci_running" || result.completion.retry === "defer") {
-        repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
+      } else if (
+        result.completion.kind === "publication_reconciliation" ||
+        result.completion.kind === "runtime_failure"
+      ) {
+        repositories.failReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
       } else {
         repositories.cancelReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
       }

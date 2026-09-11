@@ -5,12 +5,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
-import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import {
+  assertReviewCompletion,
   descriptionIdentityIsCurrent,
   isRetryableReviewFailure,
   type LaneArtifactV2,
@@ -20,8 +21,10 @@ import {
   publicationBodyDigestV2,
   publicationDescriptionIdentityIsCurrent,
   publicationMarkerV2,
+  type ReviewCompletion,
   type ReviewTreeExecutableLaunchMaterialV2,
 } from "../src/storage/repository-types.js";
+import { ReviewQualityStore } from "../src/storage/review-quality-store.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { dispatchNativeTreeRepairs } from "../src/workers/reconciler.js";
 
@@ -604,8 +607,9 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(77);
-  expect(migrations.at(-1)?.version).toBe(77);
+  expect(migrations.map((migration) => migration.version)).toEqual(
+    Array.from({ length: SCHEMA_VERSION }, (_, index) => index + 1),
+  );
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
   expect(migrations.find((migration) => migration.version === 55)?.sql).toContain("snapshot custody quota exceeded");
@@ -1110,6 +1114,7 @@ test("#5050 fenced owner epoch A is terminal while owner epoch B remains indepen
       observedDescriptionDigest: string,
       projectionDigest: string,
       descriptionSnapshotKey: string,
+      ciFingerprint: string,
     ): PublicationIntentV2Identity => ({
       channel: "ci_failure",
       repositoryId: configured.id,
@@ -1119,6 +1124,7 @@ test("#5050 fenced owner epoch A is terminal while owner epoch B remains indepen
       verdict: "APPROVED",
       evidenceEpoch,
       requestEpoch,
+      ciFingerprint,
       reviewConfigId: reviewIdentity.reviewConfigId,
       policyDigest: configured.policyDigest,
       observedDescriptionDigest,
@@ -1131,6 +1137,7 @@ test("#5050 fenced owner epoch A is terminal while owner epoch B remains indepen
       observationA.observedDescriptionDigest,
       observationA.projection.projectionDigest,
       descriptionA,
+      claimed.ciFingerprint!,
     );
     const bodyA = `epoch A\n${publicationMarkerV2(epochA)}`;
     const actionA = repositories.materializePublicationIntentV2({ ...epochA, body: bodyA });
@@ -1230,6 +1237,7 @@ test("#5050 fenced owner epoch A is terminal while owner epoch B remains indepen
       observationB.observedDescriptionDigest,
       observationB.projection.projectionDigest,
       descriptionB,
+      claimedB.ciFingerprint!,
     );
     const bodyB = `epoch B\n${publicationMarkerV2(epochB)}`;
     const actionB = repositories.materializePublicationIntentV2({ ...epochB, body: bodyB });
@@ -1341,7 +1349,7 @@ test("jobless CI failure fence loses request, repository config, and policy revo
           actionKey: publicationActionKeyV2(identity),
           bodyDigest: publicationBodyDigestV2(body),
           claimToken: reservation.claimToken,
-          target: "pr_comment",
+          target: "comment_review",
         }),
       ).toBe(revoke === "none");
     } finally {
@@ -3340,6 +3348,27 @@ function claimDashboardExecution(repositories: Repositories, pullRequestNumber =
   return { ...job, claimToken: job.claimToken };
 }
 
+// Direct SQL seeds read-only legacy history fixtures, never new completion authority.
+function seedHistoricalGjcCompletion(
+  database: ParangDatabase,
+  job: { id: string; claimToken: string },
+  detail: JsonValue,
+): void {
+  const finishedAt = new Date().toISOString();
+  database.transaction(() => {
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, completion_code = 'gjc_formal_review_submitted', error = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND claim_token = ?",
+      )
+      .run(finishedAt, job.id, job.claimToken);
+    database.sqlite
+      .query(
+        "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, verdict = NULL, detail_json = ?, error = NULL, outcome_kind = 'review_submitted', outcome_code = 'gjc_formal_review_submitted', phase = 'agent' WHERE id = ? AND job_id = ?",
+      )
+      .run(finishedAt, canonicalizeJson(detail), job.claimToken, job.id);
+  });
+}
+
 function queueDashboardJob(repositories: Repositories) {
   const headSha = "a".repeat(40);
   const snapshotId = repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED");
@@ -3368,6 +3397,269 @@ function dashboardCancellationState(database: ParangDatabase) {
     actions: database.sqlite.query("SELECT * FROM action_reservations ORDER BY id").all(),
   };
 }
+
+test("review completion rejects legacy and unknown runtime kinds without changing durable state", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = claimDashboardExecution(repositories);
+    const detail = {
+      reviewId: 17,
+      reviewState: "APPROVED",
+      reviewHeadSha: job.headSha,
+      submittedAt: new Date().toISOString(),
+      stdout: "The formal review was submitted successfully.",
+    };
+    const before = dashboardCancellationState(database);
+    for (const kind of [
+      "review_submitted",
+      "unknown_completion",
+      "",
+      "COMPLETED_PUBLICATION",
+      null,
+      undefined,
+      0,
+      {},
+    ]) {
+      // Runtime callers cannot turn an obsolete or unrecognized tag into authority.
+      const completion = {
+        kind,
+        code: "gjc_formal_review_submitted",
+        phase: "agent",
+        retry: "none",
+        detail,
+      } as unknown as ReviewCompletion;
+      expect(() => assertReviewCompletion(completion)).toThrow("unknown review completion kind");
+      expect(() => repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", detail, completion)).toThrow(
+        "unknown review completion kind",
+      );
+      expect(dashboardCancellationState(database)).toEqual(before);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("completed publication requires confirmed action proof rather than prose or a remote review observation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = claimDashboardExecution(repositories);
+    if (!job.evidenceEpoch) throw new Error("expected claimed publication evidence epoch");
+    const detail = {
+      reviewId: 17,
+      reviewState: "APPROVED",
+      reviewHeadSha: job.headSha,
+      submittedAt: new Date().toISOString(),
+      stdout: "The formal review was submitted successfully.",
+    };
+    const before = dashboardCancellationState(database);
+    for (const remoteObserved of [false, true]) {
+      if (remoteObserved)
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: job.pullRequestNumber,
+          headSha: job.headSha,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt: detail.submittedAt,
+        });
+      for (const code of ["publication_confirmed", "publication_reconciled"])
+        expect(() =>
+          repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", detail, {
+            kind: "completed_publication",
+            code,
+            phase: "publication",
+            retry: "none",
+            detail,
+            evidenceEpoch: job.evidenceEpoch!,
+          }),
+        ).toThrow("completed publication has no exact confirmed action proof");
+      expect(dashboardCancellationState(database)).toEqual(before);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("production admission rejects verdict-only and omitted completion without confirmed publication", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const policyDigest = "f".repeat(64);
+    const headSha = "a".repeat(40);
+    const baseSha = reviewIdentity.baseSha;
+    const requestEpoch = "2026-08-29T00:00:00.000Z";
+    const description = createDescriptionObservationV1({ title: "Quality review", body: "Exact production owner" });
+    repositories.upsertRepository({
+      ...repository,
+      enabled: true,
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest,
+    });
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const ciFingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha,
+        reviewConfigId: reviewIdentity.reviewConfigId,
+        policyDigest,
+        requestEpoch,
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      ciFingerprint,
+    );
+    if (!queued) throw new Error("expected queued production review");
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
+      throw new Error("expected claimed production review");
+    const claimToken = job.claimToken;
+    const started = database.sqlite
+      .query<{ started_at: string }, [string]>("SELECT started_at FROM review_runs WHERE id = ?")
+      .get(claimToken);
+    if (!started) throw new Error("expected running production attempt");
+    const store = new ReviewQualityStore(database);
+    const run = store.createRun({
+      mode: "improved",
+      snapshot: {
+        version: 1,
+        repositoryId: repository.id,
+        prNumber: 7,
+        headSha,
+        baseSha,
+        mergeBaseSha: baseSha,
+        corpusDigest: "9".repeat(64),
+        allowedCommitIds: [headSha, baseSha],
+        scope: ["src/producer.ts"],
+      },
+      productionAdmission: {
+        jobId: job.id,
+        jobClaimToken: claimToken,
+        evidenceEpoch: job.evidenceEpoch,
+        requestEpoch: job.requestEpoch,
+        ciFingerprint: job.ciFingerprint,
+        requestAuthority: "assignment",
+        reviewConfigId: reviewIdentity.reviewConfigId,
+        policyDigest,
+        description: {
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          descriptionSnapshotKey: makeDescriptionSnapshotKey({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            baseSha,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+          }),
+        },
+        admittedViewerLogin: "reviewer",
+        publicationTarget: "formal_review",
+        requestedPreset: "quality",
+        profileDigest: "2".repeat(64),
+        runtimeDigest: "3".repeat(64),
+        promptDigest: "4".repeat(64),
+        claimStartedAt: Date.parse(started.started_at),
+        observedCiFingerprint: "5".repeat(64),
+      },
+    });
+    const detail = {
+      reviewId: 17,
+      reviewState: "APPROVED",
+      reviewHeadSha: headSha,
+      submittedAt: new Date().toISOString(),
+      stdout: "The formal review was submitted successfully.",
+    };
+    const before = dashboardCancellationState(database);
+    const qualityBefore = store.getRun(run.runId);
+    expect(() => repositories.completeReviewJob(job.id, claimToken, "APPROVED", {})).toThrow(
+      "production quality completion requires completed publication",
+    );
+    expect(() => repositories.completeReviewJob(job.id, claimToken, "CHANGES_REQUESTED", detail)).toThrow(
+      "production quality completion requires completed publication",
+    );
+    expect(() =>
+      repositories.completeReviewJob(job.id, claimToken, "APPROVED", detail, {
+        kind: "runtime_failure",
+        code: "runtime_failure",
+        phase: "agent",
+        retry: "none",
+        detail,
+      }),
+    ).toThrow("production quality completion requires completed publication");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: detail.submittedAt,
+    });
+    expect(() => repositories.completeReviewJob(job.id, claimToken, "APPROVED", detail)).toThrow(
+      "production quality completion requires completed publication",
+    );
+    for (const code of ["publication_confirmed", "publication_reconciled"])
+      expect(() =>
+        repositories.completeReviewJob(job.id, claimToken, "APPROVED", detail, {
+          kind: "completed_publication",
+          code,
+          phase: "publication",
+          retry: "none",
+          detail,
+          evidenceEpoch: job.evidenceEpoch!,
+        }),
+      ).toThrow("completed publication has no exact confirmed action proof");
+    expect(dashboardCancellationState(database)).toEqual(before);
+    expect(store.getRun(run.runId)).toEqual(qualityBefore);
+    // The completion guard does not block legitimate failure of the admitted attempt.
+    repositories.failReviewJob(
+      job.id,
+      claimToken,
+      "analysis failed",
+      {},
+      {
+        kind: "runtime_failure",
+        code: "runtime_failure",
+        phase: "agent",
+        retry: "none",
+        detail: {},
+      },
+    );
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "FAILED",
+      completion_code: "runtime_failure",
+    });
+  } finally {
+    database.close();
+  }
+});
 
 test("dashboard review executions expose live runs without legacy sessions or claim authority", () => {
   const database = new ParangDatabase(":memory:");
@@ -3431,13 +3723,7 @@ test("dashboard review executions retain verified APPROVED, CHANGES_REQUESTED, a
         stdout: "secret-output",
         stderr: "secret-error",
       };
-      repositories.completeReviewJobAfterGjc(job.id, job.claimToken, detail, {
-        kind: "review_submitted",
-        code: "gjc_formal_review_submitted",
-        phase: "agent",
-        retry: "none",
-        detail,
-      });
+      seedHistoricalGjcCompletion(database, job, detail);
       // A later mutable PR snapshot must never rewrite this attempt's evidence.
       repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
@@ -3491,13 +3777,7 @@ test("dashboard review executions leave missing or malformed submission evidence
       reviewHeadSha: job.headSha,
       submittedAt: "2026-09-01T00:00:00Z",
     };
-    repositories.completeReviewJobAfterGjc(job.id, job.claimToken, valid, {
-      kind: "review_submitted",
-      code: "gjc_formal_review_submitted",
-      phase: "agent",
-      retry: "none",
-      detail: valid,
-    });
+    seedHistoricalGjcCompletion(database, job, valid);
     database.sqlite.query("UPDATE review_runs SET finished_at = NULL WHERE id = ?").run(job.claimToken);
     const malformed = [
       null,
@@ -3707,13 +3987,7 @@ test("dashboard review executions isolate retry history from newer results and j
       reviewHeadSha: "b".repeat(40),
       submittedAt: "2026-09-02T00:00:00Z",
     };
-    repositories.completeReviewJobAfterGjc(second.id, second.claimToken, detail, {
-      kind: "review_submitted",
-      code: "gjc_formal_review_submitted",
-      phase: "agent",
-      retry: "none",
-      detail,
-    });
+    seedHistoricalGjcCompletion(database, { id: second.id, claimToken: second.claimToken }, detail);
     database.sqlite.query("UPDATE review_jobs SET started_at = NULL, finished_at = NULL WHERE id = ?").run(second.id);
     const completed = repositories.dashboardReviewExecutions();
     expect(completed.find((row) => row.attempt === 1)).toEqual(running[1]);

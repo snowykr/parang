@@ -1,82 +1,40 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { PullRequestReview } from "../src/github-user/gh-gateway.js";
-import type { CommandRequest } from "../src/github-user/types.js";
 import {
-  GJC_REVIEW_PROMPT,
-  GJC_REVIEW_PROMPT_DIGEST,
+  GJC_QUALITY_REVIEW_PROMPT,
+  GJC_QUALITY_REVIEW_PROMPT_DIGEST,
+  GJC_REVIEW_PROTOCOL,
+  commentReviewMarker,
   gjcReviewPolicyBinding,
   gjcReviewPolicyDigest,
   isCommentReviewCompletion,
-  runGjcReviewSession,
-  commentReviewMarker,
-  type GjcReviewSessionInput,
 } from "../src/runtime/gjc-review-session.js";
 
-async function capture(commentReview?: GjcReviewSessionInput["commentReview"]): Promise<CommandRequest> {
-  let request: CommandRequest | undefined;
-  await runGjcReviewSession({
-    runner: async (candidate) => {
-      request = candidate;
-      return { exitCode: 0, stdout: "done", stderr: "" };
-    },
-    cwd: "/reviews/acme-widget-pr7",
-    agentDir: "/var/lib/parang/gjc-agent",
-    preset: "all-astra",
-    pullRequestUrl: "https://github.com/acme/widget/pull/7",
-    githubToken: "secret",
-    githubHost: "github.com",
-    environment: { PATH: "/usr/bin", PARANG_DASHBOARD_PASSWORD: "must-not-leak" },
-    command: "gjc",
-    ...(commentReview === undefined ? {} : { commentReview }),
-  });
-  return request!;
-}
-
-function promptOf(request: CommandRequest): string {
-  return request.args.at(-1)!.split("\n").slice(1).join("\n");
-}
-
-test("binds common instructions and every rendered submission mode into policy", async () => {
-  const headSha = "0".repeat(40);
-  const formal = promptOf(await capture());
-  const self = promptOf(await capture({ headSha, reason: "self_authored" }));
-  const unrequested = promptOf(await capture({ headSha, reason: "not_requested" }));
-  expect(GJC_REVIEW_PROMPT.split("{{SUBMISSION_RULES}}")).toHaveLength(2);
-  expect(GJC_REVIEW_PROMPT.startsWith("DO NOT MOVE SESSION\n")).toBeTrue();
-  expect(GJC_REVIEW_PROMPT_DIGEST).toBe(
-    sha256Hex(canonicalizeJson({ formal, comment: { self_authored: self, not_requested: unrequested } })),
-  );
-  expect(GJC_REVIEW_PROMPT_DIGEST).not.toBe(sha256Hex(GJC_REVIEW_PROMPT));
-  expect(gjcReviewPolicyDigest()).toBe(sha256Hex(canonicalizeJson(gjcReviewPolicyBinding())));
-  expect(
-    sha256Hex(canonicalizeJson({ formal, comment: { self_authored: self, not_requested: `${unrequested}changed` } })),
-  ).not.toBe(GJC_REVIEW_PROMPT_DIGEST);
+test("binds policy to the exact quality prompt bytes and native quality protocol", () => {
+  const bytes = readFileSync(new URL("../src/runtime/gjc-quality-review-prompt.txt", import.meta.url));
+  const promptDigest = createHash("sha256").update(bytes).digest("hex");
+  const binding = { protocol: "gjc-native-quality-v1" as const, promptDigest };
+  expect(Buffer.from(GJC_QUALITY_REVIEW_PROMPT, "utf8").equals(bytes)).toBeTrue();
+  expect(GJC_QUALITY_REVIEW_PROMPT_DIGEST).toBe(promptDigest);
+  expect(GJC_REVIEW_PROTOCOL).toBe(binding.protocol);
+  expect(gjcReviewPolicyBinding()).toEqual(binding);
+  expect(gjcReviewPolicyDigest()).toBe(createHash("sha256").update(canonicalizeJson(binding)).digest("hex"));
 });
 
-test("runs one URL-newline turn with only formal submission rules for requested reviews", async () => {
-  const request = await capture();
-  expect(request.args.slice(0, 5)).toEqual(["--print", "--no-session", "--no-title", "--mpreset", "all-astra"]);
-  expect(request.args.at(-1)!.startsWith("https://github.com/acme/widget/pull/7\nDO NOT MOVE SESSION\n")).toBeTrue();
-  const prompt = promptOf(request);
-  expect(prompt).toContain("runtime selected formal review mode");
-  expect(prompt).toContain("Use **REQUEST_CHANGES**");
-  expect(prompt).toContain("Use **APPROVE**");
-  expect(prompt).toContain("current requested_reviewers contains the authenticated viewer");
-  expect(prompt).not.toContain("runtime selected comment-only");
-  expect(prompt).not.toContain("event=COMMENT");
-  expect(prompt).not.toContain("{{SUBMISSION_RULES}}");
-  expect(prompt.split("## **Submission Rules**")).toHaveLength(2);
-  expect(request.env).toEqual({
-    PATH: "/usr/bin",
-    GJC_CODING_AGENT_DIR: "/var/lib/parang/gjc-agent",
-    GH_HOST: "github.com",
-    GH_TOKEN: "secret",
-    GITHUB_TOKEN: "secret",
-  });
-  expect(request.timeoutMs).toBeNull();
-  expect(request.truncateOutput).toBeTrue();
+test("policy identity changes for prompt whitespace and protocol changes", () => {
+  const binding = gjcReviewPolicyBinding();
+  const changedPromptDigest = sha256Hex(`${GJC_QUALITY_REVIEW_PROMPT}\n`);
+  expect(changedPromptDigest).not.toBe(GJC_QUALITY_REVIEW_PROMPT_DIGEST);
+  expect(sha256Hex(canonicalizeJson({ ...binding, promptDigest: changedPromptDigest }))).not.toBe(
+    gjcReviewPolicyDigest(),
+  );
+  expect(sha256Hex(canonicalizeJson({ ...binding, protocol: "gjc-native-quality-v2" }))).not.toBe(
+    gjcReviewPolicyDigest(),
+  );
 });
 
 const head = "a".repeat(40);
@@ -89,25 +47,10 @@ const review: PullRequestReview = {
   body: `# Verdict\nAPPROVED\n${commentReviewMarker(head)}`,
 };
 
-test.each([
-  "self_authored",
-  "not_requested",
-] as const)("selects one COMMENT-only submission section for %s", async (reason) => {
-  const prompt = promptOf(await capture({ headSha: head, reason }));
-  expect(prompt).toContain(`reason: ${reason}`);
-  expect(prompt).toContain(`event=COMMENT and commit_id=${head}`);
-  expect(prompt).toContain(commentReviewMarker(head));
-  expect(prompt).toContain("Do not submit APPROVE or REQUEST_CHANGES events");
-  expect(prompt).toContain("verdict textually");
-  expect(prompt).toContain("Never post an issue comment");
-  expect(prompt).toContain("Do not blindly fall back");
-  expect(prompt).not.toContain("Use **APPROVE**");
-  expect(prompt).not.toContain("Use **REQUEST_CHANGES**");
-  expect(prompt).not.toContain("runtime selected formal review mode");
-  expect(prompt).not.toContain("{{SUBMISSION_RULES}}");
-  expect(prompt.split("## **Submission Rules**")).toHaveLength(2);
-  expect(prompt.split("## **Review Process**")[1]!.split("## **Submission Rules**")[0]).toBe(
-    GJC_REVIEW_PROMPT.split("## **Review Process**")[1]!.split("{{SUBMISSION_RULES}}")[0],
+test("preserves exact COMMENT marker bytes bound to the reviewed head", () => {
+  expect(commentReviewMarker(head)).toBe("<!-- parang:gjc-comment-review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->");
+  expect(commentReviewMarker("0123456789abcdef0123456789abcdef01234567")).toBe(
+    "<!-- parang:gjc-comment-review:0123456789abcdef0123456789abcdef01234567 -->",
   );
 });
 
@@ -119,12 +62,11 @@ test.each([
   "A".repeat(40),
   "g".repeat(40),
   `${head}\n`,
-])("rejects invalid bound head %j before launch", async (headSha) => {
+])("rejects invalid bound head %j", (headSha) => {
   expect(() => commentReviewMarker(headSha)).toThrow("lowercase 40-character");
-  await expect(capture({ headSha, reason: "not_requested" })).rejects.toThrow("lowercase 40-character");
 });
 
-test("recognizes authenticated COMMENT evidence independently of textual verdict", () => {
+test("recognizes completed COMMENT evidence only for its exact native head, independently of textual verdict", () => {
   expect(isCommentReviewCompletion(review)).toBeTrue();
   expect(isCommentReviewCompletion({ ...review, body: `CHANGES_REQUESTED\n${commentReviewMarker(head)}` })).toBeTrue();
   const { body: _body, ...withoutBody } = review;
@@ -176,19 +118,4 @@ test("gateway preserves string review bodies and ignores missing or non-string b
   );
   expect(reviews.map(isCommentReviewCompletion)).toEqual([true, false, false, false, false]);
   for (const value of reviews.slice(1)) expect("body" in value).toBeFalse();
-});
-
-test("propagates unsuccessful GJC execution", async () => {
-  await expect(
-    runGjcReviewSession({
-      runner: async () => ({ exitCode: 1, stdout: "", stderr: "failed" }),
-      cwd: "/reviews",
-      agentDir: "/gjc-agent",
-      preset: "all-astra",
-      pullRequestUrl: "https://github.com/acme/widget/pull/7",
-      githubToken: "token",
-      githubHost: "github.com",
-      environment: {},
-    }),
-  ).rejects.toThrow("GJC review session exited with code 1");
 });

@@ -23,6 +23,10 @@ function processWaiter(): Worker {
     waiting.resolve(
       event.data.result === event.data.pid ? exitCode(event.data.status) : (waiting.observedExitCode() ?? -1),
     );
+    if (pending.size === 0 && waiter === created) {
+      created.terminate();
+      waiter = undefined;
+    }
   };
   created.onerror = (event) => {
     const error = event.error ?? new Error(event.message);

@@ -205,7 +205,7 @@ test("v2 fence seals one endpoint and rejects all same-identity rearm or target 
     expect(repositories.fencePublicationV2({ ...fence, target: "formal_review" })).toBeTrue();
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
     expect(repositories.fencePublicationV2({ ...fence, target: "formal_review" })).toBeFalse();
-    expect(repositories.fencePublicationV2({ ...fence, target: "pr_comment" })).toBeFalse();
+    expect(repositories.fencePublicationV2({ ...fence, target: "comment_review" })).toBeFalse();
   } finally {
     database.close();
   }

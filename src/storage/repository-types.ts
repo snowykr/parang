@@ -1,4 +1,5 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import type { PublishedQualityAuthority } from "../review/review-publication-authority.js";
 
 export type Provider = "github";
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
@@ -28,22 +29,23 @@ export interface ReviewEvidenceEpoch {
   readonly digest: string;
 }
 
-export type ReviewCompletionKind =
-  | "completed_publication"
-  | "review_submitted"
-  | "stale_head"
-  | "stale_base"
-  | "stale_request"
-  | "stale_policy"
-  | "ci_running"
-  | "review_request_removed"
-  | "runtime_failure"
-  | "retryable_lane_runtime_failure"
-  | "lane_exhausted"
-  | "publication_reconciliation"
-  | "publication_duplicate"
-  | "claim_cancelled"
-  | "operator_stopped";
+const REVIEW_COMPLETION_KINDS = [
+  "completed_publication",
+  "stale_head",
+  "stale_base",
+  "stale_request",
+  "stale_policy",
+  "ci_running",
+  "review_request_removed",
+  "runtime_failure",
+  "retryable_lane_runtime_failure",
+  "lane_exhausted",
+  "publication_reconciliation",
+  "publication_duplicate",
+  "claim_cancelled",
+  "operator_stopped",
+] as const;
+export type ReviewCompletionKind = (typeof REVIEW_COMPLETION_KINDS)[number];
 
 export type ReviewCompletionRetry = "none" | "controller" | "publication" | "defer";
 
@@ -76,6 +78,7 @@ export interface NativeReviewTreeExecution {
 
 /** Rejects contradictory typed outcomes before they can become durable state. */
 export function assertReviewCompletion(outcome: ReviewCompletion): void {
+  if (!REVIEW_COMPLETION_KINDS.includes(outcome.kind)) throw new TypeError("unknown review completion kind");
   const staleCodes = new Set([
     "head_changed",
     "base_changed",
@@ -95,11 +98,6 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
   )
     throw new TypeError("completed publication has an invalid code or retry direction");
   if (
-    outcome.kind === "review_submitted" &&
-    (outcome.code !== "gjc_formal_review_submitted" || outcome.retry !== "none" || outcome.phase !== "agent")
-  )
-    throw new TypeError("submitted GJC review has an invalid disposition");
-  if (
     (outcome.kind === "stale_head" ||
       outcome.kind === "stale_base" ||
       outcome.kind === "stale_request" ||
@@ -110,8 +108,11 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
     throw new TypeError("stale review outcome has an invalid code or retry direction");
   if (outcome.kind === "ci_running" && (outcome.code !== "ci_running" || outcome.retry !== "defer"))
     throw new TypeError("CI-running outcome must defer with ci_running code");
-  if (outcome.kind === "publication_reconciliation" && outcome.code !== "publication_ambiguous")
-    throw new TypeError("publication reconciliation requires publication_ambiguous code");
+  if (
+    outcome.kind === "publication_reconciliation" &&
+    !["publication_ambiguous", "publication_pending"].includes(outcome.code)
+  )
+    throw new TypeError("publication reconciliation requires a publication-only pending outcome");
   if (outcome.kind === "publication_duplicate" && outcome.code !== "publication_duplicate_active")
     throw new TypeError("publication duplicate requires publication_duplicate_active code");
   if (
@@ -169,7 +170,7 @@ export type PublicationActionStateV2 =
   | "CONFIRMED"
   | "ABSENT"
   | "RELEASED";
-export type PublicationTarget = "formal_review" | "pr_comment";
+export type PublicationTarget = "formal_review" | "comment_review";
 
 export class PublicationIdentityConflictError extends Error {
   constructor() {
@@ -183,10 +184,9 @@ export interface PublicationStoreV2 {
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
-      readonly sourceTreeId?: string;
-      readonly sourceSnapshotDigest?: string;
-      readonly acceptedSynthesisDigest?: string;
-      readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
+      readonly sourceQualityRunId?: string;
+      readonly sourceSealDigest?: string;
+      readonly sourceAuthority?: PublishedQualityAuthority;
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
   reservePublicationIntentV2(
@@ -290,8 +290,17 @@ export function assertPublicationPayloadV2(
     publicationBodyDigestV2(body) !== bodyDigest
   )
     throw new TypeError("publication v2 payload does not bind identity");
-  const markers = body.match(/<!-- parang:[A-Za-z0-9._:-]+ -->/g) ?? [];
-  if (markers.length !== 1 || markers[0] !== marker || !body.includes(marker) || !digest)
+  const markers = body.match(/<!-- parang:pub\.v2:[a-f0-9]{64} -->/g) ?? [];
+  const commentMarkers = body.match(/<!-- parang:gjc-comment-review:[a-f0-9]{40} -->/g) ?? [];
+  const allMarkers = body.match(/<!--\s*parang:[\s\S]*?-->/gi) ?? [];
+  if (
+    markers.length !== 1 ||
+    markers[0] !== marker ||
+    !digest ||
+    commentMarkers.length > 1 ||
+    allMarkers.length !== markers.length + commentMarkers.length ||
+    (commentMarkers.length === 1 && commentMarkers[0] !== `<!-- parang:gjc-comment-review:${identity.headSha} -->`)
+  )
     throw new TypeError("publication v2 body must contain exactly its marker");
 }
 
@@ -322,9 +331,14 @@ export interface PublicationReconciliationWorkItem {
   readonly projectionDigest: string;
   readonly ownerJobId?: string;
   readonly ownerJobEpoch?: string;
-  readonly sourceTreeId?: string;
-  readonly sourceSnapshotDigest?: string;
-  readonly acceptedSynthesisDigest?: string;
+  readonly sourceQualityRunId?: string;
+  readonly sourceSealDigest?: string;
+  readonly admittedViewerLogin?: string;
+}
+export interface PublicationReadyWorkItem {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly sourceAuthority: PublishedQualityAuthority;
 }
 export type PublicationReconciliationObservation = "MATCH" | "NOT_OBSERVED" | "INCONCLUSIVE";
 
@@ -410,7 +424,7 @@ export type LegacyPublicationStaleLocalClassification =
       readonly verdict: Exclude<Verdict, "OWNER_CONFIRMATION_REQUIRED">;
       readonly body: string;
       readonly evidenceEpoch: string;
-      readonly publicationTarget: PublicationTarget;
+      readonly publicationTarget: "formal_review" | "pr_comment";
       readonly detail: JsonValue;
     }
   | { readonly kind: "unprovable"; readonly code: "legacy_publication_unprovable"; readonly detail: JsonValue };
@@ -529,6 +543,8 @@ export interface DashboardReviewExecution {
   readonly startedAt: string;
   readonly finishedAt?: string;
   readonly cancellable: boolean;
+  /** Explicit operator retry only, bound to the latest locally eligible failed attempt. */
+  readonly retryable?: boolean;
   readonly outcomeCode?: string;
   readonly summary: string;
   readonly result?: {
@@ -787,9 +803,47 @@ export interface RetryableFailedJob {
   readonly publicationFenced: boolean;
 }
 
-/** Review jobs are single-attempt; failures are terminal. */
-export function isRetryableReviewFailure(_error: string | undefined, _completionCode?: string): boolean {
-  return false;
+/**
+ * Classification for explicit operator retry only, never scheduler authority.
+ * Runtime failures still terminate their attempt. Storage fences and fresh
+ * authenticated GitHub observation must authorize any replacement admission.
+ */
+export function isRetryableReviewFailure(_error: string | undefined, completionCode?: string): boolean {
+  return completionCode === "runtime_failure";
+}
+
+/** Server-only compare-and-admit capture; a job id alone cannot authorize retry. */
+export interface OperatorRetryableFailedReview extends RetryableFailedJob {
+  readonly pullRequestUrl: string;
+  readonly runId: string;
+  readonly attempt: number;
+  readonly evidenceEpoch: string;
+  readonly requestEpoch: string;
+  readonly requestAuthority: "assignment" | "manual";
+  /** Actual PR-scoped request row captured before remote reads, not the retry's fresh epoch. */
+  readonly request: Readonly<{
+    headSha: string;
+    requestEpoch: string | null;
+    requestedAt: string | null;
+    observedAt: string;
+    clearedAt: string | null;
+  }> | null;
+  readonly repositoryPolicy: string;
+  readonly ciSnapshotId: string;
+  readonly ciObservation: string;
+}
+
+/** Coherent remote observation to persist only after the failed capture is rechecked. */
+export interface OperatorFailedReviewAdmission {
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly reviewConfigId: string;
+  readonly policyDigest: string;
+  readonly requestEpoch: string;
+  readonly ciFingerprint: string;
+  readonly status: CiStatus;
+  readonly observedDescriptionDigest: string;
+  readonly projectionDigest: string;
 }
 export interface CompletedReviewSnapshot {
   readonly repositoryId: string;

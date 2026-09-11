@@ -13,17 +13,51 @@ current="$role_root/current"
 umask 077
 mkdir -p "$role_root"
 staging=$(mktemp -d "$role_root/.stage.XXXXXX")
-trap 'rm -rf "$staging"' EXIT
+previous=
+cleanup() {
+  # A signal immediately after promotion must not remove the now-active release.
+  if [ "$role" = worker ] && [ -L "$current" ] && [ "$(readlink "$current")" = "${staging##*/}" ]; then return; fi
+  if [ -n "$previous" ] && [ ! -e "$current" ] && [ ! -L "$current" ]; then mv -T "$previous" "$current"; fi
+  rm -rf "$staging"
+}
+trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$staging/app" "$staging/bin"
 cp "$bun_source" "$staging/bin/bun"
-cp -a "$source_root/src" "$source_root/node_modules" "$staging/app/"
-cp "$source_root/package.json" "$source_root/bun.lock" "$source_root/tsconfig.json" "$source_root/biome.json" "$staging/app/"
+if [ "$role" = worker ]; then
+  PARANG_STAGE_SOURCE="$source_root" PARANG_STAGE_APP="$staging/app" \
+    "$bun_source" --no-env-file --eval '
+      const { join } = await import("node:path");
+      const { pathToFileURL } = await import("node:url");
+      const source = process.env.PARANG_STAGE_SOURCE;
+      const { stageReviewWorkerRuntime } = await import(pathToFileURL(join(source, "scripts/stage-review-test-runtime.ts")).href);
+      console.log(JSON.stringify(stageReviewWorkerRuntime(source, process.env.PARANG_STAGE_APP)));
+    ' > "$staging/STAGING-RECEIPT.json"
+else
+  cp -a "$source_root/src" "$source_root/node_modules" "$staging/app/"
+  mkdir -p "$staging/app/scripts"
+  cp "$source_root/scripts/stage-review-test-runtime.ts" "$staging/app/scripts/"
+  cp "$source_root/package.json" "$source_root/bun.lock" "$source_root/tsconfig.json" "$source_root/biome.json" "$staging/app/"
+fi
 git -C "$source_root" rev-parse HEAD > "$staging/REVISION"
 # ExecStartPre runs after this role's previous cgroup has stopped. Never replace
 # the sibling role's runtime: its modules and executable may still be in use.
+if [ "$role" = worker ]; then
+  # Keep the verified release at its manifest-bound realpath. Existing releases are retained for rollback.
+  ln -s "${staging##*/}" "$staging/.current-link"
+  if [ -e "$current" ] && [ ! -L "$current" ]; then
+    previous=$(mktemp -d "$role_root/.previous.XXXXXX")
+    mv -T "$current" "$previous"
+  fi
+  if ! mv -Tf "$staging/.current-link" "$current"; then
+    if [ -n "$previous" ]; then mv -T "$previous" "$current"; fi
+    exit 1
+  fi
+  trap - EXIT HUP INT TERM
+  exit 0
+fi
 rm -rf "$current"
 mv "$staging" "$current"
 trap - EXIT HUP INT TERM

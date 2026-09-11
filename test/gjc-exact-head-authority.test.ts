@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import {
@@ -147,6 +148,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
       requirePassedCi: true,
     };
     const baseSha = "c".repeat(40);
+    repository.reviewConfigId = policyReviewConfigId(repository, { github: {} });
     const staleEpoch = "2026-08-24T22:00:00Z";
     const durableEpoch = "2026-08-24T23:00:00Z";
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Body" });
@@ -190,6 +192,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
     let worktrees = 0;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
+      verifiedRuntimeDigest: "d".repeat(64),
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
@@ -201,7 +204,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
           worktrees += 1;
           throw new Error("worktree must not be created");
         },
-      } as never,
+      },
       runner: async ({ args }) => {
         const target = args[1] ?? "";
         if (target === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "snowykr" }), stderr: "" };
@@ -272,9 +275,9 @@ test("review admission rejects durable epoch divergence before creating a worktr
     const legacy = { ...legacyBase, id: "legacy-authority-probe", observedDescriptionDigest: "0".repeat(64) };
     const legacyResult = await runtime.executeReview(legacy);
     expect(legacyResult.completion?.code).not.toBe("request_not_active");
-    expect(legacyResult).toMatchObject({ completion: { code: "description_changed" } });
+    expect(legacyResult).toMatchObject({ completion: { code: "quality_runtime_failed" } });
     expect(await runtime.executeReview(claimed!)).toMatchObject({
-      completion: { code: "request_not_active", phase: "controller" },
+      completion: { kind: "runtime_failure", code: "quality_runtime_failed", phase: "controller", retry: "none" },
     });
     expect(worktrees).toBe(0);
   } finally {

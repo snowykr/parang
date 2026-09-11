@@ -1,5 +1,10 @@
 # Parang service rollout and recovery
 
+This runbook describes the production contract implemented in the source. It is
+not evidence that the new worker has been deployed to an existing installation.
+Test results, staged-bundle verification, actual-model prerequisites, a real-PR
+quality evaluation, and a production rollout are separate proofs and approvals.
+
 ## Service setup
 
 Create the dedicated `parang` account and install the unit and environment file:
@@ -10,34 +15,103 @@ sudo install -m 0640 -o root -g parang systemd/parang.env.example /etc/parang/pa
 sudo install -m 0644 systemd/parang.service /etc/systemd/system/parang.service
 sudo install -m 0644 systemd/parang-review-worker.service /etc/systemd/system/parang-review-worker.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now parang parang-review-worker
-sudo systemctl status parang parang-review-worker
 ```
 
-Set repository policy in `/etc/parang/config.toml`. Omit `[gjc]` for the built-in
-default preset. An explicit `gjc.preset` must name a valid profile in the
-service-owned GJC state directory.
+Before starting either role, configure credentials and repository policy in
+`/etc/parang/config.toml`, and prepare the verified release described below. Omit
+`[gjc]` to select the profile name `review-luna`; this does not supply its model
+or credential definitions. The selected `gjc.preset` must exist in the private
+service-owned `models.yml` with all review roles explicitly configured.
 
 The review worker rereads its original configuration file at the start of each review
 execution and captures `gjc.preset` for that run. Changing it requires no restart:
 queued reviews use the new value when they execute, while running reviews retain
 their captured value. Replace the file atomically to avoid partial reads.
-Unreadable or invalid configuration fails the execution before worktree creation
-or GJC launch; it does not fall back to the startup preset. GJC rejects unavailable
-profile names. Preset-only changes neither invalidate admission identities nor
+Unreadable or invalid service configuration fails the execution before worktree
+creation or native analysis; it does not fall back to the startup preset. The
+host model registry rejects unavailable profiles and incomplete role/provider
+definitions. Preset-only changes neither invalidate admission identities nor
 reopen completed reviews. Repository, CI, prompt, and protocol policy checks remain
 in force. Other daemon configuration is not hot-reloaded.
 
-Deploying the hot-reload implementation itself still requires one restart.
-Its admission identity no longer includes the execution preset; startup applies
-the new policy identity through normal repository reconciliation, not by accepting
-old policy digests.
+Deploying new execution code requires a verified release and a worker restart.
+The queue's policy identity does not change for a preset-only edit. At analysis
+admission, the selected profile and role mappings, prompt, and verified runtime
+are captured with the original production authority and cannot be replaced at
+seal or publication-retry time. A later explicit operator Retry has its own new
+admission. New policy identities use normal repository reconciliation,
+not acceptance of stale policy digests.
+
+### Verified worker bundle
+
+The production worker must run a manifest-bound bundle, not the source checkout.
+`stageReviewWorkerRuntime(sourcePath, privateDestination)` from
+`scripts/stage-review-test-runtime.ts` copies source and dependencies into a
+separate, empty, caller-owned `0700` application directory at its final realpath.
+It applies only the supported pinned SDK patches to copied files, rejects unknown
+source drift, and calls `verifyReviewWorkerRuntime` before returning. No dependency
+installation, service start, model call, or production database access is part of
+staging. Never install dependencies or patch a checkout used by a running GJC
+session; do not share writable dependency inodes with a worker release.
+
+For system services, first have the administrator provision an empty release
+application directory owned by `parang`, outside the source checkout. As that
+same account, stage directly into the intended final directory using the existing
+stager exports (replace both absolute example paths):
+
+```sh
+export PARANG_STAGE_SOURCE=/absolute/path/to/verified-source
+export PARANG_STAGE_APP=/absolute/path/to/private-release/app
+bun --no-env-file --eval '
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { stageReviewWorkerRuntime, verifyReviewWorkerRuntime } = await import(
+    pathToFileURL(join(process.env.PARANG_STAGE_SOURCE, "scripts/stage-review-test-runtime.ts")).href
+  );
+  console.log(JSON.stringify(stageReviewWorkerRuntime(process.env.PARANG_STAGE_SOURCE, process.env.PARANG_STAGE_APP)));
+  console.log(JSON.stringify(verifyReviewWorkerRuntime(process.env.PARANG_STAGE_APP)));
+'
+```
+
+Retain the receipt and `runtime-manifest.json` and complete the required focused
+verification in that release before promotion. The unit templates default to
+`WorkingDirectory=/opt/parang`; a raw copy there is not a verified bundle. Set a
+systemd `WorkingDirectory` override to the staged application's stable absolute
+path for the worker (and the control plane when deploying both from that release),
+then reload units. Do not relocate an already verified application: its manifest
+binds its final realpath. Use the staging function again for a different target.
+Retain the previous release and a database backup; switching a service path does
+not authorize destructive database rollback or analysis replay.
+
+The worker entrypoint verifies the full output inventory, manifest location, and
+SDK patch targets before opening the operational database or starting its runtime.
+A successful install or a matching Git revision alone is insufficient. The Linux
+host must support Bubblewrap and its unprivileged namespaces. The system worker
+unit allows `AF_NETLINK` for Bubblewrap's private network namespace setup and
+`pivot_root` in its syscall allowlist; these do not restore child access to host
+networking or publisher sockets. Retain the other hardening settings.
+
+After configuration, release verification, and deployment authorization, start
+the control plane first, verify its health, and only then enable the worker:
+
+```sh
+sudo systemctl enable --now parang.service
+sudo systemctl status parang.service
+# Continue only after the control plane is healthy and review execution is authorized.
+sudo systemctl enable --now parang-review-worker.service
+sudo systemctl status parang-review-worker.service
+```
+
+For an existing instance, `enable --now` does not replace an already-running
+process. Drain work or obtain interruption authorization, stop the affected roles,
+and start the verified release explicitly. Never overwrite a running bundle.
 
 ### Separate process ownership
 
 `daemon` is the control plane: dashboard/HTTP, ingress, PR/request/CI/completed
 review observation, durable admission and notification delivery. `review-worker`
-alone claims queued jobs, runs GJC, renews exact claims and cleans its workspaces.
+alone claims queued jobs, runs native GJC analysis, owns the host publisher,
+renews exact claims and cleans its workspaces.
 Both use the same SQLite database and configuration, but have independent
 process lifetimes and service cgroups. Neither service depends on the other
 through `PartOf` or `BindsTo`.
@@ -75,6 +149,12 @@ Stop the old unified service before this installation; `enable --now` does not
 restart an already-running process. The stager uses separate disk-backed
 `~/.local/share/parang/runtime/control/current` and `worker/current` roots.
 Restarting one role replaces only its own files, never the sibling's runtime.
+The worker path calls `stageReviewWorkerRuntime`, verifies the copied SDK patches,
+writes `STAGING-RECEIPT.json`, and promotes `current` as a symlink to the stable
+manifest-bound release. Previous worker releases remain available for rollback;
+the application directory itself is not renamed after verification. The worker
+verifies again at startup. A control-plane-only staging copy is not suitable for
+worker execution. Do not prune a release still used by any running process.
 Do not reuse the former shared tmpfs staging root: it cannot safely be replaced
 while the other role runs, and holding two bundles can exhaust the user tmpfs.
 
@@ -90,13 +170,44 @@ a second worker before it can claim jobs, including direct CLI invocations.
 
 ## Credentials
 
-Set `PARANG_GITHUB_USER_TOKEN` and `PARANG_GITHUB_WEBHOOK_SECRET` in
-`/etc/parang/parang.env`. Provision the selected GJC profile's provider
-credential in the service-owned registry at `/var/lib/parang/gjc-agent`, as the
-`parang` service user. The registry supports either an OAuth session or a
-provider API key; do not put either credential in the environment file or an
-operator home directory. The worker uses that registry when launching GJC; the
-control plane does not require a GJC installation or workspace directory.
+Set `PARANG_GITHUB_USER_TOKEN` in `/etc/parang/parang.env` for the Parang host
+processes. Set `PARANG_GITHUB_WEBHOOK_SECRET` and the webhook URL only when a
+repository explicitly enables webhooks; polling alone needs neither. Never pass
+GitHub credentials, `gh`, publisher sockets, or publication tools to the GJC main
+session or any child. Parang's host is the sole publisher.
+
+Prepare `/var/lib/parang/gjc-agent/models.yml` (or
+`$PARANG_GJC_AGENT_DIR/models.yml`) as the worker's service user. The directory
+must be private (`0700`); the file must be an owned regular file (`0600`), not a
+symlink or hard link, at most 4 MiB. The host opens a private model registry from
+this file; it does not reuse interactive GJC settings, ambient auth storage,
+discovery refreshes, or a credentialed CLI. There is no production CLI-path
+override to configure.
+
+The selected profile must define **all five roles**: `default`, `executor`,
+`architect`, `planner`, and `critic`. Select exact, unambiguous model IDs from
+explicitly configured providers, and keep `required_providers` consistent with
+that selection. Do not rely on wildcard selectors, implicit role defaults, or an
+ambient provider catalog. Define each selected provider's endpoint, transport/API,
+and models as required by the GJC model-registry schema. Each authenticated
+provider needs an explicit model-only `apiKey` or `apiKeyEnv` (including the
+supported `openaiCompat` equivalents); an explicitly unauthenticated provider may
+use `auth: none` only when appropriate for its actual endpoint.
+
+Prefer `apiKeyEnv` to reference a model-only variable whose secret value is in the
+protected worker host environment. Do not put an environment-variable name in
+`apiKey` and expect it to be resolved. Never use `GH_*`, `GITHUB_*`, `PARANG_*`, or
+`COPILOT_GITHUB_TOKEN` as model credential sources. Executable credential commands
+(`!command`), relative/file-based configuration, embedded endpoint credentials,
+ambient cloud credential chains, and external agent-process credentials are
+unsupported. The child receives selected model metadata and a bounded model-only
+transport, not provider secrets, registry files, endpoints, or publisher access.
+
+Keep the registry and secret environment file outside the source, staged release,
+corpus, and public logs. The control plane needs no model-provider credentials or
+review workspace. Rotating a provider credential does not grant a sealed result
+new publication authority.
+
 For Slack ingress set both `PARANG_SLACK_SIGNING_SECRET` and
 `PARANG_SLACK_BOT_TOKEN`. Discord requires `PARANG_DISCORD_PUBLIC_KEY`.
 The optional review dashboard is enabled only when both
@@ -106,6 +217,64 @@ random password, keep the environment file mode `0640` and owned by
 proxy configuration committed to source. Basic authentication protects the
 HTML page and every `/dashboard/api/*` request; it is not a substitute for
 TLS.
+
+## Native analysis and publication contract
+
+Each production analysis uses one native GJC main session with native tasks,
+recovery, and IRC. It reads a frozen corpus of full relevant code, head/base/
+merge-base history, affected consumers, and exact-head CI evidence. This is static
+inspection: no PR tests, builds, hooks, or arbitrary commands execute. Every scope
+requires completed initial coverage and a separate omission sweep, even for a
+small or apparently clean PR. Every reportable candidate version requires an
+explicitly assigned independent verifier distinct from its discoverer. Evidence,
+counterevidence, and dispositions remain append-only; failed or incomplete work
+never becomes an approval or a fallback comment.
+
+The original claim starts a single **60-minute** budget covering preparation,
+native recovery, at most **two** meaning-preserving format repairs across the
+entire run, and cleanup/settlement. A native revision preserves earlier records;
+it does not reset that deadline or repair allowance. Incomplete stages, missing
+evidence, rejected results, or failed cleanup produce no sealed publishable result.
+Deadline expiry and worker shutdown do not automatically replay model analysis.
+An eligible later operator Retry admits a separate run and preserves the failure.
+
+Initial production admission binds the original job/claim and evidence epoch,
+exact snapshot, request authority, description, policy/CI, authenticated viewer,
+publication mode, selected profile and role mappings, prompt, and verified
+runtime identity. This authority is immutable: it cannot be attached, refreshed,
+or substituted after analysis has started or when the result is sealed. Isolated
+no-post results have no production admission and cannot be promoted into reviews.
+
+Only Parang's host publisher submits the canonical sealed body through GitHub's
+native `/repos/{owner}/{repo}/pulls/{number}/reviews` endpoint with the exact
+`commit_id`. A currently requested non-self PR uses `APPROVE`/`REQUEST_CHANGES`;
+self-authored or not-currently-requested PRs use `COMMENT` with the textual
+verdict, subject to `commentOnSelfReview`. Missing request metadata fails closed.
+Fresh publication gates must still match the immutable original authority.
+
+Publication recovery is **publication-only**, never a reason to run GJC again.
+Before POST, retained pending/deferred work can retry only the same sealed body
+under the same authority and fresh gates. Once POST may have crossed the durable
+fence, uncertain delivery permits only read-only reconciliation against the exact
+authenticated, commit-bound review; neither blind reposting nor changed-body
+fallbacks are allowed. A reconciliation outcome does not invent new analysis or
+publication authority. Operator Retry of a runtime failure remains blocked by
+existing, pending, or uncertain publication evidence.
+
+Private analysis, production-admission, final-result, and comparison-report
+artifacts expire after **30 days** (terminal-run retention for analysis records).
+The worker publication cycle purges expired production artifacts; the isolated
+CLI provides its own purge operation. Retention is independent of checkout
+cleanup. Public status exposes only safe identifiers and outcome summaries, not
+raw evidence, model configuration, review-analysis records, or credentials. Protect
+database backups separately; a live-database purge does not erase existing backups.
+The default `backupSqlite`/`restoreSqlite` helpers omit private quality payloads
+from a private staging copy before atomic publication: raw records, attempts,
+sealed bodies, admission JSON and linked publication bodies are not exported.
+They retain original states, deadlines, retention times, claim/fence identities
+and digests, recording the actual omission time as `backup_export`. The source
+database is unchanged. A restored backup cannot resume or republish the omitted
+analyses. Unmanaged historical backups remain the operator's retention obligation.
 
 ## Ingress
 
@@ -167,9 +336,9 @@ POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
 authentication and same-origin requirements. Eligible queued PRs, manual
 requests, and Retry attempts remain queued; priority does not bypass the pause.
 Review executions already in progress retain their leases and finish normally;
-this is not a publication kill switch. Worker-driven recovery of expired
-`FINALIZING` reviews waits until the target is positive. A claim committed before
-the zero-setting write belongs to that draining population. Set **1–32** to
+this is not a publication kill switch. Publication-only recovery and read-only
+reconciliation are distinct from admitting another analysis. A claim committed
+before the zero-setting write belongs to that draining population. Set **1–32** to
 resume on the next worker poll (normally within one second, subject to rate
 limits and admission gates), without a restart. Discovery, CI observation,
 webhooks, lease reconciliation, and cleanup continue while paused.
@@ -195,6 +364,85 @@ atomically releases that stop and queues a new manual attempt. Failed validation
 leaves the stop intact; repeated clicks cannot admit duplicate attempts. This is
 an explicit operator action, not automatic retry of failed model executions.
 
+An **Inactive / FAILED** card with completion code `runtime_failure` can also
+offer **Retry**. The server captures the failed attempt and evidence identity,
+rechecks the current GitHub PR, authenticated review evidence, policy and CI,
+then atomically admits one fresh manual attempt. A newer attempt, competing
+live job, operator stop, publication fence or effective review blocks admission.
+The failed run remains in history; retry does not release a Stop or automatically
+replay model failures. Exhausted, rejected and publication-related failures are
+not included in this runtime-failure retry path.
+
+## Isolated review-quality test runtime
+
+The native review-quality path is wired into the production worker in source;
+this does not establish that the currently running service has deployed it. The
+isolated CLI remains a separate no-post benchmark/test entrypoint, not a prototype
+publisher or an automatic pilot. Create an independent source/dependency snapshot
+without restarting either service or installing patches into the current GJC
+process:
+
+```sh
+bun scripts/stage-review-test-runtime.ts
+```
+
+The JSON receipt identifies a fresh private directory under `/tmp` or `/var/tmp`,
+its `runtime-manifest.json`, source/output digests, and verification commands.
+Run those commands with that directory as the working directory. Staging copies
+files rather than sharing writable dependency inodes, excludes credentials and
+runtime databases, validates exact package patch targets, and never launches the
+production daemon or worker. It fails on unknown dependency source drift.
+
+The staged one-shot entrypoint is separate from the operational worker:
+
+```sh
+bun --no-env-file src/cli/review-quality.ts --help
+bun --no-env-file src/cli/review-quality.ts inspect --state /path/to/private-quality-state --run RUN_ID
+bun --no-env-file src/cli/review-quality.ts purge --state /path/to/private-quality-state
+bun --no-env-file src/cli/review-quality.ts compare --state /path/to/private-quality-state --input /path/to/comparison.json
+```
+
+`run` requires explicit `--state`, `--corpus`, `--models`, `--preset`, `--mode`,
+`--pr`, repeated `--scope` values and `--allow-model-inference`; it incurs model
+costs. The state directory must already exist, be owned and mode 0700, and be
+empty on first use. Never use an operational database or runtime directory.
+The corpus must be an independently frozen manifest created by
+`createFrozenReviewCorpus`, not an arbitrary checkout. Both baseline and improved
+modes use the same read-only inspection, native orchestration and host-only
+completion boundary. The improved mode requires initial scope coverage, a
+separate omission sweep, and candidate-version-bound independent verification.
+
+Host-issued permits retain rejected submissions and allow at most two
+meaning-preserving format repairs. New native inspection can produce explicit
+append-only disposition revisions without resetting the original 60-minute
+deadline. Citation rejection is not approval; missing work or failed cleanup
+produces no sealed result. Successful no-post results retain the exact rendered
+body and displayed finding IDs in the private database. `purge` removes expired
+records and comparison reports after 30 days, independently of checkout cleanup.
+Comparison requires a fresh five-PR, twenty-run baseline/improved evaluation and
+independent evaluation completion, including clean outputs and never-proposed
+defect inspection. That evaluation needs separate explicit approval; a staging,
+test, or comparison command does not execute or authorize it, establish objective
+truth, or demonstrate an accuracy gain. Do not describe it as completed without
+its retained evaluation evidence.
+
+The pinned dependency patches fix native yield teardown ordering, cancellation
+during teardown, an uncollected native-await deadline timer, and JSON Schema
+serialization on the model-only transport. They do not bypass resource-ledger
+settlement, synthesize successful terminal events, or restore a custom scheduler.
+Do not run a root-checkout dependency installation or restart production services
+as part of this test procedure.
+
+Deterministic native tests prove lossless evidence/final records beyond 16 KiB,
+real task lifecycle, and failure boundaries. The opt-in actual-model fixture uses
+small exact evidence to exercise configured models and native collaboration; it
+is not a quality benchmark or proof of large-output model fidelity. Within the
+staged directory, actual model checks require explicit
+`PARANG_REVIEW_LIVE_PREREQUISITE=1`, `PARANG_REVIEW_MODELS_PATH`, and
+`PARANG_REVIEW_PRESET`. Keep publisher credentials outside its confined child.
+Passing these fixtures does not pass the full authority/baseline/preset gates or
+authorize real-PR evaluation, publication, or production deployment.
+
 ## Recovery and rollback
 
 Inspect each role separately with `systemctl status` and `journalctl -u` for
@@ -208,16 +456,18 @@ retried. Do not delete stop records, claims or publication evidence to force a r
 For a code rollback or shared database/schema change, first stop the worker,
 then stop the control plane, retain the database and GJC state, and deploy a
 compatible build of both roles. Start the control plane first, then the worker.
-GJC remains the sole formal-review publisher; neither role merges pull requests.
+Parang's host remains the sole native-review publisher; neither role merges pull
+requests. Keep the previous manifest-bound release at its original realpath for
+rollback. Do not replace SDK files in place or bypass startup verification.
 
-Before starting GJC, fresh PR metadata selects the publication instructions.
+Before analysis, fresh PR metadata selects the host's publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
 review request to the authenticated viewer uses a GitHub `COMMENT` review.
 A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. Missing request data
 fails closed; historical request events and the manual admission flag do not
-determine publication mode. Both modes share one review prompt with only the
-selected submission rules inserted, never conflicting appended instructions.
-GJC posts COMMENT reviews with a native `commit_id` and a Parang comment-review marker. Parang
+determine publication mode. The native analysis session never receives publishing
+instructions or credentials. Parang posts COMMENT reviews with a native
+`commit_id` and a Parang comment-review marker. Parang
 accepts only that authenticated, head-bound review as `COMMENTED` completion;
 ordinary discussion comments do not complete a job. Disabling the setting
 disables self-review publication, not review requests for other authors.
@@ -227,11 +477,20 @@ disables self-review publication, not review requests for other authors.
 Use this sequence when changing how persistent GitHub reviewer assignments are
 bound to PR heads and durable request epochs.
 
+The targets below are incident-specific examples, not authorization to run a new
+PR pilot. Refresh their eligibility and obtain approval for any live execution.
+The single-role commands below assume a control-plane-only deployment with an
+already verified independent worker release. For worker, SDK, shared-directory,
+or schema changes, use the two-role stop/verified-release/start procedure above;
+stopping the daemon alone neither stops publication nor makes worker files safe
+to replace.
+
 ### Phase 0: stopped-service preflight
 
-Stop the daemon before inspecting or replacing the deployed runtime. Record the
-current GitHub head and direct requested reviewers, then compare them with the
-durable request row without changing either system:
+Stop the daemon before inspecting or replacing its control-plane runtime. Leave
+worker execution enabled only when that live smoke is explicitly authorized.
+Record the current GitHub head and direct requested reviewers, then compare them
+with the durable request row without changing either system:
 
 ```sh
 sudo systemctl stop parang.service
@@ -245,7 +504,7 @@ service viewer, or the deployment source fails its verification gates.
 
 ### Phase 1: deploy and bounded first poll
 
-Deploy the verified source, start one daemon, and allow one reconciliation
+Deploy the verified control-plane release, start one daemon, and allow one reconciliation
 interval. Publication may occur if every normal exact-head gate is already
 satisfied; there is no mixed mode that admits work while globally withholding
 publication.
@@ -327,7 +586,7 @@ sudo systemctl is-active parang.service
 sudo systemctl show parang.service -p MainPID -p ExecMainStatus -p NRestarts
 ```
 
-On any stop condition, stop the daemon, deploy the previous tested runtime, keep
+On any stop condition, stop the daemon, restore its previous tested release, keep
 the database and private GJC state intact, restart one daemon, and verify that
 no stale job or publication intent became current during the failed interval:
 

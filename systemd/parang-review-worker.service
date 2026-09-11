@@ -31,7 +31,9 @@ StateDirectory=parang
 StateDirectoryMode=0700
 ExecStartPre=/usr/bin/install -d -m 0700 -o parang -g parang /var/lib/parang/gjc-agent
 NoNewPrivileges=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Bubblewrap initializes the private network namespace through NETLINK_ROUTE.
+# This does not expose host networking or publisher sockets to the child.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
@@ -40,7 +42,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=clone clone3 unshare mount umount2
+SystemCallFilter=clone clone3 unshare mount umount2 pivot_root
 
 [Install]
 WantedBy=multi-user.target
