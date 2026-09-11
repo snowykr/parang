@@ -670,7 +670,10 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
       state: string(review.state, "state"),
       commitId: string(review.commit_id, "commit_id"),
       login: string(object(review.user).login, "user.login"),
-      submittedAt: string(review.submitted_at, "submitted_at"),
+      // GitHub returns null for a PENDING review. Preserve it as the empty
+      // timestamp sentinel consumed by the authority layer; PENDING reviews
+      // never count as completed publication evidence.
+      submittedAt: typeof review.submitted_at === "string" ? review.submitted_at : "",
       ...(typeof review.body === "string" ? { body: review.body } : {}),
     };
   });
