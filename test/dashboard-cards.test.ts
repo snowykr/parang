@@ -2154,7 +2154,7 @@ test("publication cards use intent transitions, post fences and confirmation, no
   }
 });
 
-test("missing or invalid event evidence stays absent and dates normalize without reordering cards", () => {
+test("missing or invalid RFC 3339 event evidence stays absent and valid dates normalize without reordering cards", () => {
   const { database, repositories } = fixture(false);
   try {
     for (const number of [408, 409]) {
@@ -2172,7 +2172,7 @@ test("missing or invalid event evidence stays absent and dates normalize without
       if (!queued) throw new Error("expected manual queue");
       database.sqlite
         .query("UPDATE review_jobs SET requested_at = ? WHERE id = ?")
-        .run(number === 408 ? "not-a-date" : "2026-08-22T02:00:00+02:00", queued.id);
+        .run(number === 408 ? "2026-02-30T00:00:00Z" : "2026-08-22T02:00:00+02:00", queued.id);
     }
     expect(cards(repositories).map((card) => card.pullRequestNumber)).toEqual([409, 408]);
     expect(cards(repositories)[0]).toMatchObject({ updatedAt: "2026-08-22T00:00:00.000Z" });
@@ -2186,7 +2186,9 @@ test("missing or invalid event evidence stays absent and dates normalize without
       source: "poll",
     });
     database.sqlite
-      .query("UPDATE review_requests SET observed_at = '', requested_at = 'invalid' WHERE pull_request_number = 410")
+      .query(
+        "UPDATE review_requests SET observed_at = '', requested_at = '2026-08-22T00:00:00' WHERE pull_request_number = 410",
+      )
       .run();
     expect(cards(repositories).find((card) => card.pullRequestNumber === 410)).not.toHaveProperty("updatedAt");
   } finally {
