@@ -128,6 +128,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
   ]);
   expect($("sort-cards-label").textContent).toBe("Oldest first");
   expect($("sort-cards").attributes.get("aria-pressed")).toBe("true");
+  expect($("sort-cards").attributes.get("aria-label")).toBe("Oldest first; sort PR cards newest first");
   expect($("message").textContent).toBe("Updated 11:30:10 AM");
   expect($("concurrency").value).toBe("7");
   expect(state.lastStatus).toBe(status);
@@ -145,7 +146,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
   expect(script).toContain("$('sort-cards').onclick=toggleCardSort");
   const toolbar = html.slice(html.indexOf('<div class="board-status">'), html.indexOf('<div id="board"'));
   expect(toolbar.indexOf('id="message"')).toBeLessThan(toolbar.indexOf('id="sort-cards"'));
-  expect(toolbar).toContain('type="button" aria-label="Sort PR cards oldest first" aria-pressed="false"');
+  expect(toolbar).toContain('type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false"');
 });
 
 test("sort choice works before the initial request completes and survives empty data", async () => {

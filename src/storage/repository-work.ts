@@ -610,7 +610,7 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
     : { outcomeCode: outcomeCode!, summary };
 }
 
-function validReviewSubmissionTime(value: JsonValue | undefined): value is string {
+function validRfc3339Timestamp(value: JsonValue | undefined): value is string {
   if (
     typeof value !== "string" ||
     !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(
@@ -644,7 +644,7 @@ function dashboardExecutionResult(
     detail.reviewId <= 0 ||
     typeof detail.reviewHeadSha !== "string" ||
     !reviewDescriptionCommitPattern.test(detail.reviewHeadSha) ||
-    !validReviewSubmissionTime(detail.submittedAt)
+    !validRfc3339Timestamp(detail.submittedAt)
   )
     return undefined;
   return {
@@ -3018,7 +3018,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const changedAt = (...events: readonly (string | null | undefined)[]): Pick<DashboardCard, "updatedAt"> => {
       let latest: number | undefined;
       for (const event of events) {
-        if (event === null || event === undefined || event.trim() === "") continue;
+        if (event === null || event === undefined || !validRfc3339Timestamp(event)) continue;
         const parsed = Date.parse(event);
         if (Number.isFinite(parsed) && (latest === undefined || parsed > latest)) latest = parsed;
       }
