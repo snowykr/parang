@@ -1806,7 +1806,7 @@ test("dashboard refresh keeps concurrency controls compact while updating target
   expect(toolbar).toBeDefined();
   expect(toolbar?.match(/<(label|input|button|span)\b/g)).toEqual(["<label", "<input", "<button"]);
   expect(toolbar).toContain('class="sr-only" for="concurrency"');
-  expect(toolbar).toContain('id="save-concurrency" type="button">Apply</button>');
+  expect(toolbar).toContain('id="save-concurrency" type="button">Save</button>');
 
   class FakeElement {
     className = "";
