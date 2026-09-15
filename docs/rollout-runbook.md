@@ -147,6 +147,21 @@ unfenced job-only cancellation. Both require the existing authentication and
 same-origin checks. The legacy session-cancel HTTP route is removed; intentional
 CLI/chat/lifecycle job cancellation remains internal and unchanged.
 
+Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
+toggle. Each status column is sorted independently by the card's recorded
+`updatedAt` activity timestamp, not by the API response time or worker heartbeat.
+Equal timestamps retain their incoming order and absent timestamps stay last in
+both directions. The choice is local to the open page and survives polling/tab
+changes; a full reload starts newest-first. Toggling does not make a request,
+change priority, overwrite an edited concurrency target, or replace a refresh
+error with a success message. Worker scheduling remains unchanged.
+Activity uses the displayed request/job/run, CI status transition, submitted
+review, publication event, or operator stop. Repeated unchanged observations and
+heartbeat renewals do not make a card newer. A merged card uses first recorded
+merge observation, not an upstream merge time. Priority-only edits do not have a
+durable event timestamp and therefore do not move a card by time; reconciliation
+cards retain their publication fence time until stronger event evidence exists.
+
 Set the Overview concurrency target to **0** to pause new review execution, or
 POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
 authentication and same-origin requirements. Eligible queued PRs, manual

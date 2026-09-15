@@ -248,6 +248,8 @@ type DashboardCardJobRow = {
   requested_at: string;
   started_at: string | null;
   finished_at: string | null;
+  run_started_at: string | null;
+  run_finished_at: string | null;
   error: string | null;
   completion_code: string | null;
   retry_not_before: string | null;
@@ -298,6 +300,7 @@ type DashboardPublicationRow = {
   job_id: string | null;
   owner_job_epoch: string | null;
   updated_at: string;
+  changed_at: string | null;
   completed_at: string | null;
   retry_not_before: string | null;
   detail_json: string | null;
@@ -322,6 +325,7 @@ type DashboardRequestRow = {
   head_sha: string;
   requested_at: string | null;
   request_epoch: string | null;
+  observed_at: string;
   source: "webhook" | "poll";
   owner: string;
   name: string;
@@ -346,6 +350,7 @@ type DashboardCurrentCiRow = {
   head_sha: string;
   status: CiStatus;
   running: number;
+  changed_at: string | null;
   authorization_fingerprint: string | null;
   id: string;
   rowid: number;
@@ -404,6 +409,7 @@ type ActiveOperatorStop = {
   readonly pullRequestNumber: number;
   readonly headSha: string;
   readonly reason: (typeof DASHBOARD_STOP_REASONS)[number];
+  readonly observedAt: string | null;
 };
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
@@ -604,7 +610,7 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
     : { outcomeCode: outcomeCode!, summary };
 }
 
-function validReviewSubmissionTime(value: JsonValue | undefined): value is string {
+function validRfc3339Timestamp(value: JsonValue | undefined): value is string {
   if (
     typeof value !== "string" ||
     !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(
@@ -638,7 +644,7 @@ function dashboardExecutionResult(
     detail.reviewId <= 0 ||
     typeof detail.reviewHeadSha !== "string" ||
     !reviewDescriptionCommitPattern.test(detail.reviewHeadSha) ||
-    !validReviewSubmissionTime(detail.submittedAt)
+    !validRfc3339Timestamp(detail.submittedAt)
   )
     return undefined;
   return {
@@ -1873,6 +1879,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           pull_request_number: number;
           head_sha: string;
           reason: (typeof DASHBOARD_STOP_REASONS)[number];
+          observed_at: string | null;
         },
         []
       >(
@@ -1925,7 +1932,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               WHERE released.stop_token = ranked.stop_token
             )
         )
-        SELECT stop_token, job_id, repository_id, pull_request_number, head_sha, reason
+        SELECT stop_token, job_id, repository_id, pull_request_number, head_sha, reason, observed_at
         FROM active`,
       )
       .all();
@@ -1944,6 +1951,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         pullRequestNumber: row.pull_request_number,
         headSha: row.head_sha,
         reason: row.reason,
+        observedAt: row.observed_at,
       }));
   }
 
@@ -2810,6 +2818,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
+      card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest, jobs.ci_snapshot_id, jobs.request_authority,
       jobs.claim_token, jobs.lease_expires_at,
@@ -2855,6 +2864,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM relevant_job_rows
       JOIN review_jobs AS jobs ON jobs.rowid = relevant_job_rows.rowid
       JOIN repositories ON repositories.id = jobs.repository_id
+      LEFT JOIN review_runs AS card_run ON card_run.id = (
+        SELECT runs.id FROM review_runs AS runs
+        WHERE runs.job_id = jobs.id
+          AND runs.evidence_epoch IS jobs.evidence_epoch
+          AND runs.request_epoch IS jobs.request_epoch
+          AND ((jobs.state = 'RUNNING' AND runs.id = jobs.claim_token)
+            OR (jobs.state <> 'RUNNING' AND julianday(runs.started_at) >= julianday(jobs.requested_at)))
+        ORDER BY runs.attempt DESC LIMIT 1
+      )
       ORDER BY CASE
         WHEN jobs.state = 'RUNNING'
           AND jobs.claim_token IS NOT NULL
@@ -2881,12 +2899,25 @@ export class RepositoryWork extends RepositoryLifecycle {
         SELECT repository_id, pull_request_number, MAX(rowid) AS rowid
         FROM ci_snapshots
         GROUP BY repository_id, pull_request_number
+      ), current_boundaries AS MATERIALIZED (
+        SELECT current.*, current.rowid AS snapshot_rowid,
+          COALESCE((SELECT MAX(previous.rowid) FROM ci_snapshots AS previous
+            WHERE previous.repository_id = current.repository_id AND previous.pull_request_number = current.pull_request_number
+              AND previous.rowid < current.rowid
+              AND (lower(previous.head_sha) <> lower(current.head_sha)
+                OR previous.status <> current.status OR previous.running <> current.running)
+          ), 0) AS boundary_rowid
+        FROM current_ci_snapshots
+        JOIN ci_snapshots AS current ON current.rowid = current_ci_snapshots.rowid
       )
-      SELECT current.id, current.rowid, current.repository_id,
+      SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running,
-      current.authorization_fingerprint
-      FROM current_ci_snapshots
-      JOIN ci_snapshots AS current ON current.rowid = current_ci_snapshots.rowid`)
+      current.authorization_fingerprint,
+      (SELECT first.observed_at FROM ci_snapshots AS first
+        WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
+          AND first.rowid > current.boundary_rowid
+        ORDER BY first.rowid LIMIT 1) AS changed_at
+      FROM current_boundaries AS current`)
       .all();
     const ciByKey = new Map(currentCi.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
     const currentDescriptions = this.database.sqlite
@@ -2918,6 +2949,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         ELSE 'PENDING' END AS state,
       intents.verdict, intents.evidence_epoch, intents.request_epoch, intents.ci_fingerprint,
       actions.owner_job_id AS job_id, actions.owner_job_epoch, intents.updated_at, actions.confirmed_at AS completed_at, intents.retry_not_before, COALESCE(actions.detail_json, intents.detail_json) AS detail_json,
+      CASE WHEN actions.state = 'CONFIRMED' THEN actions.confirmed_at
+        WHEN actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING') THEN actions.post_fenced_at
+        ELSE intents.updated_at END AS changed_at,
       repositories.owner, repositories.name, repositories.github_host
       FROM review_publication_intents AS intents
       JOIN action_reservations AS actions ON actions.publication_intent_id = intents.id AND actions.identity_digest = intents.identity_digest
@@ -2981,6 +3015,30 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
     const sameHead = (left: string | undefined, right: string | undefined): boolean =>
       left !== undefined && right !== undefined && left.toLowerCase() === right.toLowerCase();
+    const changedAt = (...events: readonly (string | null | undefined)[]): Pick<DashboardCard, "updatedAt"> => {
+      let latest: number | undefined;
+      for (const event of events) {
+        if (event === null || event === undefined || !validRfc3339Timestamp(event)) continue;
+        const parsed = Date.parse(event);
+        if (Number.isFinite(parsed) && (latest === undefined || parsed > latest)) latest = parsed;
+      }
+      return latest === undefined ? {} : { updatedAt: new Date(latest).toISOString() };
+    };
+    const jobChangedAt = (job: DashboardCardJobRow): Pick<DashboardCard, "updatedAt"> =>
+      changedAt(
+        job.requested_at,
+        job.started_at,
+        job.run_started_at,
+        ...(job.state === "RUNNING" ? [] : [job.finished_at, job.run_finished_at]),
+      );
+    // CI observations append on every poll. Only the first observation of the
+    // current displayed head/status/running streak is a card change.
+    const requestChangedAt = (request: DashboardRequestRow, ci?: DashboardCurrentCiRow) =>
+      changedAt(
+        request.requested_at,
+        request.observed_at,
+        ci !== undefined && sameHead(ci.head_sha, request.head_sha) ? ci.changed_at : undefined,
+      );
     const currentDescriptionFor = (job: DashboardCardJobRow): DashboardDescriptionSnapshotRow | undefined =>
       descriptionByKey.get(
         `${job.repository_id}:${job.pull_request_number}:${job.head_sha.toLowerCase()}:${job.base_sha.toLowerCase()}`,
@@ -3038,6 +3096,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
       headSha: job.head_sha,
       ...(requestedAt === undefined ? {} : { requestedAt }),
+      ...jobChangedAt(job),
       ...actionFields(job),
     });
     const queuedCard = (
@@ -3075,6 +3134,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
         headSha: job.head_sha,
         ...(requestedAt === undefined ? {} : { requestedAt }),
+        ...changedAt(
+          jobChangedAt(job).updatedAt,
+          job.request_authority !== "manual" && ci !== undefined && sameHead(ci.head_sha, job.head_sha)
+            ? ci.changed_at
+            : undefined,
+        ),
         ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
@@ -3109,6 +3174,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       pullRequestUrl: urlOf(job.repository_id, job.pull_request_number, job.owner, job.name, job.github_host),
       headSha: job.head_sha,
       ...(requestedAt === undefined ? {} : { requestedAt }),
+      ...jobChangedAt(job),
       ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
       ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
       ...actionFields(job),
@@ -3126,6 +3192,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         readonly submittedAt: string;
         readonly tag?: "MERGED WITHOUT FIX";
         readonly completionSource?: import("./repository-types.js").DashboardCompletionSource;
+        readonly updatedAt?: string;
       },
       requestedAt?: string,
     ): DashboardCard => ({
@@ -3135,6 +3202,20 @@ export class RepositoryWork extends RepositoryLifecycle {
       copy: review.tag === "MERGED WITHOUT FIX" ? "Merged without a fix." : "Review completed.",
       reviewState: review.reviewState,
       submittedAt: review.submittedAt,
+      ...changedAt(
+        review.updatedAt,
+        review.submittedAt,
+        review.tag === "MERGED WITHOUT FIX"
+          ? this.database.sqlite
+              .query<{ observed_at: string }, [string, number, string, string]>(
+                `SELECT observed_at FROM completed_review_snapshots
+                WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+                  AND status = 'MERGED' AND julianday(submitted_at) = julianday(?)
+                ORDER BY rowid LIMIT 1`,
+              )
+              .get(review.repositoryId, review.pullRequestNumber, review.headSha, review.submittedAt)?.observed_at
+          : undefined,
+      ),
       ...(review.tag === "MERGED WITHOUT FIX" ? { mergedWithoutFix: true } : {}),
       ...(review.completionSource === undefined ? {} : { completionSource: review.completionSource }),
       repositoryId: review.repositoryId,
@@ -3161,6 +3242,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         ),
         headSha: publication.head_sha,
         ...(requestedAt === undefined ? {} : { requestedAt }),
+        // Reconciliation updated_at also records lease claims and inconclusive
+        // polls. The durable post fence is stable until confirmation.
+        ...changedAt(
+          publication.changed_at,
+          job !== undefined && job.evidence_epoch === publication.owner_job_epoch
+            ? jobChangedAt(job).updatedAt
+            : undefined,
+        ),
         ...(publication.request_epoch === null ? {} : { requestEpoch: publication.request_epoch }),
         evidenceEpoch: publication.evidence_epoch,
         publicationState: publication.state,
@@ -3257,6 +3346,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           reviewState: reviewStateFromVerdict(verdict),
           submittedAt: job.completed_submitted_at ?? job.finished_at ?? job.requested_at,
           completionSource: source,
+          ...jobChangedAt(job),
         },
         requestedAt,
       );
@@ -3274,6 +3364,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ),
         headSha: request.head_sha,
         ...(request.requested_at === null ? {} : { requestedAt: request.requested_at }),
+        ...requestChangedAt(request, ci),
         ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }),
         cancellable: false,
       };
@@ -3334,7 +3425,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         request !== undefined && sameHead(request.head_sha, job.head_sha)
           ? (request.requested_at ?? undefined)
           : undefined;
-      cards.set(key, { ...inactiveCard(job, requestedAt, true), stopToken: stop.stopToken });
+      cards.set(key, {
+        ...inactiveCard(job, requestedAt, true),
+        ...changedAt(stop.observedAt),
+        stopToken: stop.stopToken,
+      });
     }
 
     // A currently owned claim is the strongest dashboard authority.  Populate
@@ -3484,6 +3579,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           ),
           headSha: request.head_sha,
           ...(requestedAt === undefined ? {} : { requestedAt }),
+          ...requestChangedAt(request, ci),
           ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }),
           cancellable: false,
         });
@@ -3572,6 +3668,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         pullRequestNumber: ci.pull_request_number,
         pullRequestUrl: urlOf(ci.repository_id, ci.pull_request_number),
         headSha: ci.head_sha,
+        ...changedAt(ci.changed_at),
         cancellable: false,
       });
     }
@@ -3892,7 +3989,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       .query<
         DashboardRequestRow,
         []
-      >(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.request_epoch, requests.source,
+      >(`SELECT requests.repository_id, requests.pull_request_number, requests.head_sha, requests.requested_at, requests.request_epoch, requests.observed_at, requests.source,
       repositories.owner, repositories.name, repositories.github_host, repositories.require_passed_ci, repositories.review_config_id, repositories.policy_digest,
       (SELECT snapshots.status FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_status,
       (SELECT snapshots.running FROM ci_snapshots AS snapshots WHERE snapshots.repository_id = requests.repository_id AND snapshots.pull_request_number = requests.pull_request_number AND snapshots.head_sha = requests.head_sha ORDER BY snapshots.rowid DESC LIMIT 1) AS ci_running

@@ -578,6 +578,8 @@ export interface DashboardCardBase {
   readonly headSha: string;
   readonly authorLogin?: string;
   readonly requestedAt?: string;
+  /** Latest recorded meaningful change of this card's authority, normalized to UTC; absent when unknown. */
+  readonly updatedAt?: string;
   readonly requestEpoch?: string;
   readonly evidenceEpoch?: string;
   readonly jobId?: string;
