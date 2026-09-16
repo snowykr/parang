@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
+import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
   type AcceptedReviewTreePublicationAuthorityV1,
@@ -91,6 +92,8 @@ function laneDiagnosticProjection(
 }
 
 export class Repositories extends RepositoryWork {
+  readonly controllerWorktrees = new ControllerWorktreeCustody(this.database);
+
   /** Reserves a generation/session identity before touching the workspace filesystem.
    * A retry for the same running job reuses its existing non-terminal reservation;
    * it must not allocate another generation or bind a second session to the job.

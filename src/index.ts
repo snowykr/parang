@@ -30,5 +30,5 @@ export * as storageSchema from "./storage/schema.js";
 export * as ciGateWorker from "./workers/ci-gate.js";
 export * as schedulerWorker from "./workers/scheduler.js";
 export * as reconcilerWorker from "./workers/reconciler.js";
-export * as workspaceCleanup from "./workspace/cleanup.js";
+
 export * as productionRuntime from "./runtime/production.js";

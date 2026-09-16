@@ -1,9 +1,12 @@
 import { realpath } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
+import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
 import { cleanupStaleArtifacts } from "../workers/cleanup.js";
@@ -14,6 +17,15 @@ import {
   requiredEnvironment,
 } from "./daemon/process.js";
 import { startReviewWorkerLifecycle, type ReviewWorkerRuntime } from "./daemon/review-worker.js";
+
+async function lstatOrAbsent(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
 
 /** Execution owns a kernel lock on the existing database, never the control listener. */
 export async function runReviewWorker(configPath: string, runtime?: ReviewWorkerRuntime): Promise<void> {
@@ -36,16 +48,87 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
   try {
     const config = await loadConfigFile(configPath);
     const databasePath = await realpath(requiredEnvironment("PARANG_DATABASE_PATH"));
-    const workspaceRoot = requiredEnvironment("PARANG_WORKSPACE_ROOT");
+    const workspaceRoot = resolve(requiredEnvironment("PARANG_WORKSPACE_ROOT"));
     const maxAgeMs = nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000);
     const port = portFromEnvironment("PARANG_WORKER_METRICS_PORT", 8788);
     if (shutdown.signal.aborted) return;
     releaseLock = await acquireNativeFileLock(databasePath, 0);
     if (shutdown.signal.aborted) return;
     database = new ParangDatabase(databasePath);
-    const repositories = new Repositories(database);
     const prometheus = new PrometheusMetrics();
     const metrics = new ControlPlaneMetrics(prometheus);
+    const repositories = new Repositories(database);
+    const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
+    const workspaceRootIsSafe =
+      workspaceMetadata !== undefined && !workspaceMetadata.isSymbolicLink() && workspaceMetadata.isDirectory();
+    if (workspaceRootIsSafe) {
+      for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
+        const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
+        if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
+          repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
+          metrics.worktreeReclaim("removed");
+        } else {
+          repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
+          metrics.worktreeReclaim("ambiguous");
+        }
+      }
+      const terminalReclaims = repositories.controllerWorktrees
+        .listTerminalCleanup(workspaceRoot)
+        .flatMap((candidate) => {
+          const reclaim = repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
+          return reclaim === undefined ? [] : [reclaim];
+        });
+      for (const reclaim of [
+        ...terminalReclaims,
+        ...repositories.controllerWorktrees.listReapingCleanup(workspaceRoot),
+      ]) {
+        const [source, quarantine] = await Promise.all([
+          lstatOrAbsent(join(workspaceRoot, reclaim.checkoutName)),
+          lstatOrAbsent(join(workspaceRoot, reclaim.quarantineName)),
+        ]);
+        if (source === undefined && quarantine === undefined) {
+          repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+          metrics.worktreeReclaim("removed");
+          continue;
+        }
+        const marker = controllerWorktreeMarker({
+          workspaceRoot,
+          checkoutName: reclaim.checkoutName,
+          headSha: reclaim.headSha,
+          baseSha: reclaim.baseSha,
+        });
+        if (marker.digest !== reclaim.markerDigest) {
+          repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+          metrics.worktreeReclaim("ambiguous");
+          continue;
+        }
+        const outcome = await reclaimAuthorizedControllerWorktree({
+          workspaceRoot,
+          name: reclaim.checkoutName,
+          quarantineName: reclaim.quarantineName,
+          marker,
+        });
+        if (outcome !== "refused")
+          repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+        else
+          repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+        metrics.worktreeReclaim(outcome === "removed" || outcome === "gone" ? "removed" : "refused");
+      }
+    } else if (workspaceMetadata === undefined) {
+      for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
+        repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
+        metrics.worktreeReclaim("ambiguous");
+      }
+      const reclaims = repositories.controllerWorktrees.listTerminalCleanup(workspaceRoot).flatMap((candidate) => {
+        const reclaim = repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
+        return reclaim === undefined ? [] : [reclaim];
+      });
+      reclaims.push(...repositories.controllerWorktrees.listReapingCleanup(workspaceRoot));
+      for (const reclaim of reclaims) {
+        repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+        metrics.worktreeReclaim("removed");
+      }
+    }
     createdRuntime =
       runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));
     if (shutdown.signal.aborted) return;
@@ -61,11 +144,60 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       {
         workspaceRoot,
         maxAgeMs,
-        isReclaimable: (name) => workerRuntime.isWorktreeReclaimable?.(name) ?? false,
+        reclaim: async (name) => {
+          try {
+            const reclaim =
+              repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name) ??
+              repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, name);
+            if (!reclaim) {
+              workerRuntime.metrics?.worktreeReclaim("active");
+              return "refused";
+            }
+            const marker = controllerWorktreeMarker({
+              workspaceRoot,
+              checkoutName: reclaim.checkoutName,
+              headSha: reclaim.headSha,
+              baseSha: reclaim.baseSha,
+            });
+            if (marker.digest !== reclaim.markerDigest) {
+              repositories.controllerWorktrees.markPreserved(
+                workspaceRoot,
+                reclaim.checkoutName,
+                reclaim.quarantineName,
+              );
+              workerRuntime.metrics?.worktreeReclaim("ambiguous");
+              return "refused";
+            }
+            const outcome = await reclaimAuthorizedControllerWorktree({
+              workspaceRoot,
+              name: reclaim.checkoutName,
+              quarantineName: reclaim.quarantineName,
+              marker,
+            });
+            if (outcome !== "refused")
+              repositories.controllerWorktrees.markReclaimed(
+                workspaceRoot,
+                reclaim.checkoutName,
+                reclaim.quarantineName,
+              );
+            else
+              repositories.controllerWorktrees.markPreserved(
+                workspaceRoot,
+                reclaim.checkoutName,
+                reclaim.quarantineName,
+              );
+            workerRuntime.metrics?.worktreeReclaim(outcome === "removed" || outcome === "gone" ? "removed" : "refused");
+            return outcome;
+          } catch (error) {
+            workerRuntime.metrics?.worktreeReclaim("failed");
+            throw new Error("authorized worktree cleanup failed");
+          }
+        },
         diagnose: (message) => diagnose("cleanup", new Error(message)),
       },
       diagnose,
       stopLifecycle.startupReady,
+      metrics,
     );
     await Promise.race([stopLifecycle.startupReady, shutdown.wait]);
     await shutdown.wait;
@@ -94,6 +226,7 @@ function startCleanupWorker(
   options: Parameters<typeof cleanupStaleArtifacts>[0],
   diagnose: (component: "cleanup", error: unknown) => void,
   ready: Promise<void>,
+  metrics: ControlPlaneMetrics,
 ): () => Promise<void> {
   let stopped = false;
   let inFlight: Promise<void> | undefined;
@@ -102,8 +235,12 @@ function startCleanupWorker(
     inFlight = (async () => {
       try {
         await ready;
-        if (!stopped) await cleanupStaleArtifacts(options);
+        if (!stopped) {
+          await cleanupStaleArtifacts(options);
+          metrics.cleanup("success");
+        }
       } catch (error) {
+        metrics.cleanup("failure");
         diagnose("cleanup", error);
       } finally {
         inFlight = undefined;

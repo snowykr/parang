@@ -13,6 +13,7 @@ current="$role_root/current"
 umask 077
 mkdir -p "$role_root"
 staging=$(mktemp -d "$role_root/.stage.XXXXXX")
+release=
 trap 'rm -rf "$staging"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -24,6 +25,126 @@ cp "$source_root/package.json" "$source_root/bun.lock" "$source_root/tsconfig.js
 git -C "$source_root" rev-parse HEAD > "$staging/REVISION"
 # ExecStartPre runs after this role's previous cgroup has stopped. Never replace
 # the sibling role's runtime: its modules and executable may still be in use.
-rm -rf "$current"
-mv "$staging" "$current"
+if [ "$role" != worker ]; then
+  rm -rf "$current"
+  mv "$staging" "$current"
+  trap - EXIT HUP INT TERM
+  exit 0
+fi
+
+# A worker release remains at its verified realpath while it is current. Keep a
+# small rollback set, but never guess that an unmarked or malformed child is a
+# release that we own. The lock covers allocation, promotion, and pruning.
+exec 9>"$role_root/.staging.lock"
+flock 9
+
+release_marker=.parang-release-v1
+staging_receipt=.parang-stage-receipt-v1
+
+valid_positive_integer() {
+  case "$1" in
+    [1-9]*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in *[!0-9]*) return 1 ;; esac
+}
+
+valid_release() {
+  candidate=$1
+  [ -d "$candidate" ] && [ ! -L "$candidate" ] || return 1
+  [ -f "$candidate/$release_marker" ] && [ ! -L "$candidate/$release_marker" ] || return 1
+  [ -f "$candidate/$staging_receipt" ] && [ ! -L "$candidate/$staging_receipt" ] || return 1
+  [ -f "$candidate/REVISION" ] && [ ! -L "$candidate/REVISION" ] || return 1
+  {
+    IFS= read -r schema
+    IFS= read -r sequence
+    IFS= read -r revision_sha256
+    IFS= read -r extra || true
+  } < "$candidate/$release_marker"
+  [ "$schema" = "schema=1" ] && [ -z "${extra:-}" ] || return 1
+  sequence_value=${sequence#sequence=}
+  valid_positive_integer "$sequence_value" || return 1
+  [ "${candidate##*/}" = ".release-$sequence_value" ] || return 1
+  case "$revision_sha256" in revision_sha256=[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) return 1 ;; esac
+  actual=$(sha256sum "$candidate/REVISION" | awk '{print $1}')
+  [ "$revision_sha256" = "revision_sha256=$actual" ] || return 1
+  {
+    IFS= read -r receipt_schema
+    IFS= read -r receipt_sequence
+    IFS= read -r receipt_marker_sha256
+    IFS= read -r receipt_extra || true
+  } < "$candidate/$staging_receipt"
+  [ "$receipt_schema" = "schema=1" ] && [ "$receipt_sequence" = "sequence=$sequence_value" ] && [ -z "${receipt_extra:-}" ] || return 1
+  marker_actual=$(sha256sum "$candidate/$release_marker" | awk '{print $1}')
+  [ "$receipt_marker_sha256" = "release_marker_sha256=$marker_actual" ]
+}
+
+release_sequence() {
+  name=${1##*/}
+  printf '%s\n' "${name#.release-}"
+}
+
+next_sequence=1
+for candidate in "$role_root"/.release-*; do
+  [ -e "$candidate" ] || continue
+  valid_release "$candidate" || continue
+  sequence=$(release_sequence "$candidate")
+  valid_positive_integer "$sequence" || continue
+  [ "$sequence" -lt "$next_sequence" ] || next_sequence=$((sequence + 1))
+done
+
+revision_sha256=$(sha256sum "$staging/REVISION" | awk '{print $1}')
+printf 'schema=1\nsequence=%s\nrevision_sha256=%s\n' "$next_sequence" "$revision_sha256" > "$staging/$release_marker"
+marker_sha256=$(sha256sum "$staging/$release_marker" | awk '{print $1}')
+printf 'schema=1\nsequence=%s\nrelease_marker_sha256=%s\n' "$next_sequence" "$marker_sha256" > "$staging/$staging_receipt"
+sync -f "$staging/REVISION"
+sync -f "$staging/$release_marker"
+sync -f "$staging/$staging_receipt"
+release="$role_root/.release-$next_sequence"
+mv "$staging" "$release"
+staging=
+
+# A legacy directory is preserved as an explicit recovery artifact. A current
+# symlink is atomically replaced only after the new release is fully marked.
+if [ -e "$current" ] && [ ! -L "$current" ]; then
+  previous=$(mktemp -d "$role_root/.previous.XXXXXX")
+  rmdir "$previous"
+  mv "$current" "$previous"
+fi
+ln -s ".release-$next_sequence" "$role_root/.current-link"
+mv -Tf "$role_root/.current-link" "$current"
+
+prune_releases() {
+  active=$(readlink "$current") || return 1
+  active_sequence=${active#.release-}
+  valid_positive_integer "$active_sequence" || return 1
+  valid_release "$role_root/$active" || return 1
+  newest=
+  second_newest=
+  for candidate in "$role_root"/.release-*; do
+    [ -e "$candidate" ] || continue
+    valid_release "$candidate" || continue
+    sequence=$(release_sequence "$candidate")
+    [ ".release-$sequence" = "$active" ] && continue
+    if [ -z "$newest" ] || [ "$sequence" -gt "$newest" ]; then
+      second_newest=$newest
+      newest=$sequence
+    elif { [ -z "$second_newest" ] || [ "$sequence" -gt "$second_newest" ]; }; then
+      second_newest=$sequence
+    fi
+  done
+  for candidate in "$role_root"/.release-*; do
+    [ -e "$candidate" ] || continue
+    valid_release "$candidate" || continue
+    sequence=$(release_sequence "$candidate")
+    [ ".release-$sequence" = "$active" ] && continue
+    [ "$sequence" = "${newest:-}" ] && continue
+    [ "$sequence" = "${second_newest:-}" ] && continue
+    rm -rf -- "$candidate" || return 1
+  done
+}
+
+if ! prune_releases; then
+  printf '%s\n' 'parang-stage-runtime: worker release pruning failed; preserving retained releases' >&2
+fi
 trap - EXIT HUP INT TERM
