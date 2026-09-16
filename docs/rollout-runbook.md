@@ -88,6 +88,21 @@ systemctl --user restart parang.service                # Restart web/monitoring 
 Run only one control plane and one worker per database. A kernel file lock rejects
 a second worker before it can claim jobs, including direct CLI invocations.
 
+### Runtime and workspace retention
+
+Worker staging keeps the active verified release and two prior verified releases
+for rollback. Releases without a valid marker, legacy `current` directories,
+symlinks, and malformed entries are preserved for operator inspection rather
+than guessed safe to remove.
+
+The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
+It can remove a checkout only when its durable custody record, terminal job
+state, and publication-recovery state authorize the recorded quarantine path.
+Closed PR status, mtime, and process-local activity never authorize removal.
+Unknown or legacy unmarked workspace children remain preserved. Historical
+SQLite backups and `PARANG_GJC_AGENT_DIR` state are operator-owned and are not
+Parang cleanup targets.
+
 ## Credentials
 
 Set `PARANG_GITHUB_USER_TOKEN` and `PARANG_GITHUB_WEBHOOK_SECRET` in
