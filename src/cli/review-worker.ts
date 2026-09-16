@@ -114,20 +114,6 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
         metrics.worktreeReclaim(outcome === "removed" || outcome === "gone" ? "removed" : "refused");
       }
-    } else if (workspaceMetadata === undefined) {
-      for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
-        repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
-        metrics.worktreeReclaim("ambiguous");
-      }
-      const reclaims = repositories.controllerWorktrees.listTerminalCleanup(workspaceRoot).flatMap((candidate) => {
-        const reclaim = repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
-        return reclaim === undefined ? [] : [reclaim];
-      });
-      reclaims.push(...repositories.controllerWorktrees.listReapingCleanup(workspaceRoot));
-      for (const reclaim of reclaims) {
-        repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-        metrics.worktreeReclaim("removed");
-      }
     }
     createdRuntime =
       runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));

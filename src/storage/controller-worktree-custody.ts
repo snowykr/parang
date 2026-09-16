@@ -289,7 +289,7 @@ export class ControllerWorktreeCustody {
       .query<{ checkout_name: string }, [string]>(
         `SELECT custody.checkout_name FROM controller_worktree_custody_v1 custody
          JOIN review_jobs job ON job.id = custody.job_id
-         WHERE custody.workspace_root = ? AND custody.state IN ('RESERVED', 'MATERIALIZED')
+         WHERE custody.workspace_root = ? AND custody.state IN ('RESERVED', 'MATERIALIZING', 'MATERIALIZED')
            AND job.state IN ('COMPLETED', 'FAILED', 'CANCELLED')
            AND NOT EXISTS (SELECT 1 FROM action_reservations action
              WHERE action.owner_job_id = custody.job_id AND action.owner_job_epoch IS custody.evidence_epoch
@@ -372,14 +372,18 @@ export class ControllerWorktreeCustody {
       const terminalAuthorized =
         ownerJobId === undefined && ["COMPLETED", "FAILED", "CANCELLED"].includes(row.job_state);
       if (!ownerAuthorized && !terminalAuthorized) return undefined;
-      if (row.state !== "MATERIALIZED" && !(row.state === "RESERVED" && (ownerAuthorized || terminalAuthorized)))
+      if (
+        row.state !== "MATERIALIZED" &&
+        !(row.state === "RESERVED" && (ownerAuthorized || terminalAuthorized)) &&
+        !(row.state === "MATERIALIZING" && terminalAuthorized)
+      )
         return undefined;
       const quarantineName = `.reaping-${checkoutName}-${randomUUID()}`;
       const changed = this.database.sqlite
         .query(
           `UPDATE controller_worktree_custody_v1
            SET state = 'REAPING', quarantine_name = ?, updated_at = ?
-           WHERE workspace_root = ? AND checkout_name = ? AND state IN ('RESERVED', 'MATERIALIZED')`,
+           WHERE workspace_root = ? AND checkout_name = ? AND state IN ('RESERVED', 'MATERIALIZING', 'MATERIALIZED')`,
         )
         .run(quarantineName, new Date().toISOString(), workspaceRoot, checkoutName).changes;
       return changed === 1

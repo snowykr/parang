@@ -113,7 +113,7 @@ test("custody permits only its live owner to recover a reserved materialization"
   }
 });
 
-test("custody preserves an interrupted materialization", () => {
+test("terminal custody reclaims an interrupted materialization", () => {
   const f = runningFixture();
   try {
     f.repositories.controllerWorktrees.reserve(f.identity);
@@ -121,10 +121,12 @@ test("custody preserves an interrupted materialization", () => {
     f.database.sqlite
       .query("UPDATE review_jobs SET state = 'FAILED', claim_token = NULL WHERE id = ?")
       .run(f.identity.jobId);
-    expect(f.repositories.controllerWorktrees.listTerminalCleanup(f.identity.workspaceRoot)).toEqual([]);
+    expect(f.repositories.controllerWorktrees.listTerminalCleanup(f.identity.workspaceRoot)).toEqual([
+      { checkoutName: f.identity.checkoutName },
+    ]);
     expect(
       f.repositories.controllerWorktrees.claimTerminalCleanup(f.identity.workspaceRoot, f.identity.checkoutName),
-    ).toBeUndefined();
+    ).toMatchObject({ checkoutName: f.identity.checkoutName });
   } finally {
     f.database.close();
   }

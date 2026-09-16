@@ -402,7 +402,7 @@ await running;
   }
 }, 15_000);
 
-test("worker startup reclaims terminal reserved and materialized custody when the workspace root is absent", async () => {
+test("worker startup defers every custody state when the workspace root is absent", async () => {
   const f = fixture();
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
@@ -452,23 +452,21 @@ await running;
       stderr: "pipe",
     });
     expect(await barrier(child.exited, 10_000)).toBe(0);
-    for (const custody of [reserved, materialized, reaping]) {
+    for (const [custody, state] of [
+      [reserved, "RESERVED"],
+      [materialized, "MATERIALIZED"],
+      [reaping, "REAPING"],
+      [materializing, "MATERIALIZING"],
+      [quarantined, "QUARANTINED"],
+      [neverMaterialized, "NEVER_MATERIALIZED"],
+    ] as const) {
       expect(
         f.controlDb.sqlite
           .query<{ state: string }, [string, string]>(
             "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
           )
           .get(workspaceRoot, custody.checkoutName),
-      ).toEqual({ state: "RECLAIMED" });
-    }
-    for (const custody of [materializing, quarantined, neverMaterialized]) {
-      expect(
-        f.controlDb.sqlite
-          .query<{ state: string }, [string, string]>(
-            "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
-          )
-          .get(workspaceRoot, custody.checkoutName),
-      ).toEqual({ state: "PRESERVED" });
+      ).toEqual({ state });
     }
   } finally {
     if (child?.exitCode === null) child.kill("SIGKILL");
