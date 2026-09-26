@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { RepositoryConfig } from "../config/types.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
+import { RepositoryIdentityConflictError } from "../storage/repository-lifecycle.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -798,6 +799,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         await options.controls.repositories.add(repository);
         return json({ status: "added", id: repository.id }, 201);
       } catch (error) {
+        if (error instanceof RepositoryIdentityConflictError)
+          return json({ error: error.message }, 409);
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);
       }
     }

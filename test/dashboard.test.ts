@@ -1682,6 +1682,51 @@ test("dashboard exposes strict administration controls and renders the PR card U
   ]);
 });
 
+test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.seedRepository({
+      id: "legacy-widget", provider: "github", externalId: "acme/widget",
+      owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+    });
+    const dashboard = handler({
+      repositories: {
+        list: () => [],
+        status: () => [],
+        add: (repository) => repositories.upsertRepository(repository),
+        remove: (id) => repositories.removeRepository(id),
+      },
+    });
+    const request = (name: string) => new Request("http://localhost/dashboard/api/repositories", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        repositoryUrl: `https://github.com/acme/${name}`,
+        defaultBranch: "develop", enabled: false, requirePassedCi: true, commentOnSelfReview: true,
+      }),
+    });
+
+    const conflict = await dashboard(request("widget"));
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: expect.stringContaining("legacy-widget") });
+    expect(repositories.listRepositories()).toMatchObject([
+      { id: "legacy-widget", externalId: "acme/widget", defaultBranch: "main", enabled: true },
+    ]);
+
+    const created = await dashboard(request("other"));
+    expect(created.status).toBe(201);
+    const response = await created.json() as { id: string; status: string };
+    expect(response.status).toBe("added");
+    expect(repositories.listRepositories().find((row) => row.externalId === "acme/other")?.id).toBe(response.id);
+    const repeated = await dashboard(request("other"));
+    expect(repeated.status).toBe(201);
+    expect(await repeated.json()).toEqual(response);
+  } finally {
+    database.close();
+  }
+});
+
 test("dashboard repository creation enforces canonical GitHub URLs before adapter availability", async () => {
   const added: unknown[] = [];
   const dashboard = handler({
