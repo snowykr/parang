@@ -314,6 +314,15 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
   return Object.keys(value).every((key) => allowed.has(key)) && keys.every((key) => Object.hasOwn(value, key));
 }
 
+function optionalKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return Object.keys(value).every((key) => allowed.has(key)) && required.every((key) => Object.hasOwn(value, key));
+}
+
 function validJobId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256;
 }
@@ -326,56 +335,40 @@ function validText(value: unknown, maximum = 256): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maximum && value.trim() === value;
 }
 
-const githubOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-const githubRepository = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
-
-function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | undefined {
+function validRepository(value: Record<string, unknown>): value is Record<string, unknown> & RepositoryConfig {
   if (
-    !exactKeys(value, ["repositoryUrl", "defaultBranch", "enabled", "requirePassedCi", "commentOnSelfReview"]) ||
-    !validText(value.repositoryUrl, 2_048) ||
+    !optionalKeys(
+      value,
+      ["id", "provider", "externalId", "owner", "name", "defaultBranch", "enabled"],
+      ["useWebhook", "ciSource", "requirePassedCi", "requiredCiChecks", "commentOnSelfReview"],
+    )
+  )
+    return false;
+  if (
+    !validId(value.id) ||
+    value.provider !== "github" ||
+    !validText(value.externalId, 256) ||
+    !validText(value.owner, 128) ||
+    !validText(value.name, 128) ||
     !validText(value.defaultBranch, 256) ||
-    typeof value.enabled !== "boolean" ||
-    typeof value.requirePassedCi !== "boolean" ||
-    typeof value.commentOnSelfReview !== "boolean"
+    typeof value.enabled !== "boolean"
   )
-    return undefined;
-  let url: URL;
-  try {
-    url = new URL(value.repositoryUrl);
-  } catch {
-    return undefined;
-  }
-  const parts = url.pathname.split("/");
-  const owner = parts[1];
-  const name = parts[2];
+    return false;
+  if (value.requirePassedCi !== undefined && typeof value.requirePassedCi !== "boolean") return false;
+  if (value.useWebhook !== undefined && typeof value.useWebhook !== "boolean") return false;
   if (
-    url.protocol !== "https:" ||
-    url.host !== "github.com" ||
-    url.username ||
-    url.password ||
-    parts.length !== 3 ||
-    owner === undefined ||
-    name === undefined ||
-    !githubOwner.test(owner) ||
-    !githubRepository.test(name) ||
-    value.repositoryUrl !== `https://github.com/${owner}/${name}`
+    value.ciSource !== undefined &&
+    value.ciSource !== "rest_check_runs" &&
+    value.ciSource !== "graphql_status_check_rollup"
   )
-    return undefined;
-  const externalId = `${owner}/${name}`;
-  return {
-    id: `github-${createHash("sha256").update(externalId).digest("hex")}`,
-    provider: "github",
-    externalId,
-    owner,
-    name,
-    defaultBranch: value.defaultBranch,
-    enabled: value.enabled,
-    requirePassedCi: value.requirePassedCi,
-    commentOnSelfReview: value.commentOnSelfReview,
-    useWebhook: false,
-    ciSource: "rest_check_runs",
-    requiredCiChecks: [],
-  };
+    return false;
+  if (value.commentOnSelfReview !== undefined && typeof value.commentOnSelfReview !== "boolean") return false;
+  if (
+    value.requiredCiChecks !== undefined &&
+    (!Array.isArray(value.requiredCiChecks) || value.requiredCiChecks.some((check) => !validText(check, 256)))
+  )
+    return false;
+  return true;
 }
 
 function routeId(path: string, prefix: string): string | undefined {
@@ -435,7 +428,7 @@ function renderDashboard(): string {
 <nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Repositories</button></nav>
 <section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div><div class="metric-note">running now</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div><div class="metric-note">awaiting review</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div><div class="metric-note">current-head reviews</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div><div class="metric-note">inactive lane</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div><div id="board" class="board" aria-live="polite"></div></section>
 <section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Review executions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><p class="inline-message">Latest 200 execution attempts. Queued requests appear in Overview. Times use your browser's local time zone.</p><p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p><div id="sessions" class="table-wrap"><div class="empty">Loading review executions…</div></div></section>
-<section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label wide">Repository URL<input class="field" name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
+<section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label">ID<input class="field" name="id" required pattern="[A-Za-z0-9._-]{1,128}"></label><label class="form-label">External ID<input class="field" name="externalId" required placeholder="org/repository"></label><label class="form-label">Owner<input class="field" name="owner" required></label><label class="form-label">Name<input class="field" name="name" required></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
@@ -515,7 +508,7 @@ document.querySelectorAll('.tab').forEach(tab=>tab.onclick=()=>selectTab(tab.dat
 $('review-form').onsubmit=async event=>{event.preventDefault();const url=$('review-url').value.trim();try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say($('review-message'),result.status==='duplicate'?'Review already queued.':result.status==='stale'?'Review request is stale.':'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say($('review-message'),error.message,true)}};
 function rows(value){if(Array.isArray(value))return value;if(value&&Array.isArray(value.repositories))return value.repositories;return []}
 async function refreshRepositories(){const root=$('repositories');try{const [list,status]=await Promise.all([call('/dashboard/api/repositories',{method:'GET'}),call('/dashboard/api/repositories/status',{method:'GET'})]);const repos=rows(list),statuses=new Map(rows(status).map(item=>[item.id,item]));if(!repos.length){root.innerHTML='<div class="empty">No repositories configured.</div>';return}const table=document.createElement('table');table.innerHTML='<thead><tr><th>Repository</th><th>State</th><th>Queued</th><th>Pending CI</th><th data-policy-heading="true">Require passed CI</th><th data-webhook-heading="true">Webhook</th><th></th></tr></thead>';const body=document.createElement('tbody');repos.forEach(repo=>{const row=document.createElement('tr'),state= statuses.get(repo.id);const name=document.createElement('td'),nameValue=document.createElement('span');nameValue.className='repo-name';nameValue.textContent=String(repo.externalId||repo.id);name.append(nameValue);const stateCell=document.createElement('td');stateCell.textContent=repo.enabled===false?'Disabled':'Enabled';const queued=document.createElement('td');queued.textContent=String(state?.queuedReviews??0);const pending=document.createElement('td');pending.textContent=String(state?.pendingCi??0);const action=document.createElement('td');const button=document.createElement('button');button.className=repo.enabled===false?'secondary small-button':'danger small-button';button.textContent=repo.enabled===false?'Enable':'Disable';button.onclick=async()=>{if(repo.enabled===false){say($('repository-message'),'Enable is available through the CLI policy flow.');return}try{await call('/dashboard/api/repositories/'+encodeURIComponent(repo.id),{method:'DELETE'});say($('repository-message'),'Repository disabled.');await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};action.append(button);const policyCell=document.createElement('td');policyCell.dataset.policyCell='true';const webhookCell=document.createElement('td');webhookCell.dataset.webhookCell='true';row.append(name,stateCell,queued,pending,policyCell,webhookCell,action);body.append(row)});table.append(body);root.replaceChildren(table)}catch(error){root.textContent='';const empty=document.createElement('div');empty.className='empty error';empty.textContent=error.message;root.append(empty)}}
-$('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const body={repositoryUrl:String(form.get('repositoryUrl')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');event.currentTarget.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
+$('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const body={id:String(form.get('id')||''),provider:'github',externalId:String(form.get('externalId')||''),owner:String(form.get('owner')||''),name:String(form.get('name')||''),defaultBranch:String(form.get('defaultBranch')||''),enabled:form.get('enabled')==='on',requirePassedCi:form.get('requirePassedCi')==='on',commentOnSelfReview:form.get('commentOnSelfReview')==='on'};try{await call('/dashboard/api/repositories',jsonOptions(body));say($('repository-message'),'Repository added.');event.currentTarget.reset();$('repository-form').elements.enabled.checked=true;$('repository-form').elements.requirePassedCi.checked=true;$('repository-form').elements.commentOnSelfReview.checked=true;await refreshRepositories()}catch(error){say($('repository-message'),error.message,true)}};
 function executionTime(value){
   const date=typeof value==='string'&&value.length?new Date(value):null;
   if(!date||!Number.isFinite(date.getTime()))return null;
@@ -791,12 +784,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       }
     }
     if (path === "/dashboard/api/repositories") {
-      const repository = repositoryFromUrl(body);
-      if (repository === undefined) return json({ error: "invalid_repository" }, 400);
       if (options.controls.repositories === undefined) return json({ error: "repository_adapter_unavailable" }, 503);
+      if (!validRepository(body)) return json({ error: "invalid_repository" }, 400);
       try {
-        await options.controls.repositories.add(repository);
-        return json({ status: "added", id: repository.id }, 201);
+        await options.controls.repositories.add(body as RepositoryConfig);
+        return json({ status: "added", id: body.id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);
       }
