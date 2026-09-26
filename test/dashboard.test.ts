@@ -1467,6 +1467,7 @@ test("dashboard completed lane renders only the server-projected review evidence
 
 test("dashboard exposes strict administration controls and renders the PR card UI", async () => {
   const calls: string[] = [];
+  const added: unknown[] = [];
   const dashboard = handler({
     status: () => ({
       cards: [
@@ -1519,6 +1520,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
       ],
       status: () => [{ id: "repo", queuedReviews: 0, pendingCi: 0 }],
       add: (repository) => {
+        added.push(repository);
         calls.push(`add:${repository.id}`);
       },
       remove: (id) => {
@@ -1619,6 +1621,11 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".card-top-actions .danger{color:#fb7185}");
   expect(page).not.toContain(".danger{background:#5e6ad2}");
   expect(page).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+  expect(page).toContain('name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"');
+  expect(page).toContain('name="defaultBranch" value="main" required');
+  expect(page).not.toContain('name="externalId"');
+  expect(page).not.toContain('name="owner" required');
+  expect(page).not.toContain('name="name" required');
   expect(
     (
       await dashboard(
@@ -1630,21 +1637,237 @@ test("dashboard exposes strict administration controls and renders the PR card U
     (
       await dashboard(
         request("/dashboard/api/repositories", "POST", {
-          id: "repo",
-          provider: "github",
-          externalId: "acme/widget",
-          owner: "acme",
-          name: "widget",
-          defaultBranch: "main",
-          enabled: true,
+          repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+          defaultBranch: "release/2026.09",
+          enabled: false,
+          requirePassedCi: false,
+          commentOnSelfReview: true,
         }),
       )
     ).status,
   ).toBe(201);
+  expect(added).toEqual([
+    {
+      id: "github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809",
+      provider: "github",
+      externalId: "Yeachan-Heo/gajae-code",
+      owner: "Yeachan-Heo",
+      name: "gajae-code",
+      defaultBranch: "release/2026.09",
+      enabled: false,
+      requirePassedCi: false,
+      commentOnSelfReview: true,
+      useWebhook: false,
+      ciSource: "rest_check_runs",
+      requiredCiChecks: [],
+    },
+  ]);
+  for (const body of [
+    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code/", defaultBranch: "main", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
+    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
+    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: " main", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
+    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "main ", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
+    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "a".repeat(257), enabled: true, requirePassedCi: true, commentOnSelfReview: true },
+    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "main", enabled: true, requirePassedCi: true, commentOnSelfReview: true, id: "legacy" },
+  ]) {
+    expect((await dashboard(request("/dashboard/api/repositories", "POST", body))).status).toBe(400);
+  }
+  expect(added).toHaveLength(1);
   expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/sessions", "GET"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
-  expect(calls).toEqual(["add:repo", "remove:repo"]);
+  expect(calls).toEqual([
+    "add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809",
+    "remove:repo",
+  ]);
+});
+
+test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.seedRepository({
+      id: "legacy-widget", provider: "github", externalId: "acme/widget",
+      owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+    });
+    const dashboard = handler({
+      repositories: {
+        list: () => [],
+        status: () => [],
+        add: (repository) => repositories.upsertRepository(repository),
+        remove: (id) => repositories.removeRepository(id),
+      },
+    });
+    const request = (name: string) => new Request("http://localhost/dashboard/api/repositories", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        repositoryUrl: `https://github.com/acme/${name}`,
+        defaultBranch: "develop", enabled: false, requirePassedCi: true, commentOnSelfReview: true,
+      }),
+    });
+
+    const conflict = await dashboard(request("widget"));
+    expect(conflict.status).toBe(422);
+    expect(await conflict.json()).toMatchObject({ error: expect.stringContaining("legacy-widget") });
+    expect(repositories.listRepositories()).toMatchObject([
+      { id: "legacy-widget", externalId: "acme/widget", defaultBranch: "main", enabled: true },
+    ]);
+
+    const created = await dashboard(request("other"));
+    expect(created.status).toBe(201);
+    const response = await created.json() as { id: string; status: string };
+    expect(response.status).toBe("added");
+    expect(repositories.listRepositories().find((row) => row.externalId === "acme/other")?.id).toBe(response.id);
+    const repeated = await dashboard(request("other"));
+    expect(repeated.status).toBe(201);
+    expect(await repeated.json()).toEqual(response);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard repository creation enforces canonical GitHub URLs before adapter availability", async () => {
+  const added: unknown[] = [];
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => [],
+      add: (repository) => {
+        added.push(repository);
+      },
+      remove: () => false,
+    },
+  });
+  const body = (repositoryUrl: string): Record<string, unknown> => ({
+    repositoryUrl,
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    commentOnSelfReview: true,
+  });
+  const request = (value: Record<string, unknown>) =>
+    new Request("http://localhost/dashboard/api/repositories", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify(value),
+    });
+
+  for (const repositoryUrl of [
+    "https://github.com/a/a",
+    "https://github.com/a/.github",
+    `https://github.com/${"a".repeat(39)}/${"a".repeat(100)}`,
+  ]) {
+    expect((await dashboard(request(body(repositoryUrl)))).status).toBe(201);
+  }
+  const addedCount = added.length;
+  for (const repositoryUrl of [
+    " https://github.com/acme/widget",
+    "http://github.com/acme/widget",
+    "https://GITHUB.com/acme/widget",
+    "https://github.com./acme/widget",
+    "https://github.com:443/acme/widget",
+    "https://user@github.com/acme/widget",
+    "https://github.com/acme/widget?tab=readme",
+    "https://github.com/acme/widget#readme",
+    "https://github.com/acme/widget/",
+    "https://github.com/acme/./widget",
+    "https:\\github.com\\acme\\widget",
+    "https://github.com/acme%2Fwidget",
+    "https://github.com/acme",
+    "https://github.com/acme/widget/issues",
+    "https://github.com/-acme/widget",
+    "https://github.com/acme-/widget",
+    "https://github.com/acme/.",
+    "https://github.com/acme/..",
+    "https://github.com/acme/위젯",
+    `https://github.com/${"a".repeat(40)}/widget`,
+    `https://github.com/acme/${"a".repeat(101)}`,
+  ]) {
+    expect((await dashboard(request(body(repositoryUrl)))).status).toBe(400);
+  }
+  expect((await dashboard(request({ ...body("https://github.com/acme/widget"), enabled: "true" }))).status).toBe(400);
+  expect((await dashboard(request({ repositoryUrl: "https://github.com/acme/widget" }))).status).toBe(400);
+  expect(added).toHaveLength(addedCount);
+
+  const unavailable = handler();
+  expect((await unavailable(request({ repositoryUrl: "not a URL" }))).status).toBe(400);
+  expect((await unavailable(request(body("https://github.com/acme/widget")))).status).toBe(503);
+});
+
+test("dashboard repository form submits only the URL creation contract", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  if (script === undefined) throw new Error("dashboard script is missing");
+  const start = script.indexOf("$('refresh-repositories').onclick=refreshRepositories;$('repository-form').onsubmit");
+  const end = script.indexOf("function executionTime", start);
+  if (start < 0 || end < 0) throw new Error("dashboard repository form handler is missing");
+
+  const form = {
+    elements: {
+      enabled: { checked: false },
+      requirePassedCi: { checked: false },
+      commentOnSelfReview: { checked: false },
+    },
+    reset: () => resets++,
+    onsubmit: undefined as undefined | ((event: { preventDefault(): void; currentTarget: unknown }) => Promise<void>),
+  };
+  let resets = 0;
+  const message = { textContent: "", classList: { toggle: () => {} } };
+  const refresh = { onclick: undefined as undefined | (() => Promise<void>) };
+  const requests: Array<{ path: string; body: unknown }> = [];
+  let refreshes = 0;
+  class FakeFormData {
+    get(name: string): string | null {
+      return {
+        repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+        defaultBranch: "release/2026.09",
+        enabled: null,
+        requirePassedCi: "on",
+        commentOnSelfReview: null,
+      }[name] ?? null;
+    }
+  }
+  new Function("$", "FormData", "call", "jsonOptions", "say", "refreshRepositories", script.slice(start, end))(
+    (id: string) => (id === "repository-form" ? form : id === "repository-message" ? message : refresh),
+    FakeFormData,
+    async (path: string, options: { body: string }) => {
+      requests.push({ path, body: JSON.parse(options.body) });
+    },
+    (body: unknown) => ({ body: JSON.stringify(body) }),
+    (node: { textContent: string }, text: string) => {
+      node.textContent = text;
+    },
+    async () => {
+      refreshes++;
+    },
+  );
+  const submit = form.onsubmit;
+  if (submit === undefined) throw new Error("dashboard repository form submit handler is missing");
+  await submit({ preventDefault: () => {}, currentTarget: form });
+
+  expect(requests).toEqual([
+    {
+      path: "/dashboard/api/repositories",
+      body: {
+        repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+        defaultBranch: "release/2026.09",
+        enabled: false,
+        requirePassedCi: true,
+        commentOnSelfReview: false,
+      },
+    },
+  ]);
+  expect(message.textContent).toBe("Repository added.");
+  expect(resets).toBe(1);
+  expect(form.elements).toEqual({
+    enabled: { checked: true },
+    requirePassedCi: { checked: true },
+    commentOnSelfReview: { checked: true },
+  });
+  expect(refreshes).toBe(1);
 });
 
 test("dashboard require-passed-ci route validates and persists repository policy", async () => {
