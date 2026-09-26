@@ -1708,7 +1708,7 @@ test("dashboard repository creation never reports a derived ID for a conflicting
     });
 
     const conflict = await dashboard(request("widget"));
-    expect(conflict.status).toBe(409);
+    expect(conflict.status).toBe(422);
     expect(await conflict.json()).toMatchObject({ error: expect.stringContaining("legacy-widget") });
     expect(repositories.listRepositories()).toMatchObject([
       { id: "legacy-widget", externalId: "acme/widget", defaultBranch: "main", enabled: true },
