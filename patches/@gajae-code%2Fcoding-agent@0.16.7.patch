@@ -1,0 +1,727 @@
+diff --git a/src/index.ts b/src/index.ts
+index 935e7401e7910f655a0c0d91eafed6706289b821..a9a4027f11d972a055fe8f0e754a4c8594531891 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -44,7 +44,9 @@ export * from "./session/messages";
+ export * from "./session/session-dump-format";
+ export * from "./session/session-manager";
+ export * from "./task/executor";
++export { TASK_SUBAGENT_PROVENANCE_CHANNEL } from "./task/types";
+ export type * from "./task/types";
++export type { TaskSubagentAllocationV1, TaskSubagentProvenanceEventV1 } from "./task/types";
+ export * from "./telemetry";
+ // Tools (detail types and utilities)
+ export * from "./tools";
+diff --git a/src/sdk/session.ts b/src/sdk/session.ts
+index ae4d9f2e64757370f306c04f7edc7761377e5427..161e5ed152f1ca35ee8f233f02df53aad5537e54 100644
+--- a/src/sdk/session.ts
++++ b/src/sdk/session.ts
+@@ -649,6 +649,8 @@ export interface CreateAgentSessionOptions {
+ export interface CreateAgentSessionResult {
+ 	/** The created session */
+ 	session: AgentSession;
++	/** Exact session-owned manager captured by ToolSession task dispatch. */
++	asyncJobManager?: AsyncJobManager;
+ 	/** Extensions result (loaded extensions + runtime) */
+ 	extensionsResult: LoadExtensionsResult;
+ 	/** Update tool UI context (interactive mode) */
+@@ -3063,9 +3065,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 		// additive and a no-op when no plugins are installed for the cwd. Surfaces
+ 		// are hash-verified and collision-checked; declared names are authoritative.
+ 		try {
++			const requestedPluginTools = new Set(
++				(options.toolNames ?? [])
++					.map(name => name.toLowerCase())
++					.filter(
++						name =>
++							gjcToolDeclarations.some(declaration => declaration.name.toLowerCase() === name) &&
++							!builtinTools.some(tool => tool.name === name) &&
++							!customTools.some(tool => tool.name === name),
++					),
++			);
+ 			const pluginToolResult = await loadAlwaysOnPluginTools({
+ 				cwd,
+-				reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
++				reservedToolNames: [
++					...getReservedSubskillToolNames().filter(name => !requestedPluginTools.has(name.toLowerCase())),
++					...customTools.map(tool => tool.name),
++				],
+ 				declarations: gjcToolDeclarations,
+ 			});
+ 			if (pluginToolResult.tools.length > 0) {
+@@ -4999,6 +5014,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 		session.gjcActivationGeneration = gjcActivationGeneration;
+ 		return {
+ 			session,
++			...(asyncJobManager === undefined ? {} : { asyncJobManager }),
+ 			extensionsResult,
+ 			setToolUIContext,
+ 			mcpManager: ownsMcpManager && mcpManager?.isToolsOnly() ? undefined : mcpManager,
+diff --git a/src/task/executor.ts b/src/task/executor.ts
+index 9f08a42ff60d26fa65d27fc4884827773c810228..266c4bfba93805ae65914044bc57f608490313d0 100644
+--- a/src/task/executor.ts
++++ b/src/task/executor.ts
+@@ -13,7 +13,7 @@ import type {
+ 	AgentTelemetryConfig,
+ 	ThinkingLevel,
+ } from "@gajae-code/agent-core";
+-import { recordHandoff, resolveTelemetry } from "@gajae-code/agent-core";
++import { getAgentTerminalOwnerContext, isContinuingMidRunMaintenanceOutcome, recordHandoff, resolveTelemetry } from "@gajae-code/agent-core";
+ import { estimateMessageTokensHeuristic } from "@gajae-code/agent-core/compaction";
+ import {
+ 	type AssistantMessage,
+@@ -92,7 +92,10 @@ import {
+ 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+ 	TASK_SUBAGENT_PROGRESS_CHANNEL,
+ 	type TaskRoutingEvidence,
++	type TaskSubagentAllocationV1,
++	type TaskSubagentProvenanceEventV1,
+ 	type TaskToolDetails,
++	TASK_SUBAGENT_PROVENANCE_CHANNEL,
+ } from "./types";
+ 
+ export type { AutoroutingPreflightFailure } from "./types";
+@@ -274,6 +277,8 @@ export interface ExecutorOptions {
+ 	/** Whether the parent runtime actually exposes IRC coordination. */
+ 	ircAvailable?: boolean;
+ 	eventBus?: EventBus;
++	/** Immutable manager allocation binding for background task provenance. */
++	provenanceAllocation?: TaskSubagentAllocationV1;
+ 	contextFiles?: ContextFileEntry[];
+ 	skills?: Skill[];
+ 	promptTemplates?: PromptTemplate[];
+@@ -1116,7 +1121,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 	let recentOutputTail = "";
+ 	let stderr = "";
+ 	let resolved = false;
+-	type AbortReason = "signal" | "terminate" | "timeout";
++	type AbortReason = "signal" | "terminate" | "yield" | "timeout";
+ 	let abortSent = false;
+ 	let abortReason: AbortReason | undefined;
+ 	let runtimeLimitExceeded = false;
+@@ -1126,5 +1131,6 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 	const abortSignal = abortController.signal;
+ 	let activeSession: AgentSession | null = null;
++	let yieldAbort: Promise<unknown> | undefined;
+ 	let ownedModelRegistry: ModelRegistry | undefined;
+ 	let ownedAuthStorage: AuthStorage | undefined;
+ 	let unsubscribe: (() => void) | null = null;
+@@ -1172,14 +1178,31 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 			if (reason === "signal" && abortReason !== "signal" && abortReason !== "timeout") {
+ 				abortReason = "signal";
+ 			}
++			if (reason !== "yield") abortController.abort();
+ 			return;
+ 		}
+ 		if (resolved) return;
+ 		abortSent = true;
+ 		abortReason = reason;
+-		abortController.abort();
++		// Publish executor authority synchronously, before either abort path can emit terminals.
++		if (reason === "timeout") {
++			const allocation = options.provenanceAllocation;
++			const childSessionId = activeSession?.sessionManager.getSessionId();
++			const resourceRunId = activeSession?.agent.activeResourceRunId;
++			if (allocation && childSessionId && resourceRunId && options.eventBus)
++				options.eventBus.emit(TASK_SUBAGENT_PROVENANCE_CHANNEL, Object.freeze({
++					version: 1, kind: "runtime_limit", allocation, childSessionId, resourceRunId,
++				} satisfies TaskSubagentProvenanceEventV1));
++		}
++		// Yield stops generation while the executor retains its prompt ownership.
++		// Early disposal would quarantine the still-unwinding native run.
++		if (reason !== "yield") abortController.abort();
+ 		if (activeSession) {
+-			void activeSession.abort();
++			if (reason === "yield") {
++				const yieldedSession = activeSession;
++				yieldAbort = Promise.resolve().then(() => yieldedSession.abort());
++				void yieldAbort.catch(() => {});
++			} else void activeSession.abort().catch(() => {});
+ 		}
+ 	};
+ 
+@@ -1402,10 +1425,82 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 		});
+ 	};
+ 
++	const emitProvenanceLifecycle = (
++		kind: Extract<TaskSubagentProvenanceEventV1["kind"], "agent_start" | "turn_start" | "turn_end" | "agent_end">,
++		resourceRunId: string | undefined,
++	): void => {
++		const allocation = options.provenanceAllocation;
++		const childSessionId = activeSession?.sessionManager.getSessionId();
++		if (!allocation || !childSessionId || !resourceRunId || !options.eventBus) return;
++		options.eventBus.emit(
++			TASK_SUBAGENT_PROVENANCE_CHANNEL,
++			Object.freeze({
++				version: 1,
++				kind,
++				allocation,
++				childSessionId,
++				resourceRunId,
++			} satisfies TaskSubagentProvenanceEventV1),
++		);
++	};
++
++	// Managed continuations can outlive prompt() and waitForIdle(). Capture
++	// each SDK-issued run and its domain synchronously at agent_start.
++	const childRuns = new Map<string, {
++		domain: ReturnType<AgentSession["agent"]["resourceLedger"]["lookupDomain"]>;
++		terminal: Promise<void>;
++		resolveTerminal: () => void;
++		stopReason?: Extract<AgentEvent, { type: "agent_end" }>["stopReason"];
++		terminalSeen: boolean;
++	}>();
++	let childRunOwnershipError: string | undefined;
++	let successfulYieldRunId: string | undefined;
++	const observeChildRun = (event: AgentEvent): void => {
++		if (!activeSession || !options.provenanceAllocation) return;
++		if (event.type === "agent_start") {
++			const id = activeSession.agent.activeResourceRunId;
++			const domain = id && activeSession.agent.resourceLedger.lookupDomain(id);
++			const existing = id && childRuns.get(id);
++			if (!id || !domain || (existing && (existing.terminalSeen || existing.domain !== domain))) {
++				childRunOwnershipError = "Child agent_start has no open matching SDK resource run";
++				return;
++			}
++			if (existing) return;
++			const { promise, resolve } = Promise.withResolvers<void>();
++			childRuns.set(id, { domain, terminal: promise, resolveTerminal: resolve, terminalSeen: false });
++		} else if (event.type === "agent_end") {
++			if (event.stopReason === "maintenance" && isContinuingMidRunMaintenanceOutcome(event.maintenanceOutcome))
++				return;
++			const owner = getAgentTerminalOwnerContext(event);
++			const run = owner && childRuns.get(owner.resourceRunId);
++			if (!run || run.terminalSeen || run.domain !== owner.domain) {
++				childRunOwnershipError = "Child agent_end has no matching SDK terminal ownership";
++				return;
++			}
++			run.stopReason = event.stopReason;
++			run.terminalSeen = true;
++			run.resolveTerminal();
++		}
++	};
++
+ 	const processEvent = (event: AgentEvent, eventOrdinal: number) => {
+ 		if (resolved) return;
+ 
++		observeChildRun(event);
++		if (options.provenanceAllocation && event.type === "tool_execution_end" && event.toolName === "yield" &&
++			!event.isError && event.result?.details?.status === "success") {
++			const id = activeSession?.agent.activeResourceRunId;
++			if (!id || !childRuns.has(id) || childRuns.get(id)?.terminalSeen ||
++				(successfulYieldRunId && successfulYieldRunId !== id))
++				childRunOwnershipError = "Successful yield has no matching SDK child resource run";
++			else successfulYieldRunId = id;
++		}
+ 		forwardSubagentEvent(event);
++		if (event.type === "agent_end") {
++			emitProvenanceLifecycle("agent_end", getAgentTerminalOwnerContext(event)?.resourceRunId);
++		} else if (event.type === "agent_start" || event.type === "turn_start" || event.type === "turn_end") {
++			emitProvenanceLifecycle(event.type, activeSession?.agent.activeResourceRunId);
++		}
+ 
+ 		const now = Date.now();
+ 		let flushProgress = false;
+@@ -1514,7 +1609,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 							isError: event.isError,
+ 						})
+ 					) {
+-						requestAbort("terminate");
++						requestAbort(event.toolName === "yield" ? "yield" : "terminate");
+ 					}
+ 				}
+ 				flushProgress = true;
+@@ -2499,11 +2594,52 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 			}
+ 			if (abortSignal.aborted) {
+ 				aborted = abortReason === "signal" || runtimeLimitExceeded || abortReason === undefined;
+ 				if (aborted) {
+ 					abortReasonText ??= resolveAbortReasonText();
+ 				}
+ 				if (exitCode === 0) exitCode = 1;
+ 			}
++			// Keep the subscription and domain alive until every accepted run
++			// publishes its own terminal and its sealed resource ledger settles.
++			if (options.provenanceAllocation && !probeAccepted && !paused && !successfulYieldRunId) {
++				exitCode = 1;
++				error ??= "Child exited without a successful yield";
++			}
++			if (options.provenanceAllocation && !probeAccepted && (childRuns.size > 0 || childRunOwnershipError || yieldAbort || exitCode === 0)) {
++				const session = activeSession;
++				const graceMs = exitCode === 0 && !abortSignal.aborted ? 30_000 : 5_000;
++				const deadline = Date.now() + graceMs;
++				try {
++					if (!session) throw new Error("Child session unavailable for terminal fence");
++					if (exitCode === 0 && childRuns.size === 0) throw new Error("Successful child has no SDK resource run");
++					await untilAborted(AbortSignal.any([abortSignal, AbortSignal.timeout(graceMs)]), async () => {
++						await yieldAbort;
++						for (const run of childRuns.values()) await run.terminal;
++						if (childRunOwnershipError) throw new Error(childRunOwnershipError);
++						if ([...childRuns].some(([id, run]) =>
++							run.stopReason !== "completed" && !(paused && run.stopReason === "paused") &&
++							!(run.stopReason === "cancelled" && id === successfulYieldRunId &&
++								abortReason === "yield" && yieldAbort && !abortSignal.aborted && !runtimeLimitExceeded)))
++							throw new Error("Child run did not complete after successful yield");
++						for (const [resourceRunId] of childRuns) {
++							const proof = await session.agent.resourceLedger.waitForSettlement(resourceRunId, {
++								graceMs: Math.max(0, deadline - Date.now()),
++							});
++							if (proof.status !== "settled")
++								throw new Error(`Child resource run ${resourceRunId} did not settle: ${proof.reason}`);
++						}
++					});
++					if (childRunOwnershipError) throw new Error(childRunOwnershipError);
++				} catch (fenceError) {
++					exitCode = 1;
++					error ??= `Child terminal fence failed: ${formatExecutionError(fenceError)}`;
++					if (session) {
++						try {
++							await untilAborted(AbortSignal.timeout(5_000), () => session.abort({ timeoutMs: 4_000 }));
++						} catch { /* Cancellation is bounded; the job remains failed. */ }
++					}
++				}
++			}
+ 			sessionAbortController.abort();
+ 			if (liveHandleRegistered) liveHandleManager?.removeLiveHandle(liveSubagentId);
+ 			if (unsubscribe) {
+@@ -2519,8 +2655,9 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 				activeSession = null;
+ 				try {
+ 					await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
+-				} catch {
+-					// Ignore cleanup errors
++				} catch (cleanupError) {
++					exitCode = 1;
++					error ??= `Subagent cleanup failed: ${formatExecutionError(cleanupError)}`;
+ 				}
+ 			}
+ 			ownedModelRegistry?.dispose();
+@@ -2529,6 +2666,15 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 			ownedAuthStorage = undefined;
+ 		}
+ 
++		// External cancellation may arrive while disposal drains persisted work.
++		// A valid yield must not overwrite that later terminal failure.
++		if (abortReason === "signal" || runtimeLimitExceeded) {
++			aborted = true;
++			exitCode = 1;
++			abortReasonText ??= resolveAbortReasonText();
++			error ??= abortReasonText;
++		}
++
+ 		return {
+ 			exitCode,
+ 			error,
+@@ -2579,6 +2725,13 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
+ 	rawOutput = finalized.rawOutput;
+ 	exitCode = finalized.exitCode;
+ 	stderr = finalized.stderr;
++	// An error-form yield is not a successful resource-run yield. The legacy
++	// aborted-yield finalizer sets exitCode to zero even after the provenance
++	// fence failed; retain that failure for manager terminalization.
++	if (options.provenanceAllocation && done.exitCode !== 0 && finalized.abortedViaYield) {
++		exitCode = done.exitCode;
++		stderr = done.error ?? stderr;
++	}
+ 	let reviewFindingsRef: ReviewFindingsArtifactRef | undefined;
+ 	let reviewFindingsPublicationFailed = false;
+ 	if (reportFindingDetails && reportFindingDetails.length > 0) {
+diff --git a/src/task/index.ts b/src/task/index.ts
+index da1b11852f71017426c87ee29439bc292ed0cd09..b700c8de5acd6f78965c9decfa9b41b6689b77ee 100644
+--- a/src/task/index.ts
++++ b/src/task/index.ts
+@@ -45,9 +45,12 @@ import {
+ 	type ForkContextPolicy,
+ 	getTaskSchema,
+ 	hasCompleteAggregateUsageCostBreakdown,
++	TASK_SUBAGENT_PROVENANCE_CHANNEL,
+ 	type SingleResult,
+ 	type TaskItem,
+ 	type TaskParams,
++	type TaskSubagentAllocationV1,
++	type TaskSubagentProvenanceEventV1,
+ 	type TaskRoutingEvidence,
+ 	type TaskToolDetails,
+ 	type TaskToolSchemaInstance,
+@@ -133,6 +136,27 @@ interface TaskResumeDescriptor {
+ 	lastAdmissionFailure?: string;
++	taskIndex: number;
++	taskId: string;
+ }
+ 
++type TaskProvenanceAllocation = TaskSubagentAllocationV1 & {
++	/** Host-issued replay edge; model task fields never authorize this marker. */
++	readonly replayOfFailedSubagentId?: string;
++};
++
++function replayAuthorizationFromTask(task: TaskItem): string | undefined {
++	const capability = (task as TaskItem & { childRecordCapability?: unknown }).childRecordCapability;
++	if (typeof capability !== "object" || capability === null || Array.isArray(capability)) return undefined;
++	// Recovery descriptors retain this field as metadata. Only the host-injected,
++	// allocation-only singleton is permitted to carry replay provenance into SDK events.
++	const keys = Reflect.ownKeys(capability);
++	if (keys.length !== 1 || keys[0] !== "replayOfFailedSubagentId") return undefined;
++	const marker = (capability as { replayOfFailedSubagentId?: unknown }).replayOfFailedSubagentId;
++	if (marker === undefined) return undefined;
++	if (typeof marker !== "string" || marker.length === 0 || marker.length > 256)
++		throw new Error("Task replay provenance marker is invalid");
++	return marker;
++}
++
+ function isTaskResumeDescriptor(value: unknown): value is TaskResumeDescriptor {
+ 	return typeof value === "object" && value !== null && "task" in value && "params" in value;
+ }
+@@ -308,12 +332,15 @@ export type {
+ 	SubagentLifecyclePayload,
+ 	SubagentProgressPayload,
+ 	TaskParams,
++	TaskSubagentAllocationV1,
++	TaskSubagentProvenanceEventV1,
+ 	TaskToolDetails,
+ } from "./types";
+ export {
+ 	TASK_SUBAGENT_EVENT_CHANNEL,
+ 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+ 	TASK_SUBAGENT_PROGRESS_CHANNEL,
++	TASK_SUBAGENT_PROVENANCE_CHANNEL,
+ 	taskSchema,
+ } from "./types";
+ 
+@@ -1129,6 +1156,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 		let resumeRunner: ResumeRunner | undefined;
+ 		if (typeof manager.setResumeRunner === "function") {
+ 			resumeRunner = (_subagentId, message, resumeDescriptor, resumeToolCallId) => {
++				// The descriptor belongs to the previously failed run. Preserve only
++				// the current TaskTool call's host transport marker for this allocation.
++				const replayOfFailedSubagentId =
++					params.tasks.length === 1 ? replayAuthorizationFromTask(params.tasks[0]!) : undefined;
+ 				const descriptor = isTaskResumeDescriptor(resumeDescriptor?.data) ? resumeDescriptor.data : undefined;
+ 				if (!descriptor) return undefined;
++				if (!Number.isSafeInteger(descriptor.taskIndex) || descriptor.taskIndex < 0 ||
++					!Array.isArray(descriptor.params?.tasks) || descriptor.task.id !== _subagentId ||
++					descriptor.params.tasks[descriptor.taskIndex]?.id !== descriptor.taskId)
++					return undefined;
+ 				const admission = (() => {
+@@ -1179,10 +1214,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					repositoryBinding: descriptor.repositoryBinding,
+ 					duplicate_policy: descriptor.duplicatePolicy,
+ 				};
+-				const resumeJobId = manager.register(
++				let releaseExecutionGate: (() => void) | undefined;
++				let rejectExecutionGate: ((error: Error) => void) | undefined;
++				let registeredJobId: string | undefined;
++				let provenanceAllocation: TaskProvenanceAllocation | undefined;
++				const executionGate = new Promise<void>((resolve, reject) => {
++					releaseExecutionGate = resolve;
++					rejectExecutionGate = reject;
++				});
++				try {
++					const resumeJobId = (registeredJobId = manager.register(
+ 					"task",
+ 					descriptor.task.id,
+ 					async ({ signal: runSignal }) => {
++						await executionGate;
+ 						const result = await this.#executeSync(
+ 							descriptor.toolCallId,
+ 							{ ...descriptor.params, tasks: [resumedTask] },
+@@ -1195,6 +1240,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 								resumeMessage: message,
+ 								sessionFiles: new Map([[descriptor.task.id, descriptor.sessionFile]]),
+ 								suppressRoiReconciliation: true,
++								provenanceAllocation,
+ 								...(descriptor.durableOutputAllowed === true
+ 									? {}
+ 									: {
+@@ -1239,8 +1285,22 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 								assignment: descriptor.task.assignment.trim(),
+ 							},
+ 						},
++						lifecycle: {
++							onTerminal: job => {
++								if (!provenanceAllocation || !this.session.eventBus) return;
++								this.session.eventBus.emit(
++									TASK_SUBAGENT_PROVENANCE_CHANNEL,
++									Object.freeze({
++										version: 1,
++										kind: "job_terminal",
++										allocation: provenanceAllocation,
++										terminalStatus: job.status,
++									} satisfies TaskSubagentProvenanceEventV1),
++								);
++							},
++						},
+ 					},
+-				);
++				));
+ 				// Bind the resumed job to the CURRENT resume request's tool call
+ 				// (the original launch id would attribute it to the OLD turn, so a
+ 				// scope:"owned" abort of the resuming turn could miss it — review
+@@ -1255,7 +1315,44 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					resumeJobId,
+ 					this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? undefined,
+ 				);
++				const job = manager.getJob(resumeJobId);
++				const ownerSessionId = this.session.getSessionId?.();
++				const ownerId = this.session.getAgentId?.();
++				if (!job || !ownerSessionId || !ownerId || !this.session.eventBus)
++					throw new Error("Task provenance allocation is unavailable");
++				provenanceAllocation = Object.freeze({
++					version: 1,
++					ownerSessionId,
++					ownerId,
++					toolCallId: descriptor.toolCallId,
++					subagentId: descriptor.task.id,
++					taskIndex: descriptor.taskIndex,
++					taskId: descriptor.taskId,
++					jobId: resumeJobId,
++					jobGeneration: job.generation,
++					...(replayOfFailedSubagentId === undefined ? {} : { replayOfFailedSubagentId }),
++				} satisfies TaskProvenanceAllocation);
++				this.session.eventBus.emit(
++					TASK_SUBAGENT_PROVENANCE_CHANNEL,
++					Object.freeze({
++						version: 1,
++						kind: "allocated",
++						allocation: provenanceAllocation,
++					} satisfies TaskSubagentProvenanceEventV1),
++				);
++				releaseExecutionGate?.();
++				releaseExecutionGate = undefined;
++				rejectExecutionGate = undefined;
+ 				return resumeJobId;
++				} catch (error) {
++					const gateError = error instanceof Error ? error : new Error(String(error));
++					if (registeredJobId) rejectExecutionGate?.(gateError);
++					else releaseExecutionGate?.();
++					if (registeredJobId) manager.cancel(registeredJobId);
++					releaseExecutionGate = undefined;
++					rejectExecutionGate = undefined;
++					return undefined;
++				}
+ 			};
+ 			manager.setResumeRunner(resumeRunner);
+ 		}
+@@ -1325,6 +1422,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 			}
+ 			const singleParams: TaskParams = { ...params, tasks: [taskItem] };
+ 			const label = uniqueId;
++			let releaseExecutionGate: (() => void) | undefined;
++			let rejectExecutionGate: ((error: Error) => void) | undefined;
++			let registeredJobId: string | undefined;
+ 			try {
+ 				const managedPersistence = asyncParentArtifactManager?.getManagedStore()
+ 					? createManagedTaskPersistence(asyncParentArtifactManager, uniqueId)
+@@ -1343,10 +1443,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					});
+ 					continue;
+ 				}
+-				const jobId = manager.register(
++				const executionGate = new Promise<void>((resolve, reject) => {
++					releaseExecutionGate = resolve;
++					rejectExecutionGate = reject;
++				});
++				let provenanceAllocation: TaskProvenanceAllocation | undefined;
++				const jobId = (registeredJobId = manager.register(
+ 					"task",
+ 					label,
+ 					async ({ signal: runSignal, reportProgress }) => {
++						await executionGate;
+ 						const startedAt = Date.now();
+ 						const progress = progressByTaskId.get(taskItem.id);
+ 						await semaphore.acquire();
+@@ -1375,6 +1481,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 								{
+ 									sessionFiles: new Map([[uniqueId, subtaskSessionFile]]),
+ 									suppressRoiReconciliation: true,
++									provenanceAllocation,
+ 									persistence: {
+ 										effectiveArtifactsDir: batchArtifactsDir,
+ 										parentArtifactManager: asyncParentArtifactManager,
+@@ -1483,8 +1590,22 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 								buildAsyncDetails("running", startedJobs[0]?.jobId ?? label);
+ 							onUpdate?.({ content: [{ type: "text", text }], details: progressDetails });
+ 						},
++						lifecycle: {
++							onTerminal: job => {
++								if (!provenanceAllocation || !this.session.eventBus) return;
++								this.session.eventBus.emit(
++									TASK_SUBAGENT_PROVENANCE_CHANNEL,
++									Object.freeze({
++										version: 1,
++										kind: "job_terminal",
++										allocation: provenanceAllocation,
++										terminalStatus: job.status,
++									} satisfies TaskSubagentProvenanceEventV1),
++								);
++							},
++						},
+ 					},
+-				);
++				));
+ 				registerOwnedIfLineaged(
+ 					manager,
+ 					_toolCallId,
+@@ -1499,9 +1620,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 							ownerId: this.session.getAgentId?.() ?? undefined,
+ 							data: {
+ 								toolCallId: _toolCallId,
+ 								params,
+ 								task: { ...taskItem, id: uniqueId },
++								taskIndex: i,
++								taskId: taskItem.id,
+ 								sessionFile: subtaskSessionFile,
+ 								durableOutputAllowed: Boolean(batchArtifactsDir),
+ 								forkContextSeed: frozenForkSeed,
+ 								agentSource: fallbackAgentSource,
+@@ -1528,7 +1651,42 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 						duplicateDisposition: admission.disposition?.action,
+ 					});
+ 				}
++				const job = manager.getJob(jobId);
++				const ownerSessionId = this.session.getSessionId?.();
++				const ownerId = this.session.getAgentId?.();
++				if (!job || !ownerSessionId || !ownerId || !this.session.eventBus)
++					throw new Error("Task provenance allocation is unavailable");
++				const replayOfFailedSubagentId = replayAuthorizationFromTask(taskItem);
++				provenanceAllocation = Object.freeze({
++					version: 1,
++					ownerSessionId,
++					ownerId,
++					toolCallId: _toolCallId,
++					subagentId: uniqueId,
++					taskIndex: i,
++					taskId: taskItem.id,
++					jobId,
++					jobGeneration: job.generation,
++					...(replayOfFailedSubagentId === undefined ? {} : { replayOfFailedSubagentId }),
++				} satisfies TaskProvenanceAllocation);
++				this.session.eventBus.emit(
++					TASK_SUBAGENT_PROVENANCE_CHANNEL,
++					Object.freeze({
++						version: 1,
++						kind: "allocated",
++						allocation: provenanceAllocation,
++					} satisfies TaskSubagentProvenanceEventV1),
++				);
++				releaseExecutionGate?.();
++				releaseExecutionGate = undefined;
++				rejectExecutionGate = undefined;
+ 			} catch (error) {
++				const gateError = error instanceof Error ? error : new Error(String(error));
++				if (registeredJobId) rejectExecutionGate?.(gateError);
++				else releaseExecutionGate?.();
++				if (registeredJobId) manager.cancel(registeredJobId);
++				releaseExecutionGate = undefined;
++				rejectExecutionGate = undefined;
+ 				const message =
+ 					error instanceof OwnerSubagentShutdownError
+ 						? error.message
+@@ -1659,6 +1817,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 			 * against a single child's receipts.
+ 			 */
+ 			suppressRoiReconciliation?: boolean;
++			provenanceAllocation?: TaskSubagentAllocationV1;
+ 		},
+ 	): Promise<AgentToolResult<TaskToolDetails>> {
+ 		const startTime = Date.now();
+@@ -2320,6 +2479,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 						enableLsp: subagentLspEnabled,
+ 						signal,
+ 						eventBus: this.session.eventBus,
++						provenanceAllocation: executionOverrides?.provenanceAllocation,
+ 						routing: routingForRun,
+ 						autoroutingCandidates: autoroutingInitial ? autoroutingData.candidates : undefined,
+ 						autoroutingSkips: autoroutingInitial ? autoroutingData.skips : undefined,
+@@ -2407,6 +2567,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 						enableLsp: subagentLspEnabled,
+ 						signal,
+ 						eventBus: this.session.eventBus,
++						provenanceAllocation: executionOverrides?.provenanceAllocation,
+ 						routing: routingForRun,
+ 						autoroutingCandidates: autoroutingInitial ? autoroutingData.candidates : undefined,
+ 						autoroutingSkips: autoroutingInitial ? autoroutingData.skips : undefined,
+diff --git a/src/task/types.ts b/src/task/types.ts
+index 01e6ebfa8db3525a4df0270fd9adedd930801f5a..49956f87fa0046c35c84b388040c4dad04dd7aea 100644
+--- a/src/task/types.ts
++++ b/src/task/types.ts
+@@ -48,6 +48,34 @@ export const TASK_SUBAGENT_PROGRESS_CHANNEL = "task:subagent:progress";
+ /** EventBus channel for subagent lifecycle (start/end) */
+ export const TASK_SUBAGENT_LIFECYCLE_CHANNEL = "task:subagent:lifecycle";
+ 
++/** Immutable EventBus channel for task subagent provenance v1. */
++export const TASK_SUBAGENT_PROVENANCE_CHANNEL = "task_subagent_provenance_v1";
++
++/** Immutable manager allocation facts for one background task subagent. */
++export interface TaskSubagentAllocationV1 {
++	readonly version: 1;
++	readonly ownerSessionId: string;
++	readonly ownerId: string;
++	readonly toolCallId: string;
++	readonly subagentId: string;
++	readonly taskIndex: number;
++	readonly taskId: string;
++	readonly jobId: string;
++	readonly jobGeneration: string;
++	/** Host-issued replay authorization bound to this immutable allocation. */
++	readonly replayOfFailedSubagentId?: string;
++}
++
++/** Immutable lifecycle fact for one allocated background task subagent. */
++export interface TaskSubagentProvenanceEventV1 {
++	readonly version: 1;
++	readonly kind: "allocated" | "agent_start" | "turn_start" | "turn_end" | "agent_end" | "runtime_limit" | "job_terminal";
++	readonly allocation: TaskSubagentAllocationV1;
++	readonly childSessionId?: string;
++	readonly resourceRunId?: string;
++	readonly terminalStatus?: "completed" | "failed" | "cancelled" | "paused";
++}
++
+ /** Payload emitted on TASK_SUBAGENT_PROGRESS_CHANNEL */
+ export interface SubagentProgressPayload {
+ 	index: number;
+@@ -117,9 +145,13 @@ const createTaskItemSchema = (_contextEnabled: boolean) =>
+ 			),
++		childRecordCapability: z
++			.unknown()
++			.optional()
++			.describe("host-only task-item transport descriptor; removed before task execution"),
+ 		repositoryBinding: repositoryBindingSchema
+ 			.optional()
+ 			.describe(
+ 				"authoritative repository identity; omitted items are stamped from session cwd before discovery/spawn and still fail closed on sibling drift",
+ 			),
+ 		duplicate_policy: z.enum(["warn", "supersede"]).optional().describe("duplicate launch policy; defaults to warn"),
+ 	});
+ 
+diff --git a/src/tools/subagent.ts b/src/tools/subagent.ts
+index b19cfaedad353ac271a8c02e40bf946444e260bc..ba84fd5846cca55e05bf3dff97db57bc7ef64656 100644
+--- a/src/tools/subagent.ts
++++ b/src/tools/subagent.ts
+@@ -557,6 +557,7 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
+ 		let onAbort: (() => void) | undefined;
+ 		let terminalJobIds: string[] | undefined;
+ 		const steeringWaitAbort = new AbortController();
++		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+ 		try {
+ 			progressTimer = onUpdate && heartbeatMs > 0 ? setInterval(() => emitIfChanged(false), heartbeatMs) : undefined;
+ 			stopProgressTimer = () => {
+@@ -580,7 +581,9 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
+ 					? "completed"
+ 					: await Promise.race([
+ 							handle.result.then(() => "completed" as const),
+-							Bun.sleep(timeoutMs).then(() => "timed_out_wait" as const),
++							new Promise<"timed_out_wait">(resolve => {
++								deadlineTimer = setTimeout(() => resolve("timed_out_wait"), timeoutMs);
++							}),
+ 							abortPromise,
+ 							...steeringArrival,
+ 						]);
+@@ -589,6 +592,7 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
+ 				handle.acknowledge(terminalJobIds);
+ 			}
+ 		} finally {
++			clearTimeout(deadlineTimer);
+ 			steeringWaitAbort.abort();
+ 			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+ 			stopProgressTimer();

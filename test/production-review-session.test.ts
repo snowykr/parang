@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { execFile } from "node:child_process";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { RepositoryConfig } from "../src/config/types.js";
 import { canonicalJsonSha256, sha256Hex } from "../src/contracts/canonical.js";
@@ -9,6 +11,11 @@ import type { GhGateway, PullRequestCheck, PullRequestData, PullRequestReview } 
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { publishVerdict, reconcilePublishedVerdict } from "../src/github-user/publisher.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import {
+  ControllerWorktreeExistsError,
+  controllerWorktreeMarker,
+  controllerWorktreeMarkerName,
+} from "../src/runtime/gjc-controller-worktree.js";
 import {
   buildQualityPublicationBody,
   publishedQualityAuthoritySchema,
@@ -59,7 +66,35 @@ const initialPr = {
   isDraft: false,
   mergeable: "MERGEABLE",
 };
-const sealedBody = "## Verdict\n\n**APPROVED**\n\nThe complete host fixture review body.\n";
+const sealedBody = "# Internal quality evidence\n\nThe complete host fixture internal report.\n";
+function publicBody(verdict: "APPROVED" | "CHANGES_REQUESTED"): string {
+  return `# **Verdict**
+
+**${verdict}**
+
+## **Summary**
+
+The host fixture review ${verdict === "APPROVED" ? "found no blocking issues" : "identified one blocking contract violation"}.
+
+## **Findings / Required Changes**
+
+${verdict === "APPROVED" ? "No blocking or actionable findings." : "1. **[P1] Preserve review body identity** — src/review.ts:1\n   - Failure: Publication changes the authorized public body.\n   - Required change: Publish the exact authorized bytes."}
+
+## **CI / Verification**
+
+- Host orchestration fixture only; no PR code was executed.
+
+## **Axis Coverage**
+
+| **Axis** | **Verdict** | **Coverage** |
+|---|---|---|
+| A1 — Intent / Policy / Contract | ${verdict} | ${verdict === "APPROVED" ? "Publication contract reviewed." : "Publication contract requires finding 1."} |
+| A2 — Architecture / Correctness / Failure | APPROVED | No additional correctness findings. |
+| A3 — Security / Privacy / Trust | APPROVED | No additional trust findings. |
+| A4 — Verification / Tests / CI | APPROVED | Host orchestration evidence reviewed. |
+| A5 — Context / Compatibility / Platform | APPROVED | No additional compatibility findings. |
+`;
+}
 const model: ReviewAnalysisModel = {
   provider: "fixture",
   model: {
@@ -128,7 +163,9 @@ class HostRepositories extends Repositories {
   }
 }
 
-async function fixture(options: { configFile?: boolean; repository?: Partial<RepositoryConfig> } = {}) {
+async function fixture(
+  options: { configFile?: boolean; repository?: Partial<RepositoryConfig>; gitHeadSha?: string } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "parang-production-regressions-"));
   const modelDir = join(root, "models"),
     configPath = join(root, "config.json");
@@ -143,7 +180,7 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
   repositories.upsertRepository(repository);
   const registry = new PrometheusMetrics();
   const state = {
-    pr: { ...initialPr } as PullRequestData,
+    pr: { ...initialPr, headRefOid: options.gitHeadSha ?? headSha } as PullRequestData,
     checks: [] as PullRequestCheck[],
     viewer: "reviewer",
     assigned: true,
@@ -163,6 +200,7 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
     failCleanup: false,
     failModels: false,
     failNative: false,
+    materializeWorktree: false,
     verdict: "APPROVED" as "APPROVED" | "CHANGES_REQUESTED",
     preparedPath: "",
     jobs: [] as ReviewJob[],
@@ -172,6 +210,7 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
     afterQuality: async (_input: QualityTestReviewInput) => {},
     beforePublication: async (_body: string) => {},
     beforeWorktree: async () => {},
+    afterCorpus: async () => {},
     beforeCleanup: async () => {},
   };
   const writePreset = (preset: string) => writeFile(configPath, JSON.stringify({ ...config, gjc: { preset } }));
@@ -189,7 +228,9 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
       description: createDescriptionObservationV1({ title: state.pr.title!, body: state.pr.body! }),
     }),
     listReviewRequestedPullRequests: async () =>
-      state.assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+      state.assigned
+        ? [{ number: 7, headSha: options.gitHeadSha ?? headSha, baseSha, requestedReviewers: ["reviewer"] }]
+        : [],
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: state.requestAt }],
     getPullRequestReviews: async () => {
       state.remoteReads++;
@@ -214,12 +255,29 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
       expect(input.credential.token).toBe("HOST_ONLY_TOKEN");
       await state.beforeWorktree();
       if (state.failWorktree) throw new Error("Preparation failed");
+      const path = join(
+        input.workspaceRoot,
+        `${input.repository.owner}-${input.repository.name}-pr${input.pullRequestNumber}-g${input.generation}`,
+      );
+      if (state.materializeWorktree) {
+        await mkdir(path);
+        await writeFile(
+          join(path, controllerWorktreeMarkerName),
+          controllerWorktreeMarker({
+            workspaceRoot: input.workspaceRoot,
+            checkoutName: path.slice(input.workspaceRoot.length + 1),
+            headSha: input.headSha,
+            baseSha: input.baseSha,
+          }).text,
+        );
+      }
       return {
-        path: join(root, "worktree"),
+        path,
         cleanup: async () => {
           await state.beforeCleanup();
           state.worktreeCloses++;
           if (state.failCleanup) throw new Error("Worktree cleanup failed");
+          if (state.materializeWorktree) await rm(path, { recursive: true });
         },
       };
     },
@@ -236,6 +294,7 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
       const corpusDirectory = join(state.preparedPath, "frozen");
       await mkdir(corpusDirectory, { mode: 0o700 });
       await writeFile(join(corpusDirectory, "manifest.json"), JSON.stringify({ headSha, baseSha, mergeBaseSha }));
+      await state.afterCorpus();
       return {
         version: 1,
         repositoryId: repository.id,
@@ -350,8 +409,8 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
         sealDigest,
         snapshotDigest: run.snapshotDigest,
         admissionDigest: "1".repeat(64),
-        body: sealedBody,
-        bodyDigest: sha256Hex(sealedBody),
+        body: publicBody(state.verdict),
+        bodyDigest: sha256Hex(publicBody(state.verdict)),
         owner: { jobId: job.id, jobClaimToken: job.claimToken!, jobEpoch: job.evidenceEpoch! },
         viewerLogin: admission.admittedViewerLogin,
         publicationTarget: admission.publicationTarget,
@@ -390,7 +449,7 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
           sealedAt: Date.now(),
           digest: sealDigest,
           body: sealedBody,
-          bodyDigest: authority.bodyDigest,
+          bodyDigest: sha256Hex(sealedBody),
           final: null,
           displayedFindingIds: [],
           sourceCandidateIds: [],
@@ -408,7 +467,8 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
       expect(authority).not.toBeNull();
       expect(input.sourceAuthority).toEqual(authority!);
       expect(input.body).toBe(buildQualityPublicationBody(authority!));
-      expect(input.body.startsWith(sealedBody)).toBeTrue();
+      expect(input.body.startsWith(publicBody(verdict))).toBeTrue();
+      expect(input.body).not.toContain(sealedBody);
       expect(input).toMatchObject({
         pr: { headSha },
         jobId: authority!.owner.jobId,
@@ -472,21 +532,22 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
   });
   const control = await createProductionControlRuntime(common);
   async function queue(authority: "manual" | "assignment" = "manual", policyDigest = gjcReviewPolicyDigest()) {
+    const queuedHeadSha = options.gitHeadSha ?? headSha;
     if (authority === "assignment")
       repositories.upsertReviewRequest({
         repositoryId: repository.id,
         pullRequestNumber: 7,
-        headSha,
+        headSha: queuedHeadSha,
         requestedAt: state.requestAt,
         source: "poll",
       });
-    const observation = (await control.refreshCi(repository, 7, headSha, authority === "manual"))!;
+    const observation = (await control.refreshCi(repository, 7, queuedHeadSha, authority === "manual"))!;
     if (authority === "assignment")
       return processCiObservation(repositories, { ...observation, policyDigest, reviewRequestAt: state.requestAt })!;
     const snapshotId = repositories.recordCiSnapshot(
       repository.id,
       7,
-      headSha,
+      queuedHeadSha,
       observation.status,
       undefined,
       observation.running,
@@ -495,7 +556,7 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
     return repositories.enqueueReviewForPassedHead(
       repository.id,
       7,
-      headSha,
+      queuedHeadSha,
       {
         baseSha,
         reviewConfigId: repository.reviewConfigId,
@@ -540,6 +601,232 @@ async function fixture(options: { configFile?: boolean; repository?: Partial<Rep
     },
   };
 }
+
+test("foreign existing .git checkout has no owner authority and is preserved before analysis", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const path = join(f.root, `acme-widget-pr7-g${Date.parse(job.requestedAt)}`);
+    await mkdir(join(path, ".git"), { recursive: true });
+    await writeFile(join(path, "user.txt"), "foreign user work");
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("quality_runtime_failed");
+    expect(await Bun.file(join(path, "user.txt")).text()).toBe("foreign user work");
+    expect(f.state.worktrees).toBe(0);
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("matching-marker foreign Git checkout with local refs survives a fresh reservation", async () => {
+  const git = promisify(execFile);
+  const source = await mkdtemp(join(tmpdir(), "parang-foreign-git-"));
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
+  try {
+    await git("/usr/bin/git", ["init", "-q", source]);
+    await writeFile(join(source, "user.txt"), "foreign tracked data\n");
+    await git("/usr/bin/git", ["-C", source, "add", "user.txt"]);
+    await git("/usr/bin/git", [
+      "-C",
+      source,
+      "-c",
+      "user.name=Foreign",
+      "-c",
+      "user.email=foreign@example.test",
+      "commit",
+      "-qm",
+      "foreign commit",
+    ]);
+    const sha = (await git("/usr/bin/git", ["-C", source, "rev-parse", "HEAD"])).stdout.trim();
+    f = await fixture({ gitHeadSha: sha });
+    const job = await f.claim();
+    const checkoutName = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const checkoutPath = join(f.root, checkoutName);
+    await git("/usr/bin/git", ["clone", "-q", source, checkoutPath]);
+    await git("/usr/bin/git", ["-C", checkoutPath, "checkout", "-q", "--detach", sha]);
+    await git("/usr/bin/git", ["-C", checkoutPath, "update-ref", "refs/heads/user-keep", sha]);
+    await writeFile(join(checkoutPath, ".git", "info", "exclude"), `${controllerWorktreeMarkerName}\n`);
+    await writeFile(
+      join(checkoutPath, controllerWorktreeMarkerName),
+      controllerWorktreeMarker({ workspaceRoot: f.root, checkoutName, headSha: sha, baseSha }).text,
+    );
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("quality_runtime_failed");
+    expect(await Bun.file(join(checkoutPath, "user.txt")).text()).toBe("foreign tracked data\n");
+    expect((await git("/usr/bin/git", ["-C", checkoutPath, "rev-parse", "refs/heads/user-keep"])).stdout.trim()).toBe(
+      sha,
+    );
+    expect(f.state.worktrees).toBe(0);
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+    expect(f.repositories.controllerWorktrees.listTerminalCleanup(f.root)).toEqual([]);
+    expect(
+      f.database.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(f.root, checkoutName)?.state,
+    ).toBe("PRESERVED");
+  } finally {
+    await f?.close();
+    await rm(source, { recursive: true, force: true });
+  }
+});
+
+test("checkout racing after reservation is preserved rather than left reclaimable", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const checkoutName = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const checkoutPath = join(f.root, checkoutName);
+    f.state.beforeWorktree = async () => {
+      await mkdir(checkoutPath);
+      await writeFile(join(checkoutPath, "user.txt"), "raced foreign data");
+      throw new ControllerWorktreeExistsError(checkoutPath, checkoutName);
+    };
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("quality_runtime_failed");
+    expect(await Bun.file(join(checkoutPath, "user.txt")).text()).toBe("raced foreign data");
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+    expect(f.repositories.controllerWorktrees.listTerminalCleanup(f.root)).toEqual([]);
+    expect(
+      f.database.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(f.root, checkoutName)?.state,
+    ).toBe("PRESERVED");
+  } finally {
+    await f.close();
+  }
+});
+
+test("changed marker on a previously owned checkout is preserved and cannot seal", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const checkoutName = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const path = join(f.root, checkoutName);
+    const marker = controllerWorktreeMarker({ workspaceRoot: f.root, checkoutName, headSha, baseSha });
+    const identity = {
+      workspaceRoot: f.root,
+      checkoutName,
+      jobId: job.id,
+      repositoryId: job.repositoryId,
+      pullRequestNumber: job.pullRequestNumber,
+      headSha,
+      baseSha,
+      markerDigest: marker.digest,
+      claimToken: job.claimToken!,
+      ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+    };
+    f.repositories.controllerWorktrees.reserve(identity);
+    expect(f.repositories.controllerWorktrees.beginMaterialization(identity)).toBeTrue();
+    expect(f.repositories.controllerWorktrees.markMaterialized(identity)).toBeTrue();
+    await mkdir(path);
+    await writeFile(join(path, controllerWorktreeMarkerName), "changed marker\n");
+    await writeFile(join(path, "user.txt"), "retained");
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("quality_runtime_failed");
+    expect(await Bun.file(join(path, "user.txt")).text()).toBe("retained");
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("valid marker never authorizes deletion of dirty user edits", async () => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const checkoutName = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const path = join(f.root, checkoutName);
+    const marker = controllerWorktreeMarker({ workspaceRoot: f.root, checkoutName, headSha, baseSha });
+    const identity = {
+      workspaceRoot: f.root,
+      checkoutName,
+      jobId: job.id,
+      repositoryId: job.repositoryId,
+      pullRequestNumber: job.pullRequestNumber,
+      headSha,
+      baseSha,
+      markerDigest: marker.digest,
+      claimToken: job.claimToken!,
+      ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+    };
+    f.repositories.controllerWorktrees.reserve(identity);
+    expect(f.repositories.controllerWorktrees.beginMaterialization(identity)).toBeTrue();
+    expect(f.repositories.controllerWorktrees.markMaterialized(identity)).toBeTrue();
+    await mkdir(join(path, ".git"), { recursive: true });
+    await writeFile(join(path, controllerWorktreeMarkerName), marker.text);
+    await writeFile(join(path, "user.txt"), "dirty user edits");
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("quality_runtime_failed");
+    expect(await Bun.file(join(path, "user.txt")).text()).toBe("dirty user edits");
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("owner checkout is reclaimed only after frozen corpus exists and before analysis", async () => {
+  const f = await fixture();
+  try {
+    f.state.materializeWorktree = true;
+    const job = await f.claim();
+    const path = join(f.root, `acme-widget-pr7-g${Date.parse(job.requestedAt)}`);
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("publication_confirmed");
+    expect(f.state.worktreeCloses).toBe(1);
+    expect(f.state.qualityCalls).toBe(1);
+    expect(await Bun.file(path).exists()).toBeFalse();
+    expect(
+      f.repositories.controllerWorktrees.claimOwnerCleanup({
+        workspaceRoot: f.root,
+        checkoutName: path.slice(f.root.length + 1),
+        jobId: job.id,
+        repositoryId: job.repositoryId,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha,
+        baseSha,
+        markerDigest: controllerWorktreeMarker({
+          workspaceRoot: f.root,
+          checkoutName: path.slice(f.root.length + 1),
+          headSha,
+          baseSha,
+        }).digest,
+        claimToken: job.claimToken!,
+        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+      }),
+    ).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+test("lost owner claim during preparation cleanup retains checkout and forbids analysis or POST", async () => {
+  const f = await fixture();
+  try {
+    f.state.materializeWorktree = true;
+    const job = await f.claim();
+    const path = join(f.root, `acme-widget-pr7-g${Date.parse(job.requestedAt)}`);
+    f.state.afterCorpus = async () => {
+      f.database.sqlite.query("UPDATE review_jobs SET claim_token = ? WHERE id = ?").run("revoked", job.id);
+    };
+    const result = await f.runtime.executeReview(job);
+    expect(result.completion?.code).toBe("quality_cleanup_failed");
+    expect(await Bun.file(join(path, controllerWorktreeMarkerName)).exists()).toBeTrue();
+    expect(f.state.qualityCalls).toBe(0);
+    expect(f.state.posts).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
 
 for (const target of ["self", "not_requested", "formal"] as const) {
   test(`host publication selects native exact-head ${target} review after model cleanup`, async () => {
@@ -591,7 +878,7 @@ test.each([
     f.state.records = [
       [
         {
-          body: scenario === "unmarked" ? sealedBody : body,
+          body: scenario === "unmarked" ? authority.body : body,
           commit_id: scenario === "wrong_head" ? "f".repeat(40) : headSha,
           user: { login: scenario === "wrong_viewer" ? "someone-else" : "reviewer" },
           state: scenario === "ordinary_comment" ? "APPROVED" : "COMMENTED",
@@ -777,6 +1064,39 @@ test.each([
   }
 });
 
+test.each([
+  "internal_report",
+  "wrong_verdict",
+  "missing_axis",
+] as const)("malformed public body cannot pass host publication preflight with a matching digest: %s", async (scenario) => {
+  const f = await fixture();
+  try {
+    const job = await f.claim();
+    const readAuthority = f.quality.readPublicationAuthority.bind(f.quality);
+    f.quality.readPublicationAuthority = (runId, digest) => {
+      const authority = readAuthority(runId, digest);
+      if (authority === null) return null;
+      const body =
+        scenario === "internal_report"
+          ? sealedBody
+          : scenario === "wrong_verdict"
+            ? publicBody("CHANGES_REQUESTED")
+            : authority.body.replace(/^\| A5 — .*\n/m, "");
+      return { ...authority, body, bodyDigest: sha256Hex(body) };
+    };
+    expect((await f.runtime.executeReview(job)).completion).toMatchObject({
+      kind: "runtime_failure",
+      code: "sealed_publication_failed",
+      retry: "none",
+    });
+    expect(f.state.posts).toEqual([]);
+    expect(f.state.fences).toBe(0);
+    expect(f.state.qualityCalls).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
 test("changing sealed body bytes cannot pass host publication preflight", async () => {
   const f = await fixture();
   try {
@@ -899,6 +1219,12 @@ test("worker protects both pending preparation and cleanup from the janitor", as
   try {
     const job = await f.claim(),
       name = `acme-widget-pr7-g${Date.parse(job.requestedAt)}`;
+    const custodyState = () =>
+      f.database.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(f.root, name)?.state;
     f.state.beforeWorktree = async () => {
       preparing.resolve();
       await releasePreparation.promise;
@@ -912,14 +1238,14 @@ test("worker protects both pending preparation and cleanup from the janitor", as
       throw new Error("Execution ended before the expected workspace gate");
     });
     await Promise.race([preparing.promise, endedEarly]);
-    expect(f.runtime.isWorktreeReclaimable!(name)).toBeFalse();
+    expect(custodyState()).toBe("MATERIALIZING");
     releasePreparation.resolve();
     await Promise.race([cleaning.promise, endedEarly]);
-    expect(f.runtime.isWorktreeReclaimable!(name)).toBeFalse();
+    expect(custodyState()).toBe("REAPING");
     expect(f.state.qualityCalls).toBe(0);
     releaseCleanup.resolve();
     expect((await execution).completion?.kind).toBe("completed_publication");
-    expect(f.runtime.isWorktreeReclaimable!(name)).toBeTrue();
+    expect(custodyState()).toBe("RECLAIMED");
   } finally {
     releasePreparation.resolve();
     releaseCleanup.resolve();
@@ -956,7 +1282,20 @@ test.each([
     );
     expect(result.verdict).toBeUndefined();
     expect(f.state.posts).toEqual([]);
-    expect(f.runtime.isWorktreeReclaimable!(name)).toBeTrue();
+    const custody = f.database.sqlite
+      .query<{ state: string }, [string, string]>(
+        "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .get(f.root, name);
+    expect(custody?.state).toBe(
+      scenario === "preparation"
+        ? "NEVER_MATERIALIZED"
+        : scenario === "worktree_cleanup"
+          ? "PRESERVED"
+          : scenario === "self_disabled"
+            ? undefined
+            : "RECLAIMED",
+    );
   } finally {
     await f.close();
   }

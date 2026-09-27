@@ -49,6 +49,7 @@ type Scenario =
   | "abort_pending"
   | "native_schema_repair"
   | "native_schema_accept"
+  | "native_schema_metadata"
   | "missing_payload";
 type Step = "initial" | "format_repair" | "native_revision" | "submit" | "stale_submit" | "spawn" | "await";
 type Stored = { sequence: number; body: string; decision: string | null };
@@ -95,7 +96,12 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const records = () => rows().map((row) => JSON.parse(row.body) as ReviewAnalysisRecord);
   const hostState = () =>
     db.query<{ repairs: number; basis: number }, []>("SELECT repairs, basis FROM host_state WHERE id = 1").get()!;
-  const strictFinal = ["native_schema_repair", "native_schema_accept", "missing_payload"].includes(scenario);
+  const strictFinal = [
+    "native_schema_repair",
+    "native_schema_accept",
+    "native_schema_metadata",
+    "missing_payload",
+  ].includes(scenario);
   const receipt = (context: Context, name: string, first = false): Record<string, unknown> => {
     const messages = context.messages.filter((message) => message.role === "toolResult" && message.toolName === name);
     const message = first ? messages[0] : messages.at(-1);
@@ -265,7 +271,7 @@ async function runScenario(scenario: Scenario): Promise<void> {
               ? {
                   permit,
                   result: { body: "Native schema fixture result." },
-                  ...(index === 1 && scenario !== "missing_payload"
+                  ...(index === 1 && ["native_schema_repair", "native_schema_accept"].includes(scenario)
                     ? { extraUnknown: "preserve this raw rejected field" }
                     : {}),
                 }
@@ -273,7 +279,11 @@ async function runScenario(scenario: Scenario): Promise<void> {
             content = tool(
               `root-${index}`,
               "submit_review_result",
-              scenario === "missing_payload" ? payload : { payload },
+              scenario === "missing_payload"
+                ? payload
+                : scenario === "native_schema_metadata"
+                  ? { payload, _i: "bounded-native-tool-metadata" }
+                  : { payload },
             );
           }
         }
@@ -394,7 +404,11 @@ async function runScenario(scenario: Scenario): Promise<void> {
             const payload = record.payload as { permit: Permit; result?: unknown; extraUnknown?: unknown };
             if (strictFinal) {
               expect(payload.result).toEqual({ body: "Native schema fixture result." });
-              expect(payload.extraUnknown).toBe(record.sequence === 2 ? "preserve this raw rejected field" : undefined);
+              expect(payload.extraUnknown).toBe(
+                ["native_schema_repair", "native_schema_accept"].includes(scenario) && record.sequence === 2
+                  ? "preserve this raw rejected field"
+                  : undefined,
+              );
             }
             if (
               !latest ||
@@ -416,6 +430,7 @@ async function runScenario(scenario: Scenario): Promise<void> {
               const accepted =
                 scenario === "initial" ||
                 scenario === "native_schema_accept" ||
+                scenario === "native_schema_metadata" ||
                 (["format_repair", "native_schema_repair"].includes(scenario) &&
                   payload.permit.kind === "format_repair") ||
                 (scenario === "native_revision" && payload.permit.kind === "native_revision");
@@ -479,6 +494,11 @@ async function runScenario(scenario: Scenario): Promise<void> {
           result: { body: "Native schema fixture result." },
         });
       }
+      if (scenario === "native_schema_metadata") {
+        expect(completion.final.toolCallId).toBe("root-1");
+        expect(completion.final.payload).toMatchObject({ result: { body: "Native schema fixture result." } });
+        expect(completion.final.payload).not.toHaveProperty("_i");
+      }
       if (scenario === "native_revision") {
         const attempt = completion.nativeLineage.attempts[0]!;
         expect(attempt).toMatchObject({
@@ -522,7 +542,7 @@ async function runScenario(scenario: Scenario): Promise<void> {
     expect(rootRecords[0]!.nativeLineage!.attempts).toEqual([]);
     if (!["oversized_receipt", "missing_payload"].includes(scenario))
       expect(rootRecords[1]!.nativeLineage!.attempts).toEqual([]);
-    if (strictFinal && scenario !== "missing_payload") {
+    if (["native_schema_repair", "native_schema_accept"].includes(scenario)) {
       const firstPermit = db.query<{ body: string }, []>("SELECT body FROM permits ORDER BY sequence LIMIT 1").get()!;
       expect(records()[1]!.payload).toEqual({
         permit: JSON.parse(firstPermit.body),
@@ -607,6 +627,7 @@ for (const scenario of [
   "stale_permit",
   "native_schema_repair",
   "native_schema_accept",
+  "native_schema_metadata",
   "missing_payload",
 ] as const)
   test(`confined native submission ${scenario}`, () => runScenario(scenario), 75_000);

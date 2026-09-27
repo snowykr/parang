@@ -144,8 +144,29 @@ function fixture(omissionOwner = "sweep") {
     mergeBaseSha: MERGE_BASE,
     corpusDigest: snapshot.corpusDigest,
     verdict: "APPROVED",
+    summary: "The PR changes producer and consumer behavior; no blocking finding has been established.",
+    verificationSummary:
+      "Independent static source inspections covered the producer and consumer; no tests were executed.",
+    nonBlockingObservations: [],
     initialStageIds: [initialStage.id],
     omissionStageIds: [omissionStage.id],
+    axisCoverage: {
+      A1: {
+        summary: "The producer and consumer behavior is the recorded contract context.",
+      },
+      A2: {
+        summary: "The producer returns null and its consumer dereferences the result.",
+      },
+      A3: {
+        summary: "The recorded source facts concern the producer and consumer path.",
+      },
+      A4: {
+        summary: "The fixture records static source observations, not executed checks.",
+      },
+      A5: {
+        summary: "The consumer dereferences the producer result for empty input.",
+      },
+    },
     findings: [],
     limitations: [],
   };
@@ -226,11 +247,13 @@ function fixture(omissionOwner = "sweep") {
   ): QualityFinding {
     const value: QualityFinding = {
       id: `finding-${final.findings.length + 1}`,
+      axis: "A2",
       sourceCandidateIds: [candidate.id],
       location: { ...candidate.payload.location },
       title: candidate.payload.title,
       failureCondition: candidate.payload.failureCondition,
       impact: candidate.payload.impact,
+      correction: "Guard the null producer result before accessing result.value.",
       evidenceIds: [...candidate.payload.evidenceIds],
       counterevidenceIds: [...candidate.payload.counterevidenceIds],
       verificationIds,
@@ -304,6 +327,122 @@ describe("quality review schemas and native source boundary", () => {
     expect(qualityEventPayloadSchema.safeParse({ ...f.initialEvidence.payload, observation: "   " }).success).toBe(
       false,
     );
+  });
+
+  test("requires a nonblank PR-wide summary independent of A1 coverage", () => {
+    const f = fixture();
+    const { summary, ...withoutSummary } = f.final;
+    expect(qualityFinalSchema.safeParse(withoutSummary).success).toBe(false);
+    for (const invalidSummary of [undefined, null, "", " \t\n "]) {
+      expect(qualityFinalSchema.safeParse({ ...f.final, summary: invalidSummary }).success).toBe(false);
+    }
+    expect(summary).not.toBe(f.final.axisCoverage.A1.summary);
+    const validated = succeeds(f.validate()).final;
+    expect(validated.summary).toBe(summary);
+    expect(validated.axisCoverage.A1.summary).toBe(f.final.axisCoverage.A1.summary);
+  });
+
+  test("requires independent nonblank correction and verification summary text", () => {
+    const f = fixture();
+    const finding = f.accepted().finding;
+    const { correction, ...withoutCorrection } = finding;
+    const { verificationSummary, ...withoutVerificationSummary } = f.final;
+    expect(qualityFinalSchema.safeParse({ ...f.final, findings: [withoutCorrection] }).success).toBe(false);
+    expect(qualityFinalSchema.safeParse(withoutVerificationSummary).success).toBe(false);
+    for (const invalid of [undefined, null, "", " \t\n "]) {
+      expect(
+        qualityFinalSchema.safeParse({ ...f.final, findings: [{ ...finding, correction: invalid }] }).success,
+      ).toBe(false);
+      expect(qualityFinalSchema.safeParse({ ...f.final, verificationSummary: invalid }).success).toBe(false);
+    }
+    const validated = succeeds(f.validate()).final;
+    expect(validated.findings[0]!.correction).toBe(correction);
+    expect(validated.verificationSummary).toBe(verificationSummary);
+    expect(verificationSummary).not.toBe(f.final.summary);
+    expect(verificationSummary).not.toBe(f.final.axisCoverage.A4.summary);
+  });
+
+  test("requires an explicit bounded observation array containing only nonblank text", () => {
+    const f = fixture();
+    const { nonBlockingObservations, ...withoutObservations } = f.final;
+    expect(qualityFinalSchema.safeParse(withoutObservations).success).toBe(false);
+    for (const invalid of [undefined, null, "none", [""], [" \t\n "], [null], [7], Array(8_193).fill("Note")]) {
+      expect(qualityFinalSchema.safeParse({ ...f.final, nonBlockingObservations: invalid }).success).toBe(false);
+    }
+    expect(succeeds(f.validate()).final.nonBlockingObservations).toEqual(nonBlockingObservations);
+    expect(nonBlockingObservations).toEqual([]);
+    expect(
+      qualityFinalSchema.safeParse({ ...f.final, nonBlockingObservations: Array(8_192).fill("Note") }).success,
+    ).toBe(true);
+  });
+
+  test("nonblocking observations do not justify a changes-requested verdict", () => {
+    const f = fixture();
+    f.final.nonBlockingObservations = ["Consider documenting the supported empty-input behavior."];
+    expect(succeeds(f.validate()).final.verdict).toBe("APPROVED");
+    f.final.verdict = "CHANGES_REQUESTED";
+    expect(codes(f.validate())).toContain("verdict_mismatch");
+  });
+
+  test("requires exactly A1–A5 coverage and a primary axis for every finding", () => {
+    const f = fixture();
+    expect(qualityFinalSchema.safeParse({ ...f.final, axisCoverage: undefined }).success).toBe(false);
+    expect(
+      qualityFinalSchema.safeParse({ ...f.final, axisCoverage: { ...f.final.axisCoverage, A5: undefined } }).success,
+    ).toBe(false);
+    expect(
+      qualityFinalSchema.safeParse({
+        ...f.final,
+        axisCoverage: { ...f.final.axisCoverage, A6: f.final.axisCoverage.A5 },
+      }).success,
+    ).toBe(false);
+    expect(
+      qualityFinalSchema.safeParse({
+        ...f.final,
+        axisCoverage: { ...f.final.axisCoverage, A1: { summary: "  " } },
+      }).success,
+    ).toBe(false);
+    expect(
+      qualityFinalSchema.safeParse({
+        ...f.final,
+        axisCoverage: { ...f.final.axisCoverage, A1: { summary: "Reviewed", evidenceIds: [] } },
+      }).success,
+    ).toBe(false);
+    const finding = f.accepted().finding;
+    expect(qualityFinalSchema.safeParse({ ...f.final, findings: [{ ...finding, axis: undefined }] }).success).toBe(
+      false,
+    );
+    expect(qualityFinalSchema.safeParse({ ...f.final, findings: [{ ...finding, axis: "A6" }] }).success).toBe(false);
+    finding.axis = "A3";
+    expect(succeeds(f.validate()).final.findings[0]!.axis).toBe("A3");
+  });
+
+  test("shared provenance needs real evidence from each stage's own worker", () => {
+    const missing = fixture();
+    missing.initialStage.payload.evidenceIds = ["missing"];
+    expect(codes(missing.validate())).toEqual(expect.arrayContaining(["reference_missing", "stage_evidence_missing"]));
+
+    const wrongKind = fixture();
+    wrongKind.omissionStage.payload.evidenceIds = [wrongKind.initialStage.id];
+    expect(codes(wrongKind.validate())).toEqual(
+      expect.arrayContaining(["reference_missing", "stage_evidence_missing"]),
+    );
+
+    const borrowed = fixture();
+    borrowed.omissionStage.payload.evidenceIds = [borrowed.initialEvidence.id];
+    const result = borrowed.validate();
+    expect(codes(result)).toContain("stage_evidence_missing");
+    if (!result.ok)
+      expect(result.errors).toContainEqual(
+        expect.objectContaining({
+          code: "stage_evidence_missing",
+          path: "final.omissionStageIds",
+        }),
+      );
+
+    const mixed = fixture();
+    mixed.omissionStage.payload.evidenceIds.push(mixed.initialEvidence.id);
+    expect(succeeds(mixed.validate()).final.axisCoverage).toEqual(mixed.final.axisCoverage);
   });
 
   test("malformed unknown inputs return errors instead of throwing or approving", () => {
@@ -550,6 +689,7 @@ describe("standalone native lineage validation", () => {
         message: "Native failure",
       });
       const replacement = f.worker("replacement");
+      replacement.replayOfFailedSubagentId = failed.agentId;
       replacement.evidenceSequences.push(99);
       f.lineage.replacements.push({ failedSubagentId: failed.agentId, replacementSubagentId: replacement.agentId });
       return { ...f, failed, replacement };
@@ -622,19 +762,21 @@ describe("required initial and omission work", () => {
     f.snapshot.scope.push("storage-error-path");
     f.worker("initial-storage");
     f.worker("sweep-storage");
+    const initialEvidence = f.evidence("initial-storage", "storage-initial-source");
     const initial = f.emit("initial-storage", {
       version: 1,
       kind: "stage",
       stage: "initial",
       scope: ["storage-error-path"],
-      evidenceIds: [f.initialEvidence.id],
+      evidenceIds: [initialEvidence.id],
     });
+    const omissionEvidence = f.evidence("sweep-storage", "storage-omission-source");
     const sweep = f.emit("sweep-storage", {
       version: 1,
       kind: "stage",
       stage: "omission",
       scope: [...f.snapshot.scope],
-      evidenceIds: [f.omissionEvidence.id],
+      evidenceIds: [omissionEvidence.id],
     });
     f.final.initialStageIds.push(initial.id);
     f.final.omissionStageIds = [sweep.id];
@@ -1443,15 +1585,16 @@ describe("failed-attempt retention and replacement authority", () => {
       code: "invalid-output",
       message: "Native task failed after retaining candidates.",
     });
-    f.worker("replacement");
+    f.worker("replacement").replayOfFailedSubagentId = failed.agentId;
     f.lineage.replacements.push({ failedSubagentId: "initial", replacementSubagentId: "replacement" });
     const candidate = f.candidate("initial", "failed-attempt-candidate");
+    const replacementEvidence = f.evidence("replacement", "replacement-source");
     const replacementStage = f.emit("replacement", {
       version: 1,
       kind: "stage",
       stage: "initial",
       scope: [...f.snapshot.scope],
-      evidenceIds: [f.initialEvidence.id],
+      evidenceIds: [replacementEvidence.id],
     });
     const sweep = f.emit("sweep", {
       version: 1,

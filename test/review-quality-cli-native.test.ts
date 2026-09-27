@@ -198,9 +198,13 @@ test("standalone staged quality CLI seals and inspects a native baseline run thr
     const repositoryBefore = git(source, ["status", "--porcelain=v1"]);
     const pinnedPaths = [
       ...QUALITY_RUNTIME_SOURCE_FILES,
-      "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
-      "patches/@gajae-code%2Fai@0.16.0.patch",
+      "patches/@gajae-code%2Fcoding-agent@0.16.7.patch",
+      "patches/@gajae-code%2Fai@0.16.7.patch",
+      "node_modules/@gajae-code/coding-agent/src/index.ts",
+      "node_modules/@gajae-code/coding-agent/src/sdk/session.ts",
       "node_modules/@gajae-code/coding-agent/src/task/executor.ts",
+      "node_modules/@gajae-code/coding-agent/src/task/index.ts",
+      "node_modules/@gajae-code/coding-agent/src/task/types.ts",
       "node_modules/@gajae-code/coding-agent/src/tools/subagent.ts",
       "node_modules/@gajae-code/ai/src/providers/pi-native-client.ts",
     ];
@@ -612,6 +616,13 @@ test("standalone staged quality CLI seals and inspects a native baseline run thr
     expect(git(source, ["rev-parse", "HEAD"])).toBe(head);
     for (const [path, digest] of sourceBefore)
       expect(sha256Hex(await readFile(join(sourceRoot, path), "utf8"))).toBe(digest);
+    const receiptExport = process.env.PARANG_QUALITY_TEST_RECEIPT_OUTPUT;
+    if (receiptExport)
+      await writeFile(
+        receiptExport,
+        `${JSON.stringify({ receipt: output.receipt, recordKinds: retained.records.map((record) => record.kind) }, null, 2)}\n`,
+        { flag: "wx", mode: 0o600 },
+      );
   } finally {
     try {
       await server?.stop(true);

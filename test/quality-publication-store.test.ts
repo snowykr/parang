@@ -248,9 +248,30 @@ function fixture(
     mergeBaseSha,
     corpusDigest: snapshot.corpusDigest,
     verdict: "APPROVED",
+    summary:
+      "The producer changes preserve the guarded return path; independent inspection found no missing branch or blocking regression.",
+    verificationSummary: "Independent static inspection covered the guarded return path; no tests were executed.",
+    nonBlockingObservations: [],
     initialStageIds: [initial],
     omissionStageIds: [sweep],
     findings: [],
+    axisCoverage: {
+      A1: {
+        summary: "Both passes checked the guarded return behavior.",
+      },
+      A2: {
+        summary: "Both passes checked the producer's failure paths.",
+      },
+      A3: {
+        summary: "Both passes checked the producer's trust boundaries.",
+      },
+      A4: {
+        summary: "Both passes checked the producer's resource usage.",
+      },
+      A5: {
+        summary: "Both passes checked the producer's maintainability.",
+      },
+    },
     limitations: [],
   };
   const lineage: NativeLineageReceipt = {
@@ -345,6 +366,19 @@ for (const target of ["formal_review", "comment_review"] as const) {
   test(`quality source materializes exact ${target} bytes and confirms only its admitted owner`, () => {
     const f = fixture(target);
     const p = reserve(f);
+    expect(p.authority.body).not.toBe(f.sealed.body);
+    expect(p.authority.bodyDigest).toBe(sha256Hex(p.authority.body));
+    expect(f.sealed.body).toStartWith("## Verdict\n");
+    expect(f.sealed.body).toContain("## Reviewed snapshot");
+    const headings = p.authority.body.split("\n").filter((line) => line.startsWith("#"));
+    expect(headings).toEqual([
+      "# **Verdict**",
+      "## **Summary**",
+      "## **Findings / Required Changes**",
+      "## **CI / Verification**",
+      "## **Axis Coverage**",
+    ]);
+    expect(p.authority.body).not.toContain("## Reviewed snapshot");
     expect(f.repositories.materializePublicationIntentV2(p.input)).toEqual(p.action);
     const source = f.database.sqlite
       .query<{ source_json: string; body_digest: string; target: string }, [string]>(
@@ -406,6 +440,7 @@ test("quality publication rejects source, body, viewer and auxiliary identity dr
     { observedDescriptionDigest: "8".repeat(64) },
     { descriptionSnapshotKey: "different" },
     { body: `changed\n${publicationMarkerV2(p.authority.identity)}` },
+    { body: `${f.sealed.body}\n\n${publicationMarkerV2(p.authority.identity)}` },
     { sourceSealDigest: "9".repeat(64) },
     { sourceQualityRunId: "00000000-0000-4000-8000-000000000000" },
     { sourceAuthority: { ...p.authority, viewerLogin: "different" } },
@@ -443,6 +478,8 @@ test("permanent no-post quality results cannot be promoted by borrowing a produc
   const production = fixture();
   const p = publication(production);
   const noPost = fixture("formal_review", false);
+  expect(noPost.sealed.body).toStartWith("## Verdict\n");
+  expect(noPost.sealed.body).toContain("## Reviewed snapshot");
   expect(noPost.store.readPublicationAuthority(noPost.run.runId, noPost.sealed.digest)).toBeNull();
   const attempted = {
     ...p.authority,
@@ -634,7 +671,7 @@ test("publication worker rejects a changed authenticated viewer or target before
   }
 });
 
-test("publication worker sends the sealed COMMENT body on the review endpoint once", async () => {
+test("publication worker sends the derived public COMMENT body on the review endpoint once", async () => {
   const f = fixture("comment_review");
   const p = publication(f);
   const calls: string[][] = [];

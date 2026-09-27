@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import type { Stats } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { assertLiveReviewSources } from "./database.js";
 import { migrations } from "./schema.js";
 
 function sqliteString(value: string): string {
@@ -73,6 +74,8 @@ const triggers: Readonly<Record<string, readonly string[]>> = {
     "action_reservations_quality_no_issue_update",
     "action_reservations_v49_monotonic",
     "action_reservations_quality_require_source",
+    "action_reservations_v83_quality_insert",
+    "action_reservations_v83_quality_state",
   ],
   review_runs: [],
   review_jobs: [],
@@ -304,7 +307,9 @@ async function sanitizedCopy(database: Database, target: string): Promise<void> 
     let expectedTriggers: readonly TriggerDefinition[];
     try {
       clone.exec("PRAGMA journal_mode = DELETE");
+      assertLiveReviewSources(clone);
       expectedTriggers = sanitizePrivateQuality(clone);
+      assertLiveReviewSources(clone);
       await emptyPrivateFile(output);
       // A second compaction prevents deleted payload bytes surviving in output freelists or WAL.
       clone.exec(`VACUUM INTO ${sqliteString(output)}`);

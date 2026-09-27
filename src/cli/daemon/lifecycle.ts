@@ -70,8 +70,6 @@ export interface DaemonRuntime {
   ) => Promise<ReviewRequestCheck>;
   /** Stops active review commands before review-worker shutdown completes. */
   readonly stopReviewRuntime?: () => Promise<void>;
-  /** Evidence-gated predicate used by the periodic workspace janitor. */
-  readonly isWorktreeReclaimable?: (name: string) => boolean;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
     repository: RepositoryConfig,
@@ -89,7 +87,7 @@ export interface DaemonRuntime {
   readonly rateLimitGate?: RateLimitGate;
   readonly webhookDebounceMs?: number;
 }
-export type ControlPlaneRuntime = Omit<DaemonRuntime, "executeReview" | "stopReviewRuntime" | "isWorktreeReclaimable">;
+export type ControlPlaneRuntime = Omit<DaemonRuntime, "executeReview" | "stopReviewRuntime">;
 
 interface WebhookRefreshState {
   readonly pending: Map<

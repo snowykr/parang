@@ -336,12 +336,12 @@ function stagedFixture() {
   const patches = [
     {
       package: "@gajae-code/coding-agent",
-      path: "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
-      paths: ["src/task/executor.ts", "src/tools/subagent.ts"],
+      path: "patches/@gajae-code%2Fcoding-agent@0.16.7.patch",
+      paths: ["src/index.ts", "src/sdk/session.ts", "src/task/executor.ts", "src/task/index.ts", "src/task/types.ts", "src/tools/subagent.ts"],
     },
     {
       package: "@gajae-code/ai",
-      path: "patches/@gajae-code%2Fai@0.16.0.patch",
+      path: "patches/@gajae-code%2Fai@0.16.7.patch",
       paths: ["src/providers/pi-native-client.ts"],
     },
   ].map((patch) => {
@@ -357,7 +357,7 @@ function stagedFixture() {
     return {
       package: patch.package,
       path: patch.path,
-      version: "0.16.0",
+      version: "0.16.7",
       sha256: hash(text),
       sourceState: "original",
       targets,
@@ -366,7 +366,7 @@ function stagedFixture() {
   for (const name of ["@gajae-code/ai", "@gajae-code/coding-agent", "@gajae-code/agent-core"]) {
     file(
       `node_modules/${name}/package.json`,
-      JSON.stringify({ name, version: "0.16.0", exports: { ".": "./entry.ts", "./*": "./entry.ts" } }),
+      JSON.stringify({ name, version: "0.16.7", exports: { ".": "./entry.ts", "./*": "./entry.ts" } }),
     );
     file(`node_modules/${name}/entry.ts`, "export {};\n");
   }
@@ -422,6 +422,12 @@ function stagedFixture() {
 
 test("stage guard accepts a matching fixture and refuses source drift, output drift and unpatched SDK", () => {
   const good = stagedFixture();
+  for (const patch of good.manifest.patches) {
+    const sourcePatch = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", patch.path), "utf8");
+    const sourceTargets = [...sourcePatch.matchAll(/^diff --git a\/(\S+) b\/(\S+)$/gm)];
+    expect(sourceTargets.every((match) => match[1] === match[2])).toBeTrue();
+    expect(patch.targets.map((target) => target.path)).toEqual(sourceTargets.map((match) => match[1]!));
+  }
   expect(validateQualityRuntime(good.runtime).manifestDigest).toBe(
     sha256Hex(readFileSync(join(good.runtime, "runtime-manifest.json"), "utf8")),
   );
@@ -438,6 +444,30 @@ test("stage guard accepts a matching fixture and refuses source drift, output dr
     "before src/providers/pi-native-client.ts\n",
   );
   expect(() => validateQualityRuntime(unpatched.runtime)).toThrow("identity");
+});
+
+test("stage guard binds the SDK session patch target and rejects missing, duplicate or tampered identity", () => {
+  const path = "src/sdk/session.ts";
+  for (const change of ["missing", "duplicate", "before", "after", "digest", "unpatched"] as const) {
+    const fixture = stagedFixture();
+    const patch = fixture.manifest.patches.find((entry) => entry.package === "@gajae-code/coding-agent")!;
+    const target = patch.targets.find((entry) => entry.path === path)!;
+    expect(target).toBeDefined();
+    if (change === "missing") patch.targets = patch.targets.filter((entry) => entry.path !== path);
+    else if (change === "duplicate")
+      patch.targets = patch.targets.map((entry) => entry.path === "src/tools/subagent.ts" ? { ...target } : entry);
+    else if (change === "before") target.before = "0".repeat(40);
+    else if (change === "after") target.after = "0".repeat(40);
+    else if (change === "digest") target.outputSha256 = "0".repeat(64);
+    else write(join(fixture.runtime, "node_modules/@gajae-code/coding-agent", path), `before ${path}\n`);
+    write(join(fixture.runtime, "runtime-manifest.json"), JSON.stringify(fixture.manifest));
+    expect(() => validateQualityRuntime(fixture.runtime)).toThrow(
+      change === "missing" ? "Invalid staged SDK patch identity"
+        : change === "duplicate" ? "Missing patched SDK target"
+          : change === "unpatched" ? "identity"
+            : "Runtime SDK is unpatched or differs from the staged patch",
+    );
+  }
 });
 
 test("stage admission verifies transitive SDK bytes, modes, links and the entire inventory digest", () => {
@@ -580,6 +610,7 @@ test("host failure projection preserves native retry and replay-safety facts", (
     },
   };
   const result = safeReviewModelFailure(message);
+  expect((result as AssistantMessage & { errorCode?: string }).errorCode).toBe("provider_unavailable");
   expect(result.errorStatus).toBe(503);
   expect(result.transportFailure?.status).toBe(503);
   expect(result.transportFailure?.headers).toEqual({ "retry-after": "2" });
@@ -733,6 +764,12 @@ console.log(JSON.stringify({network, safe, state: await readdir(${JSON.stringify
   expect(readFileSync(modelsPath)).toEqual(before);
   expect(readFileSync(join(config, "models.db"), "utf8")).toBe("original adjacent cache sentinel");
   expect(readdirSync(config).sort()).toEqual(["models.db", "models.yml"]);
+});
+
+test("quality CLI delegates the model host close exclusively to the runner", () => {
+  const source = readFileSync(fileURLToPath(new URL("../src/cli/review-quality.ts", import.meta.url)), "utf8");
+  expect(source).toContain("closeModelHost: host.close");
+  expect(source).not.toContain("await host.close()");
 });
 
 test("production paths are rejected by directory identity rather than a database basename", async () => {

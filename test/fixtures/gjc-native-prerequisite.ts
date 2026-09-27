@@ -205,7 +205,6 @@ try {
     const toolDeclaration = {
       name: "prerequisite_evidence",
       path: "evidence.ts",
-      surface: "always-on",
       schema: {
         type: "object",
         properties: { claimedAgentId: { type: "string" }, evidence: { type: "string" } },

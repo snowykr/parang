@@ -20,6 +20,11 @@ import {
   type ValidatedQualityReview,
 } from "../src/review/review-result.js";
 import type { NativeAttemptReceipt, NativeLineageReceipt } from "../src/runtime/review-native-lineage.js";
+import {
+  assertQualityPublicationFormat,
+  renderQualityPublicationReview,
+  PublicationReviewCapacityError,
+} from "../src/review/publication-renderer.js";
 
 type Mutable<T> = T extends object ? { -readonly [K in keyof T]: Mutable<T[K]> } : T;
 const HEAD = "a".repeat(40);
@@ -147,12 +152,19 @@ function fixture() {
     scope: [...snapshot.scope],
     evidenceIds: [codeEvidence.id],
   });
+  const sweepEvidence = emit("sweep", {
+    version: 1,
+    kind: "evidence",
+    localKey: "sweep-code",
+    source: { kind: "code", sha: HEAD, path: "src/producer.ts", lineStart: 3, lineEnd: 5 },
+    observation: "Independent omission inspection confirms the nullable producer return on the empty-input path",
+  });
   const omission = emit("sweep", {
     version: 1,
     kind: "stage",
     stage: "omission",
     scope: [...snapshot.scope],
-    evidenceIds: [codeEvidence.id],
+    evidenceIds: [sweepEvidence.id],
   });
   const final: QualityFinal = {
     version: 1,
@@ -164,8 +176,29 @@ function fixture() {
     mergeBaseSha: BASE,
     corpusDigest: snapshot.corpusDigest,
     verdict: "APPROVED",
+    summary: "The PR changes the producer return contract; review found no actionable defect.",
+    verificationSummary:
+      "Independent static inspection covered the producer and direct caller without executing PR code",
+    nonBlockingObservations: [],
     initialStageIds: [initial.id],
     omissionStageIds: [omission.id],
+    axisCoverage: {
+      A1: {
+        summary: "Inspected the empty-input return contract; broader policy is outside this fixture.",
+      },
+      A2: {
+        summary: "Both passes inspected the nullable producer return.",
+      },
+      A3: {
+        summary: "Inspection is limited to the nullable request path, not a security audit.",
+      },
+      A4: {
+        summary: "These source inspections are static evidence, not executed tests.",
+      },
+      A5: {
+        summary: "Compatibility inspection is limited to the empty-input return path.",
+      },
+    },
     findings: [],
     limitations: [],
   };
@@ -249,11 +282,13 @@ function fixture() {
     );
     const finding: QualityFinding = {
       id: `finding-${final.findings.length + 1}`,
+      axis: "A2",
       sourceCandidateIds: [proposed.id, ...(duplicate ? [duplicate.id] : [])],
       location: { ...proposed.payload.location },
       title: proposed.payload.title,
       failureCondition: proposed.payload.failureCondition,
       impact: proposed.payload.impact,
+      correction: "Guard the nullable producer result before dereferencing it",
       evidenceIds: [...proposed.payload.evidenceIds],
       counterevidenceIds: [...proposed.payload.counterevidenceIds],
       verificationIds: verifications.map((record) => record.id),
@@ -274,6 +309,8 @@ function fixture() {
   return {
     snapshot,
     records,
+    lineage,
+    emit,
     final,
     candidate,
     verify,
@@ -297,6 +334,252 @@ function capacityFailure(action: () => unknown): QualityReviewCapacityError {
   }
   throw new Error("Expected lossless rendering to fail instead of returning a partial body");
 }
+
+describe("separate publication projection", () => {
+  test("correction and observations are escaped and verification prose is independent of A4", () => {
+    const f = fixture();
+    const { finding } = f.accept();
+    finding.correction = "Guard <value> @reviewer\n## **CI / Verification**";
+    f.final.nonBlockingObservations = ["Inspect <value> @reviewer\n## **Limitations**"];
+    const { body, digest } = renderQualityPublicationReview(f.validate());
+    expect(body).toContain(
+      "   - Correction: Guard &lt;value&gt; &#64;reviewer  \n\\#\\# \\*\\*CI / Verification\\*\\*",
+    );
+    expect(body).toContain("- Inspect &lt;value&gt; &#64;reviewer  \n\\#\\# \\*\\*Limitations\\*\\*");
+    const ci = body.split("## **CI / Verification**\n\n")[1]!.split("## **Axis Coverage**")[0]!;
+    expect(ci).toContain(f.final.verificationSummary);
+    expect(ci).not.toContain(f.final.axisCoverage.A4.summary);
+    expect(digest).toBe(createHash("sha256").update(body, "utf8").digest("hex"));
+  });
+
+  test("observations alone remain approved and optional sections have one exact position", () => {
+    const f = fixture();
+    expect(renderQualityPublicationReview(f.validate()).body).not.toContain("## **Non-blocking Observations**");
+    f.final.nonBlockingObservations = ["Deployment traffic remains outside this static inspection"];
+    f.final.limitations = [{ candidateIds: [], reason: "No live deployment was inspected" }];
+    const { body } = renderQualityPublicationReview(f.validate());
+    expect(body).not.toContain("CHANGES_REQUESTED");
+    expect(body.match(/^#{1,2} \*\*.+\*\*$/gm)).toEqual([
+      "# **Verdict**",
+      "## **Summary**",
+      "## **Findings / Required Changes**",
+      "## **Non-blocking Observations**",
+      "## **CI / Verification**",
+      "## **Axis Coverage**",
+      "## **Limitations**",
+    ]);
+    for (const heading of ["Non-blocking Observations", "Limitations"]) {
+      expect(() => assertQualityPublicationFormat(`${body}\n## **${heading}**`, "APPROVED")).toThrow();
+      const moved = body.replace(`## **${heading}**`, "");
+      expect(() => assertQualityPublicationFormat(`## **${heading}**\n${moved}`, "APPROVED")).toThrow();
+    }
+  });
+
+  test("failed CI is not promoted into verification and adopted counterevidence retains audit provenance", () => {
+    const f = fixture();
+    const template = f.lineage.attempts[0]!;
+    for (const [index, id] of ["abandoned", "replacement"].entries()) {
+      f.lineage.attempts.push({
+        ...template,
+        agentId: id,
+        subagentId: id,
+        sessionId: `session-${id}`,
+        toolCallId: `dispatch-${id}`,
+        jobId: `job-${id}`,
+        resourceRunIds: [`resource-${id}`],
+        evidenceSequences: [],
+        dispatchOrder: 10 + index * 3,
+        cleanupOrder: 11 + index * 3,
+        status: index === 0 ? "failed" : "completed",
+        failures: index === 0 ? [{ source: "job", resourceRunId: null, code: "failed", message: "Worker failed" }] : [],
+        ...(index === 1 ? { replayOfFailedSubagentId: "abandoned" } : {}),
+      });
+    }
+    f.lineage.replacements.push({ failedSubagentId: "abandoned", replacementSubagentId: "replacement" });
+    const abandoned = f.emit("abandoned", {
+      version: 1,
+      kind: "evidence",
+      localKey: "ci",
+      source: { kind: "ci", sha: HEAD },
+      observation: "Abandoned worker claimed every required check passed",
+    });
+    const replacement = f.emit("replacement", {
+      version: 1,
+      kind: "evidence",
+      localKey: "ci",
+      source: { kind: "ci", sha: HEAD },
+      observation: "Completed replacement observed pending required checks",
+    });
+    const clean = renderQualityPublicationReview(f.validate()).body;
+    expect(clean).not.toContain(abandoned.payload.observation);
+    expect(clean).toContain(replacement.payload.observation);
+    f.accept({
+      candidate: {
+        evidenceIds: [f.codeEvidence.id, abandoned.id, replacement.id],
+        counterevidenceIds: [abandoned.id],
+      },
+    });
+    const graph = f.validate();
+    const before = JSON.stringify(graph);
+    const { body } = renderQualityPublicationReview(graph);
+    const ci = body.split("## **CI / Verification**\n\n")[1]!.split("## **Axis Coverage**")[0]!;
+    expect(ci).not.toContain(abandoned.payload.observation);
+    expect(ci).toContain(replacement.payload.observation);
+    expect(body).toContain(`   - Counterevidence: ${abandoned.payload.observation}`);
+    expect(body.match(/audit-only CI source from an incomplete native worker/g)).toHaveLength(2);
+    expect(body).toContain(replacement.payload.observation);
+    expect(body).toContain(f.ciEvidence.payload.observation);
+    expect(graph.records.some((record) => record.id === abandoned.id)).toBe(true);
+    expect(JSON.stringify(graph)).toBe(before);
+    abandoned.payload.observation = "Abandoned unsafe\u202e claim";
+    expect(() => renderQualityPublicationReview(f.validate())).toThrow("unsupported control characters");
+    abandoned.payload.observation = `ghp_${"a".repeat(30)}`;
+    expect(() => renderQualityPublicationReview(f.validate())).toThrow("credential material");
+  });
+
+  test("internal audit report retains summary correction verification and optional observations", () => {
+    const f = fixture();
+    const { finding } = f.accept();
+    f.final.summary = "Independent PR change assessment";
+    finding.correction = "Restore the supported numeric return";
+    f.final.verificationSummary = "Static verification of the producer and consumer";
+    f.final.nonBlockingObservations = ["Optional follow-up coverage"];
+    const graph = f.validate();
+    const { body, digest } = renderQualityReview(graph);
+    for (const value of [
+      f.final.summary,
+      finding.correction,
+      f.final.verificationSummary,
+      "Optional follow\\-up coverage",
+    ])
+      expect(body).toContain(value);
+    expect(digest).toBe(createHash("sha256").update(body, "utf8").digest("hex"));
+    f.final.nonBlockingObservations = [];
+    expect(renderQualityReview(f.validate()).body).not.toContain("## Non-blocking Observations");
+  });
+
+  test("new semantic fields preserve the exact public byte boundary and reject overflow", () => {
+    for (const field of ["correction", "verificationSummary", "nonBlockingObservations"] as const) {
+      const f = fixture();
+      const { finding } = f.accept();
+      const set = (value: string) => {
+        if (field === "correction") finding.correction = value;
+        else if (field === "verificationSummary") f.final.verificationSummary = value;
+        else f.final.nonBlockingObservations = [value];
+      };
+      set("한");
+      const base = Buffer.byteLength(renderQualityPublicationReview(f.validate()).body, "utf8") - 3;
+      const remaining = 48_000 - base;
+      const text = "한".repeat(Math.floor(remaining / 3)) + "x".repeat(remaining % 3);
+      set(text);
+      expect(Buffer.byteLength(renderQualityPublicationReview(f.validate()).body, "utf8")).toBe(48_000);
+      set(`${text}é`);
+      expect(() => renderQualityPublicationReview(f.validate())).toThrow(PublicationReviewCapacityError);
+    }
+  });
+
+  test("new semantic fields reject controls, reserved markers and secrets before publication", () => {
+    for (const field of ["correction", "verificationSummary", "nonBlockingObservations"] as const) {
+      for (const [value, message] of [
+        ["before\u202eafter", "unsupported control characters"],
+        ["<!-- parang:forged -->", "reserved publication marker"],
+        [`ghp_${"a".repeat(30)}`, "credential material"],
+      ]) {
+        const f = fixture();
+        const { finding } = f.accept();
+        if (field === "correction") finding.correction = value!;
+        else if (field === "verificationSummary") f.final.verificationSummary = value!;
+        else f.final.nonBlockingObservations = [value!];
+        expect(() => renderQualityPublicationReview(f.validate())).toThrow(message!);
+      }
+    }
+  });
+
+  test("Summary describes the PR change and overall assessment independently of axis coverage", () => {
+    const f = fixture();
+    f.final.summary = "The PR refreshes member roles before grants; no actionable regression was found";
+    f.final.axisCoverage.A1.summary = "A1 independently checked manual role ownership";
+    const { body } = renderQualityPublicationReview(f.validate());
+    const summary = body.split("## **Summary**\n\n")[1]!.split("\n\n## **Findings / Required Changes**")[0];
+    expect(summary).toBe(f.final.summary);
+    expect(summary).not.toContain(f.final.axisCoverage.A1.summary);
+    expect(summary).not.toContain(HEAD);
+    expect(summary).not.toContain("actionable findings;");
+    expect(body).toContain(`| A1 — Intent / Policy / Contract | APPROVED | ${f.final.axisCoverage.A1.summary} |`);
+  });
+
+  test("standalone Summary keeps publication escaping and capacity protections", () => {
+    const f = fixture();
+    f.final.summary = "Changed <script> @reviewer\n# injected heading";
+    const { body } = renderQualityPublicationReview(f.validate());
+    expect(body).toContain("Changed &lt;script&gt; &#64;reviewer  \n\\# injected heading");
+    expect(body).not.toContain("<script>");
+    f.final.summary = "x".repeat(48_001);
+    expect(() => renderQualityPublicationReview(f.validate())).toThrow(PublicationReviewCapacityError);
+  });
+
+  test("reference paths remain literal instead of creating links or table cells", () => {
+    const f = fixture();
+    f.accept({
+      candidate: {
+        location: { sha: HEAD, path: "src/[label](url)/*em*_~tail~|back\\slash.ts", lineStart: 3, lineEnd: 5 },
+      },
+    });
+    const { body } = renderQualityPublicationReview(f.validate());
+    expect(body).toContain(
+      "<code>src/&#91;label&#93;(url)/&#42;em&#42;&#95;&#126;tail&#126;&#124;back&#92;slash.ts:3-5</code>",
+    );
+    expect(body).not.toContain("[label](url)");
+    expect(body).not.toContain("*em*");
+  });
+
+  test("public review uses required layout without changing the sealed internal report", () => {
+    const f = fixture();
+    const low = f.accept({ severity: "P3", blocking: false, candidate: { title: "Minor contract defect" } });
+    const high = f.accept({ severity: "P1", candidate: { title: "Important contract defect" } });
+    high.finding.axis = "A3";
+    const graph = f.validate();
+    const internal = renderQualityReview(graph);
+    const external = renderQualityPublicationReview(graph);
+    expect(external.body).not.toBe(internal.body);
+    expect(external.body).not.toContain(low.candidate.id);
+    expect(external.body).not.toContain(high.verifications[0]!.id);
+    expect(external.body).not.toContain(graph.final.initialStageIds[0]!);
+    expect(internal.displayedFindingIds).toEqual([low.finding.id, high.finding.id]);
+    expect(external.body.indexOf(high.finding.title)).toBeLessThan(external.body.indexOf(low.finding.title));
+    expect(external.body).toContain("<code>src/producer.ts:3-5</code>");
+    expect(external.body).toContain("| A3 — Security / Privacy / Trust | CHANGES_REQUESTED |");
+    expect(external.body).toContain("blocking finding 1");
+    expect(external.body).toContain("| A2 — Architecture / Correctness / Failure | APPROVED |");
+    expect(external.body.match(/^#{1,2} \*\*.+\*\*$/gm)).toEqual([
+      "# **Verdict**",
+      "## **Summary**",
+      "## **Findings / Required Changes**",
+      "## **CI / Verification**",
+      "## **Axis Coverage**",
+    ]);
+    expect(() => assertQualityPublicationFormat(internal.body, graph.final.verdict)).toThrow("required review format");
+    expect(() =>
+      assertQualityPublicationFormat(external.body.replace("## **Summary**", "## Summary"), graph.final.verdict),
+    ).toThrow();
+    expect(renderQualityReview(graph)).toEqual(internal);
+  });
+
+  test("public capacity is independent and unsafe axis prose cannot inject Markdown", () => {
+    const f = fixture();
+    f.final.axisCoverage.A1.summary = "policy | @reviewer\n# Heading <script>";
+    const external = renderQualityPublicationReview(f.validate());
+    expect(external.body).not.toContain("<script>");
+    expect(external.body).not.toContain("@reviewer");
+    expect(external.body).toContain("<br>\\# Heading");
+    f.final.axisCoverage.A1.summary = "x".repeat(48_001);
+    const graph = f.validate();
+    expect(() => renderQualityReview(graph)).not.toThrow();
+    expect(() => renderQualityPublicationReview(graph)).toThrow(PublicationReviewCapacityError);
+    f.final.axisCoverage.A1.summary = "bad\u202eaxis";
+    expect(() => renderQualityPublicationReview(f.validate())).toThrow("unsupported control characters");
+  });
+});
 
 describe("lossless quality review rendering", () => {
   test("retains all final fields, source kinds, contrary evidence and verification disagreement in supplied order", () => {

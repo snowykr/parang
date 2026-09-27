@@ -3024,6 +3024,61 @@ test("manual authority survives claiming without a reviewer-assignment row", () 
   }
 });
 
+test("CI rediscovery does not rewrite a running job's production admission identity", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, reviewConfigId: reviewIdentity.reviewConfigId });
+    const headSha = "a".repeat(40);
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, true, "a".repeat(64));
+    const job = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headSha,
+      { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (!job) throw new Error("manual review was not queued");
+    const claim = repositories.claimNextReviewJob();
+    if (!claim?.claimToken) throw new Error("manual review was not claimed");
+    const before = database.sqlite
+      .query("SELECT ci_snapshot_id, ci_fingerprint, evidence_epoch, claim_token FROM review_jobs WHERE id = ?")
+      .get(job.id);
+    expect(before).toMatchObject({ claim_token: claim.claimToken });
+
+    const rediscovered = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      reviewIdentity,
+      true,
+      false,
+      0,
+      "b".repeat(64),
+    );
+    expect(rediscovered).toMatchObject({ id: job.id, state: "RUNNING", ciFingerprint: claim.ciFingerprint });
+    expect(
+      database.sqlite
+        .query("SELECT ci_snapshot_id, ci_fingerprint, evidence_epoch, claim_token FROM review_jobs WHERE id = ?")
+        .get(job.id),
+    ).toEqual(before);
+    expect(database.sqlite.query("SELECT ci_fingerprint FROM review_runs WHERE id = ?").get(claim.claimToken)).toEqual({
+      ci_fingerprint: claim.ciFingerprint,
+    });
+    expect(
+      database.sqlite.query("SELECT authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({ authorization_fingerprint: "b".repeat(64) });
+    expect(repositories.hasLiveReviewClaim(job.id, claim.claimToken)).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
 test("idle claims and heartbeats release the WAL writer with accumulated CI history", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-storage-claim-lock-"));
   const path = join(root, "state.sqlite");

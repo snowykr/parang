@@ -257,9 +257,20 @@ function seal(f: ReturnType<typeof fixture>, production = true) {
     mergeBaseSha: merge,
     corpusDigest: snapshot.corpusDigest,
     verdict: "APPROVED",
+    summary:
+      "The service changes retain an empty-input return that both callers guard before dereferencing; no blocking caller regression was found.",
+    verificationSummary: "Independent static inspection confirmed both caller guards; no PR code was executed.",
+    nonBlockingObservations: [],
     initialStageIds: [initialStage],
     omissionStageIds: [sweepStage],
     findings: [],
+    axisCoverage: {
+      A1: { summary: "Both passes checked the empty-input contract." },
+      A2: { summary: "Both passes checked callers' failure handling." },
+      A3: { summary: "Both passes checked callers' trust boundaries." },
+      A4: { summary: "Both passes checked callers' resource usage." },
+      A5: { summary: "Both passes checked guard maintainability." },
+    },
     limitations: [],
   };
   const payload = { permit, result };
@@ -315,8 +326,6 @@ test("initial production admission derives exact immutable publisher authority a
     qualityRunId: s.run.runId,
     sealDigest: s.sealed.digest,
     snapshotDigest: s.run.snapshotDigest,
-    body: s.sealed.body,
-    bodyDigest: s.sealed.bodyDigest,
     publicationTarget: "formal_review",
     viewerLogin: "review-bot",
     owner: { jobId: f.admission.jobId, jobClaimToken: f.admission.jobClaimToken, jobEpoch: f.admission.evidenceEpoch },
@@ -335,6 +344,19 @@ test("initial production admission derives exact immutable publisher authority a
       ...f.admission.description,
     },
   });
+  if (!authority) throw new Error("Expected production publication authority");
+  expect(authority.body).not.toBe(s.sealed.body);
+  expect(authority.bodyDigest).toBe(sha256Hex(authority.body));
+  expect(s.sealed.body).toStartWith("## Verdict\n");
+  expect(s.sealed.body).toContain("## Reviewed snapshot");
+  expect(authority.body.split("\n").filter((line) => line.startsWith("#"))).toEqual([
+    "# **Verdict**",
+    "## **Summary**",
+    "## **Findings / Required Changes**",
+    "## **CI / Verification**",
+    "## **Axis Coverage**",
+  ]);
+  expect(authority.body).not.toContain("## Reviewed snapshot");
   expect(authority?.body).not.toContain("<!-- parang:");
   expect(Object.isFrozen(authority?.identity)).toBe(true);
   expect(s.run.startedAt).toBe(start);
@@ -347,6 +369,8 @@ test("initial production admission derives exact immutable publisher authority a
 test("evaluation seals cannot be promoted, including post-create SQL admission attachment", () => {
   const f = fixture();
   const s = seal(f, false);
+  expect(s.sealed.body).toStartWith("## Verdict\n");
+  expect(s.sealed.body).toContain("## Reviewed snapshot");
   expect(f.store.readPublicationAuthority(s.run.runId, s.sealed.digest)).toBeNull();
   expect(() =>
     f.db.sqlite

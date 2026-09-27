@@ -331,7 +331,13 @@ for (const mode of ["baseline", "improved"] as const) {
   });
 }
 
-test("improved final finding secrets are omitted even when the semantic envelope is well-shaped", () => {
+test.each([
+  "impact",
+  "correction",
+  "summary",
+  "verificationSummary",
+  "nonBlockingObservations",
+] as const)("improved final %s secrets are omitted even when the semantic envelope is well-shaped", (field) => {
   const f = fixture("improved");
   f.store.appendRecord(wire(f.run.runId, evidence()));
   const permit = f.store.issueAttempt(f.run.runId, "initial");
@@ -345,17 +351,29 @@ test("improved final finding secrets are omitted even when the semantic envelope
     mergeBaseSha: snapshot.mergeBaseSha,
     corpusDigest: snapshot.corpusDigest,
     verdict: "CHANGES_REQUESTED",
+    summary: "The changed source exposes a credential and must be corrected.",
+    verificationSummary: "Static source inspection confirmed the exposed credential; PR code was not executed.",
+    nonBlockingObservations: ["Additional credential scanning can be considered separately."],
     initialStageIds: ["initial"],
     omissionStageIds: ["omission"],
+    axisCoverage: {
+      A1: { summary: "Inspected the source confidentiality contract." },
+      A2: { summary: "Inspected the reachable exposure path." },
+      A3: { summary: "Confirmed credential exposure in the changed source." },
+      A4: { summary: "Static verification only; no test execution claimed." },
+      A5: { summary: "Inspected the source's consumers." },
+    },
     limitations: [],
     findings: [
       {
         id: "finding",
+        axis: "A3",
         sourceCandidateIds: ["candidate"],
         location: { sha: snapshot.headSha, path: "src/producer.ts", lineStart: 3, lineEnd: 5 },
         title: "Credential-bearing source",
         failureCondition: "A source leaks a credential",
-        impact: github,
+        impact: "A credential escapes through source publication.",
+        correction: "Remove the embedded credential and load it from the authorized secret source.",
         evidenceIds: ["evidence"],
         counterevidenceIds: [],
         verificationIds: ["verification"],
@@ -366,11 +384,20 @@ test("improved final finding secrets are omitted even when the semantic envelope
       },
     ],
   };
+  let path: string;
+  if (field === "impact" || field === "correction") {
+    result.findings[0]![field] = github;
+    path = `$.payload.result.findings[0].${field}`;
+  } else if (field === "nonBlockingObservations") {
+    result.nonBlockingObservations[0] = github;
+    path = "$.payload.result.nonBlockingObservations[0]";
+  } else {
+    result[field] = github;
+    path = `$.payload.result.${field}`;
+  }
   const record = wire(f.run.runId, { permit, result }, "final", 2);
   expect(() => f.store.appendRecord(record)).toThrow(UnsafeReviewSecretError);
-  expect(f.store.getRecords(f.run.runId).secretOmissions[0]?.omissions[0]?.path).toBe(
-    "$.payload.result.findings[0].impact",
-  );
+  expect(f.store.getRecords(f.run.runId).secretOmissions[0]?.omissions[0]?.path).toBe(path);
   expect(f.store.getResult(f.run.runId)).toBeNull();
   expect(privateExport(f)).not.toContain(github);
 });

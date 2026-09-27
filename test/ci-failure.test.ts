@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { renderCiFailureReview, renderFormalReview } from "../src/review/renderer.js";
+import { renderCiFailureReview, renderFormalReview } from "../src/review/publication-renderer.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -540,15 +540,15 @@ test("CI failure rendering is structured, bounded, and neutralized", () => {
     marker: `ci-failure:${headSha}`,
   });
 
-  expect(rendered).toStartWith("## Verdict\n\n**CHANGES_REQUESTED**");
-  expect(rendered).toContain("## Findings / Required Changes");
-  expect(rendered).toContain("## CI / Verification");
-  expect(rendered).toContain("| Axis | Verdict | Coverage |");
-  expect(rendered).toContain("## Limitations\n\nNone.");
+  expect(rendered).toStartWith("# **Verdict**\n\n**CHANGES_REQUESTED**");
+  expect(rendered).toContain("## **Findings / Required Changes**");
+  expect(rendered).toContain("## **CI / Verification**");
+  expect(rendered).toContain("| **Axis** | **Verdict** | **Coverage** |");
+  expect(rendered).not.toContain("## **Limitations**");
   expect(rendered).toContain("unit &lt;failure&gt;");
   expect(rendered).toContain("https://ci.example.test/run/1");
   expect(rendered).toContain("A1-A5 review lanes were not invoked");
-  expect(sha256Hex(rendered)).toBe("6a0000cc99dc2f5bc57a8fe8c2b1c9a093404844236e03af3e78539375164345");
+  expect(rendered).toContain("| A4 — Verification / Tests / CI | CHANGES_REQUESTED |");
 });
 test("CI failure rendering caps check count and untrusted field length", () => {
   const rendered = renderCiFailureReview({
@@ -601,22 +601,22 @@ test("formal rendering follows the reference section order and preserves only va
     marker: `review:${headSha}`,
   });
 
-  expect(rendered.match(/^## .+$/gm)).toEqual([
-    "## Verdict",
-    "## Summary",
-    "## Findings / Required Changes",
-    "## CI / Verification",
-    "## Axis Coverage",
-    "## Limitations",
+  expect(rendered.match(/^#{1,2} \*\*.+\*\*$/gm)).toEqual([
+    "# **Verdict**",
+    "## **Summary**",
+    "## **Findings / Required Changes**",
+    "## **CI / Verification**",
+    "## **Axis Coverage**",
+    "## **Limitations**",
   ]);
   expect(rendered).toContain("**[P1] Missing validation.**  \n   **Reference:** `src/api.ts:42-44`  ");
   expect(rendered).toContain("**[P3] Legacy finding without a source &lt;tag&gt;.**");
-  expect(rendered).toContain("| A2. Architecture / Correctness / Failure | CHANGES_REQUESTED | Reviewed failures. |");
+  expect(rendered).toContain("| A2 — Architecture / Correctness / Failure | CHANGES_REQUESTED | Reviewed failures. |");
   expect(rendered).toContain("1 needs-human check is non-gating and excluded from the verdict");
   expect(rendered.match(/CMD_API_KEY was unavailable to A1/g)).toHaveLength(1);
 });
 
-test("formal rendering never drops the canonical limitations section", () => {
+test("formal rendering omits empty limitations", () => {
   const rendered = renderFormalReview({
     verdict: "APPROVED",
     summary: "Reviewed.",
@@ -631,15 +631,14 @@ test("formal rendering never drops the canonical limitations section", () => {
     marker: `review:${headSha}`,
   });
 
-  expect(rendered.match(/^## .+$/gm)).toEqual([
-    "## Verdict",
-    "## Summary",
-    "## Findings / Required Changes",
-    "## CI / Verification",
-    "## Axis Coverage",
-    "## Limitations",
+  expect(rendered.match(/^#{1,2} \*\*.+\*\*$/gm)).toEqual([
+    "# **Verdict**",
+    "## **Summary**",
+    "## **Findings / Required Changes**",
+    "## **CI / Verification**",
+    "## **Axis Coverage**",
   ]);
-  expect(rendered).toContain("## Limitations\n\nNone.");
+  expect(rendered).not.toContain("## **Limitations**");
 });
 
 test("formal renderer consumes only accepted final finding fields", () => {

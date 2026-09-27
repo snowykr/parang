@@ -25,12 +25,12 @@ import { fileURLToPath } from "node:url";
 const packagePatches = [
   {
     name: "@gajae-code/coding-agent",
-    patch: "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
-    targets: ["src/task/executor.ts", "src/tools/subagent.ts", "src/sdk/session.ts"],
+    patch: "patches/@gajae-code%2Fcoding-agent@0.16.7.patch",
+    targets: ["src/index.ts", "src/sdk/session.ts", "src/task/executor.ts", "src/task/index.ts", "src/task/types.ts", "src/tools/subagent.ts"],
   },
   {
     name: "@gajae-code/ai",
-    patch: "patches/@gajae-code%2Fai@0.16.0.patch",
+    patch: "patches/@gajae-code%2Fai@0.16.7.patch",
     targets: ["src/providers/pi-native-client.ts"],
   },
 ] as const;
@@ -85,7 +85,7 @@ interface PatchTarget {
 
 interface PatchEvidence {
   package: string;
-  version: "0.16.0";
+  version: "0.16.7";
   path: string;
   sha256: string;
   sourceState: "original" | "patched";
@@ -156,17 +156,17 @@ function validateManifest(source: string): void {
   if (manifest.name !== "parang") throw new Error("Expected the parang source package");
   const dependencies = record(manifest.dependencies, "dependencies");
   const patches = record(manifest.patchedDependencies, "patchedDependencies");
-  const expectedKeys = packagePatches.map((entry) => `${entry.name}@0.16.0`);
+  const expectedKeys = packagePatches.map((entry) => `${entry.name}@0.16.7`);
   if (Object.keys(patches).length !== expectedKeys.length || Object.keys(patches).some((key) => !expectedKeys.includes(key))) {
     throw new Error("Unexpected patchedDependencies keys");
   }
   for (const entry of packagePatches) {
-    if (dependencies[entry.name] !== "0.16.0") throw new Error(`Expected ${entry.name} version 0.16.0`);
-    if (patches[`${entry.name}@0.16.0`] !== entry.patch) throw new Error(`Unexpected patch path for ${entry.name}`);
+    if (dependencies[entry.name] !== "0.16.7") throw new Error(`Expected ${entry.name} version 0.16.7`);
+    if (patches[`${entry.name}@0.16.7`] !== entry.patch) throw new Error(`Unexpected patch path for ${entry.name}`);
     const packagePath = `node_modules/${entry.name}/package.json`;
     regularSourceFile(source, packagePath);
     const installed = readManifest(join(source, packagePath));
-    if (installed.name !== entry.name || installed.version !== "0.16.0") {
+    if (installed.name !== entry.name || installed.version !== "0.16.7") {
       throw new Error(`Unexpected installed package identity: ${entry.name}`);
     }
   }
@@ -474,7 +474,7 @@ export function verifyReviewWorkerRuntime(runtimePath: string) {
     const patch = matching[0]!;
     const text = readFileSync(join(runtime, expected.patch), "utf8");
     const targets = patchTargets(text, expected.targets);
-    if (patch.path !== expected.patch || patch.version !== "0.16.0" || patch.sha256 !== sha256(text) ||
+    if (patch.path !== expected.patch || patch.version !== "0.16.7" || patch.sha256 !== sha256(text) ||
       (patch.sourceState !== "original" && patch.sourceState !== "patched") ||
       !Array.isArray(patch.targets) || patch.targets.length !== targets.length ||
       sourceState(runtime, expected.name, targets) !== "patched") {
@@ -588,7 +588,7 @@ export function stageReviewTestRuntime(sourcePath = fileURLToPath(new URL("..", 
         return { ...target, sourceSha256: file.sourceSha256, outputSha256: file.outputSha256 };
       });
       patches.push({
-        package: entry.name, version: "0.16.0", path: entry.patch, sha256: entry.sha256,
+        package: entry.name, version: "0.16.7", path: entry.patch, sha256: entry.sha256,
         sourceState: entry.sourceState, targets,
       });
     }

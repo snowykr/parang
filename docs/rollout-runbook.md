@@ -238,6 +238,17 @@ evidence, rejected results, or failed cleanup produce no sealed publishable resu
 Deadline expiry and worker shutdown do not automatically replay model analysis.
 An eligible later operator Retry admits a separate run and preserves the failure.
 
+Within an active run, the native session may recover an SDK-proven child runtime
+limit through the existing exact-contract replay protocol. The host requires a
+runtime-limit event bound to the immutable allocation, child session and resource
+run, followed by actual terminal settlement and cleanup; an aborted message or
+elapsed time is not authority. User/root cancellation and the overall deadline
+remain terminal. Each replay chain permits at most two replacement attempts;
+the separate three-response replay-argument correction budget does not reset it.
+Partial evidence and failed attempts remain in the ledger, and the replacement
+must independently complete its required work. The child runtime limit remains
+ten minutes; replay does not extend the original review deadline.
+
 Initial production admission binds the original job/claim and evidence epoch,
 exact snapshot, request authority, description, policy/CI, authenticated viewer,
 publication mode, selected profile and role mappings, prompt, and verified
@@ -413,7 +424,13 @@ completion boundary. The improved mode requires initial scope coverage, a
 separate omission sweep, and candidate-version-bound independent verification.
 
 Host-issued permits retain rejected submissions and allow at most two
-meaning-preserving format repairs. New native inspection can produce explicit
+meaning-preserving format repairs. A mistyped unknown attempt ID can enter this
+rejection-and-repair path only when all other permit fields match the current
+unconsumed host permit and native root/basis binding remains valid. The raw final
+is never corrected or accepted automatically: the session must request a fresh
+format-repair permit and resubmit the unchanged result. Known stale/cross-run
+IDs and additional binding drift do not qualify for this recovery.
+New native inspection can produce explicit
 append-only disposition revisions without resetting the original 60-minute
 deadline. Citation rejection is not approval; missing work or failed cleanup
 produces no sealed result. Successful no-post results retain the exact rendered

@@ -15,8 +15,14 @@ import {
 } from "../src/review/review-publication-authority.js";
 import { createProductionReviewWorkerRuntime, type ProductionRuntimeOptions } from "../src/runtime/production.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
+import { controllerWorktreeMarker } from "../src/runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import type { QualityTestReviewInput, QualityTestReviewOutput } from "../src/runtime/quality-test-runner.js";
+import type {
+  AuthorizedControllerWorktreeReclaim,
+  ControllerWorktreeCustodyIdentity,
+  ControllerWorktreeCustodyState,
+} from "../src/storage/controller-worktree-custody.js";
 import type { ReviewQualityStore } from "../src/storage/review-quality-store.js";
 import { assertReviewCompletion } from "../src/storage/repository-types.js";
 import {
@@ -38,7 +44,34 @@ const runtimeDigest = "d".repeat(64),
   snapshotDigest = "f".repeat(64);
 const runId = "22222222-2222-4222-8222-222222222222";
 const requestEpoch = "2026-09-01T00:00:00.000Z";
-const body = "## Verdict\n\n**CHANGES_REQUESTED**\n\nRetain the complete sealed finding.\n";
+const body = `# **Verdict**
+
+**CHANGES_REQUESTED**
+
+## **Summary**
+
+The host fixture review identified one blocking contract violation.
+
+## **Findings / Required Changes**
+
+1. **[P1] Preserve the complete finding** — src/review.ts:1
+   - Failure: Publication drops the required finding details.
+   - Required change: Retain the complete sealed finding.
+
+## **CI / Verification**
+
+- Host orchestration fixture only; no PR code was executed.
+
+## **Axis Coverage**
+
+| **Axis** | **Verdict** | **Coverage** |
+|---|---|---|
+| A1 — Intent / Policy / Contract | CHANGES_REQUESTED | Publication contract requires finding 1. |
+| A2 — Architecture / Correctness / Failure | APPROVED | No additional correctness findings. |
+| A3 — Security / Privacy / Trust | APPROVED | No additional trust findings. |
+| A4 — Verification / Tests / CI | APPROVED | Host orchestration evidence reviewed. |
+| A5 — Context / Compatibility / Platform | APPROVED | No additional compatibility findings. |
+`;
 const configured = {
   id: "quality-production",
   provider: "github" as const,
@@ -159,6 +192,112 @@ async function exercise(scenario: Scenario): Promise<void> {
   let passedInput: QualityTestReviewInput | undefined;
   let durableState: PublicationActionStateV2 | undefined;
   const commands: CommandRequest[] = [];
+  const checkoutName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${Date.parse(job.requestedAt)}`;
+  const expectedCustody: ControllerWorktreeCustodyIdentity = {
+    workspaceRoot: directory,
+    checkoutName,
+    jobId: job.id,
+    repositoryId: repository.id,
+    pullRequestNumber: job.pullRequestNumber,
+    headSha: head,
+    baseSha: base,
+    markerDigest: controllerWorktreeMarker({ workspaceRoot: directory, checkoutName, headSha: head, baseSha: base })
+      .digest,
+    claimToken: job.claimToken!,
+    evidenceEpoch: job.evidenceEpoch!,
+  };
+  let custodyState: ControllerWorktreeCustodyState | undefined;
+  let cleanupAuthority: AuthorizedControllerWorktreeReclaim | undefined;
+  const custodyEvents: string[] = [];
+  const assertCustodyIdentity = (identity: ControllerWorktreeCustodyIdentity) => {
+    expect(identity).toEqual(expectedCustody);
+    expect(job.state).toBe("RUNNING");
+  };
+  const assertReapingIdentity = (workspaceRoot: string, name: string, quarantineName: string) => {
+    if (!cleanupAuthority) throw new Error("Expected issued reaping authority");
+    expect({ workspaceRoot, name, quarantineName }).toEqual({
+      workspaceRoot: directory,
+      name: checkoutName,
+      quarantineName: cleanupAuthority.quarantineName,
+    });
+    expect(custodyState).toBe("REAPING");
+  };
+  const controllerWorktrees = {
+    reserve(identity: ControllerWorktreeCustodyIdentity) {
+      assertCustodyIdentity(identity);
+      expect(custodyState).toBeUndefined();
+      custodyState = "RESERVED";
+      custodyEvents.push("reserve");
+      return "new" as const;
+    },
+    beginMaterialization(identity: ControllerWorktreeCustodyIdentity) {
+      assertCustodyIdentity(identity);
+      expect(custodyState).toBe("RESERVED");
+      custodyState = "MATERIALIZING";
+      custodyEvents.push("beginMaterialization");
+      return true;
+    },
+    markMaterialized(identity: ControllerWorktreeCustodyIdentity) {
+      assertCustodyIdentity(identity);
+      expect(custodyState).toBe("MATERIALIZING");
+      custodyState = "MATERIALIZED";
+      custodyEvents.push("markMaterialized");
+      return true;
+    },
+    claimOwnerCleanup(identity: ControllerWorktreeCustodyIdentity) {
+      assertCustodyIdentity(identity);
+      expect(custodyState).toBe("MATERIALIZED");
+      const authority = {
+        workspaceRoot: directory,
+        checkoutName,
+        quarantineName: `.reaping-${checkoutName}-11111111-1111-4111-8111-111111111111`,
+        headSha: head,
+        baseSha: base,
+        markerDigest: expectedCustody.markerDigest,
+      };
+      cleanupAuthority = authority;
+      custodyState = "REAPING";
+      custodyEvents.push("claimOwnerCleanup");
+      return authority;
+    },
+    markReclaimed(workspaceRoot: string, name: string, quarantineName: string) {
+      assertReapingIdentity(workspaceRoot, name, quarantineName);
+      expect(worktreeCloses).toBe(1);
+      custodyState = "RECLAIMED";
+      custodyEvents.push("markReclaimed");
+      return true;
+    },
+    markPreserved(workspaceRoot: string, name: string, quarantineName: string) {
+      assertReapingIdentity(workspaceRoot, name, quarantineName);
+      custodyState = "PRESERVED";
+      custodyEvents.push("markPreserved");
+      return true;
+    },
+    preserveOccupied(identity: ControllerWorktreeCustodyIdentity) {
+      assertCustodyIdentity(identity);
+      if (!custodyState) throw new Error("Expected reserved or materializing custody");
+      expect(["RESERVED", "MATERIALIZING"]).toContain(custodyState);
+      custodyState = "PRESERVED";
+      custodyEvents.push("preserveOccupied");
+      return true;
+    },
+    markMaterializationFailed(identity: ControllerWorktreeCustodyIdentity, occupied: boolean) {
+      assertCustodyIdentity(identity);
+      expect(custodyState).toBe("MATERIALIZING");
+      custodyState = occupied ? "QUARANTINED" : "NEVER_MATERIALIZED";
+      custodyEvents.push("markMaterializationFailed");
+      return true;
+    },
+    preserveIncomplete(workspaceRoot: string, name: string) {
+      expect(workspaceRoot).toBe(directory);
+      expect(name).toBe(checkoutName);
+      if (!custodyState) throw new Error("Expected incomplete custody");
+      expect(["MATERIALIZING", "QUARANTINED", "NEVER_MATERIALIZED"]).toContain(custodyState);
+      custodyState = "PRESERVED";
+      custodyEvents.push("preserveIncomplete");
+      return true;
+    },
+  };
   const qualityStore = {
     readProductionAdmission: () => admission ?? null,
     readPublicationAuthority(id: string, digest: string) {
@@ -168,6 +307,7 @@ async function exercise(scenario: Scenario): Promise<void> {
     },
   } as unknown as ReviewQualityStore;
   const repositories = {
+    controllerWorktrees,
     recordGitHubIdentity() {},
     getEnabledRepository: () => repository,
     getQualityReviewStore: () => qualityStore,
@@ -255,9 +395,26 @@ async function exercise(scenario: Scenario): Promise<void> {
     gateway,
     createWorktree: async (input) => {
       expect(input.credential.token).toBe("HOST_PUBLISHER_SECRET");
+      expect(input).toMatchObject({
+        workspaceRoot: directory,
+        repository: { owner: repository.owner, name: repository.name },
+        pullRequestNumber: job.pullRequestNumber,
+        generation: Date.parse(job.requestedAt),
+        headSha: head,
+        baseSha: base,
+      });
+      expect(custodyState).toBe("MATERIALIZING");
       return {
-        path: join(directory, "worktree"),
+        path: join(directory, checkoutName),
         cleanup: async () => {
+          expect(custodyState).toBe("REAPING");
+          expect(cleanupAuthority).toMatchObject({
+            workspaceRoot: directory,
+            checkoutName,
+            headSha: head,
+            baseSha: base,
+            markerDigest: expectedCustody.markerDigest,
+          });
           worktreeCloses++;
         },
       };
@@ -265,6 +422,8 @@ async function exercise(scenario: Scenario): Promise<void> {
     createFrozenCorpus: async (input) => {
       corpusSignal = input.signal;
       corpusDeadline = input.deadlineMs;
+      expect(input.sourceRepository).toBe(join(directory, checkoutName));
+      expect(custodyState).toBe("MATERIALIZED");
       expect(input.signal).toBeDefined();
       expect(input.deadlineMs).toBe(startedAt + 60 * 60_000);
       expect(input).toMatchObject({
@@ -442,6 +601,8 @@ async function exercise(scenario: Scenario): Promise<void> {
       runner: async (request) => {
         commands.push(request);
         expect(request.command).toBe("/usr/bin/git");
+        expect(request.cwd).toBe(join(directory, checkoutName));
+        expect(custodyState).toBe("MATERIALIZED");
         expect(request.deadlineMs).toBe(startedAt + 60 * 60_000);
         expect(request.env).not.toHaveProperty("GH_TOKEN");
         expect(JSON.stringify(request.env)).not.toContain("HOST_PUBLISHER_SECRET");
@@ -458,6 +619,10 @@ async function exercise(scenario: Scenario): Promise<void> {
     const early = ["missing_runtime", "expired", "coherent_base", "coherent_draft", "assignment_ci_running"].includes(
       scenario,
     );
+    expect(custodyEvents).toEqual(
+      early ? [] : ["reserve", "beginMaterialization", "markMaterialized", "claimOwnerCleanup", "markReclaimed"],
+    );
+    expect(custodyState).toBe(early ? undefined : "RECLAIMED");
     expect(qualityCalls).toBe(early ? 0 : 1);
     expect(output.completion?.retry).toBe(
       ["deferred", "deferred_without_intent", "ambiguous", "throw_fenced"].includes(scenario)
@@ -501,14 +666,14 @@ async function exercise(scenario: Scenario): Promise<void> {
     } else {
       if (scenario === "manual_ci_changed") expect(output.completion?.kind).toBe("stale_request");
       else {
-      expect(output.verdict).toBe("CHANGES_REQUESTED");
-      expect(output.completion?.kind).toBe("completed_publication");
-      expect(admission?.publicationTarget).toBe(
-        scenario === "self" || scenario === "not_requested" ? "comment_review" : "formal_review",
-      );
-      expect(admission?.commentReason).toBe(
-        scenario === "self" ? "self_authored" : scenario === "not_requested" ? "not_requested" : undefined,
-      );
+        expect(output.verdict).toBe("CHANGES_REQUESTED");
+        expect(output.completion?.kind).toBe("completed_publication");
+        expect(admission?.publicationTarget).toBe(
+          scenario === "self" || scenario === "not_requested" ? "comment_review" : "formal_review",
+        );
+        expect(admission?.commentReason).toBe(
+          scenario === "self" ? "self_authored" : scenario === "not_requested" ? "not_requested" : undefined,
+        );
       }
     }
     if (passedInput) {

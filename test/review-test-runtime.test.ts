@@ -29,12 +29,12 @@ const scriptPath = fileURLToPath(new URL("../scripts/stage-review-test-runtime.t
 const specifications = [
   {
     name: "@gajae-code/coding-agent",
-    patch: "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
-    targets: ["src/task/executor.ts", "src/tools/subagent.ts"],
+    patch: "patches/@gajae-code%2Fcoding-agent@0.16.7.patch",
+    targets: ["src/index.ts", "src/sdk/session.ts", "src/task/executor.ts", "src/task/index.ts", "src/task/types.ts", "src/tools/subagent.ts"],
   },
   {
     name: "@gajae-code/ai",
-    patch: "patches/@gajae-code%2Fai@0.16.0.patch",
+    patch: "patches/@gajae-code%2Fai@0.16.7.patch",
     targets: ["src/providers/pi-native-client.ts"],
   },
 ];
@@ -77,8 +77,8 @@ function fixture() {
   const manifest = {
     name: "parang",
     type: "module",
-    dependencies: Object.fromEntries(specifications.map((entry) => [entry.name, "0.16.0"])),
-    patchedDependencies: Object.fromEntries(specifications.map((entry) => [`${entry.name}@0.16.0`, entry.patch])),
+    dependencies: Object.fromEntries(specifications.map((entry) => [entry.name, "0.16.7"])),
+    patchedDependencies: Object.fromEntries(specifications.map((entry) => [`${entry.name}@0.16.7`, entry.patch])),
   };
   put("package.json", JSON.stringify(manifest));
   put(".gitignore", "node_modules/\n");
@@ -95,7 +95,7 @@ function fixture() {
   mkdirSync(join(source, "node_modules/.bin"));
   symlinkSync("../example/bin.js", join(source, "node_modules/.bin/example"));
   for (const entry of specifications) {
-    put(`node_modules/${entry.name}/package.json`, JSON.stringify({ name: entry.name, version: "0.16.0" }));
+    put(`node_modules/${entry.name}/package.json`, JSON.stringify({ name: entry.name, version: "0.16.7" }));
     for (const path of entry.targets) put(`node_modules/${entry.name}/${path}`, original);
     put(entry.patch, entry.targets.map(sourcePatch).join(""));
   }
@@ -168,7 +168,7 @@ test("stages exact patches into independent files with complete hash evidence an
     expect(snapshot(f.source)).toEqual(before);
     expect(manifest.sourcePath).toBe(realpathSync(f.source));
     expect(manifest.patches).toHaveLength(2);
-    expect(manifest.patches.flatMap((entry: { targets: unknown[] }) => entry.targets)).toHaveLength(3);
+    expect(manifest.patches.flatMap((entry: { targets: unknown[] }) => entry.targets)).toHaveLength(7);
     expect(manifest.sourceTreeSha256).toBe(receipt.sourceTreeSha256);
     expect(manifest.outputTreeSha256).toBe(receipt.outputTreeSha256);
     expect(receipt.sourceTreeSha256).not.toBe(receipt.outputTreeSha256);
@@ -442,7 +442,7 @@ test("rejects source drift even outside patch context, and rejects partially pat
 test("rejects changed package names, versions, patch paths, and extra manifest keys", () => {
   const f = fixture();
   try {
-    const key = "@gajae-code/ai@0.16.0";
+    const key = "@gajae-code/ai@0.16.7";
     const path = f.manifest.patchedDependencies[key]!;
     f.manifest.patchedDependencies["unexpected@1.0.0"] = "patches/extra.patch";
     f.saveManifest();
@@ -456,11 +456,11 @@ test("rejects changed package names, versions, patch paths, and extra manifest k
     f.manifest.patchedDependencies[key] = path;
     f.manifest.dependencies["@gajae-code/ai"] = "0.17.0";
     f.saveManifest();
-    expect(() => f.stage()).toThrow("version 0.16.0");
-    f.manifest.dependencies["@gajae-code/ai"] = "0.16.0";
+    expect(() => f.stage()).toThrow("version 0.16.7");
+    f.manifest.dependencies["@gajae-code/ai"] = "0.16.7";
     f.saveManifest();
     for (const identity of [
-      { name: "wrong", version: "0.16.0" },
+      { name: "wrong", version: "0.16.6" },
       { name: "@gajae-code/ai", version: "0.17.0" },
     ]) {
       f.put("node_modules/@gajae-code/ai/package.json", JSON.stringify(identity));

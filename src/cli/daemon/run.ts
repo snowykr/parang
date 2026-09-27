@@ -27,8 +27,8 @@ import {
   TelegramTransport,
 } from "../../notifications/outbox.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
-import { createProductionControlRuntime } from "../../runtime/production.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
+import { createProductionControlRuntime } from "../../runtime/production.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import type { CiObservation } from "../../workers/ci-gate.js";
@@ -619,15 +619,17 @@ function jsonInteractionType(body: string): number | undefined {
 
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
+  const policyDigest = gjcReviewPolicyDigest();
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
+      policyDigest,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
     repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
-    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview);
+    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, policyDigest, repository.commentOnSelfReview);
   }
 }
 

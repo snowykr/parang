@@ -1,5 +1,5 @@
-import { constants, existsSync } from "node:fs";
-import { chmod, lstat, mkdtemp, open, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdtemp, open, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
 import { join, resolve } from "node:path";
@@ -25,6 +25,7 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { StructuredLogger } from "../observability/logger.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
+import type { ControllerWorktreeCustodyIdentity } from "../storage/controller-worktree-custody.js";
 import { makeDescriptionSnapshotKey, type ReviewCompletion } from "../storage/repository-types.js";
 import type { CiObservation } from "../workers/ci-gate.js";
 import { publishReview, type PublicationOutcome } from "../workers/publication.js";
@@ -37,7 +38,13 @@ import {
 import { createFrozenReviewCorpus } from "../review/frozen-corpus.js";
 import type { runQualityTestReview } from "./quality-test-runner.js";
 import type { openReviewProfileHost } from "./review-profile-host.js";
-import { createControllerWorktree, reclaimControllerWorktree } from "./gjc-controller-worktree.js";
+import {
+  ControllerWorktreeExistsError,
+  controllerWorktreeMarker,
+  createControllerWorktree,
+  hasExpectedControllerWorktreeMarker,
+  reclaimAuthorizedControllerWorktree,
+} from "./gjc-controller-worktree.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -49,7 +56,11 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
-import { gjcReviewPolicyDigest, isCommentReviewCompletion } from "./gjc-review-session.js";
+import {
+  GJC_QUALITY_REVIEW_PROMPT_DIGEST,
+  gjcReviewPolicyDigest,
+  isCommentReviewCompletion,
+} from "./gjc-review-session.js";
 
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
@@ -912,7 +923,6 @@ async function createProductionRoleRuntime(
   };
   const createWorker = (): ReviewWorkerRuntime => {
     const activeJobAborters = new Map<string, AbortController>();
-    const activeWorktreeNames = new Set<string>();
     const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
     let stopped = false;
     const materializeQualityPublication = (authority: PublishedQualityAuthority) =>
@@ -1208,15 +1218,59 @@ async function createProductionRoleRuntime(
       };
       let worktreeName: string | undefined;
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
+      let custodyIdentity: ControllerWorktreeCustodyIdentity | undefined;
+      const worktreeCustody = options.repositories.controllerWorktrees;
       let preparation: string | undefined;
       let modelHost: Awaited<ReturnType<typeof openReviewProfileHost>> | undefined;
       let authority: PublishedQualityAuthority | undefined;
       let analysisRunId: string | undefined;
       let analysisSealDigest: string | undefined;
+      let claimStartedAt: number | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadlineAborter = new AbortController();
       const jobSignal = activeJobAborters.get(job.id)?.signal;
       const signal = jobSignal ? AbortSignal.any([jobSignal, deadlineAborter.signal]) : deadlineAborter.signal;
+      const checkoutExists = async (path: string): Promise<boolean> => {
+        try {
+          await lstat(path);
+          return true;
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+          throw error;
+        }
+      };
+      const cleanupWorktree = async () => {
+        if (!custodyIdentity || !worktree) return;
+        const authorized = worktreeCustody.claimOwnerCleanup(custodyIdentity);
+        if (!authorized) throw new Error("Review worktree owner cleanup was not authorized");
+        try {
+          if (options.repositories.getQualityReviewClaim(job).startedAt !== claimStartedAt)
+            throw new Error("Review worktree cleanup lost its running claim");
+          // The test seam is deliberately not a production filesystem authority.
+          const seamCleanup =
+            options.seams?.createWorktree && "cleanup" in worktree
+              ? (worktree.cleanup as () => Promise<void>)
+              : undefined;
+          let result: "removed" | "gone" | "refused";
+          if (seamCleanup) {
+            await seamCleanup();
+            result = "removed";
+          } else {
+            result = await reclaimAuthorizedControllerWorktree(authorized);
+          }
+          if (options.repositories.getQualityReviewClaim(job).startedAt !== claimStartedAt)
+            throw new Error("Review worktree cleanup lost its running claim");
+          if (result === "refused") throw new Error("Review worktree cleanup refused unsafe checkout");
+          if (
+            !worktreeCustody.markReclaimed(authorized.workspaceRoot, authorized.checkoutName, authorized.quarantineName)
+          )
+            throw new Error("Review worktree cleanup custody changed");
+          worktree = undefined;
+        } catch (error) {
+          worktreeCustody.markPreserved(authorized.workspaceRoot, authorized.checkoutName, authorized.quarantineName);
+          throw error;
+        }
+      };
       const cleanup = async () => {
         const errors: unknown[] = [];
         if (modelHost)
@@ -1228,8 +1282,7 @@ async function createProductionRoleRuntime(
           }
         if (worktree)
           try {
-            await worktree.cleanup();
-            worktree = undefined;
+            await cleanupWorktree();
           } catch (error) {
             errors.push(error);
           }
@@ -1245,6 +1298,7 @@ async function createProductionRoleRuntime(
       const execute = async (): Promise<import("../workers/scheduler.js").ReviewExecution> => {
         try {
           const claim = options.repositories.getQualityReviewClaim(job);
+          claimStartedAt = claim.startedAt;
           const deadlineMs = claim.startedAt + 60 * 60_000;
           const remaining = deadlineMs - Date.now();
           if (!Number.isSafeInteger(claim.startedAt) || claim.startedAt > Date.now() || remaining <= 0)
@@ -1407,7 +1461,11 @@ async function createProductionRoleRuntime(
               "Exact-head CI does not satisfy current policy.",
               "stale_request",
             );
-          if (job.requestAuthority !== "manual" && job.ciFingerprint !== undefined && job.ciFingerprint !== ciFingerprint)
+          if (
+            job.requestAuthority !== "manual" &&
+            job.ciFingerprint !== undefined &&
+            job.ciFingerprint !== ciFingerprint
+          )
             return detailFailure(
               "ci_not_authorized",
               "CI evidence changed after the job was admitted.",
@@ -1431,26 +1489,104 @@ async function createProductionRoleRuntime(
           if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
             throw new Error("Invalid review worktree generation");
           worktreeName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${worktreeGeneration}`;
-          activeWorktreeNames.add(worktreeName);
           const durableWorktreePath = resolve(workspaceRoot, worktreeName);
-          if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
-            const reclaimed = await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
-            if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
+          const marker = controllerWorktreeMarker({
+            workspaceRoot,
+            checkoutName: worktreeName,
+            headSha: job.headSha,
+            baseSha: job.baseSha,
+          });
+          custodyIdentity = {
+            workspaceRoot,
+            checkoutName: worktreeName,
+            jobId: job.id,
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha: job.headSha,
+            baseSha: job.baseSha,
+            markerDigest: marker.digest,
+            claimToken: job.claimToken,
+            evidenceEpoch: job.evidenceEpoch,
+          };
+          const priorCustody = worktreeCustody.reserve(custodyIdentity);
+          if (await checkoutExists(durableWorktreePath)) {
+            if (priorCustody !== "materialized") {
+              if (!worktreeCustody.preserveOccupied(custodyIdentity))
+                throw new Error("Occupied review worktree custody changed");
+              throw new Error("Existing review worktree has no prior host materialization");
+            }
+            const authorized = worktreeCustody.claimOwnerCleanup(custodyIdentity);
+            if (!authorized) throw new Error("Existing review worktree has no owner cleanup authority");
+            try {
+              if (options.repositories.getQualityReviewClaim(job).startedAt !== claim.startedAt)
+                throw new Error("Existing review worktree lost its running claim");
+              if ((await reclaimAuthorizedControllerWorktree(authorized)) === "refused")
+                throw new Error("Existing review worktree could not be safely reclaimed");
+              if (
+                !worktreeCustody.markReclaimed(
+                  authorized.workspaceRoot,
+                  authorized.checkoutName,
+                  authorized.quarantineName,
+                )
+              )
+                throw new Error("Existing review worktree custody changed");
+            } catch (error) {
+              worktreeCustody.markPreserved(
+                authorized.workspaceRoot,
+                authorized.checkoutName,
+                authorized.quarantineName,
+              );
+              throw error;
+            }
+            // This generation is tombstoned even after successful reaping; retry with a new identity.
+            throw new Error("Existing review worktree generation was reclaimed; retry with a new generation");
           }
+          if (!worktreeCustody.beginMaterialization(custodyIdentity))
+            throw new Error("Review worktree materialization lost its claim");
           const preparationRunner: CommandRunner = (request) => {
             check();
             return runner({ ...request, signal, deadlineMs });
           };
-          worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
-            workspaceRoot,
-            repository: { owner: repository.owner, name: repository.name },
-            pullRequestNumber: job.pullRequestNumber,
-            generation: worktreeGeneration,
-            headSha: job.headSha,
-            baseSha: job.baseSha,
-            runner: preparationRunner,
-            credential,
-          });
+          try {
+            worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
+              workspaceRoot,
+              repository: { owner: repository.owner, name: repository.name },
+              pullRequestNumber: job.pullRequestNumber,
+              generation: worktreeGeneration,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+              runner: preparationRunner,
+              credential,
+            });
+            if (
+              (!options.seams?.createWorktree && worktree.path !== durableWorktreePath) ||
+              (!options.seams?.createWorktree &&
+                !(await hasExpectedControllerWorktreeMarker({
+                  path: durableWorktreePath,
+                  markerText: marker.text,
+                  markerDigest: marker.digest,
+                })))
+            )
+              throw new Error("Prepared review worktree lacks its exact custody marker");
+            if (!worktreeCustody.markMaterialized(custodyIdentity))
+              throw new Error("Prepared review worktree lost its custody claim");
+          } catch (error) {
+            if (
+              error instanceof ControllerWorktreeExistsError ||
+              (error instanceof Error && "code" in error && error.code === "EEXIST")
+            ) {
+              if (!worktreeCustody.preserveOccupied(custodyIdentity))
+                throw new Error("Occupied review worktree custody changed", { cause: error });
+              worktree = undefined;
+              throw error;
+            }
+            // A checkout or unknown filesystem state is never classified as absent.
+            const exists = await checkoutExists(durableWorktreePath).catch(() => true);
+            if (!worktreeCustody.markMaterializationFailed(custodyIdentity, exists))
+              worktreeCustody.preserveIncomplete(workspaceRoot, worktreeName);
+            worktree = undefined;
+            throw error;
+          }
           check();
           const git = async (args: readonly string[]) => {
             const result = await preparationRunner({
@@ -1508,8 +1644,7 @@ async function createProductionRoleRuntime(
             signal,
             deadlineMs,
           });
-          await worktree.cleanup();
-          worktree = undefined;
+          await cleanupWorktree();
           check();
           const yaml = await privateModelsYaml(join(required(environment, "PARANG_GJC_AGENT_DIR"), "models.yml"));
           const openHost =
@@ -1534,9 +1669,7 @@ async function createProductionRoleRuntime(
             requestedPreset: preset,
             profileDigest: canonicalJsonSha256(JSON.parse(JSON.stringify(modelHost.profiles))),
             runtimeDigest: options.verifiedRuntimeDigest,
-            promptDigest: sha256Hex(
-              await readFile(new URL("./gjc-quality-review-prompt.txt", import.meta.url), "utf8"),
-            ),
+            promptDigest: GJC_QUALITY_REVIEW_PROMPT_DIGEST,
             claimStartedAt: claim.startedAt,
           };
           options.metrics?.preset(preset);
@@ -1745,7 +1878,6 @@ async function createProductionRoleRuntime(
         cleanupFailure = error;
       }
       clearTimeout(timer);
-      if (worktreeName) activeWorktreeNames.delete(worktreeName);
       if (cleanupFailure) {
         new StructuredLogger().error("quality review cleanup failed", {
           component: "review_worktree_cleanup",
@@ -1764,7 +1896,6 @@ async function createProductionRoleRuntime(
     return {
       rateLimitGate: startupGate,
       runPublicationCycle,
-      isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
       async stopReviewRuntime(): Promise<void> {
         stopped = true;
         for (const aborter of activeJobAborters.values())

@@ -1,25 +1,28 @@
 import { expect, test } from "bun:test";
-import type { AssistantMessage, Context, ToolResultMessage } from "@gajae-code/ai/core";
-import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import type { CustomToolContext } from "@gajae-code/coding-agent";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AssistantMessage, Context, ToolResultMessage } from "@gajae-code/ai/core";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import type { CustomToolContext } from "@gajae-code/coding-agent";
+import { z } from "zod/v4";
 import { canonicalizeJson, type JsonValue } from "../src/contracts/canonical.js";
-import { createFrozenCorpusInspectionTool, type FrozenCorpusToolResult } from "../src/review/frozen-corpus-tool.js";
 import {
   createFrozenReviewCorpus,
   type FrozenReviewCorpusManifest,
   type FrozenReviewInspection,
   type FrozenReviewInspectionResult,
+  FrozenReviewInspectionUsageError,
+  withFrozenReviewCorpusInspection,
 } from "../src/review/frozen-corpus.js";
+import { createFrozenCorpusInspectionTool, type FrozenCorpusToolResult } from "../src/review/frozen-corpus-tool.js";
 import { readBaselineNoPostBody, renderBaselineNoPostPrompt } from "../src/review/quality-evaluation.js";
 import { runConfinedGjcAnalysis } from "../src/runtime/gjc-review-session.js";
 import type { ReviewAnalysisModel, ReviewAnalysisRecord } from "../src/runtime/review-analysis-process.js";
-import { startReviewModelGateway, type ReviewModelGatewayHandle } from "../src/runtime/review-model-transport.js";
+import { type ReviewModelGatewayHandle, startReviewModelGateway } from "../src/runtime/review-model-transport.js";
 
 const project = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const pageBytes = 4_096;
@@ -214,6 +217,30 @@ test("native inspection factory has a closed host-bound schema, validated paged 
   const f = await fixture();
   try {
     const tool = createFrozenCorpusInspectionTool(f.manifest);
+    const providerSchema = z.toJSONSchema(tool.parameters) as unknown as {
+      oneOf?: unknown;
+      properties: { op: { enum: string[] } };
+    };
+    expect(providerSchema.oneOf).toBeUndefined();
+    expect(providerSchema.properties.op.enum).toEqual(["metadata", "tree", "blob", "history", "diff"]);
+    expect(
+      tool.parameters.safeParse({
+        op: "metadata",
+        sha: null,
+        baseSha: null,
+        headSha: null,
+        recursive: null,
+        offset: 0,
+        limit: 16_384,
+      }).success,
+    ).toBeTrue();
+    const strictMetadata = await tool.execute(
+      "strict-metadata",
+      { op: "metadata", sha: null, baseSha: null, headSha: null, recursive: null, offset: 0, limit: 16_384 },
+      undefined,
+      unusedContext,
+    );
+    expect(Buffer.from(strictMetadata.details!.data, "base64")).toEqual(Buffer.from(metadataBytes(f.manifest)));
     const response = await tool.execute("metadata", { op: "metadata" }, undefined, unusedContext);
     const metadata = response.details;
     if (!metadata) throw new Error("Inspection result omitted details");
@@ -230,9 +257,23 @@ test("native inspection factory has a closed host-bound schema, validated paged 
       { op: "diff", baseSha: f.manifest.baseSha, headSha: f.manifest.headSha, args: ["--ext-diff"] },
       { op: "exec", command: "git status" },
       { op: "tree", sha: f.manifest.headSha, path: "/etc/passwd" },
+      { op: "metadata", sha: f.manifest.headSha },
+      { op: "diff", baseSha: f.manifest.baseSha },
+      { op: "blob", sha: f.binaryOid, recursive: true },
+      { op: "metadata", limit: 16_385 },
       { op: "metadata", limit: 65_537 },
     ])
       expect(tool.parameters.safeParse(invalid).success).toBeFalse();
+    expect(tool.parameters.safeParse({ op: "blob", sha: f.binaryOid, limit: 16_384 }).success).toBeTrue();
+    const defaultBlob = await tool.execute(
+      "bounded-default",
+      { op: "blob", sha: f.binaryOid },
+      undefined,
+      unusedContext,
+    );
+    expect(defaultBlob.details?.page.limit).toBe(16_384);
+    expect(defaultBlob.details?.page.nextOffset).toBeNull();
+    expect(Buffer.from(defaultBlob.details!.data, "base64")).toEqual(Buffer.from(f.binary));
     const chunks: Buffer[] = [];
     for (const offset of [0, pageBytes]) {
       const result = await tool.execute(
@@ -400,6 +441,90 @@ const fullBody = [
   "",
 ].join("\r\n");
 
+test("host-scoped model inspection reuses checked pages and rejects a forged response", async () => {
+  const f = await fixture();
+  try {
+    let calls = 0;
+    await withFrozenReviewCorpusInspection(f.manifest, async (inspect) => {
+      const tool = createFrozenCorpusInspectionTool(f.manifest, (request) => {
+        calls++;
+        return inspect(request);
+      });
+      for (const offset of [0, 7]) {
+        const result = await tool.execute(
+          "scoped-page",
+          { op: "blob", sha: f.binaryOid, offset, limit: 7 },
+          undefined,
+          unusedContext,
+        );
+        expect(result.details?.page.offset).toBe(offset);
+        expect(result.details?.manifestDigest).toBe(f.manifest.manifestDigest);
+      }
+      expect(calls).toBe(2);
+      await expect(
+        tool.execute(
+          "past-eof",
+          { op: "blob", sha: f.binaryOid, offset: f.binary.length + 1 },
+          undefined,
+          unusedContext,
+        ),
+      ).rejects.toMatchObject({ name: "FrozenReviewInspectionUsageError", code: "offset_exceeds_complete_output" });
+      const eof = await tool.execute(
+        "at-eof",
+        { op: "blob", sha: f.binaryOid, offset: f.binary.length },
+        undefined,
+        unusedContext,
+      );
+      expect(eof.details?.page).toMatchObject({ offset: f.binary.length, returnedBytes: 0, nextOffset: null });
+      await expect(
+        tool.execute("wrong-blob-type", { op: "blob", sha: f.manifest.headSha }, undefined, unusedContext),
+      ).rejects.toBeInstanceOf(FrozenReviewInspectionUsageError);
+      const forged = createFrozenCorpusInspectionTool(f.manifest, async (request) => ({
+        ...(await inspect(request)),
+        manifestDigest: "0".repeat(64),
+      }));
+      await expect(forged.execute("forged-page", { op: "metadata" }, undefined, unusedContext)).rejects.toThrow(
+        "page binding mismatch",
+      );
+    });
+  } finally {
+    await cleanup(f.root);
+  }
+});
+
+test("host-scoped model inspection rejects completion after a later pack change", async () => {
+  const f = await fixture();
+  try {
+    await expect(
+      withFrozenReviewCorpusInspection(f.manifest, async (inspect) => {
+        const tool = createFrozenCorpusInspectionTool(f.manifest, inspect);
+        const before = await tool.execute("metadata-before", { op: "metadata" }, undefined, unusedContext);
+        const packName = (await readdir(join(f.manifest.gitDirectory, "objects", "pack"))).find((name) =>
+          name.endsWith(".pack"),
+        );
+        if (!packName) throw new Error("Fixture did not export a pack");
+        const packPath = join(f.manifest.gitDirectory, "objects", "pack", packName);
+        const bytes = await readFile(packPath);
+        bytes[bytes.length - 1] = (bytes[bytes.length - 1] as number) ^ 0xff;
+        await chmod(packPath, 0o600);
+        await writeFile(packPath, bytes);
+        const during = await tool.execute("metadata-during", { op: "metadata" }, undefined, unusedContext);
+        expect(during.details?.digest).toBe(before.details?.digest);
+      }),
+    ).rejects.toThrow();
+    await expect(
+      createFrozenCorpusInspectionTool(f.manifest).execute(
+        "public-after",
+        { op: "metadata" },
+        undefined,
+        unusedContext,
+      ),
+    ).rejects.toThrow();
+  } finally {
+    await cleanup(f.root);
+  }
+});
+
 /** No live provider path: the SDK, descendant, Git adapter, records and bwrap are real; only model responses are scripted. */
 test("baseline method/access prerequisite uses actual confined native corpus tool in main and child before full-body host ACK", async () => {
   const f = await fixture();
@@ -432,7 +557,8 @@ test("baseline method/access prerequisite uses actual confined native corpus too
       join(bundle, "inspection.ts"),
       [
         'import { createFrozenCorpusInspectionTool } from "/runtime/app/src/review/frozen-corpus-tool.ts";',
-        `export default () => createFrozenCorpusInspectionTool(${JSON.stringify(manifest)});`,
+        'import { inspectHostFrozenCorpus } from "/runtime/app/src/runtime/review-analysis-process.ts";',
+        `export default () => createFrozenCorpusInspectionTool(${JSON.stringify(manifest)}, inspectHostFrozenCorpus);`,
       ].join("\n"),
     );
     await writeFile(
@@ -575,6 +701,7 @@ test("baseline method/access prerequisite uses actual confined native corpus too
     let rootPhase = "inspect";
     let childPhase = "inspect";
     let forbiddenResult: ToolResultMessage | undefined;
+    let pastEofResult: ToolResultMessage | undefined;
     let observedFullBaseline = false;
     let hostFinalAcknowledged = false;
     const call = (id: string, name: string, args: Record<string, unknown>): AssistantMessage["content"] => [
@@ -607,6 +734,28 @@ test("baseline method/access prerequisite uses actual confined native corpus too
             expect(text(forbiddenResult)).toContain("outside the frozen allowed closure");
             expect(text(forbiddenResult)).not.toContain("forbidden future fix");
             expect(childInspections.observed).toEqual(expectedObservations(childCases));
+            childPhase = "past-eof";
+            content = call("past-eof", "inspect_review_corpus", {
+              op: "blob",
+              sha: f.binaryOid,
+              offset: f.binary.length + 1,
+            });
+          } else if (childPhase === "past-eof") {
+            pastEofResult = result(context, "past-eof");
+            expect(pastEofResult.isError).toBeTrue();
+            expect(text(pastEofResult)).toContain("Byte offset exceeds complete output size");
+            childPhase = "recover";
+            content = call("recover-after-eof", "inspect_review_corpus", {
+              op: "blob",
+              sha: f.binaryOid,
+              offset: f.binary.length,
+            });
+          } else if (childPhase === "recover") {
+            const recovered = result(context, "recover-after-eof");
+            expect(recovered.isError).toBeFalse();
+            expect(recovered.details).toMatchObject({
+              page: { offset: f.binary.length, returnedBytes: 0, nextOffset: null },
+            });
             childPhase = "evidence";
             content = call("static-evidence", "record_review_evidence", {
               payload: {
@@ -651,6 +800,7 @@ test("baseline method/access prerequisite uses actual confined native corpus too
             expect(result(context, "await-static-review").isError).toBeFalse();
             expect(childPhase).toBe("yielded");
             expect(forbiddenResult?.isError).toBeTrue();
+            expect(pastEofResult?.isError).toBeTrue();
             expect(childInspections.observed).toEqual(expectedObservations(childCases));
             expect(records.map((record) => record.kind)).toEqual(["evidence"]);
             rootPhase = "submitted";
@@ -680,42 +830,45 @@ test("baseline method/access prerequisite uses actual confined native corpus too
         return stream;
       },
     });
-    const completion = await runConfinedGjcAnalysis({
-      corpusPath: corpus,
-      statePath: state,
-      modelSocketDirectory: modelDir,
-      bootstrap: {
-        runId: "frozen-baseline-access",
-        models: [model],
-        defaultModel: { provider, id: model.model.id },
-        prompt: baseline.text,
-        systemPrompt: [
-          "Bounded static method/access prerequisite. Execute only native read-only inspection and delegation tools. Host owns final ACK; no GitHub publication or repository code execution.",
-        ],
-        deadlineMs: Date.now() + 120_000,
-      },
-      async onRecord(record) {
-        expect(record.sequence).toBe(records.length + 1);
-        if (record.kind === "evidence") {
-          expect(record.taskDepth).toBe(1);
-          expect(record.payload).toEqual({
-            method: "static-only",
-            manifestDigest: manifest.manifestDigest,
-            observations: expectedObservations(childCases),
-            forbiddenRejected: true,
-          });
-          expect(forbiddenResult?.isError).toBeTrue();
-        } else {
-          expect(record.taskDepth).toBe(0);
-          expect(readBaselineNoPostBody(record.payload)).toBe(fullBody);
-          expect(mainInspections.observed).toEqual(expectedObservations(mainCases));
-          expect(childInspections.observed).toEqual(expectedObservations(childCases));
-          expect(records.map((entry) => entry.kind)).toEqual(["evidence"]);
-          hostFinalAcknowledged = true;
-        }
-        records.push(record);
-      },
-    });
+    const completion = await withFrozenReviewCorpusInspection(manifest, (inspect) =>
+      runConfinedGjcAnalysis({
+        corpusPath: corpus,
+        statePath: state,
+        modelSocketDirectory: modelDir,
+        onInspect: inspect,
+        bootstrap: {
+          runId: "frozen-baseline-access",
+          models: [model],
+          defaultModel: { provider, id: model.model.id },
+          prompt: baseline.text,
+          systemPrompt: [
+            "Bounded static method/access prerequisite. Execute only native read-only inspection and delegation tools. Host owns final ACK; no GitHub publication or repository code execution.",
+          ],
+          deadlineMs: Date.now() + 120_000,
+        },
+        async onRecord(record) {
+          expect(record.sequence).toBe(records.length + 1);
+          if (record.kind === "evidence") {
+            expect(record.taskDepth).toBe(1);
+            expect(record.payload).toEqual({
+              method: "static-only",
+              manifestDigest: manifest.manifestDigest,
+              observations: expectedObservations(childCases),
+              forbiddenRejected: true,
+            });
+            expect(forbiddenResult?.isError).toBeTrue();
+          } else {
+            expect(record.taskDepth).toBe(0);
+            expect(readBaselineNoPostBody(record.payload)).toBe(fullBody);
+            expect(mainInspections.observed).toEqual(expectedObservations(mainCases));
+            expect(childInspections.observed).toEqual(expectedObservations(childCases));
+            expect(records.map((entry) => entry.kind)).toEqual(["evidence"]);
+            hostFinalAcknowledged = true;
+          }
+          records.push(record);
+        },
+      }),
+    );
     expect(hostFinalAcknowledged).toBeTrue();
     expect(observedFullBaseline).toBeTrue();
     expect(rootPhase).toBe("submitted");

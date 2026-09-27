@@ -1,6 +1,7 @@
 import { z } from "zod/v4";
 import { publicationMarkerV2, type PublicationIntentV2Identity } from "../storage/repository-types.js";
 import { sha256Hex } from "../contracts/canonical.js";
+import { assertQualityPublicationFormat } from "./publication-renderer.js";
 import { detectReviewSecrets, UnsafeReviewSecretError } from "./review-secret-safety.js";
 
 const identity = z
@@ -99,6 +100,7 @@ export type PublishedQualityAuthority = Omit<z.infer<typeof publishedQualityAuth
 /** Attach host-only routing markers without changing any sealed analysis bytes. */
 export function buildQualityPublicationBody(input: PublishedQualityAuthority): string {
   const authority = publishedQualityAuthoritySchema.parse(input);
+  assertQualityPublicationFormat(authority.body, authority.identity.verdict);
   if (detectReviewSecrets(authority.body).length) throw new UnsafeReviewSecretError();
   if (sha256Hex(authority.body) !== authority.bodyDigest || /<!--\s*parang:/i.test(authority.body))
     throw new Error("Quality body is inconsistent or contains a reserved publication marker");

@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle, type DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
+import { controllerWorktreeMarker } from "../src/runtime/gjc-controller-worktree.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -104,7 +105,6 @@ const runtime = {
     return { verdict: "APPROVED", detail: {} };
   },
   stopReviewRuntime: async () => { held.resolve(); },
-  isWorktreeReclaimable: () => false,
   diagnose: (diagnostic) => console.error(String(diagnostic.error)),
 };
 const running = runReviewWorker(process.env.CONFIG, runtime);
@@ -163,6 +163,246 @@ console.log(JSON.stringify(starts));
   },
   15_000,
 );
+
+test("worker startup preserves incomplete checkouts and reclaims only proven never-materialized absence", async () => {
+  const f = fixture();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const root = join(f.directory, "workspaces");
+    await mkdir(root);
+    for (const [number, state, present] of [
+      [7, "MATERIALIZING", true],
+      [8, "QUARANTINED", true],
+      [9, "NEVER_MATERIALIZED", false],
+      [10, "NEVER_MATERIALIZED", true],
+    ] as const) {
+      enqueue(f.control, number);
+      const job = f.control.claimNextReviewJob()!;
+      const checkoutName = `acme-widget-pr${number}-g1`;
+      const marker = controllerWorktreeMarker({
+        workspaceRoot: root,
+        checkoutName,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+      });
+      const identity = {
+        workspaceRoot: root,
+        checkoutName,
+        jobId: job.id,
+        repositoryId: job.repositoryId,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        markerDigest: marker.digest,
+        claimToken: job.claimToken!,
+        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+      };
+      f.control.controllerWorktrees.reserve(identity);
+      expect(f.control.controllerWorktrees.beginMaterialization(identity)).toBe(true);
+      if (state !== "MATERIALIZING")
+        expect(f.control.controllerWorktrees.markMaterializationFailed(identity, state === "QUARANTINED")).toBe(true);
+      if (present) await mkdir(join(root, checkoutName));
+    }
+    const configPath = join(f.directory, "config.toml");
+    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    const fixturePath = join(f.directory, "worker-startup.ts");
+    await writeFile(
+      fixturePath,
+      `
+import { runReviewWorker } from ${JSON.stringify(new URL("../src/cli/review-worker.ts", import.meta.url).href)};
+import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+const running = runReviewWorker(process.env.CONFIG, { maxConcurrentReviews: 0, executeReview: async () => { throw new Error('unexpected execution'); } });
+for (let attempt = 0; attempt < 200; attempt++) {
+  try {
+    const response = await fetch('http://127.0.0.1:' + process.env.PARANG_WORKER_METRICS_PORT + '/metrics');
+    if (response.ok) break;
+  } catch {}
+  await Bun.sleep(5);
+}
+const db = new ParangDatabase(process.env.PARANG_DATABASE_PATH);
+try {
+  let settled = false;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const rows = db.sqlite.query("SELECT state FROM controller_worktree_custody_v1").all();
+    if (rows.length === 4 && rows.every((row) => row.state === 'PRESERVED' || row.state === 'RECLAIMED')) {
+      settled = true;
+      break;
+    }
+    await Bun.sleep(5);
+  }
+  if (!settled) throw new Error('startup custody reconciliation timed out');
+} finally { db.close(); }
+process.kill(process.pid, 'SIGTERM');
+await running;
+`,
+    );
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        CONFIG: configPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: root,
+        PARANG_WORKER_METRICS_PORT: String(port),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (typeof child.stderr === "number" || child.stderr === undefined)
+      throw new Error("Worker fixture did not provide a stderr pipe");
+    const stderr = new Response(child.stderr).text();
+    expect(await barrier(child.exited, 10_000)).toBe(0);
+    expect(await stderr).toBe("");
+    expect(
+      f.controlDb.sqlite
+        .query<{ checkout_name: string; state: string }, []>(
+          "SELECT checkout_name, state FROM controller_worktree_custody_v1 ORDER BY checkout_name",
+        )
+        .all(),
+    ).toEqual([
+      { checkout_name: "acme-widget-pr10-g1", state: "PRESERVED" },
+      { checkout_name: "acme-widget-pr7-g1", state: "PRESERVED" },
+      { checkout_name: "acme-widget-pr8-g1", state: "PRESERVED" },
+      { checkout_name: "acme-widget-pr9-g1", state: "RECLAIMED" },
+    ]);
+  } finally {
+    if (child?.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("startup custody sweep completes before admitting a fresh materializing generation", async () => {
+  const f = fixture();
+  const root = join(f.directory, "workspaces");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const materialized = Promise.withResolvers<boolean>();
+  let stop: DaemonLifecycleStop | undefined;
+  try {
+    enqueue(f.control, 7);
+    const inherited = f.control.claimNextReviewJob()!;
+    const inheritedName = "acme-widget-pr7-g1";
+    const inheritedMarker = controllerWorktreeMarker({
+      workspaceRoot: root,
+      checkoutName: inheritedName,
+      headSha: inherited.headSha,
+      baseSha: inherited.baseSha,
+    });
+    const inheritedIdentity = {
+      workspaceRoot: root,
+      checkoutName: inheritedName,
+      jobId: inherited.id,
+      repositoryId: inherited.repositoryId,
+      pullRequestNumber: inherited.pullRequestNumber,
+      headSha: inherited.headSha,
+      baseSha: inherited.baseSha,
+      markerDigest: inheritedMarker.digest,
+      claimToken: inherited.claimToken!,
+      ...(inherited.evidenceEpoch === undefined ? {} : { evidenceEpoch: inherited.evidenceEpoch }),
+    };
+    f.control.controllerWorktrees.reserve(inheritedIdentity);
+    expect(f.control.controllerWorktrees.beginMaterialization(inheritedIdentity)).toBe(true);
+    const fresh = enqueue(f.control, 8);
+    const claim = spyOn(f.worker, "claimNextReviewJob");
+    try {
+      stop = startReviewWorkerLifecycle(
+        f.worker,
+        {
+          maxConcurrentReviews: 1,
+          reviewPollIntervalMs: 2,
+          executeReview: async (job) => {
+            const checkoutName = "acme-widget-pr8-g1";
+            const marker = controllerWorktreeMarker({
+              workspaceRoot: root,
+              checkoutName,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+            });
+            const identity = {
+              workspaceRoot: root,
+              checkoutName,
+              jobId: job.id,
+              repositoryId: job.repositoryId,
+              pullRequestNumber: job.pullRequestNumber,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+              markerDigest: marker.digest,
+              claimToken: job.claimToken!,
+              ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+            };
+            f.worker.controllerWorktrees.reserve(identity);
+            expect(f.worker.controllerWorktrees.beginMaterialization(identity)).toBe(true);
+            materialized.resolve(f.worker.controllerWorktrees.markMaterialized(identity));
+            return { verdict: "APPROVED", detail: {} };
+          },
+        },
+        async () => {
+          entered.resolve();
+          await release.promise;
+          for (const row of f.worker.controllerWorktrees.listIncomplete(root))
+            f.worker.controllerWorktrees.preserveIncomplete(root, row.checkoutName);
+        },
+      );
+      await barrier(entered.promise);
+      await Bun.sleep(20);
+      expect(claim).not.toHaveBeenCalled();
+      expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(fresh.id)).toEqual({
+        state: "QUEUED",
+      });
+      release.resolve();
+      await barrier(stop.startupReady);
+      expect(await barrier(materialized.promise)).toBe(true);
+      expect(
+        f.controlDb.sqlite
+          .query("SELECT state FROM controller_worktree_custody_v1 WHERE checkout_name = ?")
+          .get(inheritedName),
+      ).toEqual({ state: "PRESERVED" });
+      expect(
+        f.controlDb.sqlite
+          .query("SELECT state FROM controller_worktree_custody_v1 WHERE checkout_name = ?")
+          .get("acme-widget-pr8-g1"),
+      ).toEqual({ state: "MATERIALIZED" });
+    } finally {
+      release.resolve();
+      await stop?.();
+      claim.mockRestore();
+    }
+  } finally {
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("failed startup custody reconciliation never opens admission", async () => {
+  const f = fixture();
+  const failure = new Error("custody recovery failed");
+  const claim = spyOn(f.worker, "claimNextReviewJob");
+  enqueue(f.control);
+  const stop = startReviewWorkerLifecycle(
+    f.worker,
+    { reviewPollIntervalMs: 2, executeReview: async () => ({ verdict: "APPROVED", detail: {} }) },
+    async () => {
+      throw failure;
+    },
+  );
+  try {
+    await expect(stop.startupReady).rejects.toBe(failure);
+    await Bun.sleep(20);
+    expect(claim).not.toHaveBeenCalled();
+  } finally {
+    await stop();
+    claim.mockRestore();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
 
 test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs only one claim lookup", async (state) => {
   const f = fixture();

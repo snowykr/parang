@@ -127,13 +127,17 @@ export const qualityRecordSchema = z.strictObject({
   source: qualitySourceSchema,
   payload: qualityEventPayloadSchema,
 });
+const qualityAxisSchema = z.enum(["A1", "A2", "A3", "A4", "A5"]);
+const qualityAxisCoverageSchema = z.strictObject({ summary: text });
 export const qualityFindingSchema = z.strictObject({
   id: identity,
+  axis: qualityAxisSchema,
   sourceCandidateIds: ids.min(1),
   location: qualityLocationSchema,
   title: text,
   failureCondition: text,
   impact: text,
+  correction: text,
   evidenceIds: ids.min(1),
   counterevidenceIds: ids,
   verificationIds: ids.min(1),
@@ -152,8 +156,18 @@ export const qualityFinalSchema = z.strictObject({
   mergeBaseSha: sha,
   corpusDigest: digest,
   verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
+  summary: text,
+  verificationSummary: text,
+  nonBlockingObservations: z.array(text).max(MAX_RECORDS),
   initialStageIds: ids.min(1),
   omissionStageIds: ids.min(1),
+  axisCoverage: z.strictObject({
+    A1: qualityAxisCoverageSchema,
+    A2: qualityAxisCoverageSchema,
+    A3: qualityAxisCoverageSchema,
+    A4: qualityAxisCoverageSchema,
+    A5: qualityAxisCoverageSchema,
+  }),
   findings: z.array(qualityFindingSchema).max(MAX_RECORDS),
   limitations: z.array(z.strictObject({ candidateIds: ids, reason: text })).max(MAX_RECORDS),
 });
@@ -236,23 +250,34 @@ const nativeLineageSchema = z.strictObject({
         jobId: identity,
         generation: identity,
         contractSha256: digest,
+        replayOfFailedSubagentId: identity.optional(),
         explicitSchema: z.boolean(),
         verificationAssignments: z
           .array(z.strictObject({ candidateId: identity, candidateDigest: digest }))
           .max(MAX_RECORDS)
           .optional(),
         status: z.enum(["failed", "completed"]),
+        allocationOnlyFailure: z.literal(true).optional(),
         failures: z
           .array(
             z.strictObject({
               source: z.enum(["yield", "agent_failed", "model_terminal", "job"]),
               resourceRunId: identity.nullable(),
               code: z.string().max(256),
+              terminalCategory: z
+                .enum([
+                  "setup_failure",
+                  "local_buffer_overflow",
+                  "local_snapshot_failure",
+                  "local_error",
+                  "delivery_failure",
+                ])
+                .optional(),
               message: z.string().max(1_024),
             }),
           )
           .max(64),
-        resourceRunIds: z.array(identity).min(1),
+        resourceRunIds: z.array(identity),
         evidenceSequences: z.array(integer).max(MAX_RECORDS),
         dispatchOrder: integer,
         cleanupOrder: integer,
@@ -304,6 +329,17 @@ function checkNativeLineage(lineage: NativeLineageReceipt, add: (code: string, p
     ) {
       add("native_incomplete", path, "Native terminal status, failure records and cleanup order disagree");
     }
+    if (
+      attempt.allocationOnlyFailure === true
+        ? attempt.status !== "failed" || attempt.resourceRunIds.length !== 0 || attempt.evidenceSequences.length !== 0
+        : attempt.resourceRunIds.length === 0
+    ) {
+      add(
+        "native_incomplete",
+        `${path}.resourceRunIds`,
+        "Only a failed allocation-only attempt may omit resource runs and evidence",
+      );
+    }
     if (new Set(attempt.resourceRunIds).size !== attempt.resourceRunIds.length) {
       add("duplicate_reference", `${path}.resourceRunIds`, "References must be unique");
     }
@@ -341,8 +377,40 @@ function checkNativeLineage(lineage: NativeLineageReceipt, add: (code: string, p
       current = parent;
     }
   }
+  const replayParent = new Map<string, NativeAttemptReceipt>();
+  for (const [index, attempt] of lineage.attempts.entries()) {
+    if (attempt.replayOfFailedSubagentId === undefined) continue;
+    const parent = attempts.get(attempt.replayOfFailedSubagentId);
+    if (
+      !parent ||
+      parent.status !== "failed" ||
+      !parent.explicitSchema ||
+      parent.ownerId !== attempt.ownerId ||
+      parent.ownerSessionId !== attempt.ownerSessionId ||
+      parent.contractSha256 !== attempt.contractSha256 ||
+      parent.cleanupOrder >= attempt.dispatchOrder
+    ) {
+      add(
+        "native_replay",
+        `nativeLineage.attempts.${index}.replayOfFailedSubagentId`,
+        "Replay provenance must name a cleaned failed same-contract parent with the same owner",
+      );
+    } else replayParent.set(attempt.agentId, parent);
+  }
+  const descendsFrom = (candidate: NativeAttemptReceipt, ancestor: NativeAttemptReceipt): boolean => {
+    const seen = new Set<string>();
+    let current: NativeAttemptReceipt | undefined = candidate;
+    while (current) {
+      if (seen.has(current.agentId)) return false;
+      seen.add(current.agentId);
+      current = replayParent.get(current.agentId);
+      if (current === ancestor) return true;
+    }
+    return false;
+  };
+  const replayChildren = new Set<string>();
+  for (const parent of replayParent.values()) replayChildren.add(parent.agentId);
   const replaced = new Set<string>();
-  const replacements = new Set<string>();
   for (const [index, edge] of lineage.replacements.entries()) {
     const failed = attempts.get(edge.failedSubagentId);
     const replacement = attempts.get(edge.replacementSubagentId);
@@ -357,18 +425,18 @@ function checkNativeLineage(lineage: NativeLineageReceipt, add: (code: string, p
       failed.ownerSessionId !== replacement.ownerSessionId ||
       failed.contractSha256 !== replacement.contractSha256 ||
       replacement.evidenceSequences.length === 0 ||
-      failed.cleanupOrder >= replacement.dispatchOrder ||
+      !descendsFrom(replacement, failed) ||
+      replayChildren.has(replacement.agentId) ||
       replaced.has(failed.agentId) ||
-      replacements.has(replacement.agentId)
+      replacement.replayOfFailedSubagentId === undefined
     ) {
       add(
         "native_replacement",
         `nativeLineage.replacements.${index}`,
-        "Replacement must be a distinct settled same-contract attempt after failed-attempt cleanup",
+        "Replacement must be an evidenced terminal exact replay descendant of its cleaned failed ancestor",
       );
     } else {
       replaced.add(failed.agentId);
-      replacements.add(replacement.agentId);
     }
   }
   for (const attempt of attempts.values()) {
@@ -894,6 +962,37 @@ function validate(
       add("initial_coverage", "final.initialStageIds", `Initial investigation is missing scope: ${scope}`);
     if (!omissionScopes.has(scope))
       add("omission_coverage", "final.omissionStageIds", `Omission sweep is missing scope: ${scope}`);
+  }
+
+  const stageEvidence = { initial: new Set<string>(), omission: new Set<string>() };
+  for (const stage of ["initial", "omission"] as const) {
+    for (const id of final[stage === "initial" ? "initialStageIds" : "omissionStageIds"]) {
+      const record = byId.get(id);
+      if (
+        record?.payload.kind !== "stage" ||
+        record.payload.stage !== stage ||
+        !authoritative(record) ||
+        record.source.agentId === rootAgentId
+      )
+        continue;
+      for (const evidenceId of record.payload.evidenceIds) {
+        const evidence = byId.get(evidenceId);
+        if (
+          evidence?.payload.kind === "evidence" &&
+          evidence.source.agentId === record.source.agentId &&
+          evidence.source.sessionId === record.source.sessionId
+        )
+          stageEvidence[stage].add(evidenceId);
+      }
+    }
+  }
+  for (const stage of ["initial", "omission"] as const) {
+    if (stageEvidence[stage].size === 0)
+      add(
+        "stage_evidence_missing",
+        `final.${stage === "initial" ? "initialStageIds" : "omissionStageIds"}`,
+        `Shared provenance requires evidence authored by a referenced ${stage} stage worker and included in that stage`,
+      );
   }
 
   const canonical = new Map<string, string>();

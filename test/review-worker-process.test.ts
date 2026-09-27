@@ -104,7 +104,6 @@ const runtime = {
     }
     release();
   },
-  isWorktreeReclaimable: () => false,
   diagnose: (diagnostic) => console.error(String(diagnostic.error)),
 };
 try {

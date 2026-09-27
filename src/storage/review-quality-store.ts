@@ -3,6 +3,7 @@ import { z } from "zod/v4";
 import { canonicalizeJson, canonicalJsonSha256, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { readBaselineNoPostBody } from "../review/quality-evaluation.js";
 import { renderQualityReview } from "../review/quality-renderer.js";
+import { renderQualityPublicationReview } from "../review/publication-renderer.js";
 import {
   publishedQualityAuthoritySchema,
   qualityProductionAdmissionSchema,
@@ -17,6 +18,7 @@ import {
   qualitySnapshotSchema,
   qualitySourceSchema,
   type QualityRecord,
+  type QualityFinal,
   type QualitySnapshot,
   type QualityValidationError,
   validateQualityNativeLineage,
@@ -114,6 +116,27 @@ export interface ReviewQualityReceipt {
   readonly digest: string;
   readonly state: "issued" | "provisional" | "rejected" | "invalidated" | "sealed";
 }
+/** A consumed permit can only replay its original final bytes and native lineage. */
+export class ReviewQualityAttemptReusedError extends Error {
+  constructor() {
+    super("Quality attempt was already consumed with a different final");
+    this.name = "ReviewQualityAttemptReusedError";
+  }
+}
+/** Only the runner may turn this narrow, durable-audit case into a repairable rejection. */
+export class ReviewQualityPermitBindingError extends Error {
+  constructor() {
+    super("Final permit binding mismatch");
+    this.name = "ReviewQualityPermitBindingError";
+  }
+}
+export const permitBindingErrors: readonly QualityValidationError[] = [
+  {
+    code: "permit_binding",
+    path: "permit",
+    message: "Final permit does not exactly match the issued permit.",
+  },
+];
 export interface ReviewQualityResult {
   readonly runId: string;
   readonly attemptId: string;
@@ -647,11 +670,15 @@ export class ReviewQualityStore {
         .run(agentId, sessionId, runId);
     });
   }
-  appendRecord(input: ReviewAnalysisRecord): {
+  appendRecord(
+    input: ReviewAnalysisRecord,
+    issueKind?: ReviewQualityAttemptKind,
+  ): {
     id: string | null;
     digest: string;
     candidateDigest?: string;
     status: ReviewQualityStatus;
+    permit?: ReviewQualityPermit;
   } {
     json(input, 2 * recordLimit + 4_096);
     const record = parseWire(input);
@@ -661,6 +688,15 @@ export class ReviewQualityStore {
     if (record.kind === "evidence" && lineageJson !== null) throw new Error("Evidence must not supply native lineage");
     if (record.sha256 !== digest || record.bytes !== Buffer.byteLength(raw))
       throw new Error("Native wire digest/byte mismatch");
+    if (
+      issueKind !== undefined &&
+      (record.kind !== "control" ||
+        record.payload === null ||
+        typeof record.payload !== "object" ||
+        Array.isArray(record.payload) ||
+        (record.payload as { kind?: unknown }).kind !== issueKind)
+    )
+      throw new Error("Attempt control binding mismatch");
     const result = this.active(
       record.runId,
       (run, at) => {
@@ -681,7 +717,7 @@ export class ReviewQualityStore {
         if (existing.length) {
           const prior = existing[0]!;
           if (existing.length !== 1 || !matches(prior, record)) throw new Error("Native record identity conflict");
-          return {
+          const existingAcknowledgement = {
             ...acknowledgement(
               prior.quality_id,
               prior.digest,
@@ -689,6 +725,9 @@ export class ReviewQualityStore {
             ),
             status: run.status,
           };
+          return issueKind === undefined
+            ? existingAcknowledgement
+            : { ...existingAcknowledgement, permit: this.issueAttemptActive(run, at, issueKind, record.sequence) };
         }
         this.running(run);
         if (record.sequence !== run.record_count + 1) throw new Error("Native record sequence is not contiguous");
@@ -816,7 +855,13 @@ export class ReviewQualityStore {
               "UPDATE review_quality_attempts SET state = 'invalidated' WHERE run_id = ? AND state IN ('issued', 'provisional')",
             )
             .run(record.runId);
-        return { ...acknowledgement(quality?.id ?? null, digest, quality), status: run.status };
+        const appendedAcknowledgement = {
+          ...acknowledgement(quality?.id ?? null, digest, quality),
+          status: run.status,
+        };
+        return issueKind === undefined
+          ? appendedAcknowledgement
+          : { ...appendedAcknowledgement, permit: this.issueAttemptActive(run, at, issueKind, record.sequence, true) };
       },
       true,
     );
@@ -824,96 +869,105 @@ export class ReviewQualityStore {
     if (result === null) throw new UnsafeReviewSecretError();
     return result;
   }
+  /** A durable permit control exists only when its corresponding permit was issued. */
+  appendPermitControl(input: ReviewAnalysisRecord, kind: ReviewQualityAttemptKind): ReviewQualityPermit {
+    const result = this.appendRecord(input, kind);
+    if (!result.permit) throw new Error("Permit control did not issue an attempt");
+    return result.permit;
+  }
   issueAttempt(runId: string, kind: ReviewQualityAttemptKind, controlSequence?: number): ReviewQualityPermit {
     z.enum(["initial", "format_repair", "native_revision"]).parse(kind);
-    return this.active(
-      runId,
-      (run, at) => {
-        this.rooted(run);
-        if (controlSequence !== undefined) {
-          const control = this.database.sqlite
-            .query<RecordRow, [string, number]>(
-              "SELECT * FROM review_quality_records WHERE run_id = ? AND sequence = ?",
-            )
-            .get(runId, controlSequence);
-          if (
-            !control ||
-            control.kind !== "control" ||
-            control.task_depth !== 0 ||
-            control.agent_id !== run.root_agent_id ||
-            control.session_id !== run.root_session_id ||
-            JSON.parse(control.payload_json).kind !== kind
-          )
-            throw new Error("Attempt control binding mismatch");
-          const issued = this.database.sqlite
-            .query<AttemptRow, [string, number]>(
-              "SELECT * FROM review_quality_attempts WHERE run_id = ? AND control_sequence = ?",
-            )
-            .get(runId, controlSequence);
-          if (issued) return JSON.parse(issued.permit_json) as ReviewQualityPermit;
-          if (controlSequence !== run.record_count)
-            throw new Error("Attempt control was superseded by native activity");
-        }
-        this.running(run);
-        const prior = run.current_attempt_id ? this.attempt(runId, run.current_attempt_id) : null;
-        if (kind === "initial" ? prior !== null : prior === null)
-          throw new Error("Initial attempt is issued exactly once");
-        if (kind === "format_repair" && (run.repair_count >= 2 || prior!.basis_sequence !== run.basis_sequence))
-          throw new Error("Format repair budget exhausted or evidence basis changed");
-        if (kind === "native_revision" && run.basis_sequence <= prior!.basis_sequence)
-          throw new Error("Native revision requires actual new host evidence");
-        if (
-          kind === "native_revision" &&
-          run.mode === "improved" &&
-          !this.records(runId).some(
-            (record) =>
-              record.sequence > prior!.basis_sequence &&
-              record.kind === "evidence" &&
-              record.task_depth > 0 &&
-              record.quality_json !== null,
-          )
+    return this.active(runId, (run, at) => this.issueAttemptActive(run, at, kind, controlSequence), true);
+  }
+  private issueAttemptActive(
+    run: RunRow,
+    at: number,
+    kind: ReviewQualityAttemptKind,
+    controlSequence?: number,
+    controlJustAppended = false,
+  ): ReviewQualityPermit {
+    const runId = run.run_id;
+    this.rooted(run);
+    if (controlSequence !== undefined) {
+      const control = this.database.sqlite
+        .query<RecordRow, [string, number]>("SELECT * FROM review_quality_records WHERE run_id = ? AND sequence = ?")
+        .get(runId, controlSequence);
+      if (
+        !control ||
+        control.kind !== "control" ||
+        control.task_depth !== 0 ||
+        control.agent_id !== run.root_agent_id ||
+        control.session_id !== run.root_session_id ||
+        JSON.parse(control.payload_json).kind !== kind
+      )
+        throw new Error("Attempt control binding mismatch");
+      const issued = this.database.sqlite
+        .query<AttemptRow, [string, number]>(
+          "SELECT * FROM review_quality_attempts WHERE run_id = ? AND control_sequence = ?",
         )
-          throw new Error("Improved native revision requires actual new worker evidence");
+        .get(runId, controlSequence);
+      if (issued) return JSON.parse(issued.permit_json) as ReviewQualityPermit;
+      if (!controlJustAppended && controlSequence !== run.record_count)
+        throw new Error("Attempt control was superseded by native activity");
+    }
+    this.running(run);
+    const prior = run.current_attempt_id ? this.attempt(runId, run.current_attempt_id) : null;
+    if (kind === "initial" ? prior !== null : prior === null) throw new Error("Initial attempt is issued exactly once");
+    if (kind === "format_repair") {
+      if (run.repair_count >= 2 || prior!.basis_sequence !== run.basis_sequence)
+        throw new Error("Format repair budget exhausted or evidence basis changed");
+      if (prior!.state !== "rejected" || prior!.final_sequence === null || prior!.receipt_json === null)
+        throw new Error("Format repair requires the immediately preceding rejected final receipt");
+    }
+    if (kind === "native_revision" && run.basis_sequence <= prior!.basis_sequence)
+      throw new Error("Native revision requires actual new host evidence");
+    if (
+      kind === "native_revision" &&
+      run.mode === "improved" &&
+      !this.records(runId).some(
+        (record) =>
+          record.sequence > prior!.basis_sequence &&
+          record.kind === "evidence" &&
+          record.task_depth > 0 &&
+          record.quality_json !== null,
+      )
+    )
+      throw new Error("Improved native revision requires actual new worker evidence");
 
-        const permit: ReviewQualityPermit = {
-          runId,
-          attemptId: randomUUID(),
-          revisionId: kind === "format_repair" ? prior!.revision_id : randomUUID(),
-          basisSequence: run.basis_sequence,
-          basisDigest: run.basis_digest,
-          snapshotDigest: run.snapshot_digest,
-          rootAgentId: run.root_agent_id!,
-          rootSessionId: run.root_session_id!,
-          deadlineMs: run.deadline_at,
-        };
-        this.database.sqlite
-          .query(
-            "UPDATE review_quality_attempts SET state = 'invalidated' WHERE run_id = ? AND state IN ('issued', 'provisional')",
-          )
-          .run(runId);
-        this.database.sqlite
-          .query(`INSERT INTO review_quality_attempts
+    const permit: ReviewQualityPermit = {
+      runId,
+      attemptId: randomUUID(),
+      revisionId: kind === "format_repair" ? prior!.revision_id : randomUUID(),
+      basisSequence: run.basis_sequence,
+      basisDigest: run.basis_digest,
+      snapshotDigest: run.snapshot_digest,
+      rootAgentId: run.root_agent_id!,
+      rootSessionId: run.root_session_id!,
+      deadlineMs: run.deadline_at,
+    };
+    this.database.sqlite
+      .query(
+        "UPDATE review_quality_attempts SET state = 'invalidated' WHERE run_id = ? AND state IN ('issued', 'provisional')",
+      )
+      .run(runId);
+    this.database.sqlite
+      .query(`INSERT INTO review_quality_attempts
         (run_id, attempt_id, revision_id, kind, state, issued_at, basis_sequence, permit_json, control_sequence)
         VALUES (?, ?, ?, ?, 'issued', ?, ?, ?, ?)`)
-          .run(
-            runId,
-            permit.attemptId,
-            permit.revisionId,
-            kind,
-            at,
-            run.basis_sequence,
-            json(permit),
-            controlSequence ?? null,
-          );
-        this.database.sqlite
-          .query(
-            "UPDATE review_quality_runs SET current_attempt_id = ?, repair_count = repair_count + ? WHERE run_id = ?",
-          )
-          .run(permit.attemptId, kind === "format_repair" ? 1 : 0, runId);
-        return permit;
-      },
-      true,
-    );
+      .run(
+        runId,
+        permit.attemptId,
+        permit.revisionId,
+        kind,
+        at,
+        run.basis_sequence,
+        json(permit),
+        controlSequence ?? null,
+      );
+    this.database.sqlite
+      .query("UPDATE review_quality_runs SET current_attempt_id = ?, repair_count = repair_count + ? WHERE run_id = ?")
+      .run(permit.attemptId, kind === "format_repair" ? 1 : 0, runId);
+    return permit;
   }
   private conservation(run: RunRow, attempt: AttemptRow, result: unknown): QualityValidationError[] {
     if (attempt.kind === "initial") return [];
@@ -954,8 +1008,18 @@ export class ReviewQualityStore {
         const final = records.find((record) => record.sequence === previous.final_sequence);
         if (!final) throw new Error("Original final meaning basis is unavailable");
         const prior = meaningDigest(run.mode, envelope(JSON.parse(final.payload_json)).result);
-        if ((attempt.kind === "format_repair" || run.mode === "baseline") && prior !== current)
-          throw new Error("Format repair must conserve every known semantic field and array order");
+        if ((attempt.kind === "format_repair" || run.mode === "baseline") && prior !== current) {
+          if (
+            !this.referenceRepairOnly(
+              run,
+              attempt,
+              previous.attempt_id,
+              envelope(JSON.parse(final.payload_json)).result,
+              result,
+            )
+          )
+            throw new Error("Format repair must conserve every known semantic field and array order");
+        }
       }
       return [];
     } catch (error) {
@@ -968,20 +1032,73 @@ export class ReviewQualityStore {
       ];
     }
   }
+  /** Only host-guided replacement of wholly nonexistent stage references may alter a format repair. */
+  private referenceRepairOnly(
+    run: RunRow,
+    attempt: AttemptRow,
+    priorAttemptId: string,
+    prior: unknown,
+    current: unknown,
+  ): boolean {
+    if (run.mode !== "improved" || attempt.kind !== "format_repair") return false;
+    try {
+      const previous = qualityFinalSchema.parse(prior);
+      const next = qualityFinalSchema.parse(current);
+      const unchanged = (value: QualityFinal) => ({ ...value, initialStageIds: [], omissionStageIds: [] });
+      if (canonicalDigest(unchanged(previous)) !== canonicalDigest(unchanged(next))) return false;
+      const priorAttempt = this.attempt(run.run_id, priorAttemptId);
+      const errors =
+        priorAttempt.errors_json === null ? [] : (JSON.parse(priorAttempt.errors_json) as QualityValidationError[]);
+      const guidance = this.referenceRepairGuidance(run.run_id, priorAttemptId, errors);
+      if (guidance === undefined) return false;
+      return (
+        JSON.stringify(next.initialStageIds) === JSON.stringify(guidance.initialStageIds) &&
+        JSON.stringify(next.omissionStageIds) === JSON.stringify(guidance.omissionStageIds)
+      );
+    } catch {
+      return false;
+    }
+  }
   receiveAttempt(runId: string, attemptId: string, finalSequence: number): ReviewQualityReceipt {
     return this.active(
       runId,
       (run) => {
         this.rooted(run);
-        const attempt = this.attempt(runId, attemptId);
         const record = this.database.sqlite
           .query<RecordRow, [string, number]>("SELECT * FROM review_quality_records WHERE run_id = ? AND sequence = ?")
           .get(runId, finalSequence);
         if (!record || record.kind !== "final") throw new Error("Attempt requires a stored native final");
+        const known = this.database.sqlite
+          .query<AttemptRow, [string]>("SELECT * FROM review_quality_attempts WHERE attempt_id = ?")
+          .get(attemptId);
+        const unknownId = known === null;
+        const attempt = this.attempt(runId, unknownId ? (run.current_attempt_id ?? attemptId) : attemptId);
+        const payload = envelope(JSON.parse(record.payload_json));
+        const permit = JSON.parse(attempt.permit_json) as ReviewQualityPermit;
+        if (unknownId) {
+          // Identify only the exact current permit minus its unknown ID. Never accept or rewrite it.
+          if (
+            payload.permit.attemptId !== attemptId ||
+            canonicalDigest({ ...payload.permit, attemptId: permit.attemptId }) !== canonicalDigest(permit) ||
+            attempt.state !== "issued" ||
+            attempt.final_sequence !== null ||
+            this.database.sqlite
+              .query<{ present: number }, [string]>(
+                `SELECT 1 AS present FROM review_quality_attempts AS a
+                 JOIN review_quality_records AS r ON r.run_id = a.run_id AND r.sequence = a.final_sequence
+                 WHERE json_extract(r.payload_json, '$.permit.attemptId') = ? LIMIT 1`,
+              )
+              .get(attemptId) !== null ||
+            record.native_lineage_json === null ||
+            this.lineage(run, JSON.parse(record.native_lineage_json) as NativeLineageReceipt).length !== 0
+          )
+            throw new Error("Unknown quality attempt");
+          attemptId = attempt.attempt_id;
+        }
         if (attempt.final_sequence !== null) {
           const prior = this.records(runId).find((item) => item.sequence === attempt.final_sequence)!;
           if (prior.payload_json !== record.payload_json || prior.native_lineage_json !== record.native_lineage_json)
-            throw new Error("Attempt payload identity conflict");
+            throw new ReviewQualityAttemptReusedError();
           return { ...(JSON.parse(attempt.receipt_json!) as ReviewQualityReceipt), state: attempt.state };
         }
         this.running(run);
@@ -991,10 +1108,9 @@ export class ReviewQualityStore {
           attempt.basis_sequence !== run.basis_sequence
         )
           throw new Error("Stale quality attempt or evidence basis");
-        const payload = envelope(JSON.parse(record.payload_json));
-        const permit = JSON.parse(attempt.permit_json) as ReviewQualityPermit;
+        if (!unknownId && canonicalDigest(payload.permit) !== canonicalDigest(permit))
+          throw new ReviewQualityPermitBindingError();
         if (
-          canonicalDigest(payload.permit) !== canonicalDigest(permit) ||
           permit.basisDigest !== run.basis_digest ||
           record.agent_id !== permit.rootAgentId ||
           record.session_id !== permit.rootSessionId ||
@@ -1002,7 +1118,7 @@ export class ReviewQualityStore {
           record.sequence <= permit.basisSequence
         )
           throw new Error("Final permit binding mismatch");
-        const errors = this.conservation(run, attempt, payload.result);
+        const errors = [...(unknownId ? permitBindingErrors : []), ...this.conservation(run, attempt, payload.result)];
         const receipt: ReviewQualityReceipt = {
           attemptId,
           sequence: finalSequence,
@@ -1014,6 +1130,53 @@ export class ReviewQualityStore {
             "UPDATE review_quality_attempts SET state = ?, final_sequence = ?, receipt_json = ?, errors_json = ? WHERE run_id = ? AND attempt_id = ?",
           )
           .run(receipt.state, finalSequence, json(receipt), errors.length ? json(errors) : null, runId, attemptId);
+        return receipt;
+      },
+      true,
+    );
+  }
+  /** Persist the sole repairable permit error without accepting or normalizing the raw final. */
+  rejectPermitBindingAttempt(runId: string, attemptId: string, finalSequence: number): ReviewQualityReceipt {
+    return this.active(
+      runId,
+      (run) => {
+        this.rooted(run);
+        const attempt = this.attempt(runId, attemptId);
+        const record = this.database.sqlite
+          .query<RecordRow, [string, number]>("SELECT * FROM review_quality_records WHERE run_id = ? AND sequence = ?")
+          .get(runId, finalSequence);
+        if (!record || record.kind !== "final") throw new Error("Attempt requires a stored native final");
+        this.running(run);
+        if (
+          attempt.state !== "issued" ||
+          attempt.final_sequence !== null ||
+          run.current_attempt_id !== attemptId ||
+          attempt.basis_sequence !== run.basis_sequence
+        )
+          throw new Error("Stale quality attempt or evidence basis");
+        const payload = envelope(JSON.parse(record.payload_json));
+        const permit = JSON.parse(attempt.permit_json) as ReviewQualityPermit;
+        if (
+          payload.permit.attemptId !== attemptId ||
+          canonicalDigest(payload.permit) === canonicalDigest(permit) ||
+          permit.basisDigest !== run.basis_digest ||
+          record.agent_id !== permit.rootAgentId ||
+          record.session_id !== permit.rootSessionId ||
+          record.task_depth !== 0 ||
+          record.sequence <= permit.basisSequence
+        )
+          throw new Error("Final permit binding mismatch");
+        const receipt: ReviewQualityReceipt = {
+          attemptId,
+          sequence: finalSequence,
+          digest: record.digest,
+          state: "rejected",
+        };
+        this.database.sqlite
+          .query(
+            "UPDATE review_quality_attempts SET state = 'rejected', final_sequence = ?, receipt_json = ?, errors_json = ? WHERE run_id = ? AND attempt_id = ?",
+          )
+          .run(finalSequence, json(receipt), json(permitBindingErrors), runId, attemptId);
         return receipt;
       },
       true,
@@ -1131,6 +1294,7 @@ export class ReviewQualityStore {
       );
       if (!checked.ok) return [...checked.errors];
       renderQualityReview(checked.value);
+      if (run.production_admission_digest !== null) renderQualityPublicationReview(checked.value);
       return [];
     } catch (error) {
       return [
@@ -1472,6 +1636,65 @@ export class ReviewQualityStore {
         })),
     };
   }
+
+  /** Bounded host-issued IDs for the sole stage-reference format-repair path. */
+  referenceRepairGuidance(runId: string, attemptId: string, errors: readonly QualityValidationError[]) {
+    const eligible =
+      errors.some((error) => error.code === "reference_missing") &&
+      errors.some((error) => error.code === "initial_coverage" || error.code === "omission_coverage");
+    if (!eligible) return undefined;
+    const run = this.getRun(runId);
+    const snapshot = run.snapshot!;
+    const attempt = this.attempt(runId, attemptId);
+    if (attempt.final_sequence === null) return undefined;
+    const final = this.records(runId).find((record) => record.sequence === attempt.final_sequence);
+    if (!final) return undefined;
+    const previous = qualityFinalSchema.safeParse(envelope(JSON.parse(final.payload_json)).result);
+    if (!previous.success) return undefined;
+    const lineage =
+      final.native_lineage_json === null
+        ? undefined
+        : validateQualityNativeLineage(JSON.parse(final.native_lineage_json));
+    if (!lineage?.ok) return undefined;
+    const completed = new Set(
+      lineage.value.attempts
+        .filter((attempt) => attempt.status === "completed")
+        .map((attempt) => JSON.stringify([attempt.agentId, attempt.sessionId])),
+    );
+    const stages = this.getRecords(runId).qualityRecords.filter(
+      (record): record is QualityRecord & { payload: Extract<QualityRecord["payload"], { kind: "stage" }> } =>
+        record.payload.kind === "stage" &&
+        record.payload.scope.every((scope) => snapshot.scope.includes(scope)) &&
+        record.source.taskDepth > 0 &&
+        completed.has(JSON.stringify([record.source.agentId, record.source.sessionId])),
+    );
+    const ids = (stage: "initial" | "omission") =>
+      stages
+        .filter((record) => record.payload.stage === stage)
+        .map((record) => record.id)
+        .slice(0, 128);
+    const initialStageIds = ids("initial"),
+      omissionStageIds = ids("omission");
+    const stageIds = new Set(stages.map((record) => record.id));
+    const covers = (stage: "initial" | "omission", values: readonly string[]) => {
+      const covered = new Set(
+        stages
+          .filter((record) => record.payload.stage === stage && values.includes(record.id))
+          .flatMap((record) => record.payload.scope),
+      );
+      return snapshot.scope.every((scope) => covered.has(scope));
+    };
+    if (
+      !initialStageIds.length ||
+      !omissionStageIds.length ||
+      !covers("initial", initialStageIds) ||
+      !covers("omission", omissionStageIds) ||
+      !previous.data.initialStageIds.every((id) => !stageIds.has(id)) ||
+      !previous.data.omissionStageIds.every((id) => !stageIds.has(id))
+    )
+      return undefined;
+    return { kind: "reference_repair" as const, initialStageIds, omissionStageIds };
+  }
   getAttempts(runId: string) {
     this.getRun(runId);
     return this.database.sqlite
@@ -1684,13 +1907,14 @@ export class ReviewQualityStore {
           ) !== expectedSealDigest
         )
           return null;
+        const publication = renderQualityPublicationReview(checked.value);
         const authority = publishedQualityAuthoritySchema.parse({
           qualityRunId: runId,
           sealDigest: result.digest,
           snapshotDigest: run.snapshot_digest,
           admissionDigest,
-          body: result.body,
-          bodyDigest: result.body_digest,
+          body: publication.body,
+          bodyDigest: publication.digest,
           identity: {
             channel: "review",
             repositoryId: snapshot.repositoryId,

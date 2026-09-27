@@ -12,7 +12,7 @@ export interface ReviewWorkerRuntime {
   readonly runPublicationCycle?: () => Promise<void>;
   readonly abortReviewJob?: (jobId: string, reason: string) => void;
   readonly stopReviewRuntime?: () => Promise<void>;
-  readonly isWorktreeReclaimable?: (name: string) => boolean;
+
   readonly diagnose?: (diagnostic: DaemonDiagnostic) => void;
   readonly metrics?: ControlPlaneMetrics;
   readonly rateLimitGate?: RateLimitGate;
@@ -27,6 +27,7 @@ export interface ReviewWorkerRuntime {
 export function startReviewWorkerLifecycle(
   repositories: Repositories,
   runtime: ReviewWorkerRuntime,
+  reconcileStartup?: () => Promise<void>,
 ): DaemonLifecycleStop {
   const configuredMaxConcurrentReviews = runtime.maxConcurrentReviews ?? 3;
   if (
@@ -171,9 +172,11 @@ export function startReviewWorkerLifecycle(
       if (phase === "startup") throw error;
     }
   };
-  const startupReady = Promise.resolve().then(() => {
+  const startupReady = Promise.resolve().then(async () => {
     if (stopped) return;
     reconcileLeases("startup");
+    await reconcileStartup?.();
+    if (stopped) return;
     ready = true;
   });
   track(startupReady);

@@ -23,7 +23,7 @@ export * as slackReviewIngress from "./ingress/slack.js";
 export type * from "./ingress/types.js";
 export * as notifications from "./notifications/outbox.js";
 export * as observability from "./observability/logger.js";
-export * as reviewRenderer from "./review/renderer.js";
+export * as publicationRenderer from "./review/publication-renderer.js";
 export * as storageDatabase from "./storage/database.js";
 export * as storageRepositories from "./storage/repositories.js";
 export * as storageSchema from "./storage/schema.js";

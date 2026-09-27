@@ -1,18 +1,19 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1, MAX_PR_BODY_BYTES, MAX_PR_TITLE_BYTES } from "../src/github-user/pr-intent.js";
 import {
-  createFrozenReviewCorpus,
-  inspectFrozenReviewCorpus,
   type CreateFrozenReviewCorpusInput,
+  createFrozenReviewCorpus,
   type FrozenReviewCorpusManifest,
   type FrozenReviewInspection,
   type FrozenReviewPullRequest,
+  inspectFrozenReviewCorpus,
+  withFrozenReviewCorpusInspection,
 } from "../src/review/frozen-corpus.js";
 
 // Local fixture commands only. No shell, inherited credentials/config, remote, package or service calls.
@@ -496,7 +497,7 @@ test("rejects revision expressions, arbitrary operations/options/paths and inval
       await expect(inspectFrozenReviewCorpus(manifest, request as FrozenReviewInspection)).rejects.toThrow();
     await expect(
       inspectFrozenReviewCorpus(manifest, { op: "blob", sha: f.rawOid, offset: f.raw.length + 1 }),
-    ).rejects.toThrow("offset");
+    ).rejects.toMatchObject({ name: "FrozenReviewInspectionUsageError", code: "offset_exceeds_complete_output" });
     const eof = await inspectFrozenReviewCorpus(manifest, { op: "blob", sha: f.rawOid, offset: f.raw.length });
     expect(eof.data).toBe("");
     expect(eof.page.nextOffset).toBeNull();
@@ -529,6 +530,69 @@ test("rejects manifest tampering and enumerable object contamination even after 
       Buffer.from("foreign object\n"),
     );
     await expect(inspectFrozenReviewCorpus(manifest, { op: "tree", sha: f.head })).rejects.toThrow();
+  } finally {
+    await cleanup(f.root);
+  }
+});
+
+test("scoped inspection retains bounded page bindings and rejects corpus changes at its final integrity check", async () => {
+  const f = await fixture();
+  try {
+    const manifest = await createFrozenReviewCorpus(f.input);
+    let scoped!: (request: FrozenReviewInspection) => ReturnType<typeof inspectFrozenReviewCorpus>;
+    const pages = await withFrozenReviewCorpusInspection(manifest, async (inspect) => {
+      scoped = inspect;
+      const first = await inspect({ op: "blob", sha: f.rawOid, limit: 7 });
+      const second = await inspect({ op: "blob", sha: f.rawOid, offset: 7, limit: 7 });
+      expect(first.digest).toBe(second.digest);
+      expect(first.page.nextOffset).toBe(7);
+      expect(second.page.offset).toBe(7);
+      return [first.data, second.data];
+    });
+    expect(pages.map((page) => Buffer.from(page, "base64").toString("hex")).join("")).toBe(
+      f.raw.subarray(0, 14).toString("hex"),
+    );
+    expect(() => scoped({ op: "metadata" })).toThrow("scope has ended");
+
+    await chmod(manifest.manifestPath, 0o600);
+    await expect(
+      withFrozenReviewCorpusInspection(manifest.manifestPath, async (inspect) => {
+        await inspect({ op: "metadata" });
+        await writeFile(manifest.manifestPath, JSON.stringify({ ...manifest, repositoryId: "tampered" }));
+        throw new Error("callback citation failure");
+      }),
+    ).rejects.toThrow("digest");
+    await expect(inspectFrozenReviewCorpus(manifest, { op: "metadata" })).rejects.toThrow("digest");
+  } finally {
+    await cleanup(f.root);
+  }
+});
+
+test("scoped inspection drains an outstanding read and rejects pack tampering despite a thrown callback", async () => {
+  const f = await fixture();
+  try {
+    const manifest = await createFrozenReviewCorpus(f.input);
+    let inspectionSettled = false;
+    await expect(
+      withFrozenReviewCorpusInspection(manifest, async (inspect) => {
+        void inspect({ op: "blob", sha: f.rawOid, limit: 7 })
+          .finally(() => {
+            inspectionSettled = true;
+          })
+          .catch(() => {});
+        const packName = (await readdir(join(manifest.gitDirectory, "objects", "pack"))).find((name) =>
+          name.endsWith(".pack"),
+        );
+        if (packName === undefined) throw new Error("Fixture did not export a pack");
+        const packPath = join(manifest.gitDirectory, "objects", "pack", packName);
+        const bytes = await readFile(packPath);
+        bytes[bytes.length - 1] = (bytes[bytes.length - 1] as number) ^ 0xff;
+        await chmod(packPath, 0o600);
+        await writeFile(packPath, bytes);
+        throw new Error("callback failure must not mask pack tampering");
+      }),
+    ).rejects.not.toThrow("callback failure must not mask pack tampering");
+    expect(inspectionSettled).toBeTrue();
   } finally {
     await cleanup(f.root);
   }
@@ -570,8 +634,6 @@ test("rejects corrupted pack contents even when the manifest and indexed object 
     await cleanup(f.root);
   }
 });
-
-
 
 function pullRequest(title: string, body: string): FrozenReviewPullRequest {
   const observation = createDescriptionObservationV1({ title, body });

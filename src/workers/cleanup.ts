@@ -1,14 +1,13 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { resolve, sep } from "node:path";
-import { cleanupWorkspace } from "../workspace/cleanup.js";
 import { isControllerWorktreeQuarantineName, parseControllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 
 export interface StaleArtifactCleanupOptions {
   readonly workspaceRoot: string;
   readonly maxAgeMs: number;
-  /** Positive durable evidence is required before any child is removed. */
-  readonly isReclaimable: (name: string) => boolean;
+  /** The callback must obtain exact durable custody and perform authorized reclaim. */
+  readonly reclaim: (name: string) => Promise<"removed" | "gone" | "refused">;
   readonly now?: () => Date;
   readonly diagnose?: (message: string) => void;
 }
@@ -24,13 +23,18 @@ function rootedDirectory(path: string, label: string): string {
   return root;
 }
 
-async function removeStaleChildren(root: string, cutoff: number, options: Pick<StaleArtifactCleanupOptions, "isReclaimable" | "diagnose">): Promise<number> {
+async function removeStaleChildren(
+  root: string,
+  cutoff: number,
+  options: Pick<StaleArtifactCleanupOptions, "reclaim" | "diagnose">,
+): Promise<number> {
   const rootMetadata = await lstat(root).catch((error: unknown) => {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   });
   if (rootMetadata === undefined) return 0;
-  if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) throw new Error("workspace root must be a non-symlink directory");
+  if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory())
+    throw new Error("workspace root must be a non-symlink directory");
   let entries: Dirent[];
   try {
     entries = await readdir(root, { withFileTypes: true });
@@ -52,24 +56,28 @@ async function removeStaleChildren(root: string, cutoff: number, options: Pick<S
     }
     const candidate = resolve(root, entry.name);
     if (!candidate.startsWith(`${root}${sep}`)) throw new Error("Cleanup path escapes its configured root");
-    const metadata = await lstat(candidate);
+    const metadata = await lstat(candidate).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (metadata === undefined) continue;
     if (metadata.mtimeMs > cutoff) continue;
-    if (!options.isReclaimable(entry.name)) {
+    const outcome = await options.reclaim(entry.name);
+    if (outcome === "refused") {
       options.diagnose?.(`preserving active or unresolved workspace child ${entry.name}`);
       continue;
     }
-    // Deleting the child itself, rather than resolving it, ensures symlinks cannot redirect cleanup outside root.
-    await cleanupWorkspace(candidate);
-    removed += 1;
+    if (outcome === "removed") removed += 1;
   }
   return removed;
 }
 
 /** Removes stale immediate workspace children while refusing any root-relative escape. */
 export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions): Promise<StaleArtifactCleanupResult> {
-  if (!Number.isFinite(options.maxAgeMs) || options.maxAgeMs < 0) throw new TypeError("maxAgeMs must be a finite non-negative number");
+  if (!Number.isFinite(options.maxAgeMs) || options.maxAgeMs < 0)
+    throw new TypeError("maxAgeMs must be a finite non-negative number");
   const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
   const cutoff = (options.now ?? (() => new Date()))().getTime() - options.maxAgeMs;
-  if (typeof options.isReclaimable !== "function") throw new TypeError("isReclaimable is required");
+  if (typeof options.reclaim !== "function") throw new TypeError("reclaim is required");
   return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options) };
 }

@@ -1,21 +1,21 @@
-import { ConfigError, githubApiHost } from "../config/load.js";
-import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
-import type { Repositories, RepositoryInput } from "../storage/repositories.js";
-import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
-import { bunCommandRunner } from "../runtime/production.js";
-import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
-import { policyReviewConfigId } from "./policy-identity.js";
-import { manualGitHubReviewIntent } from "../ingress/github.js";
-import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
-import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
-import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { randomUUID } from "node:crypto";
+import { ConfigError, githubApiHost } from "../config/load.js";
+import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../config/types.js";
+import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
+import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
+import { manualGitHubReviewIntent } from "../ingress/github.js";
 import { gjcReviewPolicyDigest, isCommentReviewCompletion } from "../runtime/gjc-review-session.js";
+import { bunCommandRunner } from "../runtime/production.js";
+import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
+import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import type {
   OperatorFailedReviewAdmission,
   OperatorRetryableFailedReview,
   RetryReviewOutcome,
 } from "../storage/repository-types.js";
+import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -376,6 +376,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     options.repositories.completeWebhookLifecycle(normalized.id, true, { id: reconciled.id, url: webhook.url });
     options.repositories.upsertRepository({
       ...normalized,
+      policyDigest: gjcReviewPolicyDigest(),
       ...(githubHost === undefined ? {} : { githubHost }),
       useWebhook: true,
       webhookUrl: webhook.url,
@@ -448,6 +449,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       const normalized = policy(repository);
       options.repositories.upsertRepository({
         ...normalized,
+        policyDigest: gjcReviewPolicyDigest(),
         ...(githubHost === undefined ? {} : { githubHost }),
         useWebhook: normalized.useWebhook === true,
       });

@@ -1,4 +1,65 @@
-export const SCHEMA_VERSION = 81;
+export const SCHEMA_VERSION = 83;
+export const custodyTableSql = `CREATE TABLE controller_worktree_custody_v1 (
+  workspace_root TEXT NOT NULL, checkout_name TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT, pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, evidence_epoch TEXT, state TEXT NOT NULL CHECK (state IN ('RESERVED','MATERIALIZING','MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','NEVER_MATERIALIZED','PRESERVED')),
+  quarantine_name TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, reclaimed_at TEXT, marker_digest TEXT NOT NULL DEFAULT '', claim_token TEXT NOT NULL DEFAULT '', PRIMARY KEY (workspace_root, checkout_name)
+);`;
+export const custodyIndexesSql = `CREATE INDEX controller_worktree_custody_v1_job ON controller_worktree_custody_v1(job_id, state);
+CREATE INDEX controller_worktree_custody_v1_reaping ON controller_worktree_custody_v1(state, updated_at);`;
+export const custodyTriggerSql = `CREATE TRIGGER controller_worktree_custody_v1_reclaimed_immutable
+BEFORE UPDATE OF state ON controller_worktree_custody_v1
+WHEN OLD.state = 'RECLAIMED' AND NEW.state <> 'RECLAIMED'
+BEGIN
+  SELECT RAISE(ABORT, 'reclaimed controller worktree custody is immutable');
+END;`;
+export const schemaConversionReceiptSql = `CREATE TABLE schema_conversion_origin_v83 (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  origin TEXT NOT NULL CHECK (origin IN ('quality_first', 'custody_first')),
+  source_version INTEGER NOT NULL CHECK (source_version IN (81, 82)),
+  converted_at TEXT NOT NULL,
+  CHECK ((origin = 'quality_first' AND source_version IN (81, 82)) OR (origin = 'custody_first' AND source_version = 82))
+);
+CREATE TRIGGER schema_conversion_origin_v83_no_update BEFORE UPDATE ON schema_conversion_origin_v83
+BEGIN SELECT RAISE(ABORT, 'conversion origin is immutable'); END;
+CREATE TRIGGER schema_conversion_origin_v83_no_delete BEFORE DELETE ON schema_conversion_origin_v83
+BEGIN SELECT RAISE(ABORT, 'conversion origin is immutable'); END;`;
+export const qualityActionGateSql = `CREATE TRIGGER action_reservations_v83_quality_insert BEFORE INSERT ON action_reservations
+WHEN NEW.state IN ('RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
+  AND EXISTS (SELECT 1 FROM review_publication_intents intent
+    WHERE intent.id = NEW.publication_intent_id AND intent.channel = 'review')
+  AND NOT EXISTS (SELECT 1 FROM review_quality_publication_sources source
+    JOIN review_publication_intents intent ON intent.id = source.publication_intent_id
+    JOIN review_quality_runs run ON run.run_id = source.quality_run_id
+    JOIN review_quality_results result ON result.run_id = run.run_id
+    JOIN review_quality_production_admissions admission ON admission.quality_run_id = run.run_id
+    WHERE source.publication_intent_id = NEW.publication_intent_id AND source.purged_at IS NULL
+      AND run.status = 'SEALED_NO_POST' AND run.production_admission_digest = source.admission_digest
+      AND result.digest = source.seal_digest AND admission.admission_digest = source.admission_digest
+      AND admission.purged_at IS NULL AND source.body_digest = intent.body_digest
+      AND (NEW.publication_target IS NULL OR source.target = NEW.publication_target)
+      AND source.target IS json_extract(admission.admission_json, '$.publicationTarget')
+      AND source.viewer_login IS json_extract(admission.admission_json, '$.admittedViewerLogin')
+      AND source.comment_reason IS json_extract(admission.admission_json, '$.commentReason'))
+BEGIN SELECT RAISE(ABORT, 'Publication requires sealed quality source'); END;
+CREATE TRIGGER action_reservations_v83_quality_state BEFORE UPDATE OF state ON action_reservations
+WHEN NEW.state IN ('RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
+  AND EXISTS (SELECT 1 FROM review_publication_intents intent
+    WHERE intent.id = NEW.publication_intent_id AND intent.channel = 'review')
+  AND NOT EXISTS (SELECT 1 FROM review_quality_publication_sources source
+    JOIN review_publication_intents intent ON intent.id = source.publication_intent_id
+    JOIN review_quality_runs run ON run.run_id = source.quality_run_id
+    JOIN review_quality_results result ON result.run_id = run.run_id
+    JOIN review_quality_production_admissions admission ON admission.quality_run_id = run.run_id
+    WHERE source.publication_intent_id = NEW.publication_intent_id AND source.purged_at IS NULL
+      AND run.status = 'SEALED_NO_POST' AND run.production_admission_digest = source.admission_digest
+      AND result.digest = source.seal_digest AND admission.admission_digest = source.admission_digest
+      AND admission.purged_at IS NULL AND source.body_digest = intent.body_digest
+      AND (NEW.publication_target IS NULL OR source.target = NEW.publication_target)
+      AND source.target IS json_extract(admission.admission_json, '$.publicationTarget')
+      AND source.viewer_login IS json_extract(admission.admission_json, '$.admittedViewerLogin')
+      AND source.comment_reason IS json_extract(admission.admission_json, '$.commentReason'))
+BEGIN SELECT RAISE(ABORT, 'Publication requires sealed quality source'); END;`;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2973,6 +3034,25 @@ WHEN NOT EXISTS (SELECT 1 FROM review_quality_runs run WHERE run.run_id = OLD.ru
   AND run.status <> 'RUNNING' AND run.purged_at IS NOT NULL AND run.purge_after <= run.purged_at)
 BEGIN SELECT RAISE(ABORT, 'Review secret omissions require terminal retention expiry'); END;
 `,
+  },
+  {
+    version: 82,
+    sql: `
+CREATE TABLE schema_quality_lineage_v82 (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  lineage TEXT NOT NULL CHECK (lineage = 'quality_78_81'),
+  created_at TEXT NOT NULL
+);
+INSERT INTO schema_quality_lineage_v82 (id, lineage, created_at) VALUES (1, 'quality_78_81', CURRENT_TIMESTAMP);
+CREATE TRIGGER schema_quality_lineage_v82_no_update BEFORE UPDATE ON schema_quality_lineage_v82
+BEGIN SELECT RAISE(ABORT, 'quality lineage is immutable'); END;
+CREATE TRIGGER schema_quality_lineage_v82_no_delete BEFORE DELETE ON schema_quality_lineage_v82
+BEGIN SELECT RAISE(ABORT, 'quality lineage is immutable'); END;
+`,
+  },
+  {
+    version: 83,
+    sql: `${custodyTableSql}\n${custodyIndexesSql}\n${custodyTriggerSql}\n${schemaConversionReceiptSql}\n${qualityActionGateSql}`,
   },
 ];
 /*

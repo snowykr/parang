@@ -131,6 +131,10 @@ export function renderQualityReview(
     "",
     `**${final.verdict}**`,
     "",
+    "## Summary",
+    "",
+    prose(final.summary),
+    "",
     "## Reviewed snapshot",
     "",
     `- **Repository:** ${code(final.repositoryId)}`,
@@ -177,6 +181,10 @@ export function renderQualityReview(
       "",
       prose(finding.impact),
       "",
+      "**Required correction / expected behavior**",
+      "",
+      prose(finding.correction),
+      "",
       "#### Evidence",
       "",
       ...finding.evidenceIds.map(evidence),
@@ -211,6 +219,11 @@ export function renderQualityReview(
     displayedFindingIds.push(finding.id);
     for (const id of finding.sourceCandidateIds) sourceCandidateIds.add(id);
   }
+  if (final.nonBlockingObservations.length) {
+    lines.push("## Non-blocking Observations", "");
+    for (const observation of final.nonBlockingObservations) lines.push(prose(observation), "");
+  }
+  lines.push("## CI / Verification", "", prose(final.verificationSummary), "");
   lines.push("## Limitations", "");
   if (!final.limitations.length) lines.push("None.", "");
   for (const [index, limitation] of final.limitations.entries()) {

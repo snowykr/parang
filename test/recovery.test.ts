@@ -380,7 +380,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).not.toContain("createGjcHostModelTransport");
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.16.0");
+  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.16.7");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",

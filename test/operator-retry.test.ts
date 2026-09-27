@@ -471,6 +471,30 @@ test("runtime failure stays terminal until HTTP retry admits fresh evidence and 
   }
 });
 
+test("quality runtime failure admits a fresh explicit retry", async () => {
+  const f = await fixture(":memory:", "quality_runtime_failed");
+  try {
+    expect(isRetryableReviewFailure("git pack-objects exceeded 300000ms", "quality_runtime_failed")).toBeTrue();
+    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
+    expect((await f.retry()).status).toBe(202);
+    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED" }]);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("incomplete quality review admits a fresh explicit retry", async () => {
+  const f = await fixture(":memory:", "quality_review_incomplete");
+  try {
+    expect(isRetryableReviewFailure("Native analysis ended without a host-accepted completion", "quality_review_incomplete")).toBeTrue();
+    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "INACTIVE", retryable: true }]);
+    expect((await f.retry()).status).toBe(202);
+    expect(f.repositories.dashboardStatus().cards).toMatchObject([{ kind: "QUEUED" }]);
+  } finally {
+    f.database.close();
+  }
+});
+
 test("duplicate concurrent failed retries admit once without allocating a second attempt", async () => {
   const f = await fixture(":memory:", "runtime_failure");
   try {

@@ -55,12 +55,12 @@ test("staging tracked source contracts never replaces the sibling runtime", () =
     const packages = [
       {
         name: "@gajae-code/coding-agent",
-        patch: "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
-        targets: ["src/task/executor.ts", "src/tools/subagent.ts"],
+        patch: "patches/@gajae-code%2Fcoding-agent@0.16.7.patch",
+        targets: ["src/index.ts", "src/sdk/session.ts", "src/task/executor.ts", "src/task/index.ts", "src/task/types.ts", "src/tools/subagent.ts"],
       },
       {
         name: "@gajae-code/ai",
-        patch: "patches/@gajae-code%2Fai@0.16.0.patch",
+        patch: "patches/@gajae-code%2Fai@0.16.7.patch",
         targets: ["src/providers/pi-native-client.ts"],
       },
     ];
@@ -76,8 +76,8 @@ test("staging tracked source contracts never replaces the sibling runtime", () =
       JSON.stringify({
         name: "parang",
         type: "module",
-        dependencies: Object.fromEntries(packages.map((entry) => [entry.name, "0.16.0"])),
-        patchedDependencies: Object.fromEntries(packages.map((entry) => [`${entry.name}@0.16.0`, entry.patch])),
+        dependencies: Object.fromEntries(packages.map((entry) => [entry.name, "0.16.7"])),
+        patchedDependencies: Object.fromEntries(packages.map((entry) => [`${entry.name}@0.16.7`, entry.patch])),
       }),
     );
     for (const path of REVIEW_TEST_RUNTIME_COPIED_PATHS) {
@@ -86,7 +86,7 @@ test("staging tracked source contracts never replaces the sibling runtime", () =
     }
     copyFileSync(resolve("scripts/stage-review-test-runtime.ts"), join(source, "scripts/stage-review-test-runtime.ts"));
     for (const entry of packages) {
-      put(`node_modules/${entry.name}/package.json`, JSON.stringify({ name: entry.name, version: "0.16.0" }));
+      put(`node_modules/${entry.name}/package.json`, JSON.stringify({ name: entry.name, version: "0.16.7" }));
       let patch = "";
       for (const path of entry.targets) {
         put(`node_modules/${entry.name}/${path}`, original);

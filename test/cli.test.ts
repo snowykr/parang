@@ -1,15 +1,16 @@
 import { expect, test } from "bun:test";
 
 import {
-  createProductionRepositoryCliApiFromEnvironment,
-  runCli,
   type CliIo,
+  createProductionRepositoryCliApiFromEnvironment,
   type RepositoryCliApi,
+  runCli,
 } from "../src/cli/main.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import type { CommandRunner } from "../src/github-user/types.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import type { CommandRunner } from "../src/github-user/types.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -267,6 +268,11 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
       ),
     ).toBe(0);
     expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
+    expect(
+      database.sqlite
+        .query<{ policy_digest: string | null }, []>("SELECT policy_digest FROM repositories WHERE id = 'widget'")
+        .get()?.policy_digest,
+    ).toBe(gjcReviewPolicyDigest());
     expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
     expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();

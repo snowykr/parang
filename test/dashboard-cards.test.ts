@@ -1939,7 +1939,7 @@ test("manual card change times follow enqueue, exact attempts, deferral and fail
   }
 });
 
-test("a legitimate live CI fingerprint refresh retains the deferred attempt change time", () => {
+test("a legitimate live CI observation retains the deferred attempt change time without changing its claim", () => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("a");
@@ -1983,7 +1983,14 @@ test("a legitimate live CI fingerprint refresh retains the deferred attempt chan
         "SELECT jobs.ci_fingerprint AS job_ci, runs.ci_fingerprint AS run_ci FROM review_jobs jobs JOIN review_runs runs ON runs.id=jobs.claim_token WHERE jobs.id=?",
       )
       .get(claim.id)!;
-    expect(fingerprints.job_ci).not.toBe(fingerprints.run_ci);
+    expect(fingerprints.job_ci).toBe(fingerprints.run_ci);
+    expect(
+      database.sqlite
+        .query<{ authorization_fingerprint: string }, [string, number, string]>(
+          "SELECT authorization_fingerprint FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(repository.id, 411, sha)?.authorization_fingerprint,
+    ).toBe("b".repeat(64));
     expect(repositories.deferReviewJob(claim.id, claim.claimToken, completion("ci_running"))).toBeTrue();
     database.sqlite.query("UPDATE review_runs SET finished_at = ? WHERE id = ?").run(deferredAt, claim.claimToken);
     expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: deferredAt }]);

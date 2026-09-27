@@ -1,10 +1,16 @@
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyReviewWorkerRuntime } from "../../scripts/stage-review-test-runtime.js";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
+import {
+  controllerWorktreeMarker,
+  parseControllerWorktreeName,
+  reclaimAuthorizedControllerWorktree,
+} from "../runtime/gjc-controller-worktree.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
@@ -41,7 +47,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       : verifyReviewWorkerRuntime(fileURLToPath(new URL("../../", import.meta.url))).outputTreeSha256;
     const config = await loadConfigFile(configPath);
     const databasePath = await realpath(requiredEnvironment("PARANG_DATABASE_PATH"));
-    const workspaceRoot = requiredEnvironment("PARANG_WORKSPACE_ROOT");
+    const workspaceRoot = resolve(requiredEnvironment("PARANG_WORKSPACE_ROOT"));
     const maxAgeMs = nonNegativeIntegerFromEnvironment("PARANG_CLEANUP_MAX_AGE_MS", 604_800_000);
     const port = portFromEnvironment("PARANG_WORKER_METRICS_PORT", 8788);
     if (shutdown.signal.aborted) return;
@@ -67,13 +73,32 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       maxConcurrentReviews: createdRuntime.maxConcurrentReviews ?? config.maxConcurrentReviews ?? 3,
     };
     server = startWebhookServer({ hostname: "127.0.0.1", port, metrics: prometheus });
-    stopLifecycle = startReviewWorkerLifecycle(repositories, workerRuntime);
+    const custody = repositories.controllerWorktrees;
+    stopLifecycle = startReviewWorkerLifecycle(repositories, workerRuntime, async () => {
+      for (const row of custody.listIncomplete(workspaceRoot)) {
+        if (row.state === "NEVER_MATERIALIZED" && (await safelyAbsent(workspaceRoot, row.checkoutName)))
+          custody.reclaimNeverMaterialized(workspaceRoot, row.checkoutName);
+        else custody.preserveIncomplete(workspaceRoot, row.checkoutName);
+      }
+    });
     const diagnose = (component: "cleanup", error: unknown): void => workerRuntime.diagnose?.({ component, error });
+    const reclaim = async (name: string): Promise<"removed" | "gone" | "refused"> => {
+      const authority =
+        custody.claimReapingCleanup(workspaceRoot, name) ?? custody.claimTerminalCleanup(workspaceRoot, name);
+      if (!authority) return "refused";
+      const marker = controllerWorktreeMarker(authority);
+      const outcome =
+        marker.digest === authority.markerDigest ? await reclaimAuthorizedControllerWorktree(authority) : "refused";
+      if (outcome === "refused")
+        custody.markPreserved(authority.workspaceRoot, authority.checkoutName, authority.quarantineName);
+      else custody.markReclaimed(authority.workspaceRoot, authority.checkoutName, authority.quarantineName);
+      return outcome;
+    };
     stopCleanup = startCleanupWorker(
       {
         workspaceRoot,
         maxAgeMs,
-        isReclaimable: (name) => workerRuntime.isWorktreeReclaimable?.(name) ?? false,
+        reclaim,
         diagnose: (message) => diagnose("cleanup", new Error(message)),
       },
       diagnose,
@@ -100,6 +125,20 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       }
     }
   }
+}
+
+async function safelyAbsent(root: string, name: string): Promise<boolean> {
+  if (!parseControllerWorktreeName(name)) return false;
+  const rootStat = await lstat(root).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+  const child = await lstat(resolve(root, name)).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  return child === undefined;
 }
 
 function startCleanupWorker(

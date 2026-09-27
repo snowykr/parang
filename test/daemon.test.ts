@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DaemonLifecycleStop, DaemonRuntime } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -13,8 +15,6 @@ import {
   seedRepositoryPolicies,
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
-import type { DaemonRuntime, DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
-import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
@@ -23,6 +23,7 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
@@ -243,9 +244,16 @@ test("daemon startup reconciles a stale repository policy identity without chang
     repositories.upsertRepository({
       ...configured,
       reviewConfigId: "0".repeat(64),
+      policyDigest: "1".repeat(64),
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
     });
+    const stale = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      baseSha: "b".repeat(40),
+      reviewConfigId: "0".repeat(64),
+      policyDigest: "1".repeat(64),
+    });
+    expect(stale?.state).toBe("QUEUED");
 
     seedRepositoryPolicies(config, repositories);
 
@@ -255,6 +263,111 @@ test("daemon startup reconciles a stale repository policy identity without chang
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
     });
+    expect(
+      database.sqlite
+        .query<{ policy_digest: string | null }, []>("SELECT policy_digest FROM repositories WHERE id = 'repo-1'")
+        .get()?.policy_digest,
+    ).toBe(gjcReviewPolicyDigest());
+    expect(
+      database.sqlite
+        .query<{ review_config_id: string; policy_digest: string | null; state: string }, [string]>(
+          "SELECT review_config_id, policy_digest, state FROM review_jobs WHERE repository_id = 'repo-1' AND id != ?",
+        )
+        .get(stale!.id),
+    ).toEqual({
+      review_config_id: policyReviewConfigId(configured, config.providers),
+      policy_digest: gjcReviewPolicyDigest(),
+      state: "QUEUED",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("daemon policy reseeding rejects digest-only stale jobs without rewriting their identity", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, externalId: "acme/widget" };
+    const config: ParangConfig = { providers: {}, repositories: [configured] };
+    const reviewConfigId = policyReviewConfigId(configured, config.providers);
+    const staleDigest = "1".repeat(64);
+    repositories.upsertRepository({ ...configured, reviewConfigId, policyDigest: staleDigest });
+    const oldJobs = [7, 8].map((number) =>
+      repositories.recordCiAndEnqueue(repository.id, number, headSha, "PASSED", undefined, {
+        ...reviewJobIdentity("b".repeat(40), reviewConfigId),
+        policyDigest: staleDigest,
+      }),
+    );
+    expect(oldJobs.every((job) => job?.state === "QUEUED")).toBeTrue();
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("Expected a claimed stale-policy job");
+
+    expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
+      "Policy digest change requires a distinct review config identity",
+    );
+
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+    for (const old of oldJobs) {
+      if (!old) throw new Error("Expected a queued stale-policy job");
+      expect(
+        database.sqlite
+          .query<{ state: string; policy_digest: string; completion_code: string | null }, [string]>(
+            "SELECT state, policy_digest, completion_code FROM review_jobs WHERE id = ?",
+          )
+          .get(old.id),
+      ).toEqual({
+        state: old.id === running.id ? "RUNNING" : "QUEUED",
+        policy_digest: staleDigest,
+        completion_code: null,
+      });
+    }
+    expect(
+      database.sqlite
+        .query<{ review_config_id: string; policy_digest: string }, []>(
+          "SELECT review_config_id, policy_digest FROM repositories WHERE id = 'repo-1'",
+        )
+        .get(),
+    ).toEqual({ review_config_id: reviewConfigId, policy_digest: staleDigest });
+    expect(database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM review_jobs").get()?.count).toBe(
+      2,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("daemon policy NULL backfill preserves a matching running review claim", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, externalId: "acme/widget" };
+    const config: ParangConfig = { providers: {}, repositories: [configured] };
+    const reviewConfigId = policyReviewConfigId(configured, config.providers);
+    repositories.upsertRepository({ ...configured, reviewConfigId });
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      ...reviewJobIdentity("b".repeat(40), reviewConfigId),
+      policyDigest: gjcReviewPolicyDigest(),
+    });
+    if (!job) throw new Error("Expected a queued current-policy job");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("Expected a current-policy running claim");
+
+    seedRepositoryPolicies(config, repositories);
+
+    expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+    expect(
+      database.sqlite
+        .query<{ policy_digest: string; enabled: number }, []>(
+          "SELECT policy_digest, enabled FROM repositories WHERE id = 'repo-1'",
+        )
+        .get(),
+    ).toEqual({ policy_digest: gjcReviewPolicyDigest(), enabled: 1 });
+    expect(
+      database.sqlite
+        .query<{ state: string; count: number }, []>("SELECT state, COUNT(*) AS count FROM review_jobs GROUP BY state")
+        .all(),
+    ).toEqual([{ state: "RUNNING", count: 1 }]);
   } finally {
     database.close();
   }

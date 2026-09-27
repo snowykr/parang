@@ -14,7 +14,7 @@ const publisherEnvironment = /^(?:GH_|GITHUB_|PARANG_|COPILOT_GITHUB_TOKEN$)/;
 const maxReviewResponseTokens = 16_384;
 
 /** Map provider text to a closed diagnostic vocabulary before it can cross the host boundary. */
-function safeProviderFailureCode(value: unknown): string | undefined {
+function safeProviderFailureCode(value: unknown, status: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.toLowerCase();
   if (/context|token.{0,24}(?:limit|length|large)|request.{0,24}(?:large|size)/.test(text)) return "context_limit";
@@ -22,6 +22,11 @@ function safeProviderFailureCode(value: unknown): string | undefined {
   if (/timeout|timed out|deadline/.test(text)) return "provider_timeout";
   if (/schema|validation|invalid.{0,24}(?:request|tool|parameter)/.test(text)) return "invalid_request";
   if (/overload|unavailable|internal server|\b5\d\d\b/.test(text)) return "provider_unavailable";
+  if (status === 400 || status === 404 || status === 409 || status === 422) return "invalid_request";
+  if (status === 401 || status === 403) return "provider_auth_failed";
+  if (status === 408 || status === 504) return "provider_timeout";
+  if (status === 429) return "rate_limited";
+  if (typeof status === "number" && status >= 500 && status <= 599) return "provider_unavailable";
   return "provider_failure";
 }
 
@@ -29,10 +34,11 @@ function safeProviderFailureCode(value: unknown): string | undefined {
 export function safeReviewModelFailure(message: AssistantMessage): AssistantMessage {
   const facts = transportFailureFacts(message.transportFailure);
   const errorCode = (message as AssistantMessage & { errorCode?: unknown }).errorCode;
+  const status = message.errorStatus;
   const safeCode =
-    typeof errorCode === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(errorCode)
+    typeof errorCode === "string" && errorCode !== "provider_failure" && /^[a-z][a-z0-9_-]{0,63}$/.test(errorCode)
       ? errorCode
-      : safeProviderFailureCode(message.errorMessage);
+      : safeProviderFailureCode(message.errorMessage, status);
   return {
     role: "assistant",
     api: message.api,

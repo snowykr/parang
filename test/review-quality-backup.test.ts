@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { backupSqlite, restoreSqlite } from "../src/storage/backup.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { ReviewQualityStore } from "../src/storage/review-quality-store.js";
+import { Repositories } from "../src/storage/repositories.js";
 import type { ReviewAnalysisCompletion } from "../src/runtime/review-analysis-process.js";
 
 const sentinel = `PRIVATE_QUALITY_EXPORT_SENTINEL_${"sensitive-analysis-".repeat(2_000)}`;
@@ -365,6 +366,24 @@ test("restore sanitizes an older raw backup without altering it or extending res
   const restored = new ParangDatabase(target);
   try {
     assertSanitized(restored.sqlite, f, earliest, latest);
+    const repositories = new Repositories(restored);
+    const fenceBefore = restored.sqlite
+      .query(
+        "SELECT state, publication_target, claim_token, owner_claim_token, reconciliation_token, post_fenced_at FROM action_reservations WHERE id = 'action-quality'",
+      )
+      .get();
+    const recoveryAt = new Date(Date.now() + 16 * 60_000).toISOString();
+    expect(() => repositories.reconcileStartup(recoveryAt)).not.toThrow();
+    expect(() => repositories.reconcileExpiredLeases(recoveryAt)).not.toThrow();
+    expect(repositories.claimReadyPublicationWork(10)).toEqual([]);
+    expect(repositories.claimPublicationReconciliationWork(10)).toEqual([]);
+    expect(
+      restored.sqlite
+        .query(
+          "SELECT state, publication_target, claim_token, owner_claim_token, reconciliation_token, post_fenced_at FROM action_reservations WHERE id = 'action-quality'",
+        )
+        .get(),
+    ).toEqual(fenceBefore);
     const store = new ReviewQualityStore(restored, () => latest);
     expect(() => store.bindRoot(f.runningId, { agentId: "new-main", sessionId: "new-session" })).toThrow("expired");
     expect(() => store.issueAttempt(f.runningId, "initial")).toThrow("expired");
@@ -396,6 +415,23 @@ test("restore sanitizes an older raw backup without altering it or extending res
   } finally {
     restored.close();
   }
+});
+
+test("backup refuses an unsealed live action before creating omission provenance", async () => {
+  const f = await fixture();
+  const trigger = f.db.sqlite
+    .query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'review_quality_results_immutable'",
+    )
+    .get()!.sql;
+  f.db.sqlite.exec("DROP TRIGGER review_quality_results_immutable");
+  f.db.sqlite.query("UPDATE review_quality_results SET digest = ? WHERE run_id = ?").run("e".repeat(64), f.runId);
+  f.db.sqlite.exec(trigger);
+  const before = sourceState(f.db.sqlite);
+  const target = join(f.directory, "unsafe-backup.sqlite");
+  await expect(backupSqlite(f.db.sqlite, target)).rejects.toThrow("Unsealed live review publication action");
+  expect(sourceState(f.db.sqlite)).toEqual(before);
+  expect(await Bun.file(target).exists()).toBeFalse();
 });
 
 test("re-export preserves the first omission provenance and original retention times", async () => {

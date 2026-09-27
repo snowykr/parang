@@ -33,6 +33,7 @@ import {
 } from "./repository-types.js";
 import { RepositoryWork } from "./repository-work.js";
 import { ReviewQualityStore } from "./review-quality-store.js";
+import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
@@ -95,6 +96,8 @@ function laneDiagnosticProjection(
 }
 
 export class Repositories extends RepositoryWork {
+  readonly controllerWorktrees = new ControllerWorktreeCustody(this.database);
+
   /** Reserves a generation/session identity before touching the workspace filesystem.
    * A retry for the same running job reuses its existing non-terminal reservation;
    * it must not allocate another generation or bind a second session to the job.
@@ -3055,7 +3058,11 @@ export class Repositories extends RepositoryWork {
         SET state = 'RECORDED', claimed_at = NULL, claim_expires_at = NULL, claim_token = NULL
         WHERE state = 'CLAIMED' AND (${webhookLeaseCondition})`)
         .run(...webhookLeaseParameters).changes;
-      const reservationCondition = recoverAll ? "state = 'RESERVED'" : `state = 'RESERVED' AND (${leaseCondition})`;
+      // A sanitized backup retains the exact action fence but has erased its
+      // quality source. No lease transition may re-authorize that action.
+      const sourceNotPurged = `NOT EXISTS (SELECT 1 FROM review_quality_publication_sources source
+        WHERE source.publication_intent_id = action_reservations.publication_intent_id AND source.purged_at IS NOT NULL)`;
+      const reservationCondition = `state = 'RESERVED' AND (${sourceNotPurged})${recoverAll ? "" : ` AND (${leaseCondition})`}`;
       const deferredIntentIds = this.database.sqlite
         .query<{ publication_intent_id: string }, [string]>(
           `SELECT publication_intent_id FROM action_reservations WHERE ${reservationCondition}`,
@@ -3074,7 +3081,7 @@ export class Repositories extends RepositoryWork {
           .run(at, row.publication_intent_id);
       this.database.sqlite
         .query(
-          `UPDATE action_reservations SET state = 'AMBIGUOUS', updated_at = ? WHERE state = 'POST_FENCED' AND post_fenced_at <= ?`,
+          `UPDATE action_reservations SET state = 'AMBIGUOUS', updated_at = ? WHERE state = 'POST_FENCED' AND post_fenced_at <= ? AND (${sourceNotPurged})`,
         )
         .run(at, postFenceQuiescentAt);
       const reconciliationCondition = recoverAll
@@ -3082,7 +3089,7 @@ export class Repositories extends RepositoryWork {
         : "state = 'RECONCILING' AND (reconciliation_lease_expires_at IS NULL OR reconciliation_lease_expires_at <= ?)";
       this.database.sqlite
         .query(
-          `UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, updated_at = ? WHERE ${reconciliationCondition}`,
+          `UPDATE action_reservations SET state = 'AMBIGUOUS', reconciliation_token = NULL, reconciliation_lease_expires_at = NULL, updated_at = ? WHERE ${reconciliationCondition} AND (${sourceNotPurged})`,
         )
         .run(at, ...leaseParameters);
       const laneCondition = recoverAll ? "1 = 1" : "lease_expires_at IS NULL OR lease_expires_at <= ?";

@@ -809,7 +809,11 @@ export interface RetryableFailedJob {
  * authenticated GitHub observation must authorize any replacement admission.
  */
 export function isRetryableReviewFailure(_error: string | undefined, completionCode?: string): boolean {
-  return completionCode === "runtime_failure";
+  return (
+    completionCode === "runtime_failure" ||
+    completionCode === "quality_runtime_failed" ||
+    completionCode === "quality_review_incomplete"
+  );
 }
 
 /** Server-only compare-and-admit capture; a job id alone cannot authorize retry. */

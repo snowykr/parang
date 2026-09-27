@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
+import { PackObjectsQueue } from "./pack-objects-queue.js";
 
 const SHA = /^[0-9a-f]{40}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -122,6 +123,13 @@ interface GitOutput {
   readonly totalBytes: number;
   readonly digest: string;
 }
+
+// Every review creates an immutable pack from the same local object store.
+// Concurrent no-reuse exports are CPU and disk intensive enough to make each
+// otherwise-valid export miss its bounded command deadline on small workers.
+// Serialize only pack creation; subsequent indexing and validation remain
+// independent.
+const packObjectsQueue = new PackObjectsQueue();
 
 function hash(bytes: string | Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -366,7 +374,11 @@ async function file(path: string, maxBytes: number): Promise<Buffer> {
 }
 
 /** Reject indirection rather than inheriting a worktree's config or another object store. */
-async function sourceGitDirectory(sourceRepository: string, signal?: AbortSignal, deadlineMs?: number): Promise<string> {
+async function sourceGitDirectory(
+  sourceRepository: string,
+  signal?: AbortSignal,
+  deadlineMs?: number,
+): Promise<string> {
   checkControl(signal, deadlineMs);
   const source = await directory(sourceRepository);
   const candidate = join(source, ".git");
@@ -505,10 +517,7 @@ export async function createFrozenReviewCorpus(
     "deadlineMs",
   ]);
   if (input.signal !== undefined && typeof input.signal !== "object") throw new Error("signal must be an AbortSignal");
-  if (
-    input.deadlineMs !== undefined &&
-    (!Number.isSafeInteger(input.deadlineMs) || input.deadlineMs <= 0)
-  )
+  if (input.deadlineMs !== undefined && (!Number.isSafeInteger(input.deadlineMs) || input.deadlineMs <= 0))
     throw new Error("deadlineMs must be a positive safe integer");
   checkControl(input.signal, input.deadlineMs);
   metadata(input.repositoryId, input.headSha, input.baseSha, input.mergeBaseSha, input.ci);
@@ -575,10 +584,12 @@ export async function createFrozenReviewCorpus(
     const allowed = new Set(ids);
     if (forbidden.some((sha) => allowed.has(sha)))
       throw new Error("Allowed roots are contaminated by a forbidden object or ancestor");
-    const pack = await git(sourceContext, ["pack-objects", "--stdout", "--no-reuse-delta", "--no-reuse-object"], {
-      input: Buffer.from(`${ids.join("\n")}\n`, "ascii"),
-      maxBytes: PACK_BYTES,
-    });
+    const pack = await packObjectsQueue.run(sourceContext, () =>
+      git(sourceContext, ["pack-objects", "--stdout", "--no-reuse-delta", "--no-reuse-object"], {
+        input: Buffer.from(`${ids.join("\n")}\n`, "ascii"),
+        maxBytes: PACK_BYTES,
+      }),
+    );
     checkControl(input.signal, input.deadlineMs);
     // No --revs, --all, clone, refs, reflogs, alternates, thin pack or implicit source object discovery.
     await git(context, ["index-pack", "--stdin", "--strict"], { input: pack.bytes });
@@ -685,6 +696,33 @@ async function loadManifest(input: FrozenReviewCorpusManifest | string): Promise
 // One bounded output avoids unbounded per-corpus/request cache growth.
 let cachedOutput: { key: string; output: GitOutput } | undefined;
 
+export const frozenInspectionUsageCodes = [
+  "object_outside_frozen_closure",
+  "blob_requires_blob_oid",
+  "tree_requires_tree_or_commit_oid",
+  "history_requires_allowed_root",
+  "diff_requires_commit_oids",
+  "offset_exceeds_complete_output",
+] as const;
+export type FrozenInspectionUsageCode = (typeof frozenInspectionUsageCodes)[number];
+
+/** A valid, in-scope tool call that selected the wrong frozen object; never an integrity bypass. */
+export class FrozenReviewInspectionUsageError extends Error {
+  constructor(readonly code: FrozenInspectionUsageCode) {
+    super(
+      {
+        object_outside_frozen_closure: "Object is outside the frozen allowed closure",
+        blob_requires_blob_oid: "blob requires a blob OID; inspect a tree to obtain a blob OID",
+        tree_requires_tree_or_commit_oid: "tree requires a commit or tree OID",
+        history_requires_allowed_root: "history requires an explicit allowed root",
+        diff_requires_commit_oids: "diff requires commit OIDs",
+        offset_exceeds_complete_output: "Byte offset exceeds complete output size",
+      }[code],
+    );
+    this.name = "FrozenReviewInspectionUsageError";
+  }
+}
+
 /**
  * Inside an ALREADY confined process, bind the first argument from host state, never from model arguments.
  * This is not a host execution broker or a filesystem sandbox. Host mount boundaries protect other data.
@@ -693,6 +731,45 @@ let cachedOutput: { key: string; output: GitOutput } | undefined;
  */
 export async function inspectFrozenReviewCorpus(
   corpus: FrozenReviewCorpusManifest | string,
+  request: FrozenReviewInspection,
+): Promise<FrozenReviewInspectionResult> {
+  return inspectVerifiedRequest(() => loadManifest(corpus), request);
+}
+
+/** Host-only validation scope: verify the immutable closure before and after a bounded set of page reads. */
+export async function withFrozenReviewCorpusInspection<T>(
+  corpus: FrozenReviewCorpusManifest | string,
+  use: (inspect: (request: FrozenReviewInspection) => Promise<FrozenReviewInspectionResult>) => Promise<T>,
+): Promise<T> {
+  const manifest = await loadManifest(corpus);
+  let active = true;
+  const inFlight = new Set<Promise<FrozenReviewInspectionResult>>();
+  let outcome: { readonly success: true; readonly value: T } | { readonly success: false; readonly error: unknown };
+  try {
+    const value = await use((request) => {
+      if (!active) throw new Error("Frozen inspection scope has ended");
+      const result = inspectVerifiedRequest(async () => manifest, request);
+      inFlight.add(result);
+      void result.finally(() => inFlight.delete(result)).catch(() => {});
+      return result;
+    });
+    outcome = { success: true, value };
+  } catch (error) {
+    outcome = { success: false, error };
+  }
+  active = false;
+  await Promise.allSettled(inFlight);
+  // Even a rejected citation or a thrown callback cannot bypass the postcheck.
+  // A changed corpus invalidates every inspection result from this scope.
+  const verified = await loadManifest(corpus);
+  if (verified.manifestDigest !== manifest.manifestDigest)
+    throw new Error("Frozen inspection corpus changed during scoped validation");
+  if (!outcome.success) throw outcome.error;
+  return outcome.value;
+}
+
+async function inspectVerifiedRequest(
+  verifiedManifest: () => Promise<FrozenReviewCorpusManifest>,
   request: FrozenReviewInspection,
 ): Promise<FrozenReviewInspectionResult> {
   record(request);
@@ -721,10 +798,10 @@ export async function inspectFrozenReviewCorpus(
   const requestedIds =
     request.op === "metadata" ? [] : request.op === "diff" ? [request.baseSha, request.headSha] : [request.sha];
   for (const sha of requestedIds) oid(sha);
-  const manifest = await loadManifest(corpus);
+  const manifest = await verifiedManifest();
   const allowed = new Set(manifest.objectIds);
   for (const sha of requestedIds) {
-    if (!allowed.has(sha)) throw new Error("Object is outside the frozen allowed closure");
+    if (!allowed.has(sha)) throw new FrozenReviewInspectionUsageError("object_outside_frozen_closure");
   }
   const context = { gitDirectory: manifest.gitDirectory, signal: undefined, deadlineMs: undefined };
   let args: string[];
@@ -736,20 +813,22 @@ export async function inspectFrozenReviewCorpus(
       format = "canonical-metadata";
       break;
     case "blob":
-      if ((await objectType(context, sha)) !== "blob") throw new Error("blob requires a blob OID");
+      if ((await objectType(context, sha)) !== "blob")
+        throw new FrozenReviewInspectionUsageError("blob_requires_blob_oid");
       args = ["cat-file", "blob", sha];
       format = "raw-blob";
       break;
     case "tree": {
       const type = await objectType(context, sha);
-      if (type !== "commit" && type !== "tree") throw new Error("tree requires a commit or tree OID");
+      if (type !== "commit" && type !== "tree")
+        throw new FrozenReviewInspectionUsageError("tree_requires_tree_or_commit_oid");
       args = ["ls-tree", "-z", "--full-tree", ...(request.recursive === false ? [] : ["-r", "-t"]), sha];
       format = "git-ls-tree-z";
       break;
     }
     case "history":
       if (![manifest.headSha, manifest.baseSha, manifest.mergeBaseSha].includes(sha))
-        throw new Error("history requires an explicit allowed root");
+        throw new FrozenReviewInspectionUsageError("history_requires_allowed_root");
       args = [
         "log",
         "--topo-order",
@@ -766,7 +845,8 @@ export async function inspectFrozenReviewCorpus(
       break;
     case "diff":
       for (const commit of requestedIds) {
-        if ((await objectType(context, commit)) !== "commit") throw new Error("diff requires commit OIDs");
+        if ((await objectType(context, commit)) !== "commit")
+          throw new FrozenReviewInspectionUsageError("diff_requires_commit_oids");
       }
       args = [
         "diff",
@@ -824,7 +904,7 @@ export async function inspectFrozenReviewCorpus(
     }
     bytes = output.bytes.subarray(offset, offset + limit);
   }
-  if (offset > output.totalBytes) throw new Error("Byte offset exceeds complete output size");
+  if (offset > output.totalBytes) throw new FrozenReviewInspectionUsageError("offset_exceeds_complete_output");
   return freeze({
     op: request.op,
     sha,

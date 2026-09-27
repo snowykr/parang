@@ -33,6 +33,7 @@ export const QUALITY_RUNTIME_SOURCE_FILES = [
   "src/review/frozen-corpus-tool.ts",
   "src/review/review-result.ts",
   "src/review/quality-renderer.ts",
+  "src/review/publication-renderer.ts",
   "src/review/quality-evaluation.ts",
   "src/review/baseline-review-prompt.txt",
   "src/storage/review-quality-store.ts",
@@ -45,12 +46,19 @@ export const QUALITY_RUNTIME_SOURCE_FILES = [
 const patches = [
   {
     package: "@gajae-code/coding-agent",
-    path: "patches/@gajae-code%2Fcoding-agent@0.16.0.patch",
-    targets: ["src/task/executor.ts", "src/tools/subagent.ts"],
+    path: "patches/@gajae-code%2Fcoding-agent@0.16.7.patch",
+    targets: [
+      "src/index.ts",
+      "src/sdk/session.ts",
+      "src/task/executor.ts",
+      "src/task/index.ts",
+      "src/task/types.ts",
+      "src/tools/subagent.ts",
+    ],
   },
   {
     package: "@gajae-code/ai",
-    path: "patches/@gajae-code%2Fai@0.16.0.patch",
+    path: "patches/@gajae-code%2Fai@0.16.7.patch",
     targets: ["src/providers/pi-native-client.ts"],
   },
 ] as const;
@@ -213,7 +221,7 @@ export function validateQualityRuntime(runtimeRoot = root) {
     const patch = object(matching[0]);
     const patchData = verify(expected.path, true).data;
     if (
-      patch.version !== "0.16.0" ||
+      patch.version !== "0.16.7" ||
       patch.path !== expected.path ||
       patch.sha256 !== sha256(patchData) ||
       !Array.isArray(patch.targets) ||
@@ -223,7 +231,7 @@ export function validateQualityRuntime(runtimeRoot = root) {
     const installed = object(
       JSON.parse(verify(`node_modules/${expected.package}/package.json`, false).data.toString("utf8")),
     );
-    if (installed.name !== expected.package || installed.version !== "0.16.0") reject("Unexpected staged SDK package.");
+    if (installed.name !== expected.package || installed.version !== "0.16.7") reject("Unexpected staged SDK package.");
     for (const targetPath of expected.targets) {
       const targets = patch.targets.filter((raw) => object(raw).path === targetPath);
       if (targets.length !== 1) reject("Missing patched SDK target.");
@@ -687,6 +695,7 @@ export async function runCli(
         const { openReviewProfileHost } = await import("../runtime/review-profile-host.js");
         const { runQualityTestReview } = await import("../runtime/quality-test-runner.js");
         const { renderBaselineNoPostPrompt } = await import("../review/quality-evaluation.js");
+        const { GJC_QUALITY_REVIEW_PROMPT } = await import("../runtime/gjc-review-session.js");
         const { canonicalJsonSha256 } = await import("../contracts/canonical.js");
         const host = await openReviewProfileHost(opened.state, yaml!, value("preset"));
         const controller = new AbortController();
@@ -698,7 +707,7 @@ export async function runCli(
           const prompt =
             mode === "baseline"
               ? renderBaselineNoPostPrompt(undefined, { submissionProtocol: true }).text
-              : await readFile(new URL("../runtime/gjc-quality-review-prompt.txt", import.meta.url), "utf8");
+              : GJC_QUALITY_REVIEW_PROMPT;
           const reviewed = await runQualityTestReview({
             store: opened.store,
             mode,
@@ -728,6 +737,9 @@ export async function runCli(
             bodyDigest: reviewed.result?.bodyDigest ?? null,
             status: reviewed.run.status,
             githubWrites: 0,
+            ...(reviewed.v1TaskDispatchRejection === undefined
+              ? {}
+              : { v1TaskDispatchRejection: reviewed.v1TaskDispatchRejection }),
             createdAt: Date.now(),
             expiresAt: reviewed.run.purgeAfter ?? reviewed.run.deadlineMs + retention,
             caveat:
@@ -745,7 +757,6 @@ export async function runCli(
         } finally {
           process.removeListener("SIGINT", cancel);
           process.removeListener("SIGTERM", cancel);
-          await host.close();
         }
       }
     } finally {

@@ -270,17 +270,40 @@ function graph(
     mergeBaseSha: merge,
     corpusDigest: snapshot.corpusDigest,
     verdict: "CHANGES_REQUESTED",
+    summary:
+      "The changed producer request path dereferences result.value for empty input; this supported request now fails and needs a guard before merging.",
+    verificationSummary: "Independent static inspection confirmed the empty-input dereference; no tests were executed.",
+    nonBlockingObservations: [],
     initialStageIds: [initialStage.id],
     omissionStageIds: [sweepStage.id],
+    axisCoverage: {
+      A1: {
+        summary: "Both passes inspected the producer input contract; broader policy is outside this fixture.",
+      },
+      A2: {
+        summary: "Both passes inspected the changed producer dereference.",
+      },
+      A3: {
+        summary: "Input handling inspection is limited to this dereference, not a security audit.",
+      },
+      A4: {
+        summary: "The cited source inspections do not establish executed test or CI results.",
+      },
+      A5: {
+        summary: "Compatibility scope is limited to the changed request path.",
+      },
+    },
     limitations: [],
     findings: [
       {
         id: "finding-1",
+        axis: "A2",
         sourceCandidateIds: [candidate.id],
         location: candidatePayload.location,
         title: candidatePayload.title,
         failureCondition: candidatePayload.failureCondition,
         impact: candidatePayload.impact,
+        correction: "Guard the null result before accessing result.value.",
         evidenceIds: candidatePayload.evidenceIds,
         counterevidenceIds: [],
         verificationIds: [verifier.id],
@@ -413,7 +436,9 @@ test("attempt receipt is idempotent for the same payload and conflicts with diff
     rootLineage,
   );
   f.store.appendRecord(other);
-  expect(() => f.store.receiveAttempt(f.run.runId, submitted.permit.attemptId, other.sequence)).toThrow("conflict");
+  expect(() => f.store.receiveAttempt(f.run.runId, submitted.permit.attemptId, other.sequence)).toThrow(
+    "different final",
+  );
   expect(() =>
     f.store.seal(
       f.run.runId,
@@ -451,18 +476,18 @@ test("new host evidence invalidates provisional attempts; only real basis progre
   );
 });
 
-test("format repair counts issuance, including unused permits, and never resets across revisions", () => {
+test("format repair rejects an unused current permit without mutating state or budget", () => {
   const f = fixture();
   appendEvidence(f);
   const initial = f.store.issueAttempt(f.run.runId, "initial");
-  const first = f.store.issueAttempt(f.run.runId, "format_repair");
-  expect(first.revisionId).toBe(initial.revisionId);
-  f.store.issueAttempt(f.run.runId, "format_repair");
-  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow("budget");
-  appendEvidence(f, evidence("progress"));
-  f.store.issueAttempt(f.run.runId, "native_revision");
-  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow("budget");
-  expect(f.store.getRun(f.run.runId).repairCount).toBe(2);
+  const before = f.store.getRun(f.run.runId);
+  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow(
+    "immediately preceding rejected final receipt",
+  );
+  expect(f.store.getRun(f.run.runId)).toEqual(before);
+  expect(f.store.getAttempts(f.run.runId)).toEqual([
+    expect.objectContaining({ permit: initial, state: "issued", receipt: null }),
+  ]);
 });
 
 test("permit and snapshot forgery stays in raw audit but cannot become a provisional valid attempt", () => {
@@ -477,6 +502,156 @@ test("permit and snapshot forgery stays in raw audit but cannot become a provisi
   expect(() => f.store.receiveAttempt(f.run.runId, permit.attemptId, 2)).toThrow("binding");
   expect(f.store.getRecords(f.run.runId).records[1]).toEqual(bad);
   expect(f.store.getResult(f.run.runId)).toBeNull();
+});
+
+test("current issued permit byte mismatch is retained as a rejected receipt for format repair", () => {
+  const f = fixture();
+  appendEvidence(f);
+  const permit = f.store.issueAttempt(f.run.runId, "initial");
+  const final = record(
+    f.run.runId,
+    2,
+    "final",
+    { permit: { ...permit, revisionId: "mismatched-revision" }, result: { body: "APPROVED\nComplete review." } },
+    "main",
+    rootLineage,
+  );
+  f.store.appendRecord(final);
+  expect(() => f.store.receiveAttempt(f.run.runId, permit.attemptId, final.sequence)).toThrow(
+    "Final permit binding mismatch",
+  );
+  const receipt = f.store.rejectPermitBindingAttempt(f.run.runId, permit.attemptId, final.sequence);
+  expect(receipt).toMatchObject({ attemptId: permit.attemptId, sequence: final.sequence, state: "rejected" });
+  expect(f.store.getAttempts(f.run.runId)[0]).toMatchObject({
+    state: "rejected",
+    receipt,
+    errors: [
+      { code: "permit_binding", path: "permit", message: "Final permit does not exactly match the issued permit." },
+    ],
+  });
+  expect(f.store.getRecords(f.run.runId).records[1]).toEqual(final);
+  const repair = f.store.issueAttempt(f.run.runId, "format_repair");
+  expect(repair.revisionId).toBe(permit.revisionId);
+});
+
+test("unknown permit ID is durably rejected against the exact current permit and repaired without changing meaning", () => {
+  const f = fixture();
+  appendEvidence(f);
+  const permit = f.store.issueAttempt(f.run.runId, "initial");
+  const bad = submit(f, { ...permit, attemptId: `${permit.attemptId}b` });
+  expect(bad.receipt).toMatchObject({ attemptId: permit.attemptId, state: "rejected" });
+  expect(f.store.getAttempts(f.run.runId)[0]?.errors).toEqual([
+    { code: "permit_binding", path: "permit", message: "Final permit does not exactly match the issued permit." },
+  ]);
+  expect(f.store.getRecords(f.run.runId).records.at(-1)).toEqual(bad.final);
+  expect(f.store.getResult(f.run.runId)).toBeNull();
+  expect(() => f.store.receiveAttempt(f.run.runId, `${permit.attemptId}b`, bad.final.sequence)).toThrow();
+  const repair = f.store.issueAttempt(f.run.runId, "format_repair");
+  expect(repair.attemptId).not.toBe(permit.attemptId);
+  expect(repair.revisionId).toBe(permit.revisionId);
+  expect(() => submit(f, { ...repair, attemptId: `${permit.attemptId}b` })).toThrow("Unknown quality attempt");
+  const good = submit(f, repair);
+  expect(f.store.seal(f.run.runId, repair.attemptId, good.completion, fixtureVerifier(f, good.completion)).ok).toBe(
+    true,
+  );
+});
+
+test("unknown permit ID never hides another field mismatch or missing native lineage", () => {
+  const changes: Array<Partial<ReviewQualityPermit>> = [
+    { runId: "other-run" },
+    { revisionId: "other-revision" },
+    { basisDigest: "0".repeat(64) },
+    { basisSequence: 0 },
+    { snapshotDigest: "0".repeat(64) },
+    { rootAgentId: "other-root" },
+    { rootSessionId: "other-session" },
+    { deadlineMs: 1 },
+  ];
+  for (const change of [...changes, undefined]) {
+    const f = fixture();
+    appendEvidence(f);
+    const permit = f.store.issueAttempt(f.run.runId, "initial");
+    const bad = record(
+      f.run.runId,
+      2,
+      "final",
+      {
+        permit: { ...permit, ...change, attemptId: `${permit.attemptId}b` },
+        result: { body: "APPROVED\nComplete review." },
+      },
+      "main",
+      change === undefined ? undefined : rootLineage,
+    );
+    f.store.appendRecord(bad);
+    expect(() => f.store.receiveAttempt(f.run.runId, `${permit.attemptId}b`, 2)).toThrow("Unknown quality attempt");
+    expect(f.store.getAttempts(f.run.runId)[0]).toMatchObject({ state: "issued", receipt: null });
+  }
+});
+
+test("known cross-run and stale IDs cannot be mapped to a current permit", () => {
+  const f = fixture();
+  appendEvidence(f);
+  const old = f.store.issueAttempt(f.run.runId, "initial");
+  const other = f.store.createRun({ mode: "baseline", snapshot });
+  f.store.bindRoot(other.runId, root);
+  const foreign = f.store.issueAttempt(other.runId, "initial");
+  expect(() => submit(f, { ...old, attemptId: foreign.attemptId })).toThrow("Unknown quality attempt");
+  appendEvidence(f, evidence("new-basis"));
+  const current = f.store.issueAttempt(f.run.runId, "native_revision");
+  expect(() => submit(f, { ...current, attemptId: old.attemptId })).toThrow("Stale quality attempt");
+  expect(() => submit(f, { ...old, attemptId: `${old.attemptId}b` })).toThrow("Unknown quality attempt");
+  expect(f.store.getAttempts(f.run.runId).at(-1)).toMatchObject({ state: "issued", receipt: null });
+});
+
+test("unknown permit ID recovery requires host-bound root, depth, and native lineage", () => {
+  for (const variant of ["agent", "session", "depth", "lineage"] as const) {
+    const f = fixture();
+    appendEvidence(f);
+    const permit = f.store.issueAttempt(f.run.runId, "initial");
+    const bad = record(
+      f.run.runId,
+      2,
+      "final",
+      {
+        permit: { ...permit, attemptId: `${permit.attemptId}b` },
+        result: { body: "APPROVED" },
+      },
+      "main",
+      variant === "lineage" ? { ...rootLineage, rootSessionId: "foreign-session" } : rootLineage,
+    );
+    const wire = {
+      ...bad,
+      ...(variant === "agent" ? { agentId: "foreign-root" } : {}),
+      ...(variant === "session" ? { sessionId: "foreign-session" } : {}),
+      ...(variant === "depth" ? { taskDepth: 1 } : {}),
+    };
+    expect(() => {
+      f.store.appendRecord(wire);
+      f.store.receiveAttempt(f.run.runId, `${permit.attemptId}b`, 2);
+    }).toThrow();
+    expect(f.store.getAttempts(f.run.runId)[0]).toMatchObject({ state: "issued", receipt: null });
+  }
+});
+
+test("unknown permit ID repairs conserve meaning and cannot reset the repair cap", () => {
+  const f = fixture();
+  appendEvidence(f);
+  let permit = f.store.issueAttempt(f.run.runId, "initial");
+  for (let index = 0; index < 3; index++) {
+    expect(submit(f, { ...permit, attemptId: `${permit.attemptId}b` }).receipt.state).toBe("rejected");
+    if (index < 2) permit = f.store.issueAttempt(f.run.runId, "format_repair");
+  }
+  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow("budget exhausted");
+  const changed = fixture();
+  appendEvidence(changed);
+  const initial = changed.store.issueAttempt(changed.run.runId, "initial");
+  submit(changed, { ...initial, attemptId: `${initial.attemptId}b` });
+  const repair = changed.store.issueAttempt(changed.run.runId, "format_repair");
+  expect(submit(changed, repair, { body: "APPROVED\nChanged meaning." }).receipt.state).toBe("rejected");
+  expect(changed.store.getAttempts(changed.run.runId).at(-1)?.errors).toEqual(
+    expect.arrayContaining([expect.objectContaining({ code: "meaning_not_conserved" })]),
+  );
+  expect(changed.store.getResult(changed.run.runId)).toBeNull();
 });
 
 test("pre-ACK rejection can use an explicit format repair but never declares completion", () => {
@@ -777,7 +952,7 @@ test("late usage after deadline or seal is monotonic accounting only and purged 
   expect(() => sealed.store.recordUsage(sealed.run.runId, totals)).toThrow("Purged");
 });
 
-test("lost control ACK recovers the same permit without spending another repair or reviving an old attempt", () => {
+test("lost control ACK recovers the same initial permit without reviving an old attempt", () => {
   const f = fixture();
   appendEvidence(f);
   const initialControl = record(f.run.runId, 2, "control", { kind: "initial" }, "main", rootLineage);
@@ -786,14 +961,9 @@ test("lost control ACK recovers the same permit without spending another repair 
   f.store.appendRecord(initialControl);
   expect(f.store.issueAttempt(f.run.runId, "initial", initialControl.sequence)).toEqual(initial);
   expect(() => f.store.issueAttempt(f.run.runId, "format_repair", initialControl.sequence)).toThrow("binding");
-  const repairControl = record(f.run.runId, 3, "control", { kind: "format_repair" }, "main", rootLineage);
-  f.store.appendRecord(repairControl);
-  const repair = f.store.issueAttempt(f.run.runId, "format_repair", repairControl.sequence);
-  expect(f.store.issueAttempt(f.run.runId, "format_repair", repairControl.sequence)).toEqual(repair);
-  expect(f.store.getRun(f.run.runId).repairCount).toBe(1);
   expect(f.store.issueAttempt(f.run.runId, "initial", initialControl.sequence)).toEqual(initial);
-  expect(f.store.getAttempts(f.run.runId)[0]?.state).toBe("invalidated");
-  expect(f.store.getRun(f.run.runId).currentAttemptId).toBe(repair.attemptId);
+  expect(f.store.getAttempts(f.run.runId)[0]?.state).toBe("issued");
+  expect(f.store.getRun(f.run.runId).currentAttemptId).toBe(initial.attemptId);
 });
 
 test("terminal ACK replay returns retained receipts without reviving records, permits, budget or deadline", () => {
@@ -1060,23 +1230,19 @@ test("baseline repair preserves every original body byte and native revision can
   expect(f.store.getRecords(f.run.runId).records[1]).toEqual(first.final);
 });
 
-test("unused format permits consume their global budget but cannot invent the original final", () => {
+test("a rejected final permits one repair, but an unused repair cannot be replaced", () => {
   const f = fixture();
   appendEvidence(f);
   const initial = f.store.issueAttempt(f.run.runId, "initial");
-  f.store.issueAttempt(f.run.runId, "format_repair");
+  submit(f, initial, { body: "APPROVED\nComplete review.", extra: "invalid structural field" });
+  expect(f.store.validateAttempt(f.run.runId, initial.attemptId, rootLineage).ok).toBe(false);
   const repair = f.store.issueAttempt(f.run.runId, "format_repair");
-  const first = submit(f, repair);
-  expect(first.receipt.state).toBe("rejected");
-  expect(f.store.getAttempts(f.run.runId)[2]?.errors[0]?.message).toContain("original final meaning basis");
-  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow("budget");
-  appendEvidence(f, evidence("native-progress"));
-  const revision = f.store.issueAttempt(f.run.runId, "native_revision");
-  expect(submit(f, revision).receipt.state).toBe("rejected");
-  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow("budget");
-  expect(f.store.getRun(f.run.runId).repairCount).toBe(2);
-  expect(revision.deadlineMs).toBe(initial.deadlineMs);
-  expect(f.store.getResult(f.run.runId)).toBeNull();
+  const before = f.store.getRun(f.run.runId);
+  expect(() => f.store.issueAttempt(f.run.runId, "format_repair")).toThrow(
+    "immediately preceding rejected final receipt",
+  );
+  expect(f.store.getRun(f.run.runId)).toEqual(before);
+  expect(f.store.getAttempts(f.run.runId)[1]).toMatchObject({ permit: repair, state: "issued", receipt: null });
 });
 
 test("baseline native revision conserves the first body even without a preceding repair rejection", () => {
@@ -1120,8 +1286,29 @@ test("improved format repair removes nested unknown keys only while preserving i
   expect(f.store.getResult(f.run.runId)?.sourceCandidateIds).toEqual([g.candidate.id]);
 });
 
-test("improved format repair rejects changes to verdict, severity, IDs, evidence, locations and rationales", () => {
+test("improved format repair rejects changes to summary, verification summary, observations, correction and other meaning", () => {
   const changes: Array<(value: QualityFinal) => void> = [
+    (value) => {
+      value.verificationSummary = "All tests passed.";
+    },
+    (value) => {
+      value.nonBlockingObservations.push("Consider renaming the producer.");
+    },
+    (value) => {
+      value.nonBlockingObservations = [];
+    },
+    (value) => {
+      value.nonBlockingObservations[0] = "Changed observation";
+    },
+    (value) => {
+      value.nonBlockingObservations.reverse();
+    },
+    (value) => {
+      value.findings[0]!.correction = "Remove the supported empty-input request path.";
+    },
+    (value) => {
+      value.summary = "The PR is entirely safe and requires no changes.";
+    },
     (value) => {
       value.verdict = "APPROVED";
     },
@@ -1180,6 +1367,7 @@ test("improved format repair rejects changes to verdict, severity, IDs, evidence
   for (const change of changes) {
     const f = fixture("improved");
     const g = graph(f);
+    g.final.nonBlockingObservations = ["Consider a clearer producer name.", "Consider documenting empty input."];
     const initial = f.store.issueAttempt(f.run.runId, "initial");
     const first = submit(f, initial, { ...g.final, extra: true }, g.lineage);
     expect(f.store.validateAttempt(f.run.runId, initial.attemptId, g.lineage).ok).toBe(false);
@@ -1204,13 +1392,16 @@ test("unknown-key projection preserves array order and refuses missing or invali
     const original = structuredClone(g.final) as unknown as Record<string, unknown>;
     if (damage === "missing") delete original.verdict;
     else if (damage === "invalid") original.verdict = "approved";
-    else
+    else {
+      original.initialStageIds = ["missing-stage"];
       original.limitations = [
         { candidateIds: [], reason: "First" },
         { candidateIds: [], reason: "Second" },
       ];
+    }
     const initial = f.store.issueAttempt(f.run.runId, "initial");
     submit(f, initial, { ...original, extra: true }, g.lineage);
+    expect(f.store.validateAttempt(f.run.runId, initial.attemptId, g.lineage).ok).toBe(false);
     const repair = f.store.issueAttempt(f.run.runId, "format_repair");
     const changed =
       damage === "order"

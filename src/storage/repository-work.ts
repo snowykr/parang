@@ -2250,9 +2250,14 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Prevent policy reseeding from leaving a replacement row claimable. */
-  reconcileRepositoryPolicy(id: string, reviewConfigId: string, commentOnSelfReview = true): boolean {
+  reconcileRepositoryPolicy(
+    id: string,
+    reviewConfigId: string,
+    policyDigest: string,
+    commentOnSelfReview = true,
+  ): boolean {
     return this.database.transaction(() => {
-      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, commentOnSelfReview);
+      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, policyDigest, commentOnSelfReview);
       if (!changed) return false;
       const timestamp = now();
       for (const stop of this.activeOperatorStops().filter((candidate) => candidate.repositoryId === id)) {
@@ -3663,7 +3668,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (
         job.state === "FAILED" &&
         job.request_authority === "manual" &&
-        (job.completion_code === "controller_summary_rejected" || job.completion_code === "runtime_failure")
+        (job.completion_code === "controller_summary_rejected" ||
+          job.completion_code === "runtime_failure" ||
+          job.completion_code === "quality_runtime_failed" ||
+          job.completion_code === "quality_review_incomplete")
       ) {
         cards.set(key, inactiveCard(job));
         continue;
@@ -4253,7 +4261,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (
       run === null ||
       run.state !== "FAILED" ||
-      run.outcome_code !== "runtime_failure" ||
+      (run.outcome_code !== "runtime_failure" &&
+        run.outcome_code !== "quality_runtime_failed" &&
+        run.outcome_code !== "quality_review_incomplete") ||
       run.evidence_epoch !== job.evidenceEpoch ||
       run.request_epoch !== job.requestEpoch
     )
@@ -5759,13 +5769,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         (existing.request_epoch ?? null) === (epoch.requestEpoch ?? null)
       ) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
-        this.database.sqlite
-          .query("UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ? WHERE id = ? AND state = 'RUNNING'")
-          .run(current.id, epoch.ciFingerprint ?? null, existing.id);
-        return {
-          ...mapJob(existing),
-          ...(epoch.ciFingerprint === undefined ? {} : { ciFingerprint: epoch.ciFingerprint }),
-        };
+        // The claimed job and run share one CI fingerprint. New observations
+        // belong to ci_snapshots, not to the identity of an active claim.
+        return mapJob(existing);
       }
       if (existing !== null && existing.state === "RUNNING" && existing.evidence_epoch === epoch.digest) {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);

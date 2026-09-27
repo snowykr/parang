@@ -97,7 +97,6 @@ test("successful startup persists the non-secret GitHub login for a future rate-
     expect("executeReview" in runtime).toBeFalse();
     expect("stopReviewRuntime" in runtime).toBeFalse();
     expect("abortReviewJob" in runtime).toBeFalse();
-    expect("isWorktreeReclaimable" in runtime).toBeFalse();
     expect(repositories.getGitHubIdentity("github.com")).toBe("reviewer");
   } finally {
     database.close();
