@@ -1,4 +1,8 @@
-import { createHash } from "node:crypto";
+import {
+  CitationInvalidError,
+  createFrozenCitationValidator,
+  type FrozenInspector,
+} from "../review/frozen-citation-validator.js";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +14,6 @@ import { z } from "zod/v4";
 import { canonicalJsonSha256, type JsonValue } from "../contracts/canonical.js";
 import { createFrozenCorpusInspectionTool } from "../review/frozen-corpus-tool.js";
 import {
-  type inspectFrozenReviewCorpus,
   withFrozenReviewCorpusInspection,
   type FrozenReviewCorpusManifest,
   type FrozenReviewInspection,
@@ -30,7 +33,6 @@ import {
   qualityStagePayloadSchema,
   qualityVerificationPayloadSchema,
   validateQualityReview,
-  type QualityLocation,
   type QualityReadonly,
   type QualityRecord,
   type QualitySnapshot,
@@ -63,7 +65,6 @@ import {
   type ReviewModelInvoke,
 } from "./review-model-transport.js";
 const hour = 60 * 60_000;
-type FrozenInspector = (request: FrozenReviewInspection) => ReturnType<typeof inspectFrozenReviewCorpus>;
 // Native work must stop before the full frozen-corpus postcheck and bounded
 // child/model cleanup; large-corpus verification takes tens of seconds even alone.
 const SHUTDOWN_RESERVE_MS = 5 * 60_000;
@@ -254,58 +255,6 @@ async function beforeCleanupDeadline<T>(work: Promise<T>, deadlineMs: number, la
   }
 }
 
-/** Full pages, including byte/digest continuity, are checked before using any source reference. */
-async function inspectPages(
-  corpus: FrozenReviewCorpusManifest,
-  request: FrozenReviewInspection,
-  signal: AbortSignal,
-  inspect: FrozenInspector,
-  consume: (bytes: Buffer) => void,
-): Promise<void> {
-  let offset = 0;
-  let digest: string | undefined;
-  let total: number | undefined;
-  const hash = createHash("sha256");
-  for (;;) {
-    signal.throwIfAborted();
-    const page = await inspect({ ...request, offset, limit: 65_536 });
-    signal.throwIfAborted();
-    const bytes = Buffer.from(page.data, "base64");
-    digest ??= page.digest;
-    total ??= page.page.totalBytes;
-    if (
-      page.manifestDigest !== corpus.manifestDigest ||
-      page.digest !== digest ||
-      page.page.totalBytes !== total ||
-      page.page.offset !== offset ||
-      bytes.length !== page.page.returnedBytes ||
-      offset + bytes.length > total ||
-      total > (request.op === "blob" ? 512 : request.op === "history" ? 64 : 8) * 1_024 * 1_024
-    )
-      throw new Error("Frozen inspection page binding mismatch");
-    hash.update(bytes);
-    consume(bytes);
-    offset += bytes.length;
-    if (page.page.nextOffset === null) {
-      if (offset !== total || hash.digest("hex") !== digest) throw new Error("Incomplete frozen inspection bytes");
-      return;
-    }
-    if (!bytes.length || page.page.nextOffset !== offset)
-      throw new Error("Frozen inspection pagination did not advance");
-  }
-}
-
-async function inspectionBytes(
-  corpus: FrozenReviewCorpusManifest,
-  request: FrozenReviewInspection,
-  signal: AbortSignal,
-  inspect: FrozenInspector,
-): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  await inspectPages(corpus, request, signal, inspect, (bytes) => chunks.push(bytes));
-  return Buffer.concat(chunks);
-}
-
 function allowedCommits(corpus: FrozenReviewCorpusManifest): string[] {
   // Corpus creation has already proved the full immutable closure and its
   // manifest binding. Startup needs only the three admitted roots; rebuilding
@@ -338,15 +287,6 @@ async function validateBaselineSources(
   }
 }
 
-class CitationInvalidError extends Error {
-  readonly errors: readonly QualityValidationError[];
-  constructor(path: string, message: string) {
-    super(message);
-    this.name = "CitationInvalidError";
-    this.errors = [{ code: "citation_invalid", path, message }];
-  }
-}
-
 /** Integrity failures remain fatal; only demonstrably invalid model citations permit native revision. */
 async function validateSources(
   corpus: FrozenReviewCorpusManifest,
@@ -355,55 +295,8 @@ async function validateSources(
   signal: AbortSignal,
   inspect: FrozenInspector,
 ): Promise<void> {
-  let lastTree: { sha: string; entries: Map<string, { mode: string; type: string; sha: string }> } | undefined;
-  const lines = new Map<string, number>();
-  const tree = async (sha: string) => {
-    if (lastTree?.sha === sha) return lastTree.entries;
-    const value = new Map<string, { mode: string; type: string; sha: string }>();
-    const bytes = await inspectionBytes(corpus, { op: "tree", sha, recursive: true }, signal, inspect);
-    for (const entry of new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\0").filter(Boolean)) {
-      const match = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40})\t([\s\S]+)$/.exec(entry);
-      if (!match || value.has(match[4]!)) throw new Error("Invalid frozen source tree");
-      value.set(match[4]!, { mode: match[1]!, type: match[2]!, sha: match[3]! });
-    }
-    lastTree = { sha, entries: value };
-    return value;
-  };
-  const location = async (reference: QualityReadonly<QualityLocation>, path: string) => {
-    const entry = (await tree(reference.sha)).get(reference.path);
-    if (!entry || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode))
-      throw new CitationInvalidError(path, "Evidence location is not a regular frozen source blob");
-    let count = lines.get(entry.sha);
-    if (count === undefined) {
-      let newlines = 0,
-        size = 0,
-        last = -1;
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      await inspectPages(corpus, { op: "blob", sha: entry.sha }, signal, inspect, (bytes) => {
-        try {
-          decoder.decode(bytes, { stream: true });
-        } catch {
-          throw new CitationInvalidError(path, "Code evidence cannot cite a non-UTF-8 blob");
-        }
-        if (bytes.includes(0)) throw new CitationInvalidError(path, "Code evidence cannot cite a binary blob");
-        for (const byte of bytes) if (byte === 10) newlines++;
-        size += bytes.length;
-        if (bytes.length) last = bytes[bytes.length - 1]!;
-      });
-      try {
-        decoder.decode();
-      } catch {
-        throw new CitationInvalidError(path, "Code evidence cannot cite a non-UTF-8 blob");
-      }
-      count = newlines + Number(size > 0 && last !== 10);
-      lines.set(entry.sha, count);
-    }
-    if (reference.lineStart < 1 || reference.lineEnd > count)
-      throw new CitationInvalidError(path, "Evidence line range exceeds frozen source");
-  };
-  const metadata = JSON.parse(
-    (await inspectionBytes(corpus, { op: "metadata" }, signal, inspect)).toString("utf8"),
-  ) as {
+  const { tree, location, bytes } = createFrozenCitationValidator(inspect, signal, corpus.manifestDigest);
+  const metadata = JSON.parse((await bytes({ op: "metadata" })).toString("utf8")) as {
     staticCI?: unknown;
   };
   if (

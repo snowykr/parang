@@ -1,4 +1,10 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  CitationInvalidError,
+  createFrozenCitationValidator,
+  type FrozenInspector,
+} from "../src/review/frozen-citation-validator.js";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,6 +25,131 @@ import { startReviewModelGateway } from "../src/runtime/review-model-transport.j
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const livePrerequisite = process.env.PARANG_REVIEW_LIVE_PREREQUISITE === "1";
+
+test("frozen citation validator rejects PR15 16-61 against 59 lines and accepts only explicit correction", async () => {
+  const sha = "a".repeat(40);
+  const blobSha = "b".repeat(40);
+  const manifest = "c".repeat(64);
+  let calls = 0;
+  const inspect: FrozenInspector = async (request) => {
+    calls++;
+    const data = Buffer.from(request.op === "tree" ? `100644 blob ${blobSha}\tprocess-wait.ts\0` : "line\n".repeat(59));
+    const offset = request.offset ?? 0;
+    const chunk = data.subarray(offset, offset + 7);
+    return {
+      op: request.op,
+      sha: request.op === "tree" ? sha : blobSha,
+      manifestDigest: manifest,
+      encoding: "base64",
+      format: request.op === "tree" ? "git-ls-tree-z" : "raw-blob",
+      data: chunk.toString("base64"),
+      digest: createHash("sha256").update(data).digest("hex"),
+      page: {
+        offset,
+        limit: 7,
+        returnedBytes: chunk.length,
+        totalBytes: data.length,
+        nextOffset: offset + chunk.length === data.length ? null : offset + chunk.length,
+      },
+    };
+  };
+  const validator = createFrozenCitationValidator(inspect, new AbortController().signal);
+  const location = { sha, path: "process-wait.ts", lineStart: 16, lineEnd: 61 };
+  await expect(validator.location(location, "payload.source")).rejects.toBeInstanceOf(CitationInvalidError);
+  expect(location.lineEnd).toBe(61);
+  const inspected = calls;
+  await validator.location({ ...location, lineEnd: 59 }, "payload.source");
+  expect(calls).toBe(inspected);
+  await expect(validator.location(location, "payload.source")).rejects.toMatchObject({
+    errors: [{ code: "citation_invalid" }],
+  });
+});
+
+test.each([
+  { content: "", mode: "100644", line: 1, valid: false },
+  { content: "one", mode: "100644", line: 1, valid: true },
+  { content: "one\n", mode: "100755", line: 2, valid: false },
+  { content: "one\ntwo", mode: "100644", line: 2, valid: true },
+  { content: "\0", mode: "100644", line: 1, valid: false },
+  { content: "target", mode: "120000", line: 1, valid: false },
+  { content: Buffer.from([0xff]), mode: "100644", line: 1, valid: false },
+])("frozen citation validator preserves exact text and regular-file bounds: %j", async ({
+  content,
+  mode,
+  line,
+  valid,
+}) => {
+  const sha = "a".repeat(40),
+    blobSha = "b".repeat(40),
+    manifest = "c".repeat(64);
+  const inspect: FrozenInspector = async (request) => {
+    const tree = request.op === "tree";
+    const data = tree
+      ? Buffer.from(`${mode} blob ${blobSha}\tfile.ts\0`)
+      : typeof content === "string"
+        ? Buffer.from(content)
+        : content;
+    return {
+      op: request.op,
+      sha: tree ? sha : blobSha,
+      manifestDigest: manifest,
+      encoding: "base64",
+      format: tree ? "git-ls-tree-z" : "raw-blob",
+      data: data.toString("base64"),
+      digest: createHash("sha256").update(data).digest("hex"),
+      page: { offset: 0, limit: 65_536, returnedBytes: data.length, totalBytes: data.length, nextOffset: null },
+    };
+  };
+  const validator = createFrozenCitationValidator(inspect, new AbortController().signal, manifest);
+  const check = validator.location({ sha, path: "file.ts", lineStart: line, lineEnd: line }, "payload.source");
+  if (valid) await check;
+  else await expect(check).rejects.toBeInstanceOf(CitationInvalidError);
+});
+
+test.each([
+  "manifest",
+  "digest",
+  "pagination",
+  "binary-integrity",
+] as const)("frozen citation validator keeps %s corruption fatal", async (corruption) => {
+  const sha = "a".repeat(40),
+    blobSha = "b".repeat(40),
+    manifest = "c".repeat(64);
+  const inspect: FrozenInspector = async (request) => {
+    const tree = request.op === "tree";
+    const data = Buffer.from(
+      tree ? `100644 blob ${blobSha}\tfile.ts\0` : corruption === "binary-integrity" ? "\0" : "line\n",
+    );
+    return {
+      op: request.op,
+      sha: tree ? sha : blobSha,
+      manifestDigest: !tree && corruption === "manifest" ? "d".repeat(64) : manifest,
+      encoding: "base64",
+      format: tree ? "git-ls-tree-z" : "raw-blob",
+      data: data.toString("base64"),
+      digest:
+        !tree && ["digest", "binary-integrity"].includes(corruption)
+          ? "0".repeat(64)
+          : createHash("sha256").update(data).digest("hex"),
+      page: {
+        offset: !tree && corruption === "pagination" ? 1 : 0,
+        limit: 65_536,
+        returnedBytes: data.length,
+        totalBytes: data.length,
+        nextOffset: null,
+      },
+    };
+  };
+  const validator = createFrozenCitationValidator(inspect, new AbortController().signal, manifest);
+  let caught: unknown;
+  try {
+    await validator.location({ sha, path: "file.ts", lineStart: 1, lineEnd: 1 }, "payload.source");
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect(caught).not.toBeInstanceOf(CitationInvalidError);
+});
 
 async function namespaceProcesses(namespace: string): Promise<string[]> {
   const processes: string[] = [];

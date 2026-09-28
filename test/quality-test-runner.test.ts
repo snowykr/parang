@@ -342,7 +342,7 @@ async function productionFixture(db: ParangDatabase, f: Awaited<ReturnType<typeo
 }
 
 /** Only model outputs are scripted. Task dispatch, child sessions, tools, ACKs, SQLite and bwrap are real. */
-async function scenario(kind: Scenario) {
+async function scenario(kind: Scenario, citationPreflight?: "corrected" | "persistent") {
   const recovered = kind === "recovered_finding" || kind === "recovered_contract_drift";
   const f = await fixture(kind === "clean");
   const db = new ParangDatabase(join(f.root, "host.sqlite"));
@@ -353,6 +353,7 @@ async function scenario(kind: Scenario) {
   const manifestBefore = await readFile(f.corpus.manifestPath);
   const configBefore = await readFile(join(f.corpus.gitDirectory, "config"));
   const acknowledged: Ack[] = [];
+  let citationRejections = 0;
   const inventory: Array<{ lane: string; tools: string[]; evidenceSchema?: string; finalSchema?: string }> = [];
   const inspections: string[] = [];
   const observations = new Map<
@@ -540,6 +541,26 @@ async function scenario(kind: Scenario) {
     };
     if (kind === "bound_source_sha") (evidencePayload.source as Record<string, unknown>).sha = "0".repeat(40);
     if (kind === "bound_ci_sha") evidencePayload.source = { kind: "ci", sha: "0".repeat(40) };
+    if (citationPreflight && lane === "initial") {
+      const invalid = {
+        ...evidencePayload,
+        source: { kind: "code", sha: f.corpus.headSha, path: "consumer.ts", lineStart: 1, lineEnd: 61 },
+      };
+      for (let attempt = 0; attempt < (citationPreflight === "persistent" ? 9 : 1); attempt++) {
+        const result = yield call("record_review_evidence", { payload: invalid });
+        expect(result.isError).toBeFalse();
+        const rejected = json(result);
+        expect(rejected.status).toBe("citation_invalid");
+        expect(rejected.errors).toEqual([
+          { code: "citation_invalid", path: "payload.source", message: "Evidence line range exceeds frozen source" },
+        ]);
+        expect(rejected.id).toBeUndefined();
+        expect(rejected.digest).toBeUndefined();
+        expect(rejected.sequence).toBeUndefined();
+        citationRejections++;
+      }
+      yield* inspect(lane);
+    }
     const observed =
       kind === "verifier_without_evidence" && lane === "verification"
         ? evidence.get("initial")!
@@ -1589,6 +1610,7 @@ async function scenario(kind: Scenario) {
     }
     if (
       scriptFailure &&
+      citationPreflight !== "persistent" &&
       kind !== "model_failure" &&
       kind !== "model_incomplete" &&
       kind !== "pack_tamper" &&
@@ -1625,6 +1647,34 @@ async function scenario(kind: Scenario) {
       );
     }
     const { records, qualityRecords, secretOmissions } = store.getRecords(output.run.runId);
+    if (citationPreflight === "persistent") {
+      expect(citationRejections).toBe(8);
+      expect(output.run.status).toBe("FAILED");
+      expect(output.run.reason).toContain("Native citation rejection limit exceeded");
+      expect(records).toHaveLength(0);
+      expect(qualityRecords).toHaveLength(0);
+      expect(acknowledged).toHaveLength(0);
+      expect(output.result).toBeNull();
+      expect(store.getAttempts(output.run.runId)).toHaveLength(0);
+      expect(output.run.deadlineMs - output.run.startedAt).toBe(60 * 60_000);
+      return;
+    }
+    if (citationPreflight === "corrected") {
+      expect(citationRejections).toBe(1);
+      expect(records.map((record) => record.sequence)).toEqual(records.map((_, index) => index + 1));
+      expect(
+        qualityRecords.some(
+          (record) =>
+            record.payload.kind === "evidence" &&
+            record.payload.source.kind === "code" &&
+            record.payload.source.lineEnd === 61,
+        ),
+      ).toBeFalse();
+      expect(store.getAttempts(output.run.runId)).toMatchObject([{ kind: "initial", state: "sealed" }]);
+      expect(store.getAttempts(output.run.runId)).toHaveLength(1);
+      expect(output.run.repairCount).toBe(0);
+      expect(records.filter((record) => record.kind === "final")).toHaveLength(1);
+    }
     const expectedSuccess =
       production ||
       recovered ||
@@ -1785,6 +1835,8 @@ async function scenario(kind: Scenario) {
     if (["bound_scope", "bound_source_sha", "bound_ci_sha", "bound_final_identity"].includes(kind)) {
       expect(output.result).toBeNull();
       if (kind === "bound_final_identity") expect(output.run.reason).toContain("Analysis aborted");
+      else if (kind === "bound_source_sha")
+        expect(output.run.reason).toContain("Object is outside the frozen allowed closure");
       else expect(output.run.reason).toMatch(/schema|scope|SHA|before coercion|validation/i);
       expect(
         qualityRecords.every((record) => {
@@ -2602,6 +2654,14 @@ test.each([
   "secret_final",
 ] as const)("quality runner actual SDK no-post path: %s", async (kind) => {
   await scenario(kind);
+}, 240_000);
+
+test("quality runner actual SDK corrects invalid code evidence before durable initial and omission stages", async () => {
+  await scenario("finding", "corrected");
+}, 240_000);
+
+test("quality runner actual SDK bounds persistent invalid code evidence without an ACK or seal", async () => {
+  await scenario("finding", "persistent");
 }, 240_000);
 
 test("quality runner rejected final stays bounded after real root progress and provider silence", async () => {

@@ -423,6 +423,20 @@ modes use the same read-only inspection, native orchestration and host-only
 completion boundary. The improved mode requires initial scope coverage, a
 separate omission sweep, and candidate-version-bound independent verification.
 
+Code-evidence citations are validated against complete host-frozen source bytes
+before a durable evidence ACK. An invalid location returns recoverable
+`citation_invalid` feedback without a record ID or digest; the originating child
+must reinspect and explicitly submit a valid location before its stage can refer
+to that evidence. At most eight invalid-citation responses are allowed per native
+session; the ninth fails the run. Rejected writes consume neither durable evidence
+slots nor format-repair permits, and they never reset the original deadline.
+The host never clamps a range, fabricates a source location, or
+rewrites an existing record. Integrity and authorization failures remain terminal,
+and final source validation remains independently required before sealing.
+This prevents an invalid citation from poisoning an immutable stage dependency;
+it does not reopen a failed run or grant stage-replacement authority after a final
+rejection. Previously failed runs retain their original evidence and status.
+
 Host-issued permits retain rejected submissions and allow at most two
 meaning-preserving format repairs. A mistyped unknown attempt ID can enter this
 rejection-and-repair path only when all other permit fields match the current

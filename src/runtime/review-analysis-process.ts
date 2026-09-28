@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { CitationInvalidError, createFrozenCitationValidator } from "../review/frozen-citation-validator.js";
+import { qualityEvidencePayloadSchema } from "../review/review-result.js";
 import {
   getAgentTerminalOwnerContext,
   isContinuingMidRunMaintenanceOutcome,
@@ -633,7 +635,19 @@ export function createReviewEvidenceTool(_api: ToolApi): CustomTool {
     },
     async execute(callId, params, _onUpdate, context) {
       if (!active) throw new Error("Review evidence receiver is unavailable");
-      const record = await active.record(callId, context.sessionManager.getSessionId(), "evidence", params);
+      let record: ReviewAnalysisRecord;
+      try {
+        record = await active.record(callId, context.sessionManager.getSessionId(), "evidence", params);
+      } catch (error) {
+        if (!(error instanceof CitationInvalidError)) throw error;
+        const response = {
+          status: "citation_invalid",
+          errors: error.errors,
+          instruction:
+            "No record was persisted. Reinspect the frozen source and explicitly write corrected evidence before referencing it in a stage.",
+        };
+        return { content: [{ type: "text", text: JSON.stringify(response) }], details: response };
+      }
       const response = active.response(record.sequence);
       return {
         content: [
@@ -726,6 +740,11 @@ export async function runReviewAnalysisChild(input: ReviewAnalysisBootstrap): Pr
   let completion: ReviewAnalysisCompletion | undefined;
   let closing = false;
   const abort = new AbortController();
+  const rejectedCitations = new Map<string, number>();
+  const citationValidator = createFrozenCitationValidator(async (request) => {
+    if (!input.onInspect) throw new Error("Frozen citation inspector is unavailable");
+    return inspectHostFrozenCorpus(request);
+  }, abort.signal);
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const dispatchGuards = new Map<string, DispatchGuard>();
   const provenanceTerminalRuns = new Map<string, string[]>();
@@ -2127,6 +2146,36 @@ export async function runReviewAnalysisChild(input: ReviewAnalysisBootstrap): Pr
         throw new Error("Final submission already received; additional work requires host revalidation");
       if (records.size >= maxRecords || totalBytes + bytes > maxRunBytes)
         throw new Error("Review records exceed the run limits");
+      if (
+        kind === "evidence" &&
+        parsed.data.payload.kind === "evidence" &&
+        isObject(parsed.data.payload.source) &&
+        parsed.data.payload.source.kind === "code"
+      ) {
+        const payload = qualityEvidencePayloadSchema.parse(parsed.data.payload);
+        if (payload.source.kind !== "code") throw new Error("Invalid code evidence source");
+        try {
+          await citationValidator.location(payload.source, "payload.source");
+        } catch (error) {
+          if (!(error instanceof CitationInvalidError)) throw error;
+          const rejected = (rejectedCitations.get(sessionId) ?? 0) + 1;
+          rejectedCitations.set(sessionId, rejected);
+          if (rejected > 8) throw new Error("Native citation rejection limit exceeded");
+          throw error;
+        }
+        // Inspection awaits must not cross the original deadline or final barrier.
+        check();
+        const reserved = records.get(key);
+        if (reserved) {
+          if (reserved.record.sha256 !== sha256 || reserved.record.kind !== kind)
+            throw new Error("Review record identity conflict");
+          return await reserved.write;
+        }
+        if (finalReserved)
+          throw new Error("Final submission already received; additional work requires host revalidation");
+        if (records.size >= maxRecords || totalBytes + bytes > maxRunBytes)
+          throw new Error("Review records exceed the run limits");
+      }
       let nativeLineage: NativeLineageReceipt | undefined;
       if (kind === "final" || kind === "control") {
         if (!lineage) throw new Error("Native lineage observer is unavailable");
@@ -2247,7 +2296,7 @@ export async function runReviewAnalysisChild(input: ReviewAnalysisBootstrap): Pr
       );
       return await write;
     } catch (error) {
-      if (kind === "control") throw error;
+      if (kind === "control" || error instanceof CitationInvalidError) throw error;
       throw fail(error);
     }
   };
@@ -2255,7 +2304,15 @@ export async function runReviewAnalysisChild(input: ReviewAnalysisBootstrap): Pr
     capture,
     record,
     response: (id: number) => responses.get(id),
-    ...(input.onInspect === undefined ? {} : { inspect: input.onInspect }),
+    ...(input.onInspect === undefined
+      ? {}
+      : {
+          inspect: async (request: FrozenReviewInspection) => {
+            const result = validateInspectionResult(request, await abortable(input.onInspect!(request), abort.signal));
+            citationValidator.bindManifest(result.manifestDigest);
+            return result;
+          },
+        }),
     ...(input.evidencePayloadSchema === undefined ? {} : { evidenceSchema: input.evidencePayloadSchema }),
   };
   activeBootstrap = active;
