@@ -1,11 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemonLifecycle, type DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { runOneReview, type ReviewExecution } from "../src/workers/scheduler.js";
@@ -262,6 +263,17 @@ test("worker startup resolves durable REAPING custody and exposes only aggregate
     const removed = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr7-g1", 7, "d".repeat(64));
     const preserved = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr8-g1", 8, "e".repeat(64));
     mkdirSync(join(workspaceRoot, preserved.checkoutName));
+    const renamedName = "acme-widget-pr9-aclaim-9";
+    const renamedMarker = controllerWorktreeMarker({
+      workspaceRoot,
+      checkoutName: renamedName,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    });
+    const renamed = beginReapingCustody(f.control, workspaceRoot, renamedName, 9, renamedMarker.digest);
+    mkdirSync(join(workspaceRoot, renamedName, ".git"), { recursive: true });
+    await writeFile(join(workspaceRoot, renamedName, ".git", controllerWorktreeMarkerName), renamedMarker.text);
+    renameSync(join(workspaceRoot, renamedName), join(workspaceRoot, renamed.quarantineName));
     expect(f.control.controllerWorktrees.listReapingCleanup(workspaceRoot)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ checkoutName: removed.checkoutName }),
@@ -318,7 +330,7 @@ await running;
     const metricLines = (await stdout).split("\n").filter((line) => line.startsWith("parang_worktree_reclaims_total{"));
     expect(metricLines).toEqual([
       'parang_worktree_reclaims_total{outcome="ambiguous"} 1',
-      'parang_worktree_reclaims_total{outcome="removed"} 1',
+      'parang_worktree_reclaims_total{outcome="removed"} 2',
     ]);
     expect(
       f.controlDb.sqlite
@@ -335,6 +347,13 @@ await running;
         .get(workspaceRoot, preserved.checkoutName),
     ).toEqual({ state: "PRESERVED" });
     expect(existsSync(join(workspaceRoot, preserved.checkoutName))).toBe(true);
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?")
+        .get(workspaceRoot, renamedName),
+    ).toEqual({ state: "RECLAIMED" });
+    expect(existsSync(join(workspaceRoot, renamedName))).toBe(false);
+    expect(existsSync(join(workspaceRoot, renamed.quarantineName))).toBe(false);
   } finally {
     if (child?.exitCode === null) child.kill("SIGKILL");
     await child?.exited;

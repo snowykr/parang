@@ -2,12 +2,15 @@ import { expect, test } from "bun:test";
 import { lstat, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+import { controllerWorktreeMarkerName, parseControllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
 import { cleanupStaleArtifacts } from "../src/workers/cleanup.js";
 
 async function mark(root: string, name: string): Promise<void> {
+  const markerRoot =
+    parseControllerWorktreeName(name)?.attemptId === undefined ? join(root, name) : join(root, name, ".git");
+  await mkdir(markerRoot, { recursive: true });
   await writeFile(
-    join(root, name, controllerWorktreeMarkerName),
+    join(markerRoot, controllerWorktreeMarkerName),
     JSON.stringify({ schemaVersion: 1, workspaceRoot: root, checkoutName: name }),
   );
 }
@@ -81,5 +84,51 @@ test("periodic cleanup preserves unknown and symlink children", async () => {
     expect(diagnostics.some((message) => message.includes(factsName))).toBe(false);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("malformed named files and metadata symlinks do not stop later eligible cleanup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-cleanup-malformed-"));
+  const outside = await mkdtemp(join(tmpdir(), "parang-cleanup-outside-"));
+  try {
+    const fileNames = ["aaa-widget-pr1-g1", "aaa-widget-pr2-aclaim-2"];
+    for (const name of fileNames) await writeFile(join(root, name), "preserve me");
+    const linkedName = "aaa-widget-pr3-aclaim-3";
+    await mkdir(join(root, linkedName));
+    await writeFile(
+      join(outside, controllerWorktreeMarkerName),
+      JSON.stringify({
+        schemaVersion: 1,
+        workspaceRoot: root,
+        checkoutName: linkedName,
+      }),
+    );
+    await symlink(outside, join(root, linkedName, ".git"));
+    const eligibleName = "zzz-widget-pr4-aclaim-4";
+    await mkdir(join(root, eligibleName));
+    await mark(root, eligibleName);
+    const seen: string[] = [];
+    const diagnostics: string[] = [];
+    const result = await cleanupStaleArtifacts({
+      workspaceRoot: root,
+      maxAgeMs: 0,
+      now: () => new Date("2100-01-01T00:00:00.000Z"),
+      diagnose: (message) => diagnostics.push(message),
+      reclaim: async (name) => {
+        seen.push(name);
+        await rm(join(root, name), { recursive: true });
+        return "removed";
+      },
+    });
+    expect(result.workspacesRemoved).toBe(1);
+    expect(seen).toEqual([eligibleName]);
+    for (const name of fileNames) expect((await lstat(join(root, name))).isFile()).toBeTrue();
+    expect((await lstat(join(root, linkedName, ".git"))).isSymbolicLink()).toBeTrue();
+    expect((await lstat(join(outside, controllerWorktreeMarkerName))).isFile()).toBeTrue();
+    expect(diagnostics).toContain("preserving non-directory workspace child");
+    expect(diagnostics).toContain("preserving unmarked workspace child");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
   }
 });

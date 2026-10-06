@@ -1007,20 +1007,29 @@ async function createProductionRoleRuntime(
         } catch (error) {
           if (options.seams?.createWorktree === undefined) {
             const preserved = existsSync(durableWorktreePath);
-            if (!options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
+            const exactMarker =
+              preserved &&
+              (await hasExpectedControllerWorktreeMarker({
+                path: durableWorktreePath,
+                checkoutName: worktreeName,
+                markerText: marker.text,
+                markerDigest: marker.digest,
+              }));
+            if (!exactMarker && !options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
               throw new Error("controller worktree custody failure transition was lost", { cause: error });
           }
           throw error;
         }
         if (options.seams?.createWorktree === undefined) {
-          const materialized =
-            (await hasExpectedControllerWorktreeMarker({
-              path: worktree.path,
-              markerText: marker.text,
-              markerDigest: marker.digest,
-            })) && options.repositories.controllerWorktrees.markMaterialized(custody);
+          const exactMarker = await hasExpectedControllerWorktreeMarker({
+            path: worktree.path,
+            checkoutName: worktreeName,
+            markerText: marker.text,
+            markerDigest: marker.digest,
+          });
+          const materialized = exactMarker && options.repositories.controllerWorktrees.markMaterialized(custody);
           if (!materialized) {
-            options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
+            if (!exactMarker) options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
             throw new Error("controller worktree custody materialization was lost");
           }
         }

@@ -1,12 +1,17 @@
 import { expect, test } from "bun:test";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
-import { controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
+import {
+  controllerWorktreeMarker,
+  controllerWorktreeMarkerName,
+  controllerWorktreeName,
+  readControllerWorktreeMarker,
+} from "../src/runtime/gjc-controller-worktree.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { gjcReviewPolicyDigest, commentReviewMarker } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -367,7 +372,7 @@ test.each([
   }
 });
 
-test("production retries use fresh claim-scoped custody while preserving request generation", async () => {
+async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" | "symlink"): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "parang-attempt-checkout-retry-"));
   const database = new ParangDatabase(":memory:");
   try {
@@ -381,6 +386,10 @@ test("production retries use fresh claim-scoped custody while preserving request
     await runGit(["config", "user.email", "test@example.invalid"], source);
     await runGit(["config", "user.name", "Test"], source);
     await writeFile(join(source, "review.txt"), "review fixture\n");
+    await writeFile(join(source, "marker-content.txt"), "PR-controlled marker content\n");
+    if (trackedMarkerKind === "regular")
+      await writeFile(join(source, controllerWorktreeMarkerName), "PR-controlled marker content\n");
+    else await symlink("marker-content.txt", join(source, controllerWorktreeMarkerName));
     await runGit(["add", "."], source);
     await runGit(["commit", "--quiet", "-m", "review fixture"], source);
     const exactHead = await runGit(["rev-parse", "HEAD"], source);
@@ -428,7 +437,21 @@ test("production retries use fresh claim-scoped custody while preserving request
         gateway,
         reviewSessionTimeoutMs: 20,
         remoteObservationIntervalMs: 1_000,
-        runReviewSession: async ({ signal }) => {
+        runReviewSession: async ({ signal, cwd }) => {
+          const name = basename(cwd!);
+          const hostMarker = controllerWorktreeMarker({
+            workspaceRoot,
+            checkoutName: name,
+            headSha: exactHead,
+            baseSha: exactHead,
+          });
+          expect(await readControllerWorktreeMarker({ path: cwd!, checkoutName: name })).toBe(hostMarker.text);
+          expect((await lstat(join(cwd!, controllerWorktreeMarkerName))).isSymbolicLink()).toBe(
+            trackedMarkerKind === "symlink",
+          );
+          expect(await Bun.file(join(cwd!, controllerWorktreeMarkerName)).text()).toBe(
+            "PR-controlled marker content\n",
+          );
           sessionStarts += 1;
           if (sessionStarts < 3) {
             if (signal === undefined) throw new Error("review session signal is missing");
@@ -554,6 +577,133 @@ test("production retries use fresh claim-scoped custody while preserving request
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
       state: "COMPLETED",
     });
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test.each(["regular", "symlink"] as const)(
+  "production retries reclaim checkout with PR-controlled %s marker",
+  productionRetriesWithTrackedMarker,
+);
+
+test("failed exact-checkout fetch with intact host evidence is reclaimed through custody", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-failed-checkout-custody-"));
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const source = join(root, "source");
+    const remote = join(root, "remote.git");
+    const workspaceRoot = join(root, "workspaces");
+    await mkdir(source);
+    await runGit(["init", "--quiet"], source);
+    await runGit(["config", "user.email", "test@example.invalid"], source);
+    await runGit(["config", "user.name", "Test"], source);
+    await writeFile(join(source, "review.txt"), "review fixture\n");
+    await runGit(["add", "."], source);
+    await runGit(["commit", "--quiet", "-m", "review fixture"], source);
+    const exactHead = await runGit(["rev-parse", "HEAD"], source);
+    await runGit(["clone", "--bare", "--quiet", source, remote], root);
+
+    const exactPullRequest = { ...pullRequest, headRefOid: exactHead, baseRefOid: exactHead };
+    const description = createDescriptionObservationV1({
+      title: exactPullRequest.title,
+      body: exactPullRequest.body,
+    });
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => exactPullRequest,
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest: exactPullRequest,
+        checks: [],
+        description,
+      }),
+      getPullRequestReviews: async () => [],
+      run: async () => {
+        throw new Error("Parang must not publish");
+      },
+    } as unknown as GhGateway;
+    let expectedMarker: ReturnType<typeof controllerWorktreeMarker> | undefined;
+    const observedMarkers: string[] = [];
+    const runner: CommandRunner = async (request) => {
+      if (request.command === "git" && request.args[0] === "fetch") {
+        observedMarkers.push(await Bun.file(join(request.cwd!, ".git", controllerWorktreeMarkerName)).text());
+        return { exitCode: 1, stdout: "", stderr: "injected fetch failure" };
+      }
+      const args =
+        request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
+          ? [...request.args.slice(0, 3), remote]
+          : request.args;
+      return runLocalCommand(request.command, args, request.cwd, request.env);
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      runner,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_GJC_AGENT_DIR: join(root, "agent"),
+      },
+      seams: {
+        gateway,
+        runReviewSession: async () => {
+          throw new Error("GJC must not run after checkout materialization fails");
+        },
+      },
+    });
+    repositories.recordCiSnapshot(repository.id, 7, exactHead, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      exactHead,
+      { ...reviewJob(description), baseSha: exactHead, requestEpoch: new Date().toISOString() },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(queued).not.toBeNull();
+
+    let checkoutName: string | undefined;
+    await expect(
+      runOneReview(repositories, async (job) => {
+        if (!job.claimToken) throw new Error("scheduler did not provide a review claim");
+        checkoutName = controllerWorktreeName({
+          repository: { owner: repository.owner, name: repository.name },
+          pullRequestNumber: 7,
+          attemptId: job.claimToken,
+        });
+        expectedMarker = controllerWorktreeMarker({
+          workspaceRoot,
+          checkoutName,
+          headSha: exactHead,
+          baseSha: exactHead,
+        });
+        return runtime.executeReview(job);
+      }),
+    ).rejects.toThrow("git fetch failed");
+
+    expect(observedMarkers.length).toBeGreaterThan(0);
+    expect(observedMarkers.every((text) => text === expectedMarker?.text)).toBeTrue();
+    const custodyRow = database.sqlite
+      .query<
+        { state: string; quarantine_name: string | null; marker_digest: string; reclaimed_at: string | null },
+        [string, string]
+      >(
+        "SELECT state, quarantine_name, marker_digest, reclaimed_at FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+      )
+      .get(workspaceRoot, checkoutName!);
+    expect(custodyRow).toMatchObject({
+      state: "RECLAIMED",
+      marker_digest: expectedMarker!.digest,
+    });
+    expect(custodyRow?.quarantine_name).toMatch(/^\.reaping-/);
+    expect(custodyRow?.reclaimed_at).not.toBeNull();
+    await expect(access(join(workspaceRoot, checkoutName!))).rejects.toThrow();
+    await expect(access(join(workspaceRoot, custodyRow!.quarantine_name!))).rejects.toThrow();
   } finally {
     database.close();
     await rm(root, { recursive: true, force: true });

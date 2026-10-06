@@ -1,5 +1,6 @@
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 
 import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
@@ -62,15 +63,62 @@ export function controllerWorktreeMarker(input: {
   return { text, digest: sha256Hex(text.slice(0, -1)) };
 }
 
+function isAbsentFilesystemError(error: unknown): boolean {
+  return error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
+}
+
+async function lstatOrUndefined(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (isAbsentFilesystemError(error)) return undefined;
+    throw error;
+  }
+}
+
+/** Reads only the host marker location selected by its persisted checkout identity. */
+export async function readControllerWorktreeMarker(input: {
+  readonly path: string;
+  readonly checkoutName: string;
+}): Promise<string | undefined> {
+  const parsed = parseControllerWorktreeName(input.checkoutName);
+  if (parsed === undefined) return undefined;
+
+  const checkout = await lstatOrUndefined(input.path);
+  if (!checkout || checkout.isSymbolicLink() || !checkout.isDirectory()) return undefined;
+
+  const metadataDirectory = parsed.attemptId === undefined ? input.path : join(input.path, ".git");
+  if (parsed.attemptId !== undefined) {
+    const metadata = await lstatOrUndefined(metadataDirectory);
+    if (!metadata || metadata.isSymbolicLink() || !metadata.isDirectory()) return undefined;
+  }
+
+  const markerPath = join(metadataDirectory, controllerWorktreeMarkerName);
+  const marker = await lstatOrUndefined(markerPath);
+  if (!marker || marker.isSymbolicLink() || !marker.isFile()) return undefined;
+
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const opened = await handle.stat();
+    if (!opened.isFile()) return undefined;
+    return await handle.readFile("utf8");
+  } catch (error) {
+    if (isAbsentFilesystemError(error) || (error instanceof Error && "code" in error && error.code === "ELOOP"))
+      return undefined;
+    throw error;
+  } finally {
+    await handle?.close();
+  }
+}
+
 export async function hasExpectedControllerWorktreeMarker(input: {
   readonly path: string;
+  readonly checkoutName: string;
   readonly markerText: string;
   readonly markerDigest: string;
 }): Promise<boolean> {
-  const marker = join(input.path, controllerWorktreeMarkerName);
-  const stat = await lstat(marker).catch(() => undefined);
-  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false;
-  const text = await readFile(marker, "utf8").catch(() => undefined);
+  const text = await readControllerWorktreeMarker({ path: input.path, checkoutName: input.checkoutName });
   return text === input.markerText && sha256Hex(input.markerText.slice(0, -1)) === input.markerDigest;
 }
 
@@ -260,6 +308,7 @@ export async function reclaimAuthorizedControllerWorktree(input: {
     if (
       !(await hasExpectedControllerWorktreeMarker({
         path: source,
+        checkoutName: input.name,
         markerText: input.marker.text,
         markerDigest: input.marker.digest,
       }))
@@ -281,6 +330,7 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   if (
     !(await hasExpectedControllerWorktreeMarker({
       path: quarantine,
+      checkoutName: input.name,
       markerText: input.marker.text,
       markerDigest: input.marker.digest,
     }))
@@ -327,7 +377,13 @@ export async function createControllerWorktree(input: {
     headSha: input.headSha,
     baseSha: input.baseSha,
   });
-  await writeFile(join(path, controllerWorktreeMarkerName), marker.text, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  const metadataPath = join(path, ".git");
+  await mkdir(metadataPath, { mode: 0o700 });
+  await writeFile(join(metadataPath, controllerWorktreeMarkerName), marker.text, {
+    encoding: "utf8",
+    mode: 0o600,
+    flag: "wx",
+  });
   const host = input.credential.host ?? "github.com";
   if (!/^[A-Za-z0-9.-]+(?::[0-9]+)?$/.test(host)) throw new TypeError("GitHub host is invalid");
   const auth = Buffer.from(`x-access-token:${input.credential.token}`).toString("base64");

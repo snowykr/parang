@@ -9,7 +9,9 @@ import {
   parseControllerWorktreeName,
   preflightExactHeadCheckoutV1,
   controllerWorktreeMarker,
+  controllerWorktreeMarkerName,
   createControllerWorktree,
+  readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../src/runtime/gjc-controller-worktree.js";
 import type { CommandRunner } from "../src/github-user/types.js";
@@ -35,7 +37,7 @@ async function command(
   return stdout.trim();
 }
 
-test("concrete worktree uses exact local commits and remains writable for GJC", async () => {
+async function concreteWorktreeWithTrackedMarker(trackedMarkerKind: "regular" | "symlink"): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "parang-worktree-"));
   try {
     const source = join(root, "source");
@@ -45,6 +47,10 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
     await command("git", ["config", "user.email", "test@example.invalid"], source);
     await command("git", ["config", "user.name", "Test"], source);
     await writeFile(join(source, "review.txt"), "base\n");
+    await writeFile(join(source, "marker-content.txt"), "PR-controlled marker content\n");
+    if (trackedMarkerKind === "regular")
+      await writeFile(join(source, controllerWorktreeMarkerName), "PR-controlled regular marker\n");
+    else await symlink("marker-content.txt", join(source, controllerWorktreeMarkerName));
     await writeFile(join(root, "outside"), "must remain\n");
     await symlink("review.txt", join(source, "review-link"));
     await symlink("../../../outside", join(source, "escape-link"));
@@ -80,6 +86,11 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
       return { exitCode, stdout, stderr };
     };
     const workspace = join(root, "workspaces");
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: "claim-1",
+    });
     const lease = await createControllerWorktree({
       workspaceRoot: workspace,
       repository: { owner: "acme", name: "widget" },
@@ -95,12 +106,31 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
     await access(join(lease.path, "review.txt"), 2);
     expect((await lstat(join(lease.path, "review-link"))).isSymbolicLink()).toBe(true);
     expect((await lstat(join(lease.path, "escape-link"))).isSymbolicLink()).toBe(true);
+    expect((await lstat(join(lease.path, controllerWorktreeMarkerName))).isSymbolicLink()).toBe(
+      trackedMarkerKind === "symlink",
+    );
+    expect(await Bun.file(join(lease.path, controllerWorktreeMarkerName)).text()).toBe(
+      trackedMarkerKind === "regular" ? "PR-controlled regular marker\n" : "PR-controlled marker content\n",
+    );
+    const hostMarker = controllerWorktreeMarker({
+      workspaceRoot: workspace,
+      checkoutName,
+      headSha: head,
+      baseSha: base,
+    });
+    expect(await readControllerWorktreeMarker({ path: lease.path, checkoutName })).toBe(hostMarker.text);
+    expect(await Bun.file(join(lease.path, ".git", controllerWorktreeMarkerName)).text()).toBe(hostMarker.text);
     await expect(lstat(lease.path)).resolves.toMatchObject({});
     expect(await Bun.file(join(root, "outside")).text()).toBe("must remain\n");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+test.each(["regular", "symlink"] as const)(
+  "concrete worktree preserves host marker with PR-controlled %s marker",
+  concreteWorktreeWithTrackedMarker,
+);
 
 test("existing controller worktree reports a typed collision", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-worktree-recovery-"));
@@ -232,19 +262,74 @@ test("authorized reaping requires an exact marker commitment", async () => {
       });
       expect(await preflightExactHeadCheckoutV1(descriptor)).toMatchObject({ ok: true, path });
       const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
-      await writeFile(join(path, ".parang-custody-v1"), marker.text);
+      const markerPath =
+        parseControllerWorktreeName(name)?.attemptId === undefined
+          ? join(path, controllerWorktreeMarkerName)
+          : join(path, ".git", controllerWorktreeMarkerName);
+      await writeFile(markerPath, marker.text);
       expect(
         await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
       ).toBe("removed");
       await expect(lstat(path)).rejects.toThrow();
       await mkdir(path, { recursive: true });
-      await writeFile(join(path, ".parang-custody-v1"), `${marker.text}tampered`);
+      if (parseControllerWorktreeName(name)?.attemptId !== undefined)
+        await mkdir(join(path, ".git"), { recursive: true });
+      await writeFile(markerPath, `${marker.text}tampered`);
       expect(
         await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
       ).toBe("refused");
       expect(await lstat(path)).toBeDefined();
       await rm(path, { recursive: true, force: true });
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("attempt reaping refuses missing or linked Git metadata without following host-marker symlinks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-marker-links-"));
+  try {
+    const workspace = join(root, "workspaces");
+    const name = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: "claim-1",
+    });
+    const path = join(workspace, name);
+    const outside = join(root, "outside-metadata");
+    const outsideMarker = join(outside, controllerWorktreeMarkerName);
+    const marker = controllerWorktreeMarker({
+      workspaceRoot: workspace,
+      checkoutName: name,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    });
+    const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, controllerWorktreeMarkerName), marker.text);
+    await mkdir(outside);
+    await writeFile(outsideMarker, marker.text);
+    expect(await readControllerWorktreeMarker({ path, checkoutName: name })).toBeUndefined();
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "refused",
+    );
+
+    await symlink(outside, join(path, ".git"));
+    expect(await readControllerWorktreeMarker({ path, checkoutName: name })).toBeUndefined();
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "refused",
+    );
+    expect(await Bun.file(outsideMarker).text()).toBe(marker.text);
+
+    await rm(join(path, ".git"));
+    await mkdir(join(path, ".git"));
+    await symlink(outsideMarker, join(path, ".git", controllerWorktreeMarkerName));
+    expect(await readControllerWorktreeMarker({ path, checkoutName: name })).toBeUndefined();
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "refused",
+    );
+    expect(await Bun.file(outsideMarker).text()).toBe(marker.text);
+    expect(await lstat(path)).toBeDefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

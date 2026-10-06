@@ -102,6 +102,14 @@ custody records remain immutable; they are not deleted or reused to enable a
 retry. Existing generation-only checkout names remain recognizable for safe
 recovery of previously recorded custody.
 
+New attempt-scoped checkouts keep host custody evidence in
+`.git/.parang-custody-v1`, outside the versioned checkout tree. A PR may track a
+root `.parang-custody-v1` file without replacing that evidence. Previously
+recorded generation-only checkouts retain their root-marker recovery contract.
+Failed materializations with intact exact-identity evidence can be reclaimed
+through the same fenced owner/quarantine path; missing or tampered evidence
+remains preserved rather than authorizing an unsafe deletion.
+
 The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
 It can remove a checkout only when its durable custody record, terminal job
 state, and publication-recovery state authorize the recorded quarantine path.
