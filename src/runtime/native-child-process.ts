@@ -5,7 +5,7 @@ import { waitForChildProcess } from "./process-wait.js";
 const O_CLOEXEC = 0x80000;
 const O_NONBLOCK = 0x800;
 const F_SETFL = 4;
-const libc = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
+const libc = dlopen("libc.so.6", {
   pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   memfd_create: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   socketpair: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
