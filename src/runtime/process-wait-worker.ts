@@ -1,6 +1,6 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 
-const waitpid = dlopen("/lib/x86_64-linux-gnu/libc.so.6", {
+const waitpid = dlopen("libc.so.6", {
   waitpid: {
     args: [FFIType.i32, FFIType.ptr, FFIType.i32],
     returns: FFIType.i32,

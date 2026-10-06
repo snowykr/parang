@@ -90,7 +90,7 @@ flowchart LR
 
 ### 준비물
 
-- **Linux x86-64 / glibc** — 현재 native process 구현은 `/lib/x86_64-linux-gnu/libc.so.6`을 사용합니다. CI는 Ubuntu 24.04에서 실행됩니다.
+- **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
 - **Bun 1.3.14** — CI에 고정된 버전입니다.
 - **Git + GitHub CLI (`gh`)**
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**

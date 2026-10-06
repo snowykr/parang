@@ -90,7 +90,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 
 ### Requirements
 
-- **Linux x86-64 / glibc** — the current native process implementation uses `/lib/x86_64-linux-gnu/libc.so.6`. CI runs on Ubuntu 24.04.
+- **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04.
 - **Bun 1.3.14** — the version pinned in CI.
 - **Git and GitHub CLI (`gh`)**
 - A **GitHub user token** that can access the target repositories and publish reviews

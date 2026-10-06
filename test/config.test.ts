@@ -159,6 +159,19 @@ test("production cloning normalizes the public GitHub API host", () => {
   expect(githubHost("https://github.example.com")).toBe("github.example.com");
 });
 
+test("production command runner preserves stdin and nonzero exit status through native libc", async () => {
+  const result = await bunCommandRunner({
+    command: process.execPath,
+    args: ["-e", "process.stdout.write(await Bun.stdin.text()); process.exit(23)"],
+    env: process.env,
+    stdin: "native stdin\n",
+  });
+
+  expect(result.stdout).toBe("native stdin\n");
+  expect(result.stderr).toBe("");
+  expect(result.exitCode).toBe(23);
+});
+
 test("production command runner preserves non-UTF-8 stdout bytes", async () => {
   const result = await bunCommandRunner({
     command: "bun",
