@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -39,6 +49,7 @@ test("staging tracked source contracts never replaces the sibling runtime", () =
     };
     stage("control");
     stage("worker");
+    expect(lstatSync(join(runtime, "worker", "current")).isSymbolicLink()).toBe(true);
     writeFileSync(join(runtime, "worker", "current", "live-worker-marker"), "do not remove");
     writeFileSync(join(source, "src", "version"), "second");
     stage("control");
@@ -55,6 +66,50 @@ test("staging tracked source contracts never replaces the sibling runtime", () =
     expect(spawnSync("sh", [script, "control"], { env }).status).not.toBe(0);
     expect(readFileSync(join(runtime, "control", "current", "live-control-marker"), "utf8")).toBe("do not remove");
     expect(readFileSync(join(runtime, "worker", "current", "app", "src", "version"), "utf8")).toBe("second");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker staging retains current and two validated rollback releases", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-stage-retention-"));
+  try {
+    const source = join(root, "source");
+    const runtime = join(root, "runtime");
+    const tools = join(root, "tools");
+    mkdirSync(tools);
+    writeFileSync(join(tools, "git"), "#!/bin/sh\nprintf 'test-revision\\n'\n", { mode: 0o755 });
+    for (const directory of ["src/contracts", "node_modules"]) mkdirSync(join(source, directory), { recursive: true });
+    for (const file of ["package.json", "bun.lock", "tsconfig.json", "biome.json"])
+      writeFileSync(join(source, file), "{}\n");
+    writeFileSync(join(source, "src", "version"), "one");
+    writeFileSync(
+      join(source, "src", "contracts", "canonical.ts"),
+      readFileSync(resolve("src/contracts/canonical.ts"), "utf8"),
+    );
+    const bun = join(root, "bun");
+    writeFileSync(bun, "test executable", { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${tools}:${process.env.PATH}`,
+      PARANG_SOURCE_ROOT: source,
+      PARANG_RUNTIME_ROOT: runtime,
+      PARANG_BUN_SOURCE: bun,
+    };
+    const stage = () => execFileSync("sh", [script, "worker"], { env });
+    stage();
+    const worker = join(runtime, "worker");
+    mkdirSync(join(worker, ".release-bad"));
+    symlinkSync(join(worker, ".release-1"), join(worker, ".release-link"));
+    for (const version of ["two", "three", "four"]) {
+      writeFileSync(join(source, "src", "version"), version);
+      stage();
+    }
+    const releases = readdirSync(worker).filter((name) => /^\.release-[1-9][0-9]*$/.test(name));
+    expect(releases).toHaveLength(3);
+    expect(readFileSync(join(worker, "current", "app", "src", "version"), "utf8")).toBe("four");
+    expect(existsSync(join(worker, ".release-bad"))).toBe(true);
+    expect(lstatSync(join(worker, ".release-link")).isSymbolicLink()).toBe(true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

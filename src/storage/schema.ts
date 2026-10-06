@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 77;
+export const SCHEMA_VERSION = 82;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2697,6 +2697,62 @@ INSERT INTO dashboard_settings_v77 (id, max_concurrent_reviews, updated_at)
 DROP TABLE dashboard_settings;
 ALTER TABLE dashboard_settings_v77 RENAME TO dashboard_settings;
 `,
+  },
+  {
+    version: 78,
+    sql: `
+CREATE TABLE controller_worktree_custody_v1 (
+  workspace_root TEXT NOT NULL,
+  checkout_name TEXT NOT NULL,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  evidence_epoch TEXT,
+  state TEXT NOT NULL CHECK (state IN ('RESERVED','MATERIALIZING','MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','NEVER_MATERIALIZED','PRESERVED')),
+  quarantine_name TEXT UNIQUE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  reclaimed_at TEXT,
+  PRIMARY KEY (workspace_root, checkout_name)
+);
+CREATE INDEX controller_worktree_custody_v1_job ON controller_worktree_custody_v1(job_id, state);
+CREATE INDEX controller_worktree_custody_v1_reaping ON controller_worktree_custody_v1(state, updated_at);
+`,
+  },
+  {
+    version: 79,
+    sql: `ALTER TABLE controller_worktree_custody_v1 ADD COLUMN marker_digest TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    version: 80,
+    sql: `ALTER TABLE controller_worktree_custody_v1 ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    version: 81,
+    sql: `
+CREATE TABLE controller_worktree_custody_v81 (
+  workspace_root TEXT NOT NULL, checkout_name TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT, pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, evidence_epoch TEXT, state TEXT NOT NULL CHECK (state IN ('RESERVED','MATERIALIZING','MATERIALIZED','REAPING','QUARANTINED','RECLAIMED','NEVER_MATERIALIZED','PRESERVED')),
+  quarantine_name TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, reclaimed_at TEXT, marker_digest TEXT NOT NULL DEFAULT '', claim_token TEXT NOT NULL DEFAULT '', PRIMARY KEY (workspace_root, checkout_name)
+);
+INSERT INTO controller_worktree_custody_v81 SELECT workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, evidence_epoch, state, quarantine_name, created_at, updated_at, reclaimed_at, marker_digest, claim_token FROM controller_worktree_custody_v1;
+DROP TABLE controller_worktree_custody_v1;
+ALTER TABLE controller_worktree_custody_v81 RENAME TO controller_worktree_custody_v1;
+CREATE INDEX controller_worktree_custody_v1_job ON controller_worktree_custody_v1(job_id, state);
+CREATE INDEX controller_worktree_custody_v1_reaping ON controller_worktree_custody_v1(state, updated_at);`,
+  },
+  {
+    version: 82,
+    sql: `
+CREATE TRIGGER controller_worktree_custody_v1_reclaimed_immutable
+BEFORE UPDATE OF state ON controller_worktree_custody_v1
+WHEN OLD.state = 'RECLAIMED' AND NEW.state <> 'RECLAIMED'
+BEGIN
+  SELECT RAISE(ABORT, 'reclaimed controller worktree custody is immutable');
+END;`,
   },
 ];
 /*
