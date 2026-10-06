@@ -44,7 +44,8 @@ export interface ParsedControllerWorktreeName {
   readonly owner: string;
   readonly name: string;
   readonly pullRequestNumber: number;
-  readonly generation: number;
+  readonly generation?: number;
+  readonly attemptId?: string;
 }
 
 const controllerWorktreeQuarantinePattern =
@@ -77,17 +78,66 @@ export function isControllerWorktreeQuarantineName(name: string): boolean {
   return controllerWorktreeQuarantinePattern.test(name);
 }
 
+function validControllerWorktreeAttemptId(attemptId: string): boolean {
+  return (
+    /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,126}[A-Za-z0-9])?$/.test(attemptId) &&
+    !/-pr[1-9][0-9]*-(?:a|g[1-9][0-9]*)/i.test(attemptId)
+  );
+}
+
+/** Builds a checkout path unique to one durable review claim. */
+export function controllerWorktreeName(input: {
+  readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
+  readonly pullRequestNumber: number;
+  readonly attemptId: string;
+}): string {
+  if (!Number.isSafeInteger(input.pullRequestNumber) || input.pullRequestNumber <= 0)
+    throw new TypeError("controller worktree requires a positive PR number");
+  if (typeof input.attemptId !== "string" || !validControllerWorktreeAttemptId(input.attemptId))
+    throw new TypeError("controller worktree requires a safe attempt ID");
+  const name = `${input.repository.owner}-${input.repository.name}-pr${input.pullRequestNumber}-a${input.attemptId}`;
+  if (!/^[A-Za-z0-9._-]{1,200}$/.test(name)) throw new TypeError("controller worktree name is unsafe");
+  const parsed = parseControllerWorktreeName(name);
+  if (
+    parsed === undefined ||
+    `${parsed.owner}-${parsed.name}` !== `${input.repository.owner}-${input.repository.name}` ||
+    parsed.pullRequestNumber !== input.pullRequestNumber ||
+    parsed.attemptId !== input.attemptId
+  )
+    throw new TypeError("controller worktree name cannot be parsed unambiguously");
+  return name;
+}
+
 /** Strictly parses the controller worktree naming contract. */
 export function parseControllerWorktreeName(name: string): ParsedControllerWorktreeName | undefined {
   if (!/^[A-Za-z0-9._-]{1,200}$/.test(name)) return undefined;
-  const match = /^(.+)-pr([1-9][0-9]*)-g([1-9][0-9]*)$/.exec(name);
-  if (!match) return undefined;
-  const prefix = match[1]!;
+  const attemptPattern = /^(.+)-pr([1-9][0-9]*)-a([A-Za-z0-9](?:[A-Za-z0-9-]{0,126}[A-Za-z0-9])?)$/;
+  const attempt = attemptPattern.exec(name);
+  if (attempt && validControllerWorktreeAttemptId(attempt[3]!)) {
+    const prefix = attempt[1]!;
+    const separator = prefix.indexOf("-");
+    const pullRequestNumber = Number(attempt[2]!);
+    if (separator > 0 && separator !== prefix.length - 1 && Number.isSafeInteger(pullRequestNumber))
+      return {
+        owner: prefix.slice(0, separator),
+        name: prefix.slice(separator + 1),
+        pullRequestNumber,
+        attemptId: attempt[3]!,
+      };
+  }
+  const legacy = /^(.+)-pr([1-9][0-9]*)-g([1-9][0-9]*)$/.exec(name);
+  if (!legacy) return undefined;
+  const prefix = legacy[1]!;
   const separator = prefix.indexOf("-");
-  if (separator <= 0 || separator === prefix.length - 1) return undefined;
-  const pullRequestNumber = Number(match[2]!);
-  const generation = Number(match[3]!);
-  if (!Number.isSafeInteger(pullRequestNumber) || !Number.isSafeInteger(generation)) return undefined;
+  const pullRequestNumber = Number(legacy[2]!);
+  const generation = Number(legacy[3]!);
+  if (
+    separator <= 0 ||
+    separator === prefix.length - 1 ||
+    !Number.isSafeInteger(pullRequestNumber) ||
+    !Number.isSafeInteger(generation)
+  )
+    return undefined;
   return { owner: prefix.slice(0, separator), name: prefix.slice(separator + 1), pullRequestNumber, generation };
 }
 
@@ -242,31 +292,23 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   return "removed";
 }
 
-/** Creates one writable exact-head review checkout for a single repo/PR/generation. */
+/** Creates one writable exact-head review checkout for a single repo/PR/execution claim. */
 export async function createControllerWorktree(input: {
   readonly workspaceRoot: string;
   readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
   readonly pullRequestNumber: number;
-  readonly generation: number;
+  readonly attemptId: string;
   readonly headSha: string;
   readonly baseSha: string;
   readonly runner: CommandRunner;
   readonly credential: GitHubUserCredential;
 }): Promise<ControllerWorktreeLease> {
   const root = normalizedRoot(input.workspaceRoot);
-  if (
-    !Number.isSafeInteger(input.pullRequestNumber) ||
-    input.pullRequestNumber <= 0 ||
-    !Number.isSafeInteger(input.generation) ||
-    input.generation <= 0
-  )
-    throw new TypeError("controller worktree requires positive PR and generation");
+  const name = controllerWorktreeName(input);
   if (!/^[0-9a-f]{40,64}$/i.test(input.headSha) || !/^[0-9a-f]{40,64}$/i.test(input.baseSha))
     throw new TypeError("controller worktree requires full commit SHAs");
   if (input.credential.kind !== "github_user" || input.credential.token.length === 0)
     throw new TypeError("controller worktree requires a GitHub user credential");
-  const name = `${input.repository.owner}-${input.repository.name}-pr${input.pullRequestNumber}-g${input.generation}`;
-  if (!/^[A-Za-z0-9._-]{1,200}$/.test(name)) throw new TypeError("controller worktree name is unsafe");
   await mkdir(root, { recursive: true, mode: 0o700 });
   const rootMetadata = await lstat(root);
   if (rootMetadata.isSymbolicLink()) throw new Error("workspace root cannot be a symbolic link");

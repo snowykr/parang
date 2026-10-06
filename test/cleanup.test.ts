@@ -15,12 +15,14 @@ async function mark(root: string, name: string): Promise<void> {
 test("periodic cleanup removes only evidence-reclaimable controller worktrees", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-cleanup-"));
   try {
-    const active = join(root, "acme-widget-pr7-g1");
-    const stale = join(root, "acme-widget-pr7-g2");
+    const activeName = "acme-widget-pr7-g1";
+    const staleName = "acme-widget-pr7-aclaim-2";
+    const active = join(root, activeName);
+    const stale = join(root, staleName);
     await mkdir(active, { recursive: true });
     await mkdir(stale, { recursive: true });
-    await mark(root, "acme-widget-pr7-g1");
-    await mark(root, "acme-widget-pr7-g2");
+    await mark(root, activeName);
+    await mark(root, staleName);
     await writeFile(join(stale, "stale"), "stale");
     const old = new Date("2000-01-01T00:00:00.000Z");
     await utimes(active, old, old);
@@ -31,7 +33,7 @@ test("periodic cleanup removes only evidence-reclaimable controller worktrees", 
       maxAgeMs: 1,
       now: () => new Date("2026-08-21T00:00:00.000Z"),
       reclaim: async (name) => {
-        if (!name.endsWith("g2")) return "refused";
+        if (name !== staleName) return "refused";
         await rm(join(root, name), { recursive: true, force: true });
         return "removed";
       },
@@ -53,7 +55,7 @@ test("periodic cleanup preserves unknown and symlink children", async () => {
     await mkdir(outside);
     await symlink(outside, link);
     await mkdir(join(root, "unknown"));
-    const unmarked = join(root, "acme-widget-pr7-g2");
+    const unmarked = join(root, "acme-widget-pr7-aclaim-2");
     await mkdir(unmarked);
     const factsName = `.review-tree-facts-review-tree-${"a".repeat(64)}`;
     await mkdir(join(root, factsName));

@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ControllerWorktreeExistsError,
+  controllerWorktreeName,
+  createExactHeadCheckoutDescriptorV1,
+  parseControllerWorktreeName,
+  preflightExactHeadCheckoutV1,
   controllerWorktreeMarker,
   createControllerWorktree,
   reclaimAuthorizedControllerWorktree,
@@ -80,7 +84,7 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
       workspaceRoot: workspace,
       repository: { owner: "acme", name: "widget" },
       pullRequestNumber: 7,
-      generation: 1,
+      attemptId: "claim-1",
       headSha: head,
       baseSha: base,
       runner,
@@ -102,7 +106,7 @@ test("existing controller worktree reports a typed collision", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-worktree-recovery-"));
   try {
     const workspace = join(root, "workspaces");
-    await mkdir(join(workspace, "acme-widget-pr7-g1", ".git"), { recursive: true });
+    await mkdir(join(workspace, "acme-widget-pr7-aclaim-1", ".git"), { recursive: true });
     const runner: CommandRunner = async () => ({ exitCode: 1, stdout: "", stderr: "unused" });
     let collision: unknown;
     try {
@@ -110,7 +114,7 @@ test("existing controller worktree reports a typed collision", async () => {
         workspaceRoot: workspace,
         repository: { owner: "acme", name: "widget" },
         pullRequestNumber: 7,
-        generation: 1,
+        attemptId: "claim-1",
         headSha: "a".repeat(40),
         baseSha: "b".repeat(40),
         runner,
@@ -121,9 +125,82 @@ test("existing controller worktree reports a typed collision", async () => {
     }
     expect(
       collision instanceof ControllerWorktreeExistsError &&
-        collision.path.endsWith("acme-widget-pr7-g1") &&
-        collision.name === "acme-widget-pr7-g1",
+        collision.path.endsWith("acme-widget-pr7-aclaim-1") &&
+        collision.name === "acme-widget-pr7-aclaim-1",
     ).toBeTrue();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("controller worktree helper and parser round-trip safe attempt IDs unambiguously", () => {
+  for (const attemptId of ["a", "claim-1", "123e4567-e89b-12d3-a456-426614174000"]) {
+    const name = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget-pr9-g4-aclaim-4" },
+      pullRequestNumber: 7,
+      attemptId,
+    });
+    expect(parseControllerWorktreeName(name)).toEqual({
+      owner: "acme",
+      name: "widget-pr9-g4-aclaim-4",
+      pullRequestNumber: 7,
+      attemptId,
+    });
+  }
+  const hyphenatedIdentity = { owner: "team-alpha", name: "review-tools" };
+  const name = controllerWorktreeName({
+    repository: hyphenatedIdentity,
+    pullRequestNumber: 7,
+    attemptId: "claim-1",
+  });
+  const parsed = parseControllerWorktreeName(name);
+  expect(parsed).toMatchObject({ pullRequestNumber: 7, attemptId: "claim-1" });
+  expect(`${parsed?.owner}-${parsed?.name}`).toBe(`${hyphenatedIdentity.owner}-${hyphenatedIdentity.name}`);
+});
+
+test("attempt checkout identity preserves maximum GitHub owner/repository name headroom", () => {
+  const name = controllerWorktreeName({
+    repository: { owner: "o".repeat(39), name: "r".repeat(100) },
+    pullRequestNumber: Number.MAX_SAFE_INTEGER,
+    attemptId: "123e4567-e89b-12d3-a456-426614174000",
+  });
+  expect(name.length).toBeLessThanOrEqual(200);
+  expect(parseControllerWorktreeName(name)).toMatchObject({
+    pullRequestNumber: Number.MAX_SAFE_INTEGER,
+    attemptId: "123e4567-e89b-12d3-a456-426614174000",
+  });
+});
+
+test.each([
+  undefined,
+  "",
+  "../claim-1",
+  "claim/1",
+  "x".repeat(129),
+  "bad$claim",
+  "claim-pr7-g1",
+  "claim-pr7-aclaim",
+] as const)("controller worktree rejects unsafe attempt IDs before touching the workspace: %s", async (attemptId) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-invalid-attempt-"));
+  try {
+    const workspace = join(root, "workspaces");
+    const runner: CommandRunner = async () => {
+      throw new Error("invalid attempt IDs must not reach Git");
+    };
+    const input = {
+      workspaceRoot: workspace,
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      runner,
+      credential: { kind: "github_user" as const, token: "test" },
+    };
+    await expect(
+      createControllerWorktree(input as unknown as Parameters<typeof createControllerWorktree>[0]),
+    ).rejects.toThrow("safe attempt ID");
+    await expect(lstat(workspace)).rejects.toThrow();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -133,27 +210,41 @@ test("authorized reaping requires an exact marker commitment", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-authorized-reclaim-"));
   try {
     const workspace = join(root, "workspaces");
-    const name = "acme-widget-pr7-g1";
-    const path = join(workspace, name);
-    await mkdir(path, { recursive: true });
-    const marker = controllerWorktreeMarker({
-      workspaceRoot: workspace,
-      checkoutName: name,
-      headSha: "a".repeat(40),
-      baseSha: "b".repeat(40),
-    });
-    const quarantineName = ".reaping-acme-widget-pr7-g1-123e4567-e89b-12d3-a456-426614174000";
-    await writeFile(join(path, ".parang-custody-v1"), marker.text);
-    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
-      "removed",
-    );
-    await expect(lstat(path)).rejects.toThrow();
-    await mkdir(path, { recursive: true });
-    await writeFile(join(path, ".parang-custody-v1"), `${marker.text}tampered`);
-    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
-      "refused",
-    );
-    expect(await lstat(path)).toBeDefined();
+    const names = ["acme-widget-pr7-g1", "acme-widget-pr7-aclaim-1"];
+    expect(parseControllerWorktreeName(names[0]!)).toMatchObject({ generation: 1 });
+    expect(parseControllerWorktreeName(names[1]!)).toMatchObject({ attemptId: "claim-1" });
+    for (const name of names) {
+      const path = join(workspace, name);
+      await mkdir(join(path, ".git"), { recursive: true });
+      const marker = controllerWorktreeMarker({
+        workspaceRoot: workspace,
+        checkoutName: name,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+      });
+      const descriptor = createExactHeadCheckoutDescriptorV1({
+        workspaceRoot: workspace,
+        checkoutName: name,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+        mergeBase: "a".repeat(40),
+        snapshotDigest: "c".repeat(64),
+      });
+      expect(await preflightExactHeadCheckoutV1(descriptor)).toMatchObject({ ok: true, path });
+      const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+      await writeFile(join(path, ".parang-custody-v1"), marker.text);
+      expect(
+        await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
+      ).toBe("removed");
+      await expect(lstat(path)).rejects.toThrow();
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, ".parang-custody-v1"), `${marker.text}tampered`);
+      expect(
+        await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
+      ).toBe("refused");
+      expect(await lstat(path)).toBeDefined();
+      await rm(path, { recursive: true, force: true });
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

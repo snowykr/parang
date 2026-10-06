@@ -95,6 +95,13 @@ for rollback. Releases without a valid marker, legacy `current` directories,
 symlinks, and malformed entries are preserved for operator inspection rather
 than guessed safe to remove.
 
+New controller checkout names bind the durable execution claim:
+`owner-repo-prN-aATTEMPT`. Deferred retries keep the original request timestamp
+but receive a distinct checkout identity. Reclaimed
+custody records remain immutable; they are not deleted or reused to enable a
+retry. Existing generation-only checkout names remain recognizable for safe
+recovery of previously recorded custody.
+
 The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
 It can remove a checkout only when its durable custody record, terminal job
 state, and publication-recovery state authorize the recorded quarantine path.
