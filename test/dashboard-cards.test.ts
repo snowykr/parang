@@ -1789,12 +1789,56 @@ test.each([
       repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
         pullRequestNumber: 55,
-        headSha: disposition === "new_head" ? head("f") : sha,
+        headSha: disposition === "new_head" || disposition === "stale_head" ? head("f") : sha,
         status: "STALE",
         staleReason: disposition === "new_head" ? "not_resolved" : disposition,
       });
       expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
     }
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "APPROVED",
+  "COMMENTED",
+] as const)("late stale-head discovery of an older %s review retains the current-head manual failure", (reviewState) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const olderHead = head("d");
+    const currentHead = head("e");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: olderHead,
+      status: "RESOLVED",
+      reviewState,
+      submittedAt: "2000-01-01T00:00:00.000Z",
+      ...(reviewState === "COMMENTED" ? { verifiedCommentReview: true } : {}),
+    });
+    const failed = failManualReview(repositories, 55, currentHead);
+    const observedAt = new Date(Date.now() + 1_000).toISOString();
+    expect(Date.parse(observedAt)).toBeGreaterThan(Date.parse(failed.requestedAt));
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: currentHead,
+      status: "STALE",
+      staleReason: "stale_head",
+      observedAt,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_requests WHERE repository_id = ? AND pull_request_number = ?")
+        .get(repository.id, 55),
+    ).toEqual({ count: 0 });
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 55);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "INACTIVE", tag: "FAILED", headSha: currentHead, jobId: failed.id });
+    expect(repositories.dashboardStatus().completedReviews.filter((review) => review.pullRequestNumber === 55)).toEqual(
+      [],
+    );
   } finally {
     database.close();
   }
