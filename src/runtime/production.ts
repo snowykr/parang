@@ -24,7 +24,12 @@ import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import { makeDescriptionSnapshotKey, type ReviewCompletion } from "../storage/repository-types.js";
 import type { CiObservation } from "../workers/ci-gate.js";
-import { createControllerWorktree, reclaimControllerWorktree } from "./gjc-controller-worktree.js";
+import {
+  controllerWorktreeMarker,
+  createControllerWorktree,
+  hasExpectedControllerWorktreeMarker,
+  reclaimAuthorizedControllerWorktree,
+} from "./gjc-controller-worktree.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -826,7 +831,7 @@ async function createProductionRoleRuntime(
   const createWorker = (): ReviewWorkerRuntime => {
     const activeJobAborters = new Map<string, AbortController>();
     const activeWorktreeNames = new Set<string>();
-    const workspaceRoot = required(environment, "PARANG_WORKSPACE_ROOT");
+    const workspaceRoot = resolve(required(options.environment ?? process.env, "PARANG_WORKSPACE_ROOT"));
     const executeGjcReview = async (
       job: import("../storage/repositories.js").ReviewJob,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
@@ -942,24 +947,78 @@ async function createProductionRoleRuntime(
       if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
         throw new Error("review job requestedAt cannot bind a worktree generation");
       const worktreeName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${worktreeGeneration}`;
+      const marker = controllerWorktreeMarker({
+        workspaceRoot,
+        checkoutName: worktreeName,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+      });
+      const custody = {
+        workspaceRoot,
+        checkoutName: worktreeName,
+        jobId: job.id,
+        repositoryId: repository.id,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        markerDigest: marker.digest,
+        claimToken: job.claimToken ?? "",
+        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+      };
+      if (options.seams?.createWorktree === undefined) options.repositories.controllerWorktrees.reserve(custody);
       activeWorktreeNames.add(worktreeName);
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
       try {
         const durableWorktreePath = resolve(workspaceRoot, worktreeName);
         if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
-          const reclaimed = await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
+          const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
+          if (!reclaim) throw new Error("existing review worktree has no durable cleanup authority");
+          const reclaimed = await reclaimAuthorizedControllerWorktree({
+            workspaceRoot,
+            name: worktreeName,
+            quarantineName: reclaim.quarantineName,
+            marker,
+          });
           if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
+          options.repositories.controllerWorktrees.markReclaimed(workspaceRoot, worktreeName, reclaim.quarantineName);
+          throw new Error("reclaimed review worktree is retained as a custody tombstone");
         }
-        worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
-          workspaceRoot,
-          repository: { owner: repository.owner, name: repository.name },
-          pullRequestNumber: job.pullRequestNumber,
-          generation: worktreeGeneration,
-          headSha: job.headSha,
-          baseSha: job.baseSha,
-          runner,
-          credential,
-        });
+        if (
+          options.seams?.createWorktree === undefined &&
+          !options.repositories.controllerWorktrees.beginMaterialization(custody)
+        )
+          throw new Error("controller worktree custody materialization was lost");
+        try {
+          worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
+            workspaceRoot,
+            repository: { owner: repository.owner, name: repository.name },
+            pullRequestNumber: job.pullRequestNumber,
+            generation: worktreeGeneration,
+            headSha: job.headSha,
+            baseSha: job.baseSha,
+            runner,
+            credential,
+          });
+        } catch (error) {
+          if (options.seams?.createWorktree === undefined) {
+            const preserved = existsSync(durableWorktreePath);
+            if (!options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
+              throw new Error("controller worktree custody failure transition was lost", { cause: error });
+          }
+          throw error;
+        }
+        if (options.seams?.createWorktree === undefined) {
+          const materialized =
+            (await hasExpectedControllerWorktreeMarker({
+              path: worktree.path,
+              markerText: marker.text,
+              markerDigest: marker.digest,
+            })) && options.repositories.controllerWorktrees.markMaterialized(custody);
+          if (!materialized) {
+            options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
+            throw new Error("controller worktree custody materialization was lost");
+          }
+        }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const submittedExecution = (review: PullRequestReview): import("../workers/scheduler.js").ReviewExecution => {
           if (!matchesPublicationMode(review)) throw new Error("Expected an authenticated GitHub review completion");
@@ -1132,16 +1191,39 @@ async function createProductionRoleRuntime(
         }
       } finally {
         try {
-          if (worktree !== undefined) await worktree.cleanup();
-          else if (options.seams?.createWorktree === undefined)
-            await reclaimControllerWorktree({ workspaceRoot, name: worktreeName });
-        } catch (error) {
+          if (options.seams?.createWorktree !== undefined && worktree !== undefined) {
+            const cleanup = (worktree as { readonly cleanup?: () => Promise<void> }).cleanup;
+            if (cleanup) await cleanup();
+          } else {
+            const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
+            if (reclaim) {
+              const reclaimed = await reclaimAuthorizedControllerWorktree({
+                workspaceRoot,
+                name: worktreeName,
+                quarantineName: reclaim.quarantineName,
+                marker,
+              });
+              if (reclaimed === "refused")
+                options.repositories.controllerWorktrees.markPreserved(
+                  workspaceRoot,
+                  worktreeName,
+                  reclaim.quarantineName,
+                );
+              if (reclaimed === "refused")
+                new StructuredLogger().error("controller worktree custody executor refused cleanup", {
+                  component: "review_worktree_cleanup",
+                });
+              else
+                options.repositories.controllerWorktrees.markReclaimed(
+                  workspaceRoot,
+                  worktreeName,
+                  reclaim.quarantineName,
+                );
+            }
+          }
+        } catch {
           new StructuredLogger().error("review worktree cleanup failed", {
             component: "review_worktree_cleanup",
-            error,
-            repositoryId: repository.id,
-            pullRequestNumber: job.pullRequestNumber,
-            worktreeName,
           });
         } finally {
           activeWorktreeNames.delete(worktreeName);
