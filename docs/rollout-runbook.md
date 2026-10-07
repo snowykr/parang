@@ -95,6 +95,29 @@ for rollback. Releases without a valid marker, legacy `current` directories,
 symlinks, and malformed entries are preserved for operator inspection rather
 than guessed safe to remove.
 
+New controller checkout names bind the durable execution claim:
+`owner-repo-prN-aATTEMPT`. Deferred retries keep the original request timestamp
+but receive a distinct checkout identity. Reclaimed
+custody records remain immutable; they are not deleted or reused to enable a
+retry. Existing generation-only checkout names remain recognizable for safe
+recovery of previously recorded custody.
+
+New attempt-scoped checkouts keep host custody evidence in
+`.git/.parang-custody-v1`, outside the versioned checkout tree. A PR may track a
+root `.parang-custody-v1` file without replacing that evidence. Previously
+recorded generation-only checkouts retain their root-marker recovery contract.
+Failed materializations with intact exact-identity evidence can be reclaimed
+through the same fenced owner/quarantine path; missing or tampered evidence
+remains preserved rather than authorizing an unsafe deletion.
+
+Authorized reclamation restores owner write permissions on readable directories
+inside the validated quarantine through no-follow directory handles; content
+symlinks must never grant permission changes to their targets. Operational
+reclaim failures remain recoverable in `REAPING` and are diagnosed per record
+without preventing other recovery records or worker startup. Competing reapers
+must reconcile the recorded quarantine after a lost rename and cannot report
+`gone` while either recorded path still exists.
+
 The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
 It can remove a checkout only when its durable custody record, terminal job
 state, and publication-recovery state authorize the recorded quarantine path.
