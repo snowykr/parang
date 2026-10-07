@@ -1801,6 +1801,69 @@ test.each([
 });
 
 test.each([
+  "PASSED",
+  "FAILED",
+  "PENDING",
+] as const)("newer %s CI head suppresses the old manual failure before review polling catches up", (status) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const previousHead = head("d");
+    const currentHead = head("e");
+    const failed = failManualReview(repositories, 55, previousHead);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: previousHead,
+      status: "STALE",
+      staleReason: "stale_head",
+    });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
+      { kind: "INACTIVE", jobId: failed.id },
+    ]);
+    repositories.recordCiSnapshot(repository.id, 55, currentHead, status, undefined, status === "PENDING");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: currentHead,
+      status: "STALE",
+      staleReason: "stale_head",
+    });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("manual failure waits for head evidence to agree when completed-review polling lags CI", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const currentHead = head("e");
+    const failed = failManualReview(repositories, 55, currentHead);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: head("d"),
+      status: "STALE",
+      staleReason: "stale_head",
+    });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: currentHead,
+      status: "STALE",
+      staleReason: "stale_head",
+    });
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 55);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "INACTIVE", jobId: failed.id, headSha: currentHead });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
   "APPROVED",
   "COMMENTED",
 ] as const)("late stale-head discovery of an older %s review retains the current-head manual failure", (reviewState) => {

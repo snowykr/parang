@@ -3670,9 +3670,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       const completed = localCompletedCard(job);
       if (completed !== undefined) cards.set(key, completed);
       else if (job.state === "FAILED" && job.request_authority === "manual" && !terminalManualFailureKeys.has(key)) {
-        const currentHead = observedHeads.get(key) ?? ci?.head_sha;
+        const observedHead = observedHeads.get(key);
         // stale_head invalidates an older remote review, not matching-head
-        // manual work. The currentHead fence below rejects obsolete job heads.
+        // manual work. Both head observations below must agree with the job.
         const invalidation = currentSnapshots.find(
           (row) =>
             keyOf(row.repository_id, row.pull_request_number) === key &&
@@ -3689,7 +3689,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           latestJob?.id === job.id &&
           (invalidation === undefined || Date.parse(job.requested_at) > Date.parse(invalidation.observed_at)) &&
           !remoteReview &&
-          (currentHead === undefined || sameHead(currentHead, job.head_sha))
+          (observedHead === undefined || sameHead(observedHead, job.head_sha)) &&
+          (ci === undefined || sameHead(ci.head_sha, job.head_sha))
         )
           cards.set(key, inactiveCard(job, job.requested_at));
       }
