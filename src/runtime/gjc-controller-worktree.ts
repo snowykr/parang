@@ -1,6 +1,6 @@
 import type { Stats } from "node:fs";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 
 import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
@@ -76,6 +76,125 @@ async function lstatOrUndefined(path: string): Promise<Stats | undefined> {
   }
 }
 
+const linuxOPath = 0o10000000;
+
+function errorHasCode(error: unknown, code: string): boolean {
+  return error instanceof Error && "code" in error && error.code === code;
+}
+
+function descriptorPath(fd: number): string {
+  return `/proc/self/fd/${fd}`;
+}
+
+async function assertDescriptorPath(handle: Awaited<ReturnType<typeof open>>, expected: Stats): Promise<void> {
+  const metadata = await stat(descriptorPath(handle.fd));
+  if (!metadata.isDirectory() || metadata.dev !== expected.dev || metadata.ino !== expected.ino)
+    throw new Error("directory descriptor path is unavailable");
+}
+
+async function openDirectoryWithoutFollowingLinks(path: string): Promise<{
+  readonly handle: Awaited<ReturnType<typeof open>>;
+  readonly pathOnly: boolean;
+}> {
+  try {
+    return {
+      handle: await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW),
+      pathOnly: false,
+    };
+  } catch (error) {
+    if (!errorHasCode(error, "EACCES")) throw error;
+    // O_PATH permits a safe handle to an owner-only mode-000 directory. Linux
+    // procfs then provides the only pathname used to chmod that pinned inode.
+    return {
+      handle: await open(path, linuxOPath | constants.O_DIRECTORY | constants.O_NOFOLLOW),
+      pathOnly: true,
+    };
+  }
+}
+
+async function makeDirectoryTraversable(handle: Awaited<ReturnType<typeof open>>, pathOnly: boolean): Promise<void> {
+  const metadata = await handle.stat();
+  if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error("authorized directory changed type");
+  const mode = metadata.mode & 0o7777;
+  const traversableMode = mode | 0o700;
+  if (traversableMode === mode) return;
+  if (pathOnly) {
+    // This procfs magic link names the inode held by `handle`; it cannot be
+    // redirected by replacing a checkout path with a content symlink.
+    await chmod(descriptorPath(handle.fd), traversableMode);
+  } else {
+    await handle.chmod(traversableMode);
+  }
+}
+
+async function restoreAuthorizedDirectoryPermissions(
+  handle: Awaited<ReturnType<typeof open>>,
+  pathOnly: boolean,
+): Promise<void> {
+  await makeDirectoryTraversable(handle, pathOnly);
+  for (const entry of await readdir(descriptorPath(handle.fd), { withFileTypes: true })) {
+    const child = await openDirectoryWithoutFollowingLinks(join(descriptorPath(handle.fd), entry.name)).catch(
+      (error: unknown) => {
+        // Files, symlinks, and entries concurrently removed/replaced by non-
+        // directories are left to rm; no chmod is ever attempted through them.
+        if (errorHasCode(error, "ENOENT") || errorHasCode(error, "ENOTDIR") || errorHasCode(error, "ELOOP"))
+          return undefined;
+        throw error;
+      },
+    );
+    if (child === undefined) continue;
+    try {
+      const metadata = await child.handle.stat();
+      if (!metadata.isDirectory() || metadata.isSymbolicLink()) continue;
+      await restoreAuthorizedDirectoryPermissions(child.handle, child.pathOnly);
+    } finally {
+      await child.handle.close();
+    }
+  }
+}
+
+async function readMarkerFromDirectoryHandle(
+  directory: Awaited<ReturnType<typeof open>>,
+  checkoutName: string,
+): Promise<string | undefined> {
+  const parsed = parseControllerWorktreeName(checkoutName);
+  if (parsed === undefined) return undefined;
+  let markerDirectory: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    let markerDirectoryPath = descriptorPath(directory.fd);
+    if (parsed.attemptId !== undefined) {
+      const metadata = await openDirectoryWithoutFollowingLinks(join(markerDirectoryPath, ".git")).catch(
+        (error: unknown) => {
+          if (isAbsentFilesystemError(error) || errorHasCode(error, "ELOOP")) return undefined;
+          throw error;
+        },
+      );
+      if (metadata === undefined) return undefined;
+      markerDirectory = metadata.handle;
+      if (!(await markerDirectory.stat()).isDirectory()) return undefined;
+      markerDirectoryPath = descriptorPath(markerDirectory.fd);
+    }
+    let marker: Awaited<ReturnType<typeof open>>;
+    try {
+      marker = await open(
+        join(markerDirectoryPath, controllerWorktreeMarkerName),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+    } catch (error) {
+      if (isAbsentFilesystemError(error) || errorHasCode(error, "ELOOP")) return undefined;
+      throw error;
+    }
+    try {
+      if (!(await marker.stat()).isFile()) return undefined;
+      return await marker.readFile("utf8");
+    } finally {
+      await marker.close();
+    }
+  } finally {
+    await markerDirectory?.close();
+  }
+}
+
 /** Reads only the host marker location selected by its persisted checkout identity. */
 export async function readControllerWorktreeMarker(input: {
   readonly path: string;
@@ -99,7 +218,7 @@ export async function readControllerWorktreeMarker(input: {
 
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = await handle.stat();
     if (!opened.isFile()) return undefined;
     return await handle.readFile("utf8");
@@ -288,58 +407,128 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   try {
     rootStat = await lstat(root);
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "gone";
+    if (isAbsentFilesystemError(error)) return "gone";
     throw error;
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "refused";
-  const source = childPath(root, input.name);
-  const quarantine = childPath(root, input.quarantineName);
-  const sourceStat = await lstat(source).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  const quarantineStat = await lstat(quarantine).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (sourceStat !== undefined && quarantineStat !== undefined) return "refused";
-  if (sourceStat !== undefined) {
-    if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) return "refused";
-    if (
-      !(await hasExpectedControllerWorktreeMarker({
-        path: source,
-        checkoutName: input.name,
-        markerText: input.marker.text,
-        markerDigest: input.marker.digest,
-      }))
-    )
+  const rootHandle = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const openedRoot = await rootHandle.stat();
+    if (!openedRoot.isDirectory() || openedRoot.dev !== rootStat.dev || openedRoot.ino !== rootStat.ino)
       return "refused";
-    try {
-      await rename(source, quarantine);
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return "gone";
-      throw error;
+    await assertDescriptorPath(rootHandle, openedRoot);
+    const anchoredRoot = descriptorPath(rootHandle.fd);
+    const source = join(anchoredRoot, input.name);
+    const quarantine = join(anchoredRoot, input.quarantineName);
+    let sourceStat = await lstatOrUndefined(source);
+    let quarantineStat = await lstatOrUndefined(quarantine);
+    await assertDescriptorPath(rootHandle, openedRoot);
+    if (sourceStat !== undefined && quarantineStat !== undefined) {
+      // These observations may straddle another reaper's atomic rename.
+      sourceStat = await lstatOrUndefined(source);
+      if (sourceStat !== undefined) return "refused";
+      quarantineStat = await lstatOrUndefined(quarantine);
+      await assertDescriptorPath(rootHandle, openedRoot);
     }
+    if (sourceStat === undefined && quarantineStat === undefined) return "gone";
+
+    if (sourceStat !== undefined) {
+      if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) return "refused";
+      if (
+        !(await hasExpectedControllerWorktreeMarker({
+          path: source,
+          checkoutName: input.name,
+          markerText: input.marker.text,
+          markerDigest: input.marker.digest,
+        }))
+      )
+        return "refused";
+      try {
+        await rename(source, quarantine);
+      } catch (error) {
+        if (!errorHasCode(error, "ENOENT")) throw error;
+        // Source-first observation cannot mistake the atomic source-to-quarantine
+        // rename for two absent names. A reappearing source is unknown evidence.
+        sourceStat = await lstatOrUndefined(source);
+        quarantineStat = await lstatOrUndefined(quarantine);
+        await assertDescriptorPath(rootHandle, openedRoot);
+        if (sourceStat !== undefined) return "refused";
+        if (quarantineStat === undefined) return "gone";
+      }
+    }
+
+    let candidate = await lstatOrUndefined(quarantine);
+    if (candidate === undefined) {
+      sourceStat = await lstatOrUndefined(source);
+      quarantineStat = await lstatOrUndefined(quarantine);
+      await assertDescriptorPath(rootHandle, openedRoot);
+      if (sourceStat !== undefined) return "refused";
+      return quarantineStat === undefined ? "gone" : "refused";
+    }
+    if (candidate.isSymbolicLink() || !candidate.isDirectory()) return "refused";
+    const openedCandidate = await openDirectoryWithoutFollowingLinks(quarantine).catch((error: unknown) => {
+      if (errorHasCode(error, "ENOENT")) return undefined;
+      if (errorHasCode(error, "ENOTDIR") || errorHasCode(error, "ELOOP")) return null;
+      throw error;
+    });
+    if (openedCandidate === undefined) {
+      sourceStat = await lstatOrUndefined(source);
+      quarantineStat = await lstatOrUndefined(quarantine);
+      await assertDescriptorPath(rootHandle, openedRoot);
+      if (sourceStat !== undefined) return "refused";
+      return quarantineStat === undefined ? "gone" : "refused";
+    }
+    if (openedCandidate === null) return "refused";
+    try {
+      const candidateHandleStat = await openedCandidate.handle.stat();
+      if (
+        !candidateHandleStat.isDirectory() ||
+        candidateHandleStat.dev !== candidate.dev ||
+        candidateHandleStat.ino !== candidate.ino
+      )
+        return "refused";
+      if (
+        (await readMarkerFromDirectoryHandle(openedCandidate.handle, input.name)) !== input.marker.text ||
+        sha256Hex(input.marker.text.slice(0, -1)) !== input.marker.digest
+      )
+        return "refused";
+      sourceStat = await lstatOrUndefined(source);
+      if (sourceStat !== undefined) return "refused";
+      await restoreAuthorizedDirectoryPermissions(openedCandidate.handle, openedCandidate.pathOnly);
+
+      candidate = await lstatOrUndefined(quarantine);
+      if (
+        candidate === undefined ||
+        candidate.isSymbolicLink() ||
+        candidate.dev !== candidateHandleStat.dev ||
+        candidate.ino !== candidateHandleStat.ino
+      )
+        return "refused";
+      sourceStat = await lstatOrUndefined(source);
+      if (sourceStat !== undefined) return "refused";
+      try {
+        await rm(quarantine, { recursive: true, force: true, maxRetries: 3 });
+      } catch (error) {
+        if (!errorHasCode(error, "ENOENT")) throw error;
+        const remainingSource = await lstatOrUndefined(source);
+        const remainingQuarantine = await lstatOrUndefined(quarantine);
+        await assertDescriptorPath(rootHandle, openedRoot);
+        if (remainingSource !== undefined) return "refused";
+        if (remainingQuarantine !== undefined) throw error;
+        return "gone";
+      }
+    } finally {
+      await openedCandidate.handle.close();
+    }
+
+    const remainingSource = await lstatOrUndefined(source);
+    const remainingQuarantine = await lstatOrUndefined(quarantine);
+    await assertDescriptorPath(rootHandle, openedRoot);
+    if (remainingSource !== undefined || remainingQuarantine !== undefined) return "refused";
+    return "removed";
+  } finally {
+    await rootHandle.close();
   }
-  const candidate = await lstat(quarantine).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (candidate === undefined) return "gone";
-  if (candidate.isSymbolicLink() || !candidate.isDirectory()) return "refused";
-  if (
-    !(await hasExpectedControllerWorktreeMarker({
-      path: quarantine,
-      checkoutName: input.name,
-      markerText: input.marker.text,
-      markerDigest: input.marker.digest,
-    }))
-  )
-    return "refused";
-  // rm unlinks symlinks rather than traversing them. Do not chmod a path after
-  // lstat: an attacker could replace that path with a symlink between calls.
-  await rm(quarantine, { recursive: true, force: true, maxRetries: 3 });
-  return "removed";
 }
 
 /** Creates one writable exact-head review checkout for a single repo/PR/execution claim. */

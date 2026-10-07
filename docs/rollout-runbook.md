@@ -110,6 +110,14 @@ Failed materializations with intact exact-identity evidence can be reclaimed
 through the same fenced owner/quarantine path; missing or tampered evidence
 remains preserved rather than authorizing an unsafe deletion.
 
+Authorized reclamation restores owner write permissions on readable directories
+inside the validated quarantine through no-follow directory handles; content
+symlinks must never grant permission changes to their targets. Operational
+reclaim failures remain recoverable in `REAPING` and are diagnosed per record
+without preventing other recovery records or worker startup. Competing reapers
+must reconcile the recorded quarantine after a lost rename and cannot report
+`gone` while either recorded path still exists.
+
 The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
 It can remove a checkout only when its durable custody record, terminal job
 state, and publication-recovery state authorize the recorded quarantine path.
