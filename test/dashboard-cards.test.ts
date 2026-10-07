@@ -1647,6 +1647,207 @@ test("cards include the observed pull request author handle", () => {
   }
 });
 
+function failManualReview(repositories: Repositories, number: number, sha: string, code = "runtime_failure") {
+  const snapshot = repositories.recordCiSnapshot(repository.id, number, sha, "PASSED");
+  const job = repositories.enqueueReviewForPassedHead(
+    repository.id,
+    number,
+    sha,
+    identity,
+    snapshot,
+    true,
+    0,
+    "manual",
+  );
+  if (!job) throw new Error("expected manual job");
+  const claimed = repositories.claimNextReviewJob();
+  if (!claimed?.claimToken) throw new Error("expected manual claim");
+  repositories.failReviewJob(
+    claimed.id,
+    claimed.claimToken,
+    "private execution diagnostic",
+    {
+      phase: "controller",
+      code,
+    },
+    { kind: "runtime_failure", code, retry: "none", phase: "controller", detail: { phase: "controller", code } },
+  );
+  return claimed;
+}
+
+test.each([
+  "runtime_failure",
+  "gjc_no_review_submitted",
+])("manual %s without an assignment request remains Inactive", (code) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    const failed = failManualReview(repositories, 55, sha, code);
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_requests WHERE repository_id = ? AND pull_request_number = ?")
+        .get(repository.id, 55),
+    ).toEqual({ count: 0 });
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 55);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag: "FAILED",
+      jobId: failed.id,
+      headSha: sha,
+      reason: code,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("a manual retry and subsequent completion supersede the previous failure", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    failManualReview(repositories, 55, sha);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([{ kind: "INACTIVE" }]);
+    const snapshot = repositories.recordCiSnapshot(repository.id, 55, sha, "PASSED");
+    const retried = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      55,
+      sha,
+      { ...identity, requestEpoch: new Date().toISOString() },
+      snapshot,
+      true,
+      0,
+      "manual",
+    );
+    if (!retried) throw new Error("expected manual retry");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([{ kind: "QUEUED" }]);
+    const claim = repositories.claimNextReviewJob();
+    if (!claim?.claimToken) throw new Error("expected retry claim");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([{ kind: "RUNNING" }]);
+    repositories.completeReviewJob(claim.id, claim.claimToken, "APPROVED", { publicationBody: "manual review" });
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 55);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "COMPLETED" });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "COMMENTED",
+  "APPROVED",
+] as const)("verified %s review takes precedence over a manual failure", (reviewState) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    failManualReview(repositories, 55, sha);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: sha,
+      status: "RESOLVED",
+      reviewState,
+      submittedAt: new Date().toISOString(),
+      ...(reviewState === "COMMENTED" ? { verifiedCommentReview: true } : {}),
+    });
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 55);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "COMPLETED", reviewState, completionSource: "REMOTE_VERIFIED" });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "new_head",
+  "closed",
+  "merged",
+  "merged_with_fix",
+  "dismissed",
+  "new_request",
+  "stale_head",
+  "merged_without_fix",
+] as const)("manual failure respects %s disposition", (disposition) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    failManualReview(repositories, 55, sha);
+    if (disposition === "merged_without_fix") {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 55,
+        headSha: sha,
+        status: "MERGED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt: new Date().toISOString(),
+      });
+      expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
+        { kind: "COMPLETED", tag: "MERGED WITHOUT FIX" },
+      ]);
+    } else {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 55,
+        headSha: disposition === "new_head" ? head("f") : sha,
+        status: "STALE",
+        staleReason: disposition === "new_head" ? "not_resolved" : disposition,
+      });
+      expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "new_request",
+  "stale_head",
+] as const)("a newer manual failure survives older %s invalidation", (staleReason) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: sha,
+      status: "STALE",
+      staleReason,
+      observedAt: "2000-01-01T00:00:00.000Z",
+    });
+    const failed = failManualReview(repositories, 55, sha);
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 55);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "INACTIVE", tag: "FAILED", jobId: failed.id });
+  } finally {
+    database.close();
+  }
+});
+
+test("dismissing merged-without-fix evidence does not resurrect the old manual failure", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("e");
+    failManualReview(repositories, 55, sha);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 55,
+      headSha: sha,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: new Date().toISOString(),
+    });
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
+      { tag: "MERGED WITHOUT FIX" },
+    ]);
+    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha)).toBe("dismissed");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("manual summary rejection remains an inactive retryable card", () => {
   const { database, repositories } = fixture(false);
   try {

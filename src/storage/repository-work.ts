@@ -2782,14 +2782,34 @@ export class RepositoryWork extends RepositoryLifecycle {
         .filter((review) => review.tag !== MERGED_WITHOUT_FIX_TAG)
         .map((review) => `${review.repositoryId}:${review.pullRequestNumber}`),
     );
-    const observedHeads = new Map<string, string>(
-      this.database.sqlite
-        .query<{ repository_id: string; pull_request_number: number; head_sha: string }, []>(
-          `SELECT repository_id, pull_request_number, head_sha FROM completed_review_snapshots
+    const currentSnapshots = this.database.sqlite
+      .query<
+        {
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+          status: string;
+          stale_reason: string | null;
+          observed_at: string;
+        },
+        []
+      >(
+        `SELECT repository_id, pull_request_number, head_sha, status, stale_reason, observed_at FROM completed_review_snapshots
          WHERE rowid IN (SELECT MAX(rowid) FROM completed_review_snapshots GROUP BY repository_id, pull_request_number)`,
+      )
+      .all();
+    const observedHeads = new Map<string, string>(
+      currentSnapshots.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha] as const),
+    );
+    const terminalManualFailureKeys = new Set(
+      currentSnapshots
+        .filter(
+          (row) =>
+            row.status === "MERGED" ||
+            (row.status === "STALE" &&
+              ["closed", "merged", "merged_with_fix", "dismissed"].includes(row.stale_reason ?? "")),
         )
-        .all()
-        .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha] as const),
+        .map((row) => `${row.repository_id}:${row.pull_request_number}`),
     );
     const activeStops = this.activeOperatorStops();
     const jobs = this.database.sqlite
@@ -3649,6 +3669,28 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       const completed = localCompletedCard(job);
       if (completed !== undefined) cards.set(key, completed);
+      else if (job.state === "FAILED" && job.request_authority === "manual" && !terminalManualFailureKeys.has(key)) {
+        const currentHead = observedHeads.get(key) ?? ci?.head_sha;
+        const invalidation = currentSnapshots.find(
+          (row) =>
+            keyOf(row.repository_id, row.pull_request_number) === key &&
+            row.status === "STALE" &&
+            (row.stale_reason === "new_request" || row.stale_reason === "stale_head"),
+        );
+        const latestJob = jobs.find(
+          (candidate) => keyOf(candidate.repository_id, candidate.pull_request_number) === key,
+        );
+        const remoteReview = completedReviews.some(
+          (review) => keyOf(review.repositoryId, review.pullRequestNumber) === key,
+        );
+        if (
+          latestJob?.id === job.id &&
+          (invalidation === undefined || Date.parse(job.requested_at) > Date.parse(invalidation.observed_at)) &&
+          !remoteReview &&
+          (currentHead === undefined || sameHead(currentHead, job.head_sha))
+        )
+          cards.set(key, inactiveCard(job, job.requested_at));
+      }
     }
     for (const review of completedReviews) {
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
