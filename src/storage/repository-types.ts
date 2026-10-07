@@ -596,6 +596,8 @@ export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
   readonly lane: "Queued";
   readonly tag: "REVIEW REQUESTED";
   readonly copy: "Review requested · awaiting CI observation.";
+  /** Whether current-head CI is pending or running; stale request metadata is not evidence. */
+  readonly ciRunning: boolean;
   readonly ciStatus?: CiStatus;
 }
 
@@ -604,6 +606,8 @@ export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBa
   readonly lane: "Queued";
   readonly tag: "CI OBSERVED";
   readonly copy: "CI observed · awaiting admission.";
+  /** Whether current-head CI is still running, independent of its terminal status. */
+  readonly ciRunning: boolean;
   readonly ciStatus: CiStatus;
 }
 

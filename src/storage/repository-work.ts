@@ -3411,6 +3411,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           lane: "Queued",
           tag: "REVIEW REQUESTED",
           copy: "Review requested · awaiting CI observation.",
+          ciRunning: true,
           ciStatus: ci.status,
         };
       if (ci !== undefined && sameHead(ci.head_sha, request.head_sha))
@@ -3420,6 +3421,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           lane: "Queued",
           tag: "CI OBSERVED",
           copy: "CI observed · awaiting admission.",
+          ciRunning: ci.running === 1,
           ciStatus: ci.status,
         };
       return {
@@ -3428,7 +3430,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         lane: "Queued",
         tag: "REVIEW REQUESTED",
         copy: "Review requested · awaiting CI observation.",
-        ...(request.ci_status === null ? {} : { ciStatus: request.ci_status }),
+        ciRunning: false,
       };
     };
 

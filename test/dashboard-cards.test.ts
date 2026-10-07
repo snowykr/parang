@@ -2215,6 +2215,93 @@ test("long unchanged CI histories resolve the current change boundary without qu
   }
 }, 5000);
 
+test("same-head failed CI that is still running keeps the CI-running gate when CI is optional", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 413,
+      headSha: sha,
+      source: "poll",
+    });
+    repositories.recordCiSnapshot(repository.id, 413, sha, "FAILED", undefined, true);
+
+    expect(cards(repositories)).toMatchObject([
+      {
+        kind: "QUEUED",
+        gate: { kind: "CI_RUNNING" },
+      },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "PASSED",
+  "FAILED",
+  "CANCELLED",
+] as const)("non-running optional %s CI is observed for admission", (status) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("b");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 416,
+      headSha: sha,
+      source: "poll",
+    });
+    repositories.recordCiSnapshot(repository.id, 416, sha, status);
+    expect(cards(repositories)).toMatchObject([
+      { kind: "REQUESTED_AWAITING_ADMISSION", ciStatus: status, ciRunning: false },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("wrong-head running CI and stale request CI status do not override the current request", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const currentHead = head("c");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 414,
+      headSha: currentHead,
+      source: "poll",
+    });
+    repositories.recordCiSnapshot(repository.id, 414, currentHead, "PASSED");
+    repositories.recordCiSnapshot(repository.id, 414, head("d"), "FAILED", undefined, true);
+
+    const [card] = cards(repositories);
+    expect(card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      headSha: currentHead,
+      ciRunning: false,
+    });
+    expect(card && "ciStatus" in card).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("an unobserved current head is explicitly not shown as running CI", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 415,
+      headSha: head("e"),
+      source: "poll",
+    });
+
+    expect(cards(repositories)).toMatchObject([{ kind: "REQUESTED_AWAITING_CI", ciRunning: false }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("request and displayed CI changes have stable first-observed times across unchanged polling", () => {
   const { database, repositories } = fixture();
   try {

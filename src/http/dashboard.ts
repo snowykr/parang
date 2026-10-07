@@ -423,6 +423,7 @@ function renderDashboard(): string {
 :root{--bg:#010102;--panel:#0f1011;--panel-2:#141516;--line:#23252a;--line-strong:#23252a;--ink:#f7f8f8;--muted:#a0a0a8;--subtle:#6f7078;--purple:#5e6ad2;--purple-strong:#828fff;--green:#5e6ad2;--yellow:#828fff;--red:#5e6ad2;--blue:#828fff;--radius:8px}body{background:#010102}.brand-mark{display:none}.subhead{margin-left:0}.danger{background:transparent;border-color:#b83b4b;color:#fb7185}.danger:hover{background:#3a151b;border-color:#e05262;color:#fecdd3}
 .status-dot{display:none}.card-title{align-items:flex-start}.card-top-actions{display:flex;gap:6px;margin-left:auto}.card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}.card-top-actions svg{width:15px;height:15px;fill:currentColor}.card-top-actions .danger{color:#fb7185}.card-top-actions .danger:hover{color:#fecdd3}
 .chip.verdict-changes{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.verdict-approved{background:#153b2b;border-color:#2f8d62;color:#c9f7df}.chip.verdict-ci{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.verdict-merged{background:#302152;border-color:#7250b5;color:#e4d8ff}
+.chip.queued-review-requested{background:#3b3d45;border-color:#777985;color:#f0f1f4}.chip.queued-ci-running{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.queued-ci-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.queued-ready{background:#153b2b;border-color:#2f8d62;color:#c9f7df}
 .card-subline{margin-top:3px;color:var(--subtle);font-size:12px;line-height:1.35}.card-subline span{display:block}
 .board-status{display:flex;align-items:center;gap:12px;margin-bottom:16px}.board-status .inline-message{margin:0;min-width:0;overflow-wrap:anywhere}.card-sort{margin-left:auto;flex-shrink:0;display:inline-flex;align-items:center;gap:6px}.card-sort svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7}.card-sort[aria-pressed="true"] svg{transform:scaleY(-1)}
 .card-actions select.select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 17px) center,calc(100% - 12px) center;background-size:5px 5px;background-repeat:no-repeat}
@@ -440,7 +441,6 @@ function renderDashboard(): string {
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
 const message=$('message');
-const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','CI observed · awaiting admission.','Publication retry is deferred.','Publication requires reconciliation.']);
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
 function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{const label=priorityLabels.get(option.value);if(label&&option.textContent!==label)option.textContent=label})}
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
@@ -451,7 +451,224 @@ function enterBusy(event){if(busyElement(event.target))state.busy++}
 function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.busy=Math.max(0,state.busy-1);if(state.busy===0&&state.refreshPending&&!$('stop-dialog').open&&!$('dismiss-dialog').open){state.refreshPending=false;void refresh()}},0)}
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 
-function renderTypedCard(item){const el=document.createElement('article');el.className='card';const title=document.createElement('div');title.className='card-title';const copy=document.createElement('div');const pr=document.createElement('div');pr.className='pr';pr.textContent='#'+String(item.pullRequestNumber??'—');const repo=document.createElement('div');repo.className='repo';repo.textContent=String(item.repositoryId??'Unknown repository');const subline=document.createElement('div');subline.className='card-subline';if(item.authorLogin){const author=document.createElement('span');author.textContent='@'+String(item.authorLogin).replace(/^@/,'');subline.append(author)}if(item.kind==='COMPLETED'&&item.submittedAt){const reviewed=new Date(item.submittedAt);if(!Number.isNaN(reviewed.getTime())){const stamp=document.createElement('span');stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);subline.append(stamp)}}copy.append(pr);if(subline.childNodes.length)copy.append(subline);copy.append(repo);const dot=document.createElement('span');dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');dot.setAttribute('aria-hidden','true');title.append(copy,dot);const topActions=document.createElement('div');topActions.className='card-top-actions';const iconSvg=pathData=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d',pathData);svg.append(path);return svg};const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{const button=document.createElement('button');button.className=className;button.type='button';button.title=titleText;button.setAttribute('aria-label',ariaLabel);button.append(iconSvg(pathData));button.onclick=onclick;return button};const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));topActions.append(stop)}if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{try{await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(retry)}if(item.kind==='COMPLETED'&&item.mergedWithoutFix){const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));topActions.append(dismiss)}if(item.kind==='COMPLETED'&&item.lane==='Completed'){const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hide)}if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hideStopped)}const link=document.createElement('a');link.className='icon-button pr-link-button';link.href=item.pullRequestUrl;link.target='_blank';link.rel='noopener noreferrer';link.title='Open pull request';link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');linkSvg.setAttribute('viewBox','0 0 24 24');linkSvg.setAttribute('aria-hidden','true');const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');linkSvg.append(linkPath);link.append(linkSvg);topActions.append(link);title.append(topActions);el.append(title);const meta=document.createElement('div');meta.className='card-meta';const chip=document.createElement('span');chip.className='chip';chip.textContent=String(item.kind==='QUEUED'?item.gate.tag:item.tag);if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');if(item.kind==='RUNNING'||(item.kind==='QUEUED'&&(item.gate.kind==='CI_RUNNING'||item.kind==='REQUESTED_AWAITING_CI'||item.kind==='REQUESTED_AWAITING_ADMISSION'||item.kind==='CI_BLOCKED')))chip.classList.add('verdict-ci');meta.append(chip);if(item.headSha){const sha=document.createElement('span');sha.className='chip';sha.textContent=String(item.headSha).slice(0,8);meta.append(sha)}el.append(meta);const text=item.kind==='QUEUED'?item.gate.copy:item.copy;if(text&&item.lane!=='Completed'&&!redundantCardCopy.has(String(text))){const note=document.createElement('div');note.className='inline-message';note.textContent=String(text);el.append(note)}if(item.kind==='INACTIVE'&&item.reason){const reason=document.createElement('div');reason.className='inline-message error';reason.textContent=String(item.reason);el.append(reason)}if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&item.retryNotBefore){const retryAt=document.createElement('div');retryAt.className='metric-note';retryAt.textContent='Retry after '+String(item.retryNotBefore);el.append(retryAt)}if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){const actions=document.createElement('div');actions.className='card-actions';const select=document.createElement('select');select.className='select';select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));[['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;if(Number(item.priority)===Number(value))option.selected=true;select.append(option)});select.onchange=async()=>{try{await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));say(message,'Priority updated');await refresh(true)}catch(error){say(message,error.message,true)}};actions.append(select);el.append(actions)}return el}
+function renderTypedCard(item){
+  const el=document.createElement('article');
+  el.className='card';
+  const title=document.createElement('div');
+  title.className='card-title';
+  const copy=document.createElement('div');
+  const pr=document.createElement('div');
+  pr.className='pr';
+  pr.textContent='#'+String(item.pullRequestNumber??'—');
+  const repo=document.createElement('div');
+  repo.className='repo';
+  repo.textContent=String(item.repositoryId??'Unknown repository');
+  const subline=document.createElement('div');
+  subline.className='card-subline';
+  if(item.authorLogin){
+    const author=document.createElement('span');
+    author.textContent='@'+String(item.authorLogin).replace(/^@/,'');
+    subline.append(author);
+  }
+  if(item.kind==='COMPLETED'&&item.submittedAt){
+    const reviewed=new Date(item.submittedAt);
+    if(!Number.isNaN(reviewed.getTime())){
+      const stamp=document.createElement('span');
+      stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);
+      subline.append(stamp);
+    }
+  }
+  copy.append(pr);
+  if(subline.childNodes.length)copy.append(subline);
+  copy.append(repo);
+  const dot=document.createElement('span');
+  dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');
+  dot.setAttribute('aria-hidden','true');
+  title.append(copy,dot);
+  const topActions=document.createElement('div');
+  topActions.className='card-top-actions';
+  const iconSvg=pathData=>{
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('aria-hidden','true');
+    const path=document.createElementNS('http://www.w3.org/2000/svg','path');
+    path.setAttribute('d',pathData);
+    svg.append(path);
+    return svg;
+  };
+  const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{
+    const button=document.createElement('button');
+    button.className=className;
+    button.type='button';
+    button.title=titleText;
+    button.setAttribute('aria-label',ariaLabel);
+    button.append(iconSvg(pathData));
+    button.onclick=onclick;
+    return button;
+  };
+  const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';
+  if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){
+    const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));
+    topActions.append(stop);
+  }
+  if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){
+    const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{
+      try{
+        await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(retry);
+  }
+  if(item.kind==='COMPLETED'&&item.mergedWithoutFix){
+    const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));
+    topActions.append(dismiss);
+  }
+  if(item.kind==='COMPLETED'&&item.lane==='Completed'){
+    const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{
+      try{
+        await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(hide);
+  }
+  if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){
+    const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{
+      try{
+        await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(hideStopped);
+  }
+  const link=document.createElement('a');
+  link.className='icon-button pr-link-button';
+  link.href=item.pullRequestUrl;
+  link.target='_blank';
+  link.rel='noopener noreferrer';
+  link.title='Open pull request';
+  link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');
+  const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  linkSvg.setAttribute('viewBox','0 0 24 24');
+  linkSvg.setAttribute('aria-hidden','true');
+  const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');
+  linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');
+  linkSvg.append(linkPath);
+  link.append(linkSvg);
+  topActions.append(link);
+  title.append(topActions);
+  el.append(title);
+  const meta=document.createElement('div');
+  meta.className='card-meta';
+  const chip=document.createElement('span');
+  chip.className='chip';
+  let presentation;
+  if(item.kind==='REQUESTED_AWAITING_CI'){
+    presentation=item.ciRunning===true
+      ? {label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'}
+      : {label:'Review requested',className:'queued-review-requested',title:'Review requested; awaiting current-head CI observation.'};
+  }else if(item.kind==='REQUESTED_AWAITING_ADMISSION'){
+    const statusDetail=item.ciStatus==='FAILED'||item.ciStatus==='CANCELLED'?' CI status is '+item.ciStatus+'.':'';
+    presentation=item.ciRunning===true
+      ? {label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'}
+      : {label:'Ready',className:'queued-ready',title:'Current-head CI was observed; review awaits admission.'+statusDetail};
+  }else if(item.kind==='CI_BLOCKED'){
+    presentation={
+      label:'CI failed',
+      className:'queued-ci-failed',
+      title:item.ciStatus==='CANCELLED'
+        ? 'Current-head CI checks were cancelled; repository policy requires passed CI.'
+        : 'Current-head CI checks failed; repository policy requires passed CI.',
+    };
+  }else if(item.kind==='QUEUED'){
+    const gate=item.gate;
+    if(gate.kind==='CI_RUNNING'){
+      presentation={label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'};
+    }else if(gate.kind==='RATE_LIMITED'){
+      presentation={
+        label:'Ready',
+        className:'queued-ready',
+        title:gate.retryNotBefore?'Review deferred; retry after '+String(gate.retryNotBefore)+'.':'Review deferred.',
+      };
+    }else if(gate.kind==='PUBLICATION_RETRY'){
+      presentation={label:'Ready',className:'queued-ready',title:'Publication retry is deferred.'};
+    }else if(gate.kind==='PUBLICATION_RECONCILIATION'){
+      presentation={label:'Ready',className:'queued-ready',title:'Publication verification is required.'};
+    }else{
+      presentation={label:'Ready',className:'queued-ready',title:'No additional review gate is reported.'};
+    }
+  }else if(item.kind==='PUBLICATION_RETRYING'){
+    presentation={label:'Publishing',title:'Publication retry is deferred.'};
+  }else if(item.kind==='PUBLICATION_RECONCILING'){
+    presentation={label:'Verifying publication',title:'Publication verification is required.'};
+  }
+  chip.textContent=presentation?presentation.label:String(item.kind==='QUEUED'?item.gate.tag:item.tag);
+  if(presentation){
+    chip.title=presentation.title;
+    if(presentation.className)chip.classList.add(presentation.className);
+  }
+  if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');
+  if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');
+  if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');
+  if(item.kind==='RUNNING')chip.classList.add('verdict-ci');
+  meta.append(chip);
+  if(item.headSha){
+    const sha=document.createElement('span');
+    sha.className='chip';
+    sha.textContent=String(item.headSha).slice(0,8);
+    meta.append(sha);
+  }
+  el.append(meta);
+  if(item.kind==='OWNER_CONFIRMATION'){
+    const note=document.createElement('div');
+    note.className='inline-message';
+    note.textContent='No formal verdict was published.';
+    el.append(note);
+  }
+  if(item.kind==='INACTIVE'&&item.reason){
+    const reason=String(item.reason);
+    if(reason!==String(item.tag)&&!(item.tag==='STOPPED'&&reason==='Stopped by operator.')){
+      const detail=document.createElement('div');
+      detail.className='inline-message'+(item.tag==='FAILED'?' error':'');
+      detail.textContent=reason;
+      el.append(detail);
+    }
+  }
+  const retryNotBefore=item.kind==='QUEUED'
+    ? item.retryNotBefore??item.gate?.retryNotBefore
+    : item.retryNotBefore;
+  if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&retryNotBefore){
+    const retryAt=document.createElement('div');
+    retryAt.className='metric-note';
+    retryAt.textContent='Retry after '+String(retryNotBefore);
+    el.append(retryAt);
+  }
+  if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){
+    const actions=document.createElement('div');
+    actions.className='card-actions';
+    const select=document.createElement('select');
+    select.className='select';
+    select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));
+    [['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{
+      const option=document.createElement('option');
+      option.value=value;
+      option.textContent=label;
+      if(Number(item.priority)===Number(value))option.selected=true;
+      select.append(option);
+    });
+    select.onchange=async()=>{
+      try{
+        await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));
+        say(message,'Priority updated');
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    };
+    actions.append(select);
+    el.append(actions);
+  }
+  return el;
+}
 function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;say(message,'Updated '+new Date().toLocaleTimeString())}
 function sortedCards(cards,direction){
   return [...cards].sort((left,right)=>{
