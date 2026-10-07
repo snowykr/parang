@@ -1,11 +1,18 @@
-import { expect, test } from "bun:test";
-import { access, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { expect, spyOn, test } from "bun:test";
+import * as fsPromises from "node:fs/promises";
+import { access, chmod, lstat, mkdtemp, mkdir, rename as renamePath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ControllerWorktreeExistsError,
+  controllerWorktreeName,
+  createExactHeadCheckoutDescriptorV1,
+  parseControllerWorktreeName,
+  preflightExactHeadCheckoutV1,
   controllerWorktreeMarker,
+  controllerWorktreeMarkerName,
   createControllerWorktree,
+  readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../src/runtime/gjc-controller-worktree.js";
 import type { CommandRunner } from "../src/github-user/types.js";
@@ -31,7 +38,7 @@ async function command(
   return stdout.trim();
 }
 
-test("concrete worktree uses exact local commits and remains writable for GJC", async () => {
+async function concreteWorktreeWithTrackedMarker(trackedMarkerKind: "regular" | "symlink"): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "parang-worktree-"));
   try {
     const source = join(root, "source");
@@ -41,6 +48,10 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
     await command("git", ["config", "user.email", "test@example.invalid"], source);
     await command("git", ["config", "user.name", "Test"], source);
     await writeFile(join(source, "review.txt"), "base\n");
+    await writeFile(join(source, "marker-content.txt"), "PR-controlled marker content\n");
+    if (trackedMarkerKind === "regular")
+      await writeFile(join(source, controllerWorktreeMarkerName), "PR-controlled regular marker\n");
+    else await symlink("marker-content.txt", join(source, controllerWorktreeMarkerName));
     await writeFile(join(root, "outside"), "must remain\n");
     await symlink("review.txt", join(source, "review-link"));
     await symlink("../../../outside", join(source, "escape-link"));
@@ -76,11 +87,16 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
       return { exitCode, stdout, stderr };
     };
     const workspace = join(root, "workspaces");
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: "claim-1",
+    });
     const lease = await createControllerWorktree({
       workspaceRoot: workspace,
       repository: { owner: "acme", name: "widget" },
       pullRequestNumber: 7,
-      generation: 1,
+      attemptId: "claim-1",
       headSha: head,
       baseSha: base,
       runner,
@@ -91,18 +107,37 @@ test("concrete worktree uses exact local commits and remains writable for GJC", 
     await access(join(lease.path, "review.txt"), 2);
     expect((await lstat(join(lease.path, "review-link"))).isSymbolicLink()).toBe(true);
     expect((await lstat(join(lease.path, "escape-link"))).isSymbolicLink()).toBe(true);
+    expect((await lstat(join(lease.path, controllerWorktreeMarkerName))).isSymbolicLink()).toBe(
+      trackedMarkerKind === "symlink",
+    );
+    expect(await Bun.file(join(lease.path, controllerWorktreeMarkerName)).text()).toBe(
+      trackedMarkerKind === "regular" ? "PR-controlled regular marker\n" : "PR-controlled marker content\n",
+    );
+    const hostMarker = controllerWorktreeMarker({
+      workspaceRoot: workspace,
+      checkoutName,
+      headSha: head,
+      baseSha: base,
+    });
+    expect(await readControllerWorktreeMarker({ path: lease.path, checkoutName })).toBe(hostMarker.text);
+    expect(await Bun.file(join(lease.path, ".git", controllerWorktreeMarkerName)).text()).toBe(hostMarker.text);
     await expect(lstat(lease.path)).resolves.toMatchObject({});
     expect(await Bun.file(join(root, "outside")).text()).toBe("must remain\n");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+test.each(["regular", "symlink"] as const)(
+  "concrete worktree preserves host marker with PR-controlled %s marker",
+  concreteWorktreeWithTrackedMarker,
+);
 
 test("existing controller worktree reports a typed collision", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-worktree-recovery-"));
   try {
     const workspace = join(root, "workspaces");
-    await mkdir(join(workspace, "acme-widget-pr7-g1", ".git"), { recursive: true });
+    await mkdir(join(workspace, "acme-widget-pr7-aclaim-1", ".git"), { recursive: true });
     const runner: CommandRunner = async () => ({ exitCode: 1, stdout: "", stderr: "unused" });
     let collision: unknown;
     try {
@@ -110,7 +145,7 @@ test("existing controller worktree reports a typed collision", async () => {
         workspaceRoot: workspace,
         repository: { owner: "acme", name: "widget" },
         pullRequestNumber: 7,
-        generation: 1,
+        attemptId: "claim-1",
         headSha: "a".repeat(40),
         baseSha: "b".repeat(40),
         runner,
@@ -121,9 +156,82 @@ test("existing controller worktree reports a typed collision", async () => {
     }
     expect(
       collision instanceof ControllerWorktreeExistsError &&
-        collision.path.endsWith("acme-widget-pr7-g1") &&
-        collision.name === "acme-widget-pr7-g1",
+        collision.path.endsWith("acme-widget-pr7-aclaim-1") &&
+        collision.name === "acme-widget-pr7-aclaim-1",
     ).toBeTrue();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("controller worktree helper and parser round-trip safe attempt IDs unambiguously", () => {
+  for (const attemptId of ["a", "claim-1", "123e4567-e89b-12d3-a456-426614174000"]) {
+    const name = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget-pr9-g4-aclaim-4" },
+      pullRequestNumber: 7,
+      attemptId,
+    });
+    expect(parseControllerWorktreeName(name)).toEqual({
+      owner: "acme",
+      name: "widget-pr9-g4-aclaim-4",
+      pullRequestNumber: 7,
+      attemptId,
+    });
+  }
+  const hyphenatedIdentity = { owner: "team-alpha", name: "review-tools" };
+  const name = controllerWorktreeName({
+    repository: hyphenatedIdentity,
+    pullRequestNumber: 7,
+    attemptId: "claim-1",
+  });
+  const parsed = parseControllerWorktreeName(name);
+  expect(parsed).toMatchObject({ pullRequestNumber: 7, attemptId: "claim-1" });
+  expect(`${parsed?.owner}-${parsed?.name}`).toBe(`${hyphenatedIdentity.owner}-${hyphenatedIdentity.name}`);
+});
+
+test("attempt checkout identity preserves maximum GitHub owner/repository name headroom", () => {
+  const name = controllerWorktreeName({
+    repository: { owner: "o".repeat(39), name: "r".repeat(100) },
+    pullRequestNumber: Number.MAX_SAFE_INTEGER,
+    attemptId: "123e4567-e89b-12d3-a456-426614174000",
+  });
+  expect(name.length).toBeLessThanOrEqual(200);
+  expect(parseControllerWorktreeName(name)).toMatchObject({
+    pullRequestNumber: Number.MAX_SAFE_INTEGER,
+    attemptId: "123e4567-e89b-12d3-a456-426614174000",
+  });
+});
+
+test.each([
+  undefined,
+  "",
+  "../claim-1",
+  "claim/1",
+  "x".repeat(129),
+  "bad$claim",
+  "claim-pr7-g1",
+  "claim-pr7-aclaim",
+] as const)("controller worktree rejects unsafe attempt IDs before touching the workspace: %s", async (attemptId) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-invalid-attempt-"));
+  try {
+    const workspace = join(root, "workspaces");
+    const runner: CommandRunner = async () => {
+      throw new Error("invalid attempt IDs must not reach Git");
+    };
+    const input = {
+      workspaceRoot: workspace,
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      runner,
+      credential: { kind: "github_user" as const, token: "test" },
+    };
+    await expect(
+      createControllerWorktree(input as unknown as Parameters<typeof createControllerWorktree>[0]),
+    ).rejects.toThrow("safe attempt ID");
+    await expect(lstat(workspace)).rejects.toThrow();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -133,28 +241,277 @@ test("authorized reaping requires an exact marker commitment", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-authorized-reclaim-"));
   try {
     const workspace = join(root, "workspaces");
-    const name = "acme-widget-pr7-g1";
+    const names = ["acme-widget-pr7-g1", "acme-widget-pr7-aclaim-1"];
+    expect(parseControllerWorktreeName(names[0]!)).toMatchObject({ generation: 1 });
+    expect(parseControllerWorktreeName(names[1]!)).toMatchObject({ attemptId: "claim-1" });
+    for (const name of names) {
+      const path = join(workspace, name);
+      await mkdir(join(path, ".git"), { recursive: true });
+      const marker = controllerWorktreeMarker({
+        workspaceRoot: workspace,
+        checkoutName: name,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+      });
+      const descriptor = createExactHeadCheckoutDescriptorV1({
+        workspaceRoot: workspace,
+        checkoutName: name,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+        mergeBase: "a".repeat(40),
+        snapshotDigest: "c".repeat(64),
+      });
+      expect(await preflightExactHeadCheckoutV1(descriptor)).toMatchObject({ ok: true, path });
+      const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+      const markerPath =
+        parseControllerWorktreeName(name)?.attemptId === undefined
+          ? join(path, controllerWorktreeMarkerName)
+          : join(path, ".git", controllerWorktreeMarkerName);
+      await writeFile(markerPath, marker.text);
+      expect(
+        await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
+      ).toBe("removed");
+      await expect(lstat(path)).rejects.toThrow();
+      await mkdir(path, { recursive: true });
+      if (parseControllerWorktreeName(name)?.attemptId !== undefined)
+        await mkdir(join(path, ".git"), { recursive: true });
+      await writeFile(markerPath, `${marker.text}tampered`);
+      expect(
+        await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
+      ).toBe("refused");
+      expect(await lstat(path)).toBeDefined();
+      await rm(path, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("attempt reaping refuses missing or linked Git metadata without following host-marker symlinks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-marker-links-"));
+  try {
+    const workspace = join(root, "workspaces");
+    const name = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: "claim-1",
+    });
     const path = join(workspace, name);
-    await mkdir(path, { recursive: true });
+    const outside = join(root, "outside-metadata");
+    const outsideMarker = join(outside, controllerWorktreeMarkerName);
     const marker = controllerWorktreeMarker({
       workspaceRoot: workspace,
       checkoutName: name,
       headSha: "a".repeat(40),
       baseSha: "b".repeat(40),
     });
-    const quarantineName = ".reaping-acme-widget-pr7-g1-123e4567-e89b-12d3-a456-426614174000";
-    await writeFile(join(path, ".parang-custody-v1"), marker.text);
+    const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, controllerWorktreeMarkerName), marker.text);
+    await mkdir(outside);
+    await writeFile(outsideMarker, marker.text);
+    expect(await readControllerWorktreeMarker({ path, checkoutName: name })).toBeUndefined();
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "refused",
+    );
+
+    await symlink(outside, join(path, ".git"));
+    expect(await readControllerWorktreeMarker({ path, checkoutName: name })).toBeUndefined();
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "refused",
+    );
+    expect(await Bun.file(outsideMarker).text()).toBe(marker.text);
+
+    await rm(join(path, ".git"));
+    await mkdir(join(path, ".git"));
+    await symlink(outsideMarker, join(path, ".git", controllerWorktreeMarkerName));
+    expect(await readControllerWorktreeMarker({ path, checkoutName: name })).toBeUndefined();
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "refused",
+    );
+    expect(await Bun.file(outsideMarker).text()).toBe(marker.text);
+    expect(await lstat(path)).toBeDefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("authorized reaping removes populated mode-0555 directories without changing symlink targets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-readonly-reclaim-"));
+  const workspace = join(root, "workspaces");
+  const name = "acme-widget-pr7-g1";
+  const path = join(workspace, name);
+  const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+  const quarantine = join(workspace, quarantineName);
+  const outside = join(root, "outside");
+  const marker = controllerWorktreeMarker({
+    workspaceRoot: workspace,
+    checkoutName: name,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+  });
+  try {
+    await mkdir(join(path, "readonly", "child"), { recursive: true });
+    await mkdir(join(path, "readonly", "private"));
+    await writeFile(join(path, controllerWorktreeMarkerName), marker.text);
+    await writeFile(join(path, "readonly", "child", "review.txt"), "remove this tree\n");
+    await writeFile(join(path, "readonly", "private", "review.txt"), "remove this private tree\n");
+    await mkdir(outside);
+    await writeFile(join(outside, "keep.txt"), "outside target remains\n");
+    await chmod(outside, 0o555);
+    const outsideMode = (await lstat(outside)).mode & 0o777;
+    await symlink(outside, join(path, "outside-link"));
+    await chmod(join(path, "readonly", "child"), 0o555);
+    await chmod(join(path, "readonly", "private"), 0o000);
+    await chmod(join(path, "readonly"), 0o555);
+
     expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
       "removed",
     );
     await expect(lstat(path)).rejects.toThrow();
-    await mkdir(path, { recursive: true });
-    await writeFile(join(path, ".parang-custody-v1"), `${marker.text}tampered`);
-    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
-      "refused",
-    );
-    expect(await lstat(path)).toBeDefined();
+    await expect(lstat(quarantine)).rejects.toThrow();
+    expect((await lstat(outside)).mode & 0o777).toBe(outsideMode);
+    expect(await Bun.file(join(outside, "keep.txt")).text()).toBe("outside target remains\n");
   } finally {
+    for (const tree of [path, quarantine]) {
+      await chmod(join(tree, "readonly", "child"), 0o700).catch(() => {});
+      await chmod(join(tree, "readonly", "private"), 0o700).catch(() => {});
+      await chmod(join(tree, "readonly"), 0o700).catch(() => {});
+    }
+    await chmod(outside, 0o700).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("authorized reaping skips a replaced nested directory symlink without chmodding its target", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-reclaim-swap-"));
+  const workspace = join(root, "workspaces");
+  const name = "acme-widget-pr7-g1";
+  const path = join(workspace, name);
+  const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+  const quarantine = join(workspace, quarantineName);
+  const moved = join(root, "moved-readonly-directory");
+  const outside = join(root, "outside");
+  const marker = controllerWorktreeMarker({
+    workspaceRoot: workspace,
+    checkoutName: name,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+  });
+  const originalRename = fsPromises.rename;
+  const swap = spyOn(fsPromises, "rename").mockImplementation(async (oldPath, newPath) => {
+    await originalRename(oldPath, newPath);
+    if (String(oldPath).endsWith(`/${name}`)) {
+      // Moving a directory across parents requires permission to update its
+      // own .. entry. The replacing actor owns the fixture and can change it.
+      await chmod(join(quarantine, "replace"), 0o700);
+      await renamePath(join(quarantine, "replace"), moved);
+      await chmod(moved, 0o555);
+      await symlink(outside, join(quarantine, "replace"));
+    }
+  });
+  try {
+    await mkdir(join(path, "replace"), { recursive: true });
+    await writeFile(join(path, controllerWorktreeMarkerName), marker.text);
+    await mkdir(outside);
+    await writeFile(join(outside, "keep.txt"), "outside target remains\n");
+    await chmod(outside, 0o555);
+    await chmod(join(path, "replace"), 0o555);
+    const outsideMode = (await lstat(outside)).mode & 0o777;
+
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "removed",
+    );
+    expect((await lstat(moved)).mode & 0o777).toBe(0o555);
+    expect((await lstat(outside)).mode & 0o777).toBe(outsideMode);
+    expect(await Bun.file(join(outside, "keep.txt")).text()).toBe("outside target remains\n");
+  } finally {
+    swap.mockRestore();
+    await chmod(moved, 0o700).catch(() => {});
+    await chmod(outside, 0o700).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("rename ENOENT reconciles the winning quarantine and both-absent cleanup is idempotent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-worktree-reclaim-race-"));
+  const workspace = join(root, "workspaces");
+  const name = "acme-widget-pr7-g1";
+  const path = join(workspace, name);
+  const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+  const quarantine = join(workspace, quarantineName);
+  const marker = controllerWorktreeMarker({
+    workspaceRoot: workspace,
+    checkoutName: name,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+  });
+  const originalRename = fsPromises.rename;
+  try {
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, controllerWorktreeMarkerName), marker.text);
+    const winner = spyOn(fsPromises, "rename").mockImplementation(async (oldPath, newPath) => {
+      await originalRename(oldPath, newPath);
+      if (String(oldPath).endsWith(`/${name}`))
+        throw Object.assign(new Error("rename already completed"), { code: "ENOENT" });
+    });
+    try {
+      expect(
+        await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker }),
+      ).toBe("removed");
+      expect(winner).toHaveBeenCalledTimes(1);
+    } finally {
+      winner.mockRestore();
+    }
+    await expect(lstat(path)).rejects.toThrow();
+    await expect(lstat(quarantine)).rejects.toThrow();
+
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "gone",
+    );
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: workspace, name, quarantineName, marker })).toBe(
+      "gone",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("mixed source-before and quarantine-after rename observations still reclaim the authorized tree", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-reclaim-mixed-"));
+  const name = "acme-widget-pr7-g1";
+  const quarantineName = `.reaping-${name}-123e4567-e89b-12d3-a456-426614174000`;
+  const source = join(root, name);
+  const quarantine = join(root, quarantineName);
+  const marker = controllerWorktreeMarker({
+    workspaceRoot: root,
+    checkoutName: name,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+  });
+  const originalLstat = fsPromises.lstat;
+  let moved = false;
+  const observe = spyOn(fsPromises, "lstat").mockImplementation((async (
+    ...args: Parameters<typeof fsPromises.lstat>
+  ) => {
+    const metadata = await originalLstat(...args);
+    if (!moved && String(args[0]).endsWith(`/${name}`)) {
+      moved = true;
+      await renamePath(source, quarantine);
+    }
+    return metadata;
+  }) as typeof fsPromises.lstat);
+  try {
+    await mkdir(source);
+    await writeFile(join(source, controllerWorktreeMarkerName), marker.text);
+    expect(await reclaimAuthorizedControllerWorktree({ workspaceRoot: root, name, quarantineName, marker })).toBe(
+      "removed",
+    );
+    expect(moved).toBe(true);
+    await expect(lstat(source)).rejects.toThrow();
+    await expect(lstat(quarantine)).rejects.toThrow();
+  } finally {
+    observe.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });
