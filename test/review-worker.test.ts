@@ -400,7 +400,11 @@ await running;
   }
 }, 15_000);
 
-test("worker startup defers one operational cleanup failure and continues other custody records", async () => {
+test.each([
+  "runtime",
+  "fallback",
+  "throwing_sink",
+] as const)("startup cleanup retains failure context through %s diagnostics", async (sink) => {
   const f = fixture();
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
@@ -439,7 +443,13 @@ import { runReviewWorker } from ${JSON.stringify(workerEntry)};
 const running = runReviewWorker(process.env.CONFIG, {
   maxConcurrentReviews: 0,
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
-  diagnose: ({ component, error }) => console.log("startup-diagnostic:" + component + ":" + (error as Error).message),
+  ${
+    sink === "fallback"
+      ? ""
+      : sink === "runtime"
+        ? 'diagnose: ({ component, error }) => console.log("startup-diagnostic:" + JSON.stringify({ component, error })),'
+        : 'diagnose: () => { throw new Error("diagnostic sink failed"); },'
+  }
 });
 for (let attempt = 0; attempt < 200; attempt += 1) {
   try {
@@ -474,8 +484,28 @@ await running;
     const stdout = await new Response(child.stdout).text();
     const stderr = await new Response(child.stderr).text();
     expect(await barrier(child.exited, 10_000)).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toContain("startup-diagnostic:review-worker:controller worktree startup cleanup deferred");
+    const reports =
+      sink === "runtime"
+        ? stdout
+            .split("\n")
+            .filter((line) => line.startsWith("startup-diagnostic:"))
+            .map((line) => JSON.parse(line.slice("startup-diagnostic:".length)))
+        : stderr
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line));
+    expect(reports).toHaveLength(1);
+    const diagnostic = sink === "runtime" ? reports[0].error : reports[0].fields;
+    expect(diagnostic).toMatchObject({
+      message: "controller worktree startup cleanup deferred",
+      phase: "reaping",
+      checkoutName: failed.checkoutName,
+      quarantineName: failed.quarantineName,
+      cause: { code: "EACCES", syscall: "open" },
+    });
+    expect(diagnostic.cause.message).toContain("EACCES");
+    expect(stderr).not.toContain("diagnostic sink failed");
+    if (sink === "runtime") expect(stderr).toBe("");
     const metricLines = stdout.split("\n").filter((line) => line.startsWith("parang_worktree_reclaims_total{"));
     expect(metricLines).toEqual([
       'parang_worktree_reclaims_total{outcome="failed"} 1',
