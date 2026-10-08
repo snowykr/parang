@@ -655,6 +655,13 @@ export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
   readonly lane: "Queued";
   readonly gate: DashboardQueuedGate;
+  /** Fresh CI evidence for this card's exact head; never inferred from job history. */
+  readonly ciObservation?: {
+    readonly status: CiStatus;
+    readonly running: boolean;
+    /** Effective requirement for this request authority, including manual admission bypass. */
+    readonly requirePassedCi: boolean;
+  };
   readonly tag: DashboardQueuedGate["tag"];
   readonly copy: DashboardQueuedGate["copy"];
   readonly retryNotBefore?: string;

@@ -3069,6 +3069,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       job.lease_expires_at !== null &&
       job.lease_expires_at > timestamp &&
       (job.live_run === 1 || job.live_tree === 1);
+    const currentCiObservationForJob = (
+      job: DashboardCardJobRow | undefined,
+      ci: DashboardCurrentCiRow | undefined,
+    ): DashboardQueuedCard["ciObservation"] => {
+      if (job === undefined || ci === undefined || !sameHead(ci.head_sha, job.head_sha)) return undefined;
+      return {
+        status: ci.status,
+        running: ci.running === 1,
+        requirePassedCi: job.require_passed_ci === 1 && job.request_authority !== "manual",
+      };
+    };
     const actionFields = (
       job: DashboardCardJobRow,
       allowCancellation = true,
@@ -3142,10 +3153,12 @@ export class RepositoryWork extends RepositoryLifecycle {
                 copy: "Retry deferred by the controller.",
                 retryNotBefore: job.retry_not_before,
               };
+      const ciObservation = job.request_authority === "manual" ? undefined : currentCiObservationForJob(job, ci);
       return {
         kind: "QUEUED",
         lane: "Queued",
         gate,
+        ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: gate.tag,
         copy: gate.copy,
         ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
@@ -3296,6 +3309,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
         const waitingForCi = job?.completion_code === "ci_running";
         if (waitingForCi) {
+          const ciObservation = currentCiObservationForJob(
+            job,
+            ciByKey.get(keyOf(publication.repository_id, publication.pull_request_number)),
+          );
           const gate: DashboardQueuedCard["gate"] = {
             kind: "CI_RUNNING",
             tag: "CI RUNNING",
@@ -3306,6 +3323,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             kind: "QUEUED",
             lane: "Queued",
             gate,
+            ...(ciObservation === undefined ? {} : { ciObservation }),
             tag: gate.tag,
             copy: gate.copy,
             ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
@@ -3588,6 +3606,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           kind: "QUEUED",
           lane: "Queued",
           gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+          ...(sameHead(ci.head_sha, request.head_sha)
+            ? {
+                ciObservation: {
+                  status: ci.status,
+                  running: ci.running === 1,
+                  requirePassedCi: request.require_passed_ci === 1,
+                },
+              }
+            : {}),
           tag: "CI RUNNING",
           copy: "Waiting for CI checks to finish.",
           repositoryId: request.repository_id,

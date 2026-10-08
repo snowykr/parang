@@ -43,6 +43,52 @@ function cards(repositories: Repositories): readonly DashboardCard[] {
 function completion(code: string): ReviewCompletion {
   return { kind: "ci_running", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
+function queueAutomaticJob(
+  database: ParangDatabase,
+  repositories: Repositories,
+  pullRequestNumber: number,
+  sha: string,
+  requirePassedCi = true,
+) {
+  repositories.upsertRepository({ ...repository, requirePassedCi, policyDigest: "f".repeat(64) });
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber,
+    headSha: sha,
+    source: "poll",
+    requestedAt: new Date().toISOString(),
+  });
+  const queued = repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, sha, "PASSED", undefined, {
+    ...identity,
+    policyDigest: "f".repeat(64),
+  });
+  database.sqlite
+    .query(
+      "INSERT INTO review_description_snapshots (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, '{}', ?)",
+    )
+    .run(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      baseSha,
+      identity.observedDescriptionDigest,
+      identity.projectionDigest,
+      new Date().toISOString(),
+    );
+  if (!queued) throw new Error("expected an exact-head automatic job");
+  return queued;
+}
+function queueAutomaticClaim(
+  database: ParangDatabase,
+  repositories: Repositories,
+  pullRequestNumber: number,
+  sha: string,
+) {
+  const queued = queueAutomaticJob(database, repositories, pullRequestNumber, sha);
+  const claimed = repositories.claimNextReviewJob();
+  if (!claimed?.claimToken) throw new Error("expected an exact-head automatic claim");
+  return { queued, claimed };
+}
 function publicationIdentity(
   pullRequestNumber: number,
   headSha: string,
@@ -127,6 +173,261 @@ test("dashboard emits one queued CI-running card for a deferred row", async () =
     expect(projected).toHaveLength(1);
     expect(repositories.dashboardStatus().jobs.filter((candidate) => candidate.id === job!.id)).toHaveLength(1);
     expect(projected[0]).toMatchObject({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" });
+  } finally {
+    database.close();
+  }
+});
+
+test("a historical CI deferral is presented from fresh exact-head CI without re-enqueueing", () => {
+  const observations = [
+    { status: "PASSED", running: false },
+    { status: "FAILED", running: false },
+    { status: "CANCELLED", running: false },
+    { status: "PENDING", running: false },
+    { status: "FAILED", running: true },
+  ] as const;
+  for (const [index, observation] of observations.entries()) {
+    const { database, repositories } = fixture();
+    try {
+      const sha = head(String(index + 1));
+      const { queued, claimed } = queueAutomaticClaim(database, repositories, 600 + index, sha);
+      const retryNotBefore = "2999-01-01T00:00:00.000Z";
+      expect(
+        repositories.deferReviewJob(queued.id, claimed.claimToken!, completion("ci_running"), retryNotBefore),
+      ).toBeTrue();
+
+      repositories.recordCiSnapshot(
+        repository.id,
+        600 + index,
+        sha,
+        observation.status,
+        undefined,
+        observation.running,
+      );
+      const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 600 + index);
+      expect(card).toMatchObject({
+        kind: "QUEUED",
+        gate: { kind: "CI_RUNNING", retryNotBefore },
+        jobId: queued.id,
+        retryNotBefore,
+        ciObservation: {
+          status: observation.status,
+          running: observation.running,
+          requirePassedCi: true,
+        },
+      });
+      expect(repositories.dashboardStatus().jobs.filter((job) => job.id === queued.id)).toHaveLength(1);
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("fresh queued CI overrides historical-free gates, while optional and manual reviews retain admission", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("c");
+    const queued = queueAutomaticJob(database, repositories, 610, sha);
+    repositories.recordCiSnapshot(repository.id, 610, sha, "FAILED");
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "NONE" },
+      ciObservation: { status: "FAILED", running: false, requirePassedCi: true },
+    });
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({ jobId: queued.id });
+
+    repositories.upsertRepository({ ...repository, requirePassedCi: false, policyDigest: "f".repeat(64) });
+    const optionalSha = head("d");
+    const optionalJob = queueAutomaticJob(database, repositories, 611, optionalSha, false);
+    repositories.recordCiSnapshot(repository.id, 611, optionalSha, "CANCELLED");
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 611)).toMatchObject({
+      kind: "QUEUED",
+      jobId: optionalJob.id,
+      ciObservation: { status: "CANCELLED", running: false, requirePassedCi: false },
+    });
+
+    repositories.upsertRepository({ ...repository, requirePassedCi: true, policyDigest: "f".repeat(64) });
+    const manualSha = head("e");
+    const snapshotId = repositories.recordCiSnapshot(repository.id, 612, manualSha, "PASSED");
+    const manualJob = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      612,
+      manualSha,
+      { ...identity, policyDigest: "f".repeat(64) },
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    expect(manualJob).not.toBeNull();
+    repositories.recordCiSnapshot(repository.id, 612, manualSha, "PENDING", undefined, true);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "NONE" },
+    });
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).not.toHaveProperty("ciObservation");
+  } finally {
+    database.close();
+  }
+});
+
+test("deferred publication CI cards use the current observation for the associated exact-head job", () => {
+  const { database, repositories } = fixture();
+  try {
+    const pullRequestNumber = 613;
+    const sha = head("f");
+    const { queued, claimed } = queueAutomaticClaim(database, repositories, pullRequestNumber, sha);
+    if (!claimed.evidenceEpoch || !claimed.requestEpoch || !claimed.ciFingerprint)
+      throw new Error("expected exact current publication identities");
+    const publication = {
+      ...publicationIdentity(pullRequestNumber, sha, "6"),
+      evidenceEpoch: claimed.evidenceEpoch,
+      requestEpoch: claimed.requestEpoch,
+      ciFingerprint: claimed.ciFingerprint,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: sha,
+        baseSha,
+        observedDescriptionDigest: identity.observedDescriptionDigest,
+      }),
+    };
+    const intent = materialize(repositories, publication, "deferred exact-head publication");
+    const reservation = repositories.reservePublicationIntentV2(intent.action.intentId, intent.action.actionId, {
+      jobId: queued.id,
+      jobEpoch: claimed.evidenceEpoch,
+      jobClaimToken: claimed.claimToken!,
+    });
+    if (!reservation) throw new Error("expected current publication reservation");
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferPublicationReservationV2(
+        intent.action.intentId,
+        intent.action.actionId,
+        reservation.claimToken,
+        retryNotBefore,
+        "deferred while CI was running",
+      ),
+    ).toBeTrue();
+    expect(
+      repositories.deferReviewJob(queued.id, claimed.claimToken!, completion("ci_running"), retryNotBefore),
+    ).toBeTrue();
+
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "PASSED");
+    expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "CI_RUNNING", retryNotBefore },
+      publicationState: "DEFERRED",
+      retryNotBefore,
+      ciObservation: { status: "PASSED", running: false, requirePassedCi: true },
+    });
+
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, head("a"), "FAILED");
+    database.sqlite
+      .query("UPDATE review_requests SET cleared_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run(new Date().toISOString(), repository.id, pullRequestNumber);
+    const historicalPublicationCard = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
+    expect(historicalPublicationCard).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "CI_RUNNING" },
+      publicationState: "DEFERRED",
+    });
+    expect(historicalPublicationCard).not.toHaveProperty("ciObservation");
+  } finally {
+    database.close();
+  }
+});
+
+test("manual deferred publication retains exact-head CI evidence without imposing required-CI policy", () => {
+  const { database, repositories } = fixture();
+  try {
+    repositories.upsertRepository({ ...repository, requirePassedCi: true, policyDigest: "f".repeat(64) });
+    const pullRequestNumber = 614;
+    const sha = head("7");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha: sha,
+      source: "poll",
+      requestedAt: new Date().toISOString(),
+    });
+    const snapshotId = repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "PENDING", undefined, true);
+    database.sqlite
+      .query(
+        "INSERT INTO review_description_snapshots (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, '{}', ?)",
+      )
+      .run(
+        repository.id,
+        pullRequestNumber,
+        sha,
+        baseSha,
+        identity.observedDescriptionDigest,
+        identity.projectionDigest,
+        new Date().toISOString(),
+      );
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      { ...identity, policyDigest: "f".repeat(64) },
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken || !claimed.evidenceEpoch || !claimed.ciFingerprint)
+      throw new Error("expected an exact current manual claim");
+    const publication = {
+      ...publicationIdentity(pullRequestNumber, sha, "7"),
+      evidenceEpoch: claimed.evidenceEpoch,
+      ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+      ciFingerprint: claimed.ciFingerprint,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: sha,
+        baseSha,
+        observedDescriptionDigest: identity.observedDescriptionDigest,
+      }),
+    };
+    const intent = materialize(repositories, publication, "manual deferred publication");
+    const reservation = repositories.reservePublicationIntentV2(intent.action.intentId, intent.action.actionId, {
+      jobId: queued.id,
+      jobEpoch: claimed.evidenceEpoch,
+      jobClaimToken: claimed.claimToken,
+    });
+    if (!reservation) throw new Error("expected exact manual publication reservation");
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferPublicationReservationV2(
+        intent.action.intentId,
+        intent.action.actionId,
+        reservation.claimToken,
+        retryNotBefore,
+        "deferred while CI was running",
+      ),
+    ).toBeTrue();
+    expect(
+      repositories.deferReviewJob(queued.id, claimed.claimToken, completion("ci_running"), retryNotBefore),
+    ).toBeTrue();
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "PENDING", undefined, true);
+
+    expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "CI_RUNNING", retryNotBefore },
+      publicationState: "DEFERRED",
+      ciObservation: { status: "PENDING", running: true, requirePassedCi: false },
+    });
+    repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed");
+    for (const status of ["FAILED", "CANCELLED"] as const) {
+      repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, status);
+      expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+        kind: "QUEUED",
+        publicationState: "DEFERRED",
+        ciObservation: { status, running: false, requirePassedCi: false },
+      });
+    }
   } finally {
     database.close();
   }

@@ -583,8 +583,31 @@ function renderTypedCard(item){
     };
   }else if(item.kind==='QUEUED'){
     const gate=item.gate;
-    if(gate.kind==='CI_RUNNING'){
-      presentation={label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'};
+    const gateDetail=gate.kind==='CI_RUNNING'
+      ? 'Recorded CI-wait gate.'
+      : gate.kind==='RATE_LIMITED'
+        ? gate.retryNotBefore?'Review deferred; retry after '+String(gate.retryNotBefore)+'.':'Review deferred.'
+        : gate.kind==='PUBLICATION_RETRY'
+          ? 'Publication retry is deferred.'
+          : gate.kind==='PUBLICATION_RECONCILIATION'
+            ? 'Publication verification is required.'
+            : '';
+    const ciObservation=item.ciObservation;
+    if(ciObservation){
+      const gateTitle=gateDetail?' '+gateDetail:'';
+      if(ciObservation.running||ciObservation.status==='PENDING'){
+        presentation={label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'+gateTitle};
+      }else if(ciObservation.requirePassedCi&&ciObservation.status!=='PASSED'){
+        const failure=ciObservation.status==='CANCELLED'?'were cancelled':'failed';
+        presentation={label:'CI failed',className:'queued-ci-failed',title:'Current-head CI checks '+failure+'; repository policy requires passed CI.'+gateTitle};
+      }else if(ciObservation.status==='PASSED'){
+        presentation={label:'Ready',className:'queued-ready',title:'Current-head CI checks passed.'+gateTitle};
+      }else{
+        const status=ciObservation.status==='CANCELLED'?'were cancelled':'failed';
+        presentation={label:'Ready',className:'queued-ready',title:'Current-head CI checks '+status+'; passed CI is not required for this request.'+gateTitle};
+      }
+    }else if(gate.kind==='CI_RUNNING'){
+      presentation={label:'Review requested',className:'queued-review-requested',title:'CI waiting state reported; current-head CI observation is unknown.'};
     }else if(gate.kind==='RATE_LIMITED'){
       presentation={
         label:'Ready',
