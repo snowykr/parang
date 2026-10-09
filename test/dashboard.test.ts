@@ -510,7 +510,7 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   expect(dialogs).toEqual(["merged"]);
 });
 
-test("dashboard PR cards render the four queued badges with accessible gate details", async () => {
+test("dashboard PR cards render four static queued status badges", async () => {
   const html = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
   ).text();
@@ -523,7 +523,7 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
     className = "";
     textContent = "";
     title = "";
-    open = false;
+    onclick?: () => unknown;
     readonly childNodes: FakeElement[] = [];
     readonly attributes = new Map<string, string>();
     readonly classList = {
@@ -540,9 +540,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
     }
     setAttribute(name: string, value: string): void {
       this.attributes.set(name, value);
-    }
-    getAttribute(name: string): string | null {
-      return this.attributes.get(name) ?? null;
     }
   }
   const render = new Function(
@@ -587,7 +584,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Review requested",
       className: "queued-review-requested",
-      title: "Review requested; awaiting current-head CI observation.",
     },
     {
       name: "pending current-head CI",
@@ -600,7 +596,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "CI in progress",
       className: "queued-ci-running",
-      title: "Current-head CI checks are pending or running.",
     },
     {
       name: "failed but running current-head CI",
@@ -614,7 +609,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "CI in progress",
       className: "queued-ci-running",
-      title: "Current-head CI checks are pending or running.",
     },
     {
       name: "failed CI when CI is optional",
@@ -628,7 +622,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Current-head CI was observed; review awaits admission. CI status is FAILED.",
     },
     {
       name: "cancelled CI when CI is optional",
@@ -642,10 +635,9 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Current-head CI was observed; review awaits admission. CI status is CANCELLED.",
     },
     {
-      name: "observed CI without a passed-claiming Ready title",
+      name: "observed passed CI",
       item: {
         kind: "REQUESTED_AWAITING_ADMISSION",
         lane: "Queued",
@@ -656,7 +648,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Current-head CI was observed; review awaits admission.",
     },
     {
       name: "failed CI required by policy",
@@ -669,7 +660,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "CI failed",
       className: "queued-ci-failed",
-      title: "Current-head CI checks failed; repository policy requires passed CI.",
     },
     {
       name: "no extra queue gate",
@@ -682,7 +672,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "No additional review gate is reported.",
     },
     {
       name: "historical CI-running gate without a current observation",
@@ -695,7 +684,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Review requested",
       className: "queued-review-requested",
-      title: "CI waiting state reported; current-head CI observation is unknown.",
     },
     {
       name: "fresh pending CI overrides a historical gate",
@@ -709,7 +697,19 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "CI in progress",
       className: "queued-ci-running",
-      title: "Current-head CI checks are pending or running. Recorded CI-wait gate.",
+    },
+    {
+      name: "fresh passed CI satisfies the gate",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "PASSED", running: false, requirePassedCi: true },
+      },
+      label: "Ready",
+      className: "queued-ready",
     },
     {
       name: "fresh required CI failure overrides a NONE gate",
@@ -723,7 +723,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "CI failed",
       className: "queued-ci-failed",
-      title: "Current-head CI checks failed; repository policy requires passed CI.",
     },
     {
       name: "fresh required CI cancellation overrides a NONE gate",
@@ -737,7 +736,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "CI failed",
       className: "queued-ci-failed",
-      title: "Current-head CI checks were cancelled; repository policy requires passed CI.",
     },
     {
       name: "optional failed CI remains Ready",
@@ -751,7 +749,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Current-head CI checks failed; passed CI is not required for this request.",
     },
     {
       name: "optional cancelled CI remains Ready",
@@ -765,7 +762,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Current-head CI checks were cancelled; passed CI is not required for this request.",
     },
     {
       name: "deferred review gate without rate-limit diagnosis",
@@ -783,7 +779,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Review deferred; retry after 2999-01-01T00:00:00.000Z.",
       retryAfter: "2999-01-01T00:00:00.000Z",
     },
     {
@@ -801,7 +796,6 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Publication retry is deferred.",
     },
     {
       name: "declared publication verification gate",
@@ -818,48 +812,33 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
       },
       label: "Ready",
       className: "queued-ready",
-      title: "Publication verification is required.",
     },
   ];
+  expect(new Set(cards.map((cardCase) => cardCase.label))).toEqual(
+    new Set(["Review requested", "CI in progress", "CI failed", "Ready"]),
+  );
   const allText = (element: FakeElement): string =>
     [element.textContent, ...element.childNodes.map(allText)].filter(Boolean).join(" ");
   const descendants = (element: FakeElement): FakeElement[] => [element, ...element.childNodes.flatMap(descendants)];
   const badgeFor = (card: FakeElement): FakeElement | undefined =>
     card.childNodes.find((node) => node.className === "card-meta")?.childNodes[0];
-  const chipFor = (card: FakeElement): FakeElement | undefined => {
-    const badge = badgeFor(card);
-    return badge?.tagName === "DETAILS" ? badge.childNodes.find((node) => node.tagName === "SUMMARY") : badge;
-  };
-  const visibleTextFor = (node: FakeElement): string => {
-    const children =
-      node.tagName === "DETAILS" && !node.open
-        ? node.childNodes.filter((child) => child.tagName === "SUMMARY")
-        : node.childNodes;
-    return [node.textContent, ...children.map(visibleTextFor)].join(" ");
-  };
   for (const cardCase of cards) {
     const card = render({ ...base, ...cardCase.item });
     const badge = badgeFor(card);
-    const chip = chipFor(card);
-    expect(badge?.tagName).toBe("DETAILS");
-    expect(badge?.open).toBeFalse();
-    expect(badge?.attributes.has("role")).toBeFalse();
-    expect(badge?.attributes.has("aria-expanded")).toBeFalse();
-    expect(chip?.tagName).toBe("SUMMARY");
-    expect(chip?.textContent).toBe(cardCase.label);
-    expect(chip?.className.split(/\s+/)).toContain("chip");
-    expect(chip?.className.split(/\s+/)).toContain(cardCase.className);
-    expect(chip?.title).toBe(cardCase.title);
-    expect(chip?.attributes.has("role")).toBeFalse();
-    expect(chip?.attributes.has("aria-expanded")).toBeFalse();
-    expect(badge?.childNodes.find((node) => node.className === "status-disclosure-detail")?.textContent).toBe(
-      cardCase.title,
-    );
-    const visibleText = visibleTextFor(card);
-    expect(visibleText).not.toContain(String(cardCase.item.copy));
+    expect(badge?.tagName).toBe("SPAN");
+    expect(badge?.textContent).toBe(cardCase.label);
+    expect(badge?.className).toBe(`chip ${cardCase.className}`);
+    expect(badge?.title).toBe("");
+    expect(badge?.attributes.has("title")).toBeFalse();
+    expect(badge?.attributes.has("tabindex")).toBeFalse();
+    expect(badge?.attributes.size).toBe(0);
+    expect(badge?.onclick).toBeUndefined();
+    expect(descendants(card).some((node) => node.tagName === "DETAILS" || node.tagName === "SUMMARY")).toBeFalse();
+    expect(descendants(card).some((node) => node.className === "status-disclosure-detail")).toBeFalse();
+    expect(card.childNodes.filter((node) => node.className === "inline-message")).toHaveLength(0);
+    expect(allText(card)).not.toContain(String(cardCase.item.copy));
     if ("retryAfter" in cardCase) {
-      expect(visibleText).toContain(`Retry after ${cardCase.retryAfter}`);
-      expect(chip?.title).not.toMatch(/rate.?limit/i);
+      expect(allText(card)).toContain(`Retry after ${cardCase.retryAfter}`);
     }
   }
 
@@ -872,12 +851,11 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
   for (const [className, background, border, color] of semanticColors) {
     expect(html).toContain(`.chip.${className}{background:${background};border-color:${border};color:${color}}`);
   }
-  expect(html).toContain(".status-disclosure>summary{display:list-item;min-height:28px;");
-  expect(html).toContain(".status-disclosure>summary:focus-visible::marker{color:var(--purple)}");
-  expect(html).toContain(
-    ".status-disclosure>summary:focus-visible{outline:2px solid var(--purple);outline-offset:2px;border-radius:4px}",
-  );
-  expect(html).toContain("overflow-wrap:anywhere;word-break:break-word}");
+  expect(html).not.toContain("status-disclosure");
+  expect(html).not.toContain("document.createElement('details')");
+  expect(html).not.toContain("document.createElement('summary')");
+  expect(html).toContain("button.title=titleText");
+  expect(html).toContain("link.title='Open pull request'");
 
   const cancelledBlocked = render({
     ...base,
@@ -887,9 +865,9 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
     copy: "CI checks are not authorized for review.",
     ciStatus: "CANCELLED",
   });
-  const cancelledBlockedChip = chipFor(cancelledBlocked);
+  const cancelledBlockedChip = badgeFor(cancelledBlocked);
   expect(cancelledBlockedChip?.textContent).toBe("CI failed");
-  expect(cancelledBlockedChip?.title).toContain("cancelled");
+  expect(cancelledBlockedChip?.title).toBe("");
 
   for (const [tag, reason] of [
     ["STOPPED", "Stopped by operator."],
@@ -984,15 +962,10 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
     retryNotBefore: "2999-01-02T00:00:00.000Z",
   });
   const publishingBadge = badgeFor(publishing);
-  const publishingChip = chipFor(publishing);
-  expect(publishingChip?.textContent).toBe("Publishing");
-  expect(publishingChip?.title).toBe("Publication retry is deferred.");
-  expect(publishingBadge?.open).toBeFalse();
-  expect(publishingBadge?.childNodes.find((node) => node.className === "status-disclosure-detail")?.textContent).toBe(
-    "Publication retry is deferred.",
-  );
+  expect(publishingBadge?.textContent).toBe("PUBLICATION RETRY");
+  expect(publishingBadge?.tagName).toBe("SPAN");
   expect(allText(publishing)).toContain("Retry after 2999-01-02T00:00:00.000Z");
-  expect(allText(publishing)).toContain("Publication retry is deferred.");
+  expect(allText(publishing)).not.toContain("Publication retry is deferred.");
 
   const verifying = render({
     ...base,
@@ -1002,14 +975,8 @@ test("dashboard PR cards render the four queued badges with accessible gate deta
     copy: "Publication requires reconciliation.",
   });
   const verifyingBadge = badgeFor(verifying);
-  const verifyingChip = chipFor(verifying);
-  expect(verifyingChip?.textContent).toBe("Verifying publication");
-  expect(verifyingChip?.title).toBe("Publication verification is required.");
-  expect(verifyingBadge?.open).toBeFalse();
-  expect(verifyingBadge?.childNodes.find((node) => node.className === "status-disclosure-detail")?.textContent).toBe(
-    "Publication verification is required.",
-  );
-  expect(allText(verifying)).toContain("Publication verification is required.");
+  expect(verifyingBadge?.textContent).toBe("PUBLICATION RECONCILIATION");
+  expect(verifyingBadge?.tagName).toBe("SPAN");
   expect(allText(verifying)).not.toContain("Publication requires reconciliation.");
 
   const queuedActions = render({
@@ -2647,7 +2614,6 @@ test("dashboard refresh keeps concurrency controls compact while updating target
     className = "";
     textContent = "";
     value: string | number = "";
-    open = false;
     readonly attributes = new Map<string, string>();
     readonly children: FakeElement[] = [];
     readonly classes = new Set<string>();
@@ -2665,28 +2631,6 @@ test("dashboard refresh keeps concurrency controls compact while updating target
     }
     setAttribute(name: string, value: string): void {
       this.attributes.set(name, value);
-    }
-    getAttribute(name: string): string | null {
-      return this.attributes.get(name) ?? null;
-    }
-    querySelectorAll(selector: string): FakeElement[] {
-      if (selector !== "details.status-disclosure[open][data-card-key]")
-        throw new Error(`Unexpected selector: ${selector}`);
-      const matches: FakeElement[] = [];
-      const visit = (element: FakeElement): void => {
-        element.children.forEach((child) => {
-          if (
-            child.tagName.toUpperCase() === "DETAILS" &&
-            child.className.split(/\s+/).includes("status-disclosure") &&
-            child.open &&
-            child.attributes.has("data-card-key")
-          )
-            matches.push(child);
-          visit(child);
-        });
-      };
-      visit(this);
-      return matches;
     }
   }
   const elements = new Map<string, FakeElement>();
@@ -2750,225 +2694,6 @@ test("dashboard refresh keeps concurrency controls compact while updating target
   }
 });
 
-test("dashboard focused badge summaries defer passive refresh without becoming counted busy elements", async () => {
-  const page = await (
-    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
-  ).text();
-  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
-  if (script === undefined) throw new Error("dashboard script is missing");
-  const busyStart = script.indexOf("function busyElement");
-  const busyEnd = script.indexOf("function enterBusy", busyStart);
-  if (busyStart < 0 || busyEnd < 0) throw new Error("dashboard busy-element helper is missing");
-  const busyElement = new Function(`${script.slice(busyStart, busyEnd)};return busyElement;`)() as (target: {
-    matches: (selector: string) => boolean;
-  }) => boolean;
-  const summaryTarget = { matches: (selector: string) => selector.split(",").includes("summary") };
-  const inputTarget = { matches: (selector: string) => selector.split(",").includes("input") };
-  expect(busyElement(summaryTarget)).toBeFalse();
-  expect(busyElement(inputTarget)).toBeTrue();
-  const refreshStart = script.indexOf("async function refresh");
-  const refreshEnd = script.indexOf("function cancellationRequest", refreshStart);
-  if (refreshStart < 0 || refreshEnd < 0) throw new Error("dashboard status refresh function is missing");
-  const state = { busy: 0, refreshPending: false, refreshSequence: 0, refreshInFlight: 0 };
-  const summary = {
-    matches: (selector: string) => selector === "summary",
-  };
-  const document = { activeElement: summary as { matches: (selector: string) => boolean } | null };
-  const stopDialog = { open: false };
-  const dismissDialog = { open: false };
-  let requests = 0;
-  let draws = 0;
-  const makeRefresh = new Function(
-    "state",
-    "document",
-    "$",
-    "drawCards",
-    "call",
-    "say",
-    "message",
-    `${script.slice(refreshStart, refreshEnd)};return refresh;`,
-  ) as (...args: unknown[]) => (force?: boolean) => Promise<void>;
-  const refresh = makeRefresh(
-    state,
-    document,
-    (id: string) => (id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : undefined),
-    () => {
-      draws += 1;
-      document.activeElement = null;
-    },
-    async () => {
-      requests += 1;
-      return {};
-    },
-    () => {},
-    {},
-  );
-
-  await refresh();
-  expect(requests).toBe(0);
-  expect(draws).toBe(0);
-  expect(state.refreshPending).toBeTrue();
-  expect(state.busy).toBe(0);
-
-  await refresh(true);
-  expect(requests).toBe(1);
-  expect(draws).toBe(1);
-  expect(state.busy).toBe(0);
-  expect(state.refreshPending).toBeFalse();
-
-  document.activeElement = null;
-  await refresh();
-  expect(requests).toBe(2);
-  expect(draws).toBe(2);
-  expect(state.busy).toBe(0);
-});
-
-test("dashboard refresh preserves only open badge disclosures for the same card head", async () => {
-  const page = await (
-    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
-  ).text();
-  const script = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
-  if (script === undefined) throw new Error("dashboard script is missing");
-  const rendererStart = script.indexOf("function renderTypedCard");
-  const rendererEnd = script.indexOf("function toggleCardSort", rendererStart);
-  if (rendererStart < 0 || rendererEnd < 0) throw new Error("dashboard card renderers are missing");
-
-  class FakeElement {
-    constructor(readonly tagName: string) {}
-    className = "";
-    textContent = "";
-    title = "";
-    open = false;
-    readonly childNodes: FakeElement[] = [];
-    readonly attributes = new Map<string, string>();
-    readonly classList = {
-      add: (...names: string[]) => {
-        const classes = new Set(this.className.split(/\s+/).filter(Boolean));
-        names.forEach((name) => {
-          classes.add(name);
-        });
-        this.className = [...classes].join(" ");
-      },
-    };
-    append(...nodes: FakeElement[]): void {
-      this.childNodes.push(...nodes);
-    }
-    replaceChildren(...nodes: FakeElement[]): void {
-      this.childNodes.splice(0, this.childNodes.length, ...nodes);
-    }
-    setAttribute(name: string, value: string): void {
-      this.attributes.set(name, value);
-    }
-    getAttribute(name: string): string | null {
-      return this.attributes.get(name) ?? null;
-    }
-    querySelectorAll(selector: string): FakeElement[] {
-      if (selector !== "details.status-disclosure[open][data-card-key]")
-        throw new Error(`Unexpected selector: ${selector}`);
-      const matches: FakeElement[] = [];
-      const visit = (element: FakeElement): void => {
-        element.childNodes.forEach((child) => {
-          if (
-            child.tagName === "DETAILS" &&
-            child.className.split(/\s+/).includes("status-disclosure") &&
-            child.open &&
-            child.attributes.has("data-card-key")
-          )
-            matches.push(child);
-          visit(child);
-        });
-      };
-      visit(this);
-      return matches;
-    }
-  }
-  const board = new FakeElement("DIV");
-  const state = { cardSortDirection: "desc" };
-  const renderCardBoard = new Function(
-    "document",
-    "$",
-    "state",
-    "call",
-    "jsonOptions",
-    "refresh",
-    "say",
-    "message",
-    "openStop",
-    "openDismiss",
-    `${script.slice(rendererStart, rendererEnd)};return renderCardBoard;`,
-  )(
-    {
-      createElement: (tagName: string) => new FakeElement(tagName.toUpperCase()),
-      createElementNS: (_namespace: string, tagName: string) => new FakeElement(tagName.toUpperCase()),
-    },
-    (id: string) => {
-      if (id === "board") return board;
-      throw new Error(`Unexpected element: ${id}`);
-    },
-    state,
-    async () => {},
-    (body: unknown) => ({ method: "POST", body: JSON.stringify(body) }),
-    async () => {},
-    () => {},
-    {},
-    () => {},
-    () => {},
-  ) as (cards: Record<string, unknown>[]) => void;
-  const card = (repositoryId: string, pullRequestNumber: number, headSha: string) => ({
-    repositoryId,
-    pullRequestNumber,
-    pullRequestUrl: `https://github.com/acme/widget/pull/${pullRequestNumber}`,
-    headSha,
-    kind: "QUEUED",
-    lane: "Queued",
-    tag: "QUEUED",
-    gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
-    cancellable: false,
-  });
-  const original = card("repo", 7, "a".repeat(40));
-  const originalKey = JSON.stringify([original.repositoryId, original.pullRequestNumber, original.headSha]);
-  const badgeSelector = "details.status-disclosure[open][data-card-key]";
-  renderCardBoard([original]);
-  let badges = board.querySelectorAll("details.status-disclosure[open][data-card-key]");
-  expect(badges).toHaveLength(0);
-  const originalCard = board.childNodes.flatMap((lane) => lane.childNodes).find((node) => node.className === "card");
-  const originalDisclosure = originalCard?.childNodes.find((node) => node.className === "card-meta")?.childNodes[0];
-  expect(originalDisclosure?.tagName).toBe("DETAILS");
-  if (!originalDisclosure) throw new Error("original card disclosure is missing");
-  originalDisclosure.open = true;
-
-  renderCardBoard([original]);
-  badges = board.querySelectorAll(badgeSelector);
-  expect(badges.map((badge) => badge.getAttribute("data-card-key"))).toEqual([originalKey]);
-  expect(badges[0]?.open).toBeTrue();
-
-  const changedHead = card("repo", 7, "b".repeat(40));
-  const otherRepository = card("other-repo", 7, "a".repeat(40));
-  const otherPullRequest = card("repo", 8, "a".repeat(40));
-  renderCardBoard([changedHead, otherRepository, otherPullRequest]);
-  const replacementBadges = board.querySelectorAll("details.status-disclosure[open][data-card-key]");
-  expect(replacementBadges).toHaveLength(0);
-  const allDisclosures = (() => {
-    const found: FakeElement[] = [];
-    const visit = (element: FakeElement): void => {
-      element.childNodes.forEach((child) => {
-        if (child.tagName === "DETAILS" && child.className.split(/\s+/).includes("status-disclosure"))
-          found.push(child);
-        visit(child);
-      });
-    };
-    visit(board);
-    return found;
-  })();
-  expect(allDisclosures.map((badge) => badge.open)).toEqual([false, false, false]);
-
-  renderCardBoard([]);
-  renderCardBoard([original]);
-  const returnedCard = board.childNodes[1]?.childNodes.find((node) => node.className === "card");
-  const returnedDisclosure = returnedCard?.childNodes.find((node) => node.className === "card-meta")?.childNodes[0];
-  expect(returnedDisclosure?.open).toBeFalse();
-});
-
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
   const page = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
@@ -2982,7 +2707,6 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
   const makeRefresh = new Function(
     "state",
-    "document",
     "$",
     "drawCards",
     "call",
@@ -2997,7 +2721,6 @@ test("dashboard DOM refresh forces mutation updates while passive polling stays 
   let draws = 0;
   const refresh = makeRefresh(
     state,
-    { activeElement: null },
     (id: string) => (id === "stop-dialog" ? stopDialog : id === "dismiss-dialog" ? dismissDialog : undefined),
     () => {
       draws += 1;

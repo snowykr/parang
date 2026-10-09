@@ -424,7 +424,6 @@ function renderDashboard(): string {
 .status-dot{display:none}.card-title{align-items:flex-start}.card-top-actions{display:flex;gap:6px;margin-left:auto}.card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}.card-top-actions svg{width:15px;height:15px;fill:currentColor}.card-top-actions .danger{color:#fb7185}.card-top-actions .danger:hover{color:#fecdd3}
 .chip.verdict-changes{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.verdict-approved{background:#153b2b;border-color:#2f8d62;color:#c9f7df}.chip.verdict-ci{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.verdict-merged{background:#302152;border-color:#7250b5;color:#e4d8ff}
 .chip.queued-review-requested{background:#3b3d45;border-color:#777985;color:#f0f1f4}.chip.queued-ci-running{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.queued-ci-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.queued-ready{background:#153b2b;border-color:#2f8d62;color:#c9f7df}
-.status-disclosure{min-width:0;max-width:100%;flex:0 1 auto}.status-disclosure[open]{flex-basis:100%}.status-disclosure>summary{display:list-item;min-height:28px;width:fit-content;max-width:100%;padding:4px 7px;list-style-position:inside;cursor:pointer;overflow-wrap:anywhere}.status-disclosure>summary:focus-visible{outline:2px solid var(--purple);outline-offset:2px;border-radius:4px}.status-disclosure>summary::marker{font-size:.75em}.status-disclosure>summary:focus-visible::marker{color:var(--purple)}.status-disclosure-detail{max-width:100%;margin-top:6px;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere;word-break:break-word}
 .card-subline{margin-top:3px;color:var(--subtle);font-size:12px;line-height:1.35}.card-subline span{display:block}
 .board-status{display:flex;align-items:center;gap:12px;margin-bottom:16px}.board-status .inline-message{margin:0;min-width:0;overflow-wrap:anywhere}.card-sort{margin-left:auto;flex-shrink:0;display:inline-flex;align-items:center;gap:6px}.card-sort svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7}.card-sort[aria-pressed="true"] svg{transform:scaleY(-1)}
 .card-actions select.select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 17px) center,calc(100% - 12px) center;background-size:5px 5px;background-repeat:no-repeat}
@@ -452,11 +451,9 @@ function enterBusy(event){if(busyElement(event.target))state.busy++}
 function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.busy=Math.max(0,state.busy-1);if(state.busy===0&&state.refreshPending&&!$('stop-dialog').open&&!$('dismiss-dialog').open){state.refreshPending=false;void refresh()}},0)}
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 
-function renderTypedCard(item,openBadgeKeys){
+function renderTypedCard(item){
   const el=document.createElement('article');
   el.className='card';
-  const cardKey=JSON.stringify([item.repositoryId,item.pullRequestNumber,item.headSha]);
-  el.setAttribute('data-card-key',cardKey);
   const title=document.createElement('div');
   title.className='card-title';
   const copy=document.createElement('div');
@@ -567,94 +564,43 @@ function renderTypedCard(item,openBadgeKeys){
   let presentation;
   if(item.kind==='REQUESTED_AWAITING_CI'){
     presentation=item.ciRunning===true
-      ? {label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'}
-      : {label:'Review requested',className:'queued-review-requested',title:'Review requested; awaiting current-head CI observation.'};
+      ? {label:'CI in progress',className:'queued-ci-running'}
+      : {label:'Review requested',className:'queued-review-requested'};
   }else if(item.kind==='REQUESTED_AWAITING_ADMISSION'){
-    const statusDetail=item.ciStatus==='FAILED'||item.ciStatus==='CANCELLED'?' CI status is '+item.ciStatus+'.':'';
     presentation=item.ciRunning===true
-      ? {label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'}
-      : {label:'Ready',className:'queued-ready',title:'Current-head CI was observed; review awaits admission.'+statusDetail};
+      ? {label:'CI in progress',className:'queued-ci-running'}
+      : {label:'Ready',className:'queued-ready'};
   }else if(item.kind==='CI_BLOCKED'){
     presentation={
       label:'CI failed',
       className:'queued-ci-failed',
-      title:item.ciStatus==='CANCELLED'
-        ? 'Current-head CI checks were cancelled; repository policy requires passed CI.'
-        : 'Current-head CI checks failed; repository policy requires passed CI.',
     };
   }else if(item.kind==='QUEUED'){
     const gate=item.gate;
-    const gateDetail=gate.kind==='CI_RUNNING'
-      ? 'Recorded CI-wait gate.'
-      : gate.kind==='RATE_LIMITED'
-        ? gate.retryNotBefore?'Review deferred; retry after '+String(gate.retryNotBefore)+'.':'Review deferred.'
-        : gate.kind==='PUBLICATION_RETRY'
-          ? 'Publication retry is deferred.'
-          : gate.kind==='PUBLICATION_RECONCILIATION'
-            ? 'Publication verification is required.'
-            : '';
     const ciObservation=item.ciObservation;
     if(ciObservation){
-      const gateTitle=gateDetail?' '+gateDetail:'';
       if(ciObservation.running||ciObservation.status==='PENDING'){
-        presentation={label:'CI in progress',className:'queued-ci-running',title:'Current-head CI checks are pending or running.'+gateTitle};
+        presentation={label:'CI in progress',className:'queued-ci-running'};
       }else if(ciObservation.requirePassedCi&&ciObservation.status!=='PASSED'){
-        const failure=ciObservation.status==='CANCELLED'?'were cancelled':'failed';
-        presentation={label:'CI failed',className:'queued-ci-failed',title:'Current-head CI checks '+failure+'; repository policy requires passed CI.'+gateTitle};
-      }else if(ciObservation.status==='PASSED'){
-        presentation={label:'Ready',className:'queued-ready',title:'Current-head CI checks passed.'+gateTitle};
+        presentation={label:'CI failed',className:'queued-ci-failed'};
       }else{
-        const status=ciObservation.status==='CANCELLED'?'were cancelled':'failed';
-        presentation={label:'Ready',className:'queued-ready',title:'Current-head CI checks '+status+'; passed CI is not required for this request.'+gateTitle};
+        presentation={label:'Ready',className:'queued-ready'};
       }
     }else if(gate.kind==='CI_RUNNING'){
-      presentation={label:'Review requested',className:'queued-review-requested',title:'CI waiting state reported; current-head CI observation is unknown.'};
-    }else if(gate.kind==='RATE_LIMITED'){
-      presentation={
-        label:'Ready',
-        className:'queued-ready',
-        title:gate.retryNotBefore?'Review deferred; retry after '+String(gate.retryNotBefore)+'.':'Review deferred.',
-      };
-    }else if(gate.kind==='PUBLICATION_RETRY'){
-      presentation={label:'Ready',className:'queued-ready',title:'Publication retry is deferred.'};
-    }else if(gate.kind==='PUBLICATION_RECONCILIATION'){
-      presentation={label:'Ready',className:'queued-ready',title:'Publication verification is required.'};
+      presentation={label:'Review requested',className:'queued-review-requested'};
     }else{
-      presentation={label:'Ready',className:'queued-ready',title:'No additional review gate is reported.'};
+      presentation={label:'Ready',className:'queued-ready'};
     }
-  }else if(item.kind==='PUBLICATION_RETRYING'){
-    presentation={label:'Publishing',title:'Publication retry is deferred.'};
-  }else if(item.kind==='PUBLICATION_RECONCILING'){
-    presentation={label:'Verifying publication',title:'Publication verification is required.'};
   }
-  let chip;
-  let chipContainer;
-  if(presentation){
-    const disclosure=document.createElement('details');
-    disclosure.className='status-disclosure';
-    disclosure.setAttribute('data-card-key',cardKey);
-    if(openBadgeKeys?.has(cardKey))disclosure.open=true;
-    chip=document.createElement('summary');
-    chip.className='chip';
-    chip.textContent=presentation.label;
-    chip.title=presentation.title;
-    if(presentation.className)chip.classList.add(presentation.className);
-    const detail=document.createElement('div');
-    detail.className='status-disclosure-detail';
-    detail.textContent=presentation.title;
-    disclosure.append(chip,detail);
-    chipContainer=disclosure;
-  }else{
-    chip=document.createElement('span');
-    chip.className='chip';
-    chip.textContent=String(item.kind==='QUEUED'?item.gate.tag:item.tag);
-    chipContainer=chip;
-  }
+  const chip=document.createElement('span');
+  chip.className='chip';
+  chip.textContent=presentation?presentation.label:String(item.kind==='QUEUED'?item.gate.tag:item.tag);
+  if(presentation?.className)chip.classList.add(presentation.className);
   if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');
   if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');
   if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');
   if(item.kind==='RUNNING')chip.classList.add('verdict-ci');
-  meta.append(chipContainer);
+  meta.append(chip);
   if(item.headSha){
     const sha=document.createElement('span');
     sha.className='chip';
@@ -724,14 +670,13 @@ function renderCardBoard(cards){
   const groups=new Map([['In progress',[]],['Queued',[]],['Completed',[]],['Inactive',[]]]);
   sortedCards(cards,state.cardSortDirection).forEach(item=>{const lane=groups.get(item.lane);if(lane)lane.push(item)});
   const board=$('board');
-  const openBadges=new Set(Array.from(board.querySelectorAll('details.status-disclosure[open][data-card-key]'),badge=>badge.getAttribute('data-card-key')).filter(key=>key!==null));
   board.replaceChildren();
   groups.forEach((items,name)=>{
     const lane=document.createElement('section');lane.className='lane';
     const head=document.createElement('div');head.className='lane-head';const label=document.createElement('span');label.textContent=name;
     const count=document.createElement('span');count.className='lane-count';count.textContent=String(items.length);head.append(label,count);lane.append(head);
     if(items.length===0){const empty=document.createElement('div');empty.className='empty';empty.textContent='Nothing here';lane.append(empty)}
-    else items.forEach(item=>lane.append(renderTypedCard(item,openBadges)));
+    else items.forEach(item=>lane.append(renderTypedCard(item)));
     board.append(lane);
   });
 }
@@ -743,7 +688,7 @@ function toggleCardSort(){
   $('sort-cards-label').textContent=oldest?'Oldest first':'Newest first';
   if(state.lastStatus)renderCardBoard(state.lastStatus.cards);
 }
-async function refresh(force=false){if(!force&&(state.busy||document.activeElement?.matches('summary')||$('stop-dialog').open||$('dismiss-dialog').open)){state.refreshPending=true;return}if(!force&&state.refreshInFlight!==0)return;state.refreshPending=false;const requestSequence=state.refreshSequence+1;state.refreshSequence=requestSequence;state.refreshInFlight=requestSequence;try{const status=await call('/dashboard/api/status',{method:'GET'});if(requestSequence===state.refreshSequence){if(!force&&document.activeElement?.matches('summary'))state.refreshPending=true;else drawCards(status)}}catch(error){if(requestSequence===state.refreshSequence)say(message,error.message,true)}finally{if(state.refreshInFlight===requestSequence)state.refreshInFlight=0}}
+async function refresh(force=false){if(!force&&(state.busy||$('stop-dialog').open||$('dismiss-dialog').open)){state.refreshPending=true;return}if(!force&&state.refreshInFlight!==0)return;state.refreshPending=false;const requestSequence=state.refreshSequence+1;state.refreshSequence=requestSequence;state.refreshInFlight=requestSequence;try{const status=await call('/dashboard/api/status',{method:'GET'});if(requestSequence===state.refreshSequence)drawCards(status)}catch(error){if(requestSequence===state.refreshSequence)say(message,error.message,true)}finally{if(state.refreshInFlight===requestSequence)state.refreshInFlight=0}}
 function cancellationRequest(job){
   const target=job.cancellation||(job.state==='RUNNING'?{kind:'execution',attempt:job.attempt}:null);
   if(target?.kind==='execution'&&Number.isSafeInteger(target.attempt)&&target.attempt>0)
