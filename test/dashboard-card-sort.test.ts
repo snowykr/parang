@@ -29,6 +29,13 @@ class Element {
   setAttribute(name: string, value: string) {
     this.attributes.set(name, value);
   }
+  querySelectorAll(selector: string): Element[] {
+    if (selector !== "details.status-disclosure[open][data-card-key]") {
+      throw new Error(`Unsupported fixture selector: ${selector}`);
+    }
+    // This sorting harness renders text-only cards, with no native disclosures.
+    return [];
+  }
 }
 const card = (id: number, updatedAt?: string, lane = "Queued") => ({
   repositoryId: "acme/widget",

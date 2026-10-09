@@ -10,7 +10,9 @@ type Deferred<T> = {
 type Dialog = { open: boolean };
 type RefreshState = { busy: number; refreshPending: boolean; refreshSequence: number; refreshInFlight: number };
 type Refresh = (force?: boolean) => Promise<void>;
+type FocusDocument = { activeElement: { matches: (selector: string) => boolean } | null };
 type DashboardScriptHarness = {
+  document: FocusDocument;
   state: RefreshState;
   stopDialog: Dialog;
   dismissDialog: Dialog;
@@ -72,8 +74,10 @@ function makeRefresh(
   drawCards: (status: unknown) => void,
   call: (...args: unknown[]) => Promise<unknown>,
   say: (node: unknown, text: string, error?: boolean) => void,
+  document: FocusDocument = { activeElement: null },
 ): Refresh {
   const createRefresh = new Function(
+    "document",
     "state",
     "$",
     "drawCards",
@@ -87,11 +91,12 @@ function makeRefresh(
     if (id === "dismiss-dialog") return dismissDialog;
     return undefined;
   };
-  return createRefresh(state, lookup, drawCards, call, say, {});
+  return createRefresh(document, state, lookup, drawCards, call, say, {});
 }
 
 async function makeHarness(): Promise<DashboardScriptHarness> {
   const source = refreshSource(await dashboardScript());
+  const document: FocusDocument = { activeElement: null };
   const state: RefreshState = { busy: 0, refreshPending: false, refreshSequence: 0, refreshInFlight: 0 };
   const stopDialog: Dialog = { open: false };
   const dismissDialog: Dialog = { open: false };
@@ -107,15 +112,46 @@ async function makeHarness(): Promise<DashboardScriptHarness> {
     if (error) errors.push(text);
   };
   return {
+    document,
     state,
     stopDialog,
     dismissDialog,
     pending,
     drawn,
     errors,
-    refresh: makeRefresh(source, state, stopDialog, dismissDialog, (status) => drawn.push(status), call, say),
+    refresh: makeRefresh(source, state, stopDialog, dismissDialog, (status) => drawn.push(status), call, say, document),
   };
 }
+
+test("a passive response defers redraw when its badge gains focus during the request", async () => {
+  const harness = await makeHarness();
+  const request = harness.refresh();
+  expect(harness.pending).toHaveLength(1);
+  const summary = { matches: (selector: string) => selector === "summary" };
+  harness.document.activeElement = summary;
+  harness.pending[0]!.resolve({ request: "before focus" });
+  await request;
+  expect(harness.drawn).toEqual([]);
+  expect(harness.state.refreshPending).toBeTrue();
+  expect(harness.state.busy).toBe(0);
+  expect(harness.state.refreshInFlight).toBe(0);
+
+  harness.document.activeElement = null;
+  const resumed = harness.refresh();
+  harness.pending[1]!.resolve({ request: "after blur" });
+  await resumed;
+  expect(harness.drawn).toEqual([{ request: "after blur" }]);
+  expect(harness.state.refreshPending).toBeFalse();
+
+  harness.document.activeElement = summary;
+  const forced = harness.refresh(true);
+  harness.pending[2]!.resolve({ request: "forced while focused" });
+  await forced;
+  expect(harness.drawn).toEqual([{ request: "after blur" }, { request: "forced while focused" }]);
+  expect(harness.state.refreshPending).toBeFalse();
+  expect(harness.state.busy).toBe(0);
+  expect(harness.state.refreshInFlight).toBe(0);
+});
 
 test("dashboard refresh keeps the newest status when requests resolve in reverse order", async () => {
   const harness = await makeHarness();
