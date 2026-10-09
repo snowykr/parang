@@ -2250,10 +2250,25 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Prevent policy reseeding from leaving a replacement row claimable. */
-  reconcileRepositoryPolicy(id: string, reviewConfigId: string, commentOnSelfReview = true): boolean {
+  reconcileRepositoryPolicy(
+    id: string,
+    reviewConfigId: string,
+    commentOnSelfReview = true,
+    policyDigest?: string,
+  ): boolean {
     return this.database.transaction(() => {
-      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, commentOnSelfReview);
+      const previous = this.database.sqlite
+        .query<{ review_config_id: string | null; comment_on_self_review: number }, [string]>(
+          "SELECT review_config_id, comment_on_self_review FROM repositories WHERE id = ?",
+        )
+        .get(id);
+      const reviewIdentityChanged =
+        previous !== null &&
+        (previous.review_config_id !== reviewConfigId ||
+          (previous.comment_on_self_review === 1) !== commentOnSelfReview);
+      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, commentOnSelfReview, policyDigest);
       if (!changed) return false;
+      if (!reviewIdentityChanged) return true;
       const timestamp = now();
       for (const stop of this.activeOperatorStops().filter((candidate) => candidate.repositoryId === id)) {
         this.database.sqlite

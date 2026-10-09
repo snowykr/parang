@@ -53,6 +53,7 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     ciSource: repository.ciSource ?? "rest_check_runs",
 
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
+    ...(repository.policyDigest === undefined ? {} : { policyDigest: repository.policyDigest }),
   };
 }
 
@@ -70,6 +71,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
     reviewConfigId: policyReviewConfigId(repository, options.config.providers),
+    policyDigest: gjcReviewPolicyDigest(),
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
     if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {

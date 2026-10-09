@@ -445,6 +445,7 @@ export interface RepositoryInput {
   readonly commentOnSelfReview?: boolean;
 
   readonly reviewConfigId?: string;
+  /** Current controller policy identity; omitted only by legacy fixtures. */
   readonly policyDigest?: string;
   readonly githubHost?: string;
   readonly webhookUrl?: string;

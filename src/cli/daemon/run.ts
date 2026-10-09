@@ -621,15 +621,17 @@ function jsonInteractionType(body: string): number | undefined {
 
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
+  const policyDigest = gjcReviewPolicyDigest();
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
+      policyDigest,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
     repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
-    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview);
+    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview, policyDigest);
   }
 }
 

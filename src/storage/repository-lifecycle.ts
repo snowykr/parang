@@ -149,7 +149,7 @@ export class RepositoryLifecycle {
   upsertRepository(input: RepositoryInput): void {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
-      const policyDigest = (input as RepositoryInput & { readonly policyDigest?: string }).policyDigest ?? null;
+      const policyDigest = input.policyDigest ?? null;
       const timestamp = now();
       this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -169,7 +169,7 @@ export class RepositoryLifecycle {
   seedRepository(input: RepositoryInput): void {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
-      const policyDigest = (input as RepositoryInput & { readonly policyDigest?: string }).policyDigest ?? null;
+      const policyDigest = input.policyDigest ?? null;
       const timestamp = now();
       this.database.sqlite.query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -182,26 +182,53 @@ export class RepositoryLifecycle {
     });
   }
   /** Replaces policy identity and rotates stale queued review work without changing repository lifecycle state. */
-  reconcileRepositoryPolicy(id: string, reviewConfigId: string, commentOnSelfReview = true): boolean {
+  reconcileRepositoryPolicy(
+    id: string,
+    reviewConfigId: string,
+    commentOnSelfReview = true,
+    policyDigest?: string,
+  ): boolean {
     return this.database.transaction(() => {
-      const current = this.database.sqlite.query<{ review_config_id: string | null; updated_at: string; enabled: number; comment_on_self_review: number }, [string]>(
-        "SELECT review_config_id, updated_at, enabled, comment_on_self_review FROM repositories WHERE id = ?").get(id);
+      const current = this.database.sqlite
+        .query<
+          {
+            review_config_id: string | null;
+            policy_digest: string | null;
+            updated_at: string;
+            enabled: number;
+            comment_on_self_review: number;
+          },
+          [string]
+        >(
+          "SELECT review_config_id, policy_digest, updated_at, enabled, comment_on_self_review FROM repositories WHERE id = ?",
+        )
+        .get(id);
       if (current === null) return false;
-      if (current.review_config_id === reviewConfigId && current.comment_on_self_review === bool(commentOnSelfReview)) return false;
+      const reviewIdentityChanged =
+        current.review_config_id !== reviewConfigId || current.comment_on_self_review !== bool(commentOnSelfReview);
+      const policyDigestChanged = policyDigest !== undefined && current.policy_digest !== policyDigest;
+      if (!reviewIdentityChanged && !policyDigestChanged) return false;
       const timestamp = now();
-      const staleLive = this.database.sqlite.query<{
-        id: string;
-        pull_request_number: number;
-        head_sha: string;
-        base_sha: string;
-        review_config_id: string;
-        ci_snapshot_id: string | null;
-        authorization_status: "PENDING" | "PASSED" | "FAILED" | "CANCELLED" | null;
-        authorization_running: number | null;
-      }, [string, string]>(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id, authorization.status AS authorization_status, authorization.running AS authorization_running
+      const staleLive = reviewIdentityChanged
+        ? this.database.sqlite
+            .query<
+              {
+                id: string;
+                pull_request_number: number;
+                head_sha: string;
+                base_sha: string;
+                review_config_id: string;
+                ci_snapshot_id: string | null;
+                authorization_status: "PENDING" | "PASSED" | "FAILED" | "CANCELLED" | null;
+                authorization_running: number | null;
+              },
+              [string, string]
+            >(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id, authorization.status AS authorization_status, authorization.running AS authorization_running
         FROM review_jobs AS jobs
         LEFT JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id
-        WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED', 'RUNNING') AND jobs.review_config_id != ?`).all(id, reviewConfigId);
+        WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED', 'RUNNING') AND jobs.review_config_id != ?`)
+            .all(id, reviewConfigId)
+        : [];
       for (const stale of staleLive) {
         this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
         if (current.enabled !== 1) continue;
@@ -221,9 +248,20 @@ export class RepositoryLifecycle {
           );
       }
       return (
-        this.database.sqlite.query(
-        "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ?",
-      ).run(reviewConfigId, bool(commentOnSelfReview), timestamp, id, current.review_config_id, current.comment_on_self_review, current.updated_at,
+        this.database.sqlite
+          .query(
+            "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ?",
+          )
+          .run(
+            reviewConfigId,
+            bool(commentOnSelfReview),
+            policyDigest ?? null,
+            timestamp,
+            id,
+            current.review_config_id,
+            current.comment_on_self_review,
+            current.updated_at,
+            current.policy_digest,
           ).changes === 1
       );
     });
@@ -295,16 +333,42 @@ export class RepositoryLifecycle {
     }
   }
   listRepositories(): readonly RepositoryInput[] {
-    const rows = this.database.sqlite.query<{
-      id: string; provider: Provider; external_id: string; owner: string; name: string; default_branch: string; enabled: number; use_webhook: number; ci_source: "rest_check_runs" | "graphql_status_check_rollup"; require_passed_ci: number; required_ci_checks: string; comment_on_self_review: number;
-      review_config_id: string | null; github_host: string | null; webhook_url: string | null; webhook_id: number | null; webhook_state: RepositoryInput["webhookState"]; webhook_last_error: string | null; webhook_attempts: number; webhook_next_attempt_at: string | null;
-    }, []>("SELECT id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
-      ).all();
+    const rows = this.database.sqlite
+      .query<
+        {
+          id: string;
+          provider: Provider;
+          external_id: string;
+          owner: string;
+          name: string;
+          default_branch: string;
+          enabled: number;
+          use_webhook: number;
+          ci_source: "rest_check_runs" | "graphql_status_check_rollup";
+          require_passed_ci: number;
+          required_ci_checks: string;
+          comment_on_self_review: number;
+          review_config_id: string | null;
+          policy_digest: string | null;
+          github_host: string | null;
+          webhook_url: string | null;
+          webhook_id: number | null;
+          webhook_state: RepositoryInput["webhookState"];
+          webhook_last_error: string | null;
+          webhook_attempts: number;
+          webhook_next_attempt_at: string | null;
+        },
+        []
+      >(
+        "SELECT id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
+      )
+      .all();
     return rows.map((row) => ({
       id: row.id, provider: row.provider, externalId: row.external_id, owner: row.owner, name: row.name,
       defaultBranch: row.default_branch, enabled: row.enabled === 1, requirePassedCi: row.require_passed_ci === 1, requiredCiChecks: parseCiChecks(row.required_ci_checks), commentOnSelfReview: row.comment_on_self_review === 1,
       useWebhook: row.use_webhook === 1, ciSource: row.ci_source,
       ...(row.review_config_id === null ? {} : { reviewConfigId: row.review_config_id }),
+      ...(row.policy_digest === null ? {} : { policyDigest: row.policy_digest }),
       ...(row.github_host === null ? {} : { githubHost: row.github_host }),
       ...(row.webhook_url === null ? {} : { webhookUrl: row.webhook_url }),
       ...(row.webhook_id === null ? {} : { webhookId: row.webhook_id }),

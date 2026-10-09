@@ -24,6 +24,7 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
 
@@ -255,6 +256,87 @@ test("daemon startup reconciles a stale repository policy identity without chang
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("normal policy seed projects current CI and repairs missing digest without relabeling old observations", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["A"], useWebhook: false };
+    const config: ParangConfig = { providers: {}, repositories: [configured] };
+    const digest = gjcReviewPolicyDigest();
+    seedRepositoryPolicies(config, repositories);
+    const seeded = repositories.getEnabledRepository(configured.id)!;
+    if (seeded.reviewConfigId === undefined) throw new Error("seed did not populate review policy identity");
+    expect(seeded).toMatchObject({ policyDigest: digest });
+    repositories.upsertReviewRequest({ repositoryId: configured.id, pullRequestNumber: 7, headSha, source: "poll" });
+    const description = createDescriptionObservationV1({
+      title: "Policy lifecycle",
+      body: "Preserve historical identity",
+    });
+    const job = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: seeded.reviewConfigId!,
+      policyDigest: digest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("expected seeded-policy review job");
+    const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
+    for (const [status, kind] of [
+      ["PASSED", "REQUESTED_AWAITING_ADMISSION"],
+      ["FAILED", "CI_BLOCKED"],
+    ] as const) {
+      repositories.recordCiSnapshot(configured.id, 7, headSha, status, undefined, false, undefined, {
+        reviewConfigId: seeded.reviewConfigId,
+        policyDigest: digest,
+      });
+      expect(repositories.dashboardStatus().cards).toMatchObject([{ kind }]);
+    }
+    const oldDigest = "1".repeat(64);
+    const oldSnapshot = repositories.recordCiSnapshot(
+      configured.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      {
+        reviewConfigId: seeded.reviewConfigId,
+        policyDigest: oldDigest,
+      },
+    );
+    database.sqlite
+      .query("UPDATE repositories SET policy_digest = NULL, enabled = 0, use_webhook = 1 WHERE id = ?")
+      .run(configured.id);
+    seedRepositoryPolicies(config, repositories);
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      enabled: false,
+      useWebhook: true,
+      policyDigest: digest,
+    });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(jobBefore);
+    expect(
+      database.sqlite
+        .query<{ policy_digest: string }, [string]>("SELECT policy_digest FROM ci_snapshots WHERE id = ?")
+        .get(oldSnapshot),
+    ).toEqual({ policy_digest: oldDigest });
+    database.sqlite.query("UPDATE repositories SET enabled = 1 WHERE id = ?").run(configured.id);
+    expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "REQUESTED_AWAITING_CI", ciRunning: false }]);
+    database.sqlite.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run(oldDigest, configured.id);
+    seedRepositoryPolicies(config, repositories);
+    expect(repositories.getEnabledRepository(configured.id)).toMatchObject({ policyDigest: digest });
+    repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED", undefined, true, undefined, {
+      reviewConfigId: seeded.reviewConfigId,
+      policyDigest: oldDigest,
+    });
+    expect(repositories.dashboardStatus().cards).toMatchObject([
+      { kind: "QUEUED", ciObservation: { running: true, policyCurrent: false } },
+    ]);
   } finally {
     database.close();
   }

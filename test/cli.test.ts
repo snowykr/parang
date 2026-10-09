@@ -9,6 +9,7 @@ import {
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -228,9 +229,10 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
       return { exitCode: 0, stdout: "", stderr: "" };
     };
     const config: ParangConfig = { providers: {}, repositories: [] };
+    const repositories = new Repositories(database);
     const api = createProductionRepositoryCliApiFromEnvironment(
       config,
-      new Repositories(database),
+      repositories,
       {
         PARANG_GITHUB_USER_TOKEN: "token",
         PARANG_GITHUB_USER_LOGIN: "owner",
@@ -266,6 +268,26 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
         dependencies,
       ),
     ).toBe(0);
+    const added = repositories.getEnabledRepository("widget")!;
+    if (added.reviewConfigId === undefined) throw new Error("repository add did not populate review policy identity");
+    const digest = gjcReviewPolicyDigest();
+    expect(added).toMatchObject({ policyDigest: digest });
+    const listed = await api.list();
+    expect(listed).toMatchObject([{ policyDigest: digest }]);
+    const headSha = "a".repeat(40);
+    repositories.upsertReviewRequest({ repositoryId: "widget", pullRequestNumber: 7, headSha, source: "poll" });
+    for (const [status, kind] of [
+      ["PASSED", "REQUESTED_AWAITING_ADMISSION"],
+      ["FAILED", "CI_BLOCKED"],
+    ] as const) {
+      repositories.recordCiSnapshot("widget", 7, headSha, status, undefined, false, undefined, {
+        reviewConfigId: added.reviewConfigId,
+        policyDigest: digest,
+      });
+      expect(repositories.dashboardStatus().cards).toMatchObject([{ kind }]);
+    }
+    await api.ensureWebhookEvents!(listed[0]!);
+    expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
     expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
     expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
