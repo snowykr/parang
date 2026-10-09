@@ -1045,7 +1045,14 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
 test("edited lifecycle supersedes changed automatic identity once and leaves manual work untouched", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, externalId: "acme/widget", owner: "acme", name: "widget", useWebhook: true };
+    const configured = {
+      ...repository,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      useWebhook: true,
+      policyDigest: "f".repeat(64),
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const firstObservation = createDescriptionObservationV1({ title: "Title", body: "First" });
@@ -1060,6 +1067,7 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
     const initial = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
       baseSha,
       reviewConfigId: configured.reviewConfigId!,
+      policyDigest: configured.policyDigest,
       observedDescriptionDigest: firstObservation.observedDescriptionDigest,
       projectionDigest: firstObservation.projection.projectionDigest,
     });
@@ -1083,6 +1091,7 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
         headSha,
         baseSha,
         reviewConfigId: configured.reviewConfigId,
+        policyDigest: configured.policyDigest,
         status: "PASSED" as const,
         observedDescriptionDigest: secondObservation.observedDescriptionDigest,
         projectionDigest: secondObservation.projection.projectionDigest,
@@ -1128,6 +1137,21 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
       request_authority: "assignment",
       observed_description_digest: secondObservation.observedDescriptionDigest,
     });
+    expect(
+      database.sqlite
+        .query<{ review_config_id: string; policy_digest: string }, []>(
+          "SELECT review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({ review_config_id: configured.reviewConfigId!, policy_digest: configured.policyDigest });
+    expect(
+      database.sqlite
+        .query<{ policy_digest: string }, [string]>("SELECT policy_digest FROM review_jobs WHERE id = ?")
+        .get(initial.id),
+    ).toEqual({ policy_digest: configured.policyDigest });
+    expect(repositories.dashboardStatus().cards).toMatchObject([
+      { kind: "QUEUED", ciObservation: { status: "PASSED", policyCurrent: true } },
+    ]);
   } finally {
     database.close();
   }

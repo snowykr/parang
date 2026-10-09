@@ -352,6 +352,8 @@ type DashboardCurrentCiRow = {
   running: number;
   changed_at: string | null;
   authorization_fingerprint: string | null;
+  review_config_id: string | null;
+  policy_digest: string | null;
   id: string;
   rowid: number;
 };
@@ -2925,14 +2927,16 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE previous.repository_id = current.repository_id AND previous.pull_request_number = current.pull_request_number
               AND previous.rowid < current.rowid
               AND (lower(previous.head_sha) <> lower(current.head_sha)
-                OR previous.status <> current.status OR previous.running <> current.running)
+                OR previous.status <> current.status OR previous.running <> current.running
+                OR previous.review_config_id IS NOT current.review_config_id
+                OR previous.policy_digest IS NOT current.policy_digest)
           ), 0) AS boundary_rowid
         FROM current_ci_snapshots
         JOIN ci_snapshots AS current ON current.rowid = current_ci_snapshots.rowid
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running,
-      current.authorization_fingerprint,
+      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -3059,6 +3063,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         request.observed_at,
         ci !== undefined && sameHead(ci.head_sha, request.head_sha) ? ci.changed_at : undefined,
       );
+    const ciPolicyMatchesCurrent = (
+      ci: DashboardCurrentCiRow | undefined,
+      reviewConfigId: string | null,
+      policyDigest: string | null,
+    ): boolean =>
+      ci !== undefined &&
+      reviewConfigId !== null &&
+      ci.review_config_id === reviewConfigId &&
+      ci.policy_digest === policyDigest;
     const currentDescriptionFor = (job: DashboardCardJobRow): DashboardDescriptionSnapshotRow | undefined =>
       descriptionByKey.get(
         `${job.repository_id}:${job.pull_request_number}:${job.head_sha.toLowerCase()}:${job.base_sha.toLowerCase()}`,
@@ -3078,6 +3091,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         status: ci.status,
         running: ci.running === 1,
         requirePassedCi: job.require_passed_ci === 1 && job.request_authority !== "manual",
+        policyCurrent:
+          job.request_authority === "manual" ||
+          ciPolicyMatchesCurrent(ci, job.current_review_config_id, job.current_policy_digest),
       };
     };
     const actionFields = (
@@ -3390,6 +3406,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
+      const currentPolicyCi =
+        ci !== undefined &&
+        sameHead(ci.head_sha, request.head_sha) &&
+        ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest);
       const base = {
         repositoryId: request.repository_id,
         pullRequestNumber: request.pull_request_number,
@@ -3408,8 +3428,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
       if (
         request.require_passed_ci === 1 &&
+        currentPolicyCi &&
         ci !== undefined &&
-        sameHead(ci.head_sha, request.head_sha) &&
         ci.status !== "PASSED" &&
         ci.status !== "PENDING" &&
         ci.running === 0
@@ -3422,7 +3442,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           copy: "CI checks are not authorized for review.",
           ciStatus: ci.status,
         };
-      if (ci !== undefined && sameHead(ci.head_sha, request.head_sha) && ci.status === "PENDING")
+      if (currentPolicyCi && ci !== undefined && ci.status === "PENDING")
         return {
           ...base,
           kind: "REQUESTED_AWAITING_CI",
@@ -3432,7 +3452,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           ciRunning: true,
           ciStatus: ci.status,
         };
-      if (ci !== undefined && sameHead(ci.head_sha, request.head_sha))
+      if (currentPolicyCi && ci !== undefined)
         return {
           ...base,
           kind: "REQUESTED_AWAITING_ADMISSION",
@@ -3612,6 +3632,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                   status: ci.status,
                   running: ci.running === 1,
                   requirePassedCi: request.require_passed_ci === 1,
+                  policyCurrent: ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest),
                 },
               }
             : {}),
@@ -4480,11 +4501,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     sourceUrl?: string,
     running = false,
     authorizationFingerprint?: string,
+    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
   ): string {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -4496,6 +4518,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         sourceUrl ?? null,
         running ? 1 : 0,
         ciFingerprint(headSha, status, running, authorizationFingerprint),
+        observationPolicy?.reviewConfigId ?? null,
+        observationPolicy?.policyDigest ?? null,
       );
     return id;
   }
@@ -4874,6 +4898,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.sourceUrl,
         input.running === true,
         input.ciFingerprint,
+        input,
       );
       if (input.projection !== undefined)
         this.insertOrGetReviewDescriptionSnapshot({
@@ -5024,6 +5049,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     force = false,
     priority = 0,
     authorizationFingerprint?: string,
+    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
   ): ReviewJob | null {
     // A supplied identity must be complete. Legacy fixture/recovery callers
     // may still create readable unsealed rows; production ingress rejects
@@ -5042,6 +5068,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         sourceUrl,
         running,
         authorizationFingerprint ?? identity?.ciFingerprint,
+        observationPolicy ?? identity,
       );
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;

@@ -27,6 +27,51 @@ const repository = {
 };
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
+test("CI ingress preserves captured policy context with or without an admission identity", () => {
+  for (const formalReview of [false, true]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const capturedPolicy = { reviewConfigId: repository.reviewConfigId, policyDigest: "f".repeat(64) };
+      repositories.upsertRepository({ ...repository, requirePassedCi: true, ...capturedPolicy });
+      const observation: CiObservation = {
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: formalReview ? "PASSED" : "FAILED",
+        ...capturedPolicy,
+      };
+      if (formalReview) {
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "RESOLVED",
+          reviewState: "COMMENTED",
+          verifiedCommentReview: true,
+          submittedAt: "2026-08-20T00:00:00Z",
+        });
+        expect(repositories.hasEffectiveFormalReview(repository.id, 7, headSha)).toBeTrue();
+      }
+      repositories.upsertRepository({
+        ...repository,
+        requirePassedCi: true,
+        reviewConfigId: "d".repeat(64),
+        policyDigest: "e".repeat(64),
+      });
+      expect(processCiObservation(repositories, observation)).toBeNull();
+      expect(
+        database.sqlite
+          .query<{ review_config_id: string | null; policy_digest: string | null }, []>(
+            "SELECT review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(),
+      ).toEqual({ review_config_id: capturedPolicy.reviewConfigId, policy_digest: capturedPolicy.policyDigest });
+    } finally {
+      database.close();
+    }
+  }
+});
 const renderedFinding = (
   sourceRole: "A1" | "A2" | "A3" | "A4" | "A5",
   severity: "P1" | "P3",

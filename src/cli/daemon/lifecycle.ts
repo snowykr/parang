@@ -657,6 +657,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           effective.pullRequestNumber,
           effective.headSha,
           effective.status,
+          undefined,
+          false,
+          undefined,
+          effective,
         );
     } else if (effective.status === "PASSED" && !effective.running) {
       if (dispatchPassedReview) {
@@ -668,6 +672,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           effective.pullRequestNumber,
           effective.headSha,
           effective.status,
+          undefined,
+          false,
+          undefined,
+          effective,
         );
     } else processCiObservation(repositories, effective);
     for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
@@ -1179,6 +1187,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     headSha: refreshed.headSha,
                     baseSha: refreshed.baseSha ?? "",
                     reviewConfigId: refreshed.reviewConfigId ?? repository.reviewConfigId ?? "",
+                    ...(refreshed.policyDigest === undefined ? {} : { policyDigest: refreshed.policyDigest }),
                     requestAuthority: "assignment",
                     requestEpoch: revalidated.requestEpoch,
                     ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
@@ -1242,6 +1251,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       effective.pullRequestNumber,
                       effective.headSha,
                       effective.status,
+                      undefined,
+                      false,
+                      undefined,
+                      effective,
                     );
                 } else if (effective.status === "PASSED" && !effective.running) {
                   if (dispatchPassedReview) await dispatchPassedReview(effective);
@@ -1251,6 +1264,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       effective.pullRequestNumber,
                       effective.headSha,
                       effective.status,
+                      undefined,
+                      false,
+                      undefined,
+                      effective,
                     );
                 } else processCiObservation(repositories, effective);
                 for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
@@ -1376,6 +1393,8 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                           effective.status,
                           effective.sourceUrl,
                           effective.running,
+                          undefined,
+                          effective,
                         );
                     } else processCiObservation(repositories, effective);
                   })

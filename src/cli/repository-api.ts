@@ -150,6 +150,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             headSha: pullRequest.headRefOid,
             baseSha: pullRequest.baseRefOid,
             reviewConfigId: repository.reviewConfigId,
+            policyDigest,
             status,
             observedDescriptionDigest: coherent.description.observedDescriptionDigest,
             projectionDigest: coherent.description.projection.projectionDigest,
@@ -178,6 +179,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             undefined,
             false,
             resolvedCiFingerprint,
+            observation,
           );
           return {
             repositoryId: repository.id,

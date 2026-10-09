@@ -73,6 +73,7 @@ export function processCiObservation(repositories: Repositories, observation: Ci
         observation.sourceUrl,
         observation.running,
         observation.ciFingerprint,
+        observation,
       );
       return null;
     }
@@ -154,5 +155,6 @@ export function processCiObservation(repositories: Repositories, observation: Ci
     false,
     0,
     observation.ciFingerprint,
+    observation,
   );
 }

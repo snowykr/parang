@@ -579,8 +579,10 @@ function renderTypedCard(item){
     const gate=item.gate;
     const ciObservation=item.ciObservation;
     if(ciObservation){
-      if(ciObservation.running||ciObservation.status==='PENDING'){
+      if(ciObservation.running||(ciObservation.policyCurrent===true&&ciObservation.status==='PENDING')){
         presentation={label:'CI in progress',className:'queued-ci-running'};
+      }else if(ciObservation.policyCurrent!==true){
+        presentation={label:'Review requested',className:'queued-review-requested'};
       }else if(ciObservation.requirePassedCi&&ciObservation.status!=='PASSED'){
         presentation={label:'CI failed',className:'queued-ci-failed'};
       }else{

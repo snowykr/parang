@@ -381,6 +381,7 @@ export function createProductionPassedReviewDispatcher(
       true,
       0,
       observation.ciFingerprint,
+      observation,
     );
   };
 }
@@ -471,6 +472,7 @@ export function createReviewIngress(
         observation.sourceUrl,
         observation.running,
         observation.ciFingerprint,
+        observation,
       );
       return {
         repositoryId: repository.id,

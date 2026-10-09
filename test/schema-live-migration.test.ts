@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 import { migrations } from "../src/storage/schema.js";
 
 const repositoryId = "v37-repo";
@@ -11,6 +12,57 @@ const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
+
+test("v83 preserves legacy CI evidence without attributing the current repository policy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v83-ci-policy-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    let snapshotBefore: unknown;
+    try {
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version < 83)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy
+          .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          .run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, policy_digest, created_at, updated_at) VALUES (?, 'github', 'acme/v83', 'acme', 'v83', 'main', 1, 1, ?, ?, ?, ?)",
+        )
+        .run(repositoryId, reviewConfigId, "f".repeat(64), timestamp, timestamp);
+      legacy
+        .query(
+          "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, running, authorization_fingerprint) VALUES ('legacy-ci', ?, 7, ?, 'PASSED', ?, 0, ?)",
+        )
+        .run(repositoryId, headSha, timestamp, "d".repeat(64));
+      snapshotBefore = legacy.query("SELECT * FROM ci_snapshots WHERE id = 'legacy-ci'").get();
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT * FROM ci_snapshots WHERE id = 'legacy-ci'").get()).toEqual({
+        ...(snapshotBefore as Record<string, unknown>),
+        review_config_id: null,
+        policy_digest: null,
+      });
+      const repositories = new Repositories(migrated);
+      repositories.upsertReviewRequest({ repositoryId, pullRequestNumber: 7, headSha, source: "poll" });
+      expect(repositories.dashboardStatus().cards).toMatchObject([
+        { kind: "REQUESTED_AWAITING_CI", ciRunning: false, headSha },
+      ]);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("v37 reconciles duplicate live jobs with linked controller state before indexing PR liveness", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v37-live-migration-"));
@@ -219,7 +271,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: 82,
+          version: 83,
         });
         migrated.sqlite
           .query(
