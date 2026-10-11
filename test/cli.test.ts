@@ -6,10 +6,16 @@ import {
   type CliIo,
   type RepositoryCliApi,
 } from "../src/cli/main.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -36,6 +42,42 @@ const repository: RepositoryConfig = {
   requiredCiChecks: [],
   commentOnSelfReview: true,
 };
+
+function productionCliRequestFixture(checks: readonly PullRequestCheck[]) {
+  const database = new ParangDatabase(":memory:");
+  const configuredRepository: RepositoryConfig = { ...repository, requirePassedCi: false };
+  const config: ParangConfig = { providers: {}, repositories: [configuredRepository] };
+  const repositories = new Repositories(database);
+  seedRepositoryPolicies(config, repositories);
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const gateway = {
+    getPullRequest: async () => ({
+      number: 7,
+      headRefOid: headSha,
+      baseRefOid: baseSha,
+      baseRefName: "main",
+      title: "CI observation",
+      body: "Manual request shares exact-head evidence.",
+      authorLogin: "author",
+      requestedReviewers: [],
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
+    }),
+    getPullRequestChecks: async () => checks,
+  } as unknown as GhGateway;
+  const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
+  return {
+    database,
+    repositories,
+    api,
+    repository: configuredRepository,
+    storedRepository: repositories.getEnabledRepository(configuredRepository.id)!,
+    headSha,
+    baseSha,
+  };
+}
 
 test("internal review-worker CLI routes without repository API and rejects arguments", async () => {
   const output = fakeIo();
@@ -346,5 +388,159 @@ test("new CLI instances retain SQLite lifecycle changes rather than TOML reposit
     expect(second.listEnabledRepositories()).toEqual([]);
   } finally {
     database.close();
+  }
+});
+
+test("production CLI request persists running CI independently of manual admission and publication authority", async () => {
+  const checks: readonly PullRequestCheck[] = [
+    { name: "Unit tests", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
+    { name: "Integration tests", state: "IN_PROGRESS", bucket: "pending", link: null, workflow: null, running: true },
+  ];
+  const fixture = productionCliRequestFixture(checks);
+  try {
+    const description = createDescriptionObservationV1({
+      title: "CI observation",
+      body: "Manual request shares exact-head evidence.",
+    });
+    fixture.repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: fixture.repository.id,
+      pullRequestNumber: 7,
+      headSha: fixture.headSha,
+      baseSha: fixture.baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+
+    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+
+    const expectedAuthorizationFingerprint = ciAuthorizationFingerprint(
+      fixture.repository,
+      fixture.headSha,
+      fixture.baseSha,
+      checks,
+    );
+    const snapshot = fixture.database.sqlite
+      .query<
+        {
+          head_sha: string;
+          status: string;
+          running: number;
+          authorization_fingerprint: string | null;
+          review_config_id: string | null;
+          policy_digest: string | null;
+        },
+        []
+      >(
+        "SELECT head_sha, status, running, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+    expect(snapshot).toMatchObject({
+      head_sha: fixture.headSha,
+      status: "FAILED",
+      running: 1,
+      authorization_fingerprint: expectedAuthorizationFingerprint,
+      review_config_id: fixture.storedRepository.reviewConfigId,
+      policy_digest: gjcReviewPolicyDigest(),
+    });
+
+    const manualCard = fixture.repositories.dashboardStatus().cards?.find((card) => card.pullRequestNumber === 7);
+    expect(manualCard).toMatchObject({ kind: "QUEUED", gate: { kind: "NONE" }, ciBypass: true });
+    expect(manualCard).not.toHaveProperty("ciObservation");
+
+    const descriptionSnapshotKey = makeDescriptionSnapshotKey({
+      repositoryId: fixture.repository.id,
+      pullRequestNumber: 7,
+      headSha: fixture.headSha,
+      baseSha: fixture.baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+    });
+    const automaticPublication = {
+      channel: "ci_failure" as const,
+      repositoryId: fixture.repository.id,
+      pullRequestNumber: 7,
+      headSha: fixture.headSha,
+      baseSha: fixture.baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: "e".repeat(64),
+      reviewConfigId: fixture.storedRepository.reviewConfigId!,
+      policyDigest: gjcReviewPolicyDigest(),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      descriptionSnapshotKey,
+    };
+    const pendingPublication = fixture.repositories.materializePublicationIntentV2({
+      ...automaticPublication,
+      body: `Automatic CI publication\n${publicationMarkerV2(automaticPublication)}`,
+    });
+    expect(
+      fixture.database.sqlite
+        .query<{ state: string; owner_job_id: string | null; owner_job_epoch: string | null }, [string]>(
+          `SELECT intent.state, action.owner_job_id, action.owner_job_epoch
+           FROM review_publication_intents AS intent
+           JOIN action_reservations AS action ON action.publication_intent_id = intent.id
+           WHERE intent.id = ?`,
+        )
+        .get(pendingPublication.intentId),
+    ).toEqual({ state: "PENDING", owner_job_id: null, owner_job_epoch: null });
+
+    fixture.repositories.clearReviewRequest(fixture.repository.id, 7, "review_request_removed", fixture.headSha);
+    expect(fixture.repositories.listOpenReviewRequests(fixture.repository.id)).toEqual([]);
+    const retainedCard = fixture.repositories.dashboardStatus().cards?.find((card) => card.pullRequestNumber === 7);
+    expect(retainedCard).toMatchObject({
+      kind: "QUEUED",
+      publicationState: "PENDING",
+      ciObservation: { status: "FAILED", running: true, requirePassedCi: false, policyCurrent: true },
+    });
+    expect(retainedCard).not.toHaveProperty("ciBypass");
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("production CLI excludes needs-human checks from CI status, running, and fingerprints", async () => {
+  const scenarios: readonly { readonly name: string; readonly check: PullRequestCheck }[] = [
+    {
+      name: "running",
+      check: {
+        name: "External approval",
+        state: "IN_PROGRESS",
+        bucket: "pending",
+        link: null,
+        workflow: null,
+        running: true,
+        needsHuman: true,
+      },
+    },
+    {
+      name: "settled failure",
+      check: {
+        name: "External approval",
+        state: "FAILURE",
+        bucket: "fail",
+        link: null,
+        workflow: null,
+        running: false,
+        needsHuman: true,
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const fixture = productionCliRequestFixture([scenario.check]);
+    try {
+      expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+      const snapshot = fixture.database.sqlite
+        .query<{ status: string; running: number; authorization_fingerprint: string | null }, []>(
+          "SELECT status, running, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get();
+      expect(snapshot).toEqual({
+        status: "PENDING",
+        running: 0,
+        authorization_fingerprint: ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, []),
+      });
+    } finally {
+      fixture.database.close();
+    }
   }
 });

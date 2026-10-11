@@ -1922,14 +1922,10 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
     ).toBeTrue();
     expect(repositories.cancelDashboardJob(committed.id, "cancelled_by_dashboard")).toEqual({ outcome: "terminal" });
 
-    repositories.recordCiAndEnqueue(
-      repository.id,
-      8,
-      headSha,
-      "PASSED",
-      undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId),
-    );
+    repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, {
+      ...reviewJobIdentity(baseSha, repository.reviewConfigId),
+      policyDigest: repository.policyDigest,
+    });
     const cancelled = repositories.claimNextReviewJob();
     if (!cancelled?.claimToken) throw new Error("expected a second claimed review job");
     expect(repositories.cancelDashboardJob(cancelled.id, "cancelled_by_dashboard")).toMatchObject({

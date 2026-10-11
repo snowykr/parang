@@ -202,10 +202,260 @@ test("v2 fence seals one endpoint and rejects all same-identity rearm or target 
       bodyDigest: publicationBodyDigestV2(body),
       claimToken: reservation.claimToken,
     };
+    const staleFingerprint = sha256Hex(
+      canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PENDING", running: true }),
+    );
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true, staleFingerprint, {
+      reviewConfigId: "a".repeat(64),
+      policyDigest: "e".repeat(64),
+    });
     expect(repositories.fencePublicationV2({ ...fence, target: "formal_review" })).toBeTrue();
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
     expect(repositories.fencePublicationV2({ ...fence, target: "formal_review" })).toBeFalse();
     expect(repositories.fencePublicationV2({ ...fence, target: "pr_comment" })).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("a current digest change blocks an older reserved job and intent despite compatible CI", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
+    const identity = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: job.evidenceEpoch!,
+      requestEpoch: job.requestEpoch!,
+      ciFingerprint: job.ciFingerprint!,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      descriptionSnapshotKey,
+    };
+    const body = `review\n${publicationMarkerV2(identity)}`;
+    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    const owner = { jobId: job.id, jobEpoch: job.evidenceEpoch!, jobClaimToken: job.claimToken! };
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+    if (!reservation) throw new Error("expected old-policy reservation");
+    const unreservedIdentity = { ...identity, evidenceEpoch: "f".repeat(64) };
+    const unreservedBody = `review\n${publicationMarkerV2(unreservedIdentity)}`;
+    const unreservedAction = repositories.materializePublicationIntentV2({
+      ...unreservedIdentity,
+      body: unreservedBody,
+    });
+    repositories.upsertRepository({ ...repository, policyDigest: "f".repeat(64) });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, job.ciFingerprint, {
+      reviewConfigId,
+      policyDigest: "f".repeat(64),
+    });
+
+    expect(repositories.reservePublicationIntentV2(unreservedAction.intentId, unreservedAction.actionId)).toBeNull();
+    expect(
+      repositories.fencePublicationV2({
+        intentId: action.intentId,
+        actionId: action.actionId,
+        identityDigest: action.identityDigest,
+        actionKey: publicationActionKeyV2(identity),
+        bodyDigest: publicationBodyDigestV2(body),
+        claimToken: reservation.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeFalse();
+    expect(repositories.hasLiveReviewClaim(job.id, job.claimToken!)).toBeTrue();
+    expect(
+      database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+    ).toMatchObject({
+      state: "RESERVED",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("a current-policy CI failure blocks the owned publication fence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
+    const identity = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: job.evidenceEpoch!,
+      requestEpoch: job.requestEpoch!,
+      ciFingerprint: job.ciFingerprint!,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      descriptionSnapshotKey,
+    };
+    const body = `review\n${publicationMarkerV2(identity)}`;
+    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    const owner = { jobId: job.id, jobEpoch: job.evidenceEpoch!, jobClaimToken: job.claimToken! };
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+    if (!reservation) throw new Error("expected current-policy reservation");
+    const failedFingerprint = sha256Hex(
+      canonicalizeJson({ headSha: headSha.toLowerCase(), status: "FAILED", running: false }),
+    );
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, failedFingerprint, {
+      reviewConfigId,
+      policyDigest,
+    });
+
+    expect(
+      repositories.fencePublicationV2({
+        intentId: action.intentId,
+        actionId: action.actionId,
+        identityDigest: action.identityDigest,
+        actionKey: publicationActionKeyV2(identity),
+        bodyDigest: publicationBodyDigestV2(body),
+        claimToken: reservation.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("compatible wrong-head and unknown CI observations remain fence barriers", () => {
+  const scenarios: readonly {
+    readonly headSha: string;
+    readonly status: "PASSED" | "PENDING";
+    readonly running: boolean;
+    readonly sourcePolicy?: { readonly reviewConfigId: string; readonly policyDigest: string };
+  }[] = [
+    { headSha: "f".repeat(40), status: "PASSED", running: false, sourcePolicy: { reviewConfigId, policyDigest } },
+    { headSha, status: "PENDING", running: true },
+  ];
+  for (const scenario of scenarios) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
+      const identity = {
+        channel: "ci_failure" as const,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED" as const,
+        evidenceEpoch: job.evidenceEpoch!,
+        requestEpoch: job.requestEpoch!,
+        ciFingerprint: job.ciFingerprint!,
+        reviewConfigId,
+        policyDigest,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        descriptionSnapshotKey,
+      };
+      const body = `review\n${publicationMarkerV2(identity)}`;
+      const action = repositories.materializePublicationIntentV2({ ...identity, body });
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: job.id,
+        jobEpoch: job.evidenceEpoch!,
+        jobClaimToken: job.claimToken!,
+      });
+      if (!reservation) throw new Error("expected v2 reservation");
+      repositories.recordCiSnapshot(
+        repository.id,
+        7,
+        scenario.headSha,
+        scenario.status,
+        undefined,
+        scenario.running,
+        sha256Hex(
+          canonicalizeJson({
+            headSha: scenario.headSha.toLowerCase(),
+            status: scenario.status,
+            running: scenario.running,
+          }),
+        ),
+        scenario.sourcePolicy,
+      );
+
+      expect(
+        repositories.fencePublicationV2({
+          intentId: action.intentId,
+          actionId: action.actionId,
+          identityDigest: action.identityDigest,
+          actionKey: publicationActionKeyV2(identity),
+          bodyDigest: publicationBodyDigestV2(body),
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeFalse();
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("ownerless v2 CI-failure fence ignores a later foreign-policy observation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
+    const failedFingerprint = sha256Hex(
+      canonicalizeJson({ headSha: headSha.toLowerCase(), status: "FAILED", running: false }),
+    );
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, failedFingerprint, {
+      reviewConfigId,
+      policyDigest,
+    });
+    const identity = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: job.evidenceEpoch!,
+      requestEpoch: job.requestEpoch!,
+      ciFingerprint: failedFingerprint,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      descriptionSnapshotKey,
+    };
+    const body = `review\n${publicationMarkerV2(identity)}`;
+    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId);
+    if (!reservation) throw new Error("expected ownerless CI-failure reservation");
+    repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      true,
+      sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PENDING", running: true })),
+      { reviewConfigId: "a".repeat(64), policyDigest: "e".repeat(64) },
+    );
+
+    expect(
+      repositories.fencePublicationV2({
+        intentId: action.intentId,
+        actionId: action.actionId,
+        identityDigest: action.identityDigest,
+        actionKey: publicationActionKeyV2(identity),
+        bodyDigest: publicationBodyDigestV2(body),
+        claimToken: reservation.claimToken,
+        target: "formal_review",
+      }),
+    ).toBeTrue();
   } finally {
     database.close();
   }

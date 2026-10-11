@@ -7,7 +7,7 @@ import type { CommandRunner, GitHubUserCredential } from "../github-user/types.j
 import { policyReviewConfigId } from "./policy-identity.js";
 import { manualGitHubReviewIntent } from "../ingress/github.js";
 import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
-import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
+import { ciAuthorizationFingerprint, ciProofPassed, ciStatus, isNeedsHuman } from "../runtime/production-command.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { randomUUID } from "node:crypto";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
@@ -142,7 +142,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                 })()
               : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
           const pullRequest = coherent.pullRequest;
-          const checks = coherent.checks;
+          const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
           if (pullRequest.state !== "OPEN") return undefined;
           if (requiresPassedCi(repository) && !ciProofPassed(repository, checks)) return undefined;
           const status = ciStatus(repository, checks);
@@ -179,7 +179,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             observation.headSha,
             observation.status,
             undefined,
-            false,
+            checks.some((check) => check.running === true),
             resolvedCiFingerprint,
             observation,
           );

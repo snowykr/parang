@@ -645,12 +645,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       observation.reviewRequestAt !== undefined || pending.reviewRequestAt === undefined
         ? observation
         : { ...observation, reviewRequestAt: pending.reviewRequestAt };
-    const revokedJobs =
-      requiresPassedCi(repository) && (effective.status !== "PASSED" || effective.running)
-        ? repositories.runningReviewJobIds(effective.repositoryId, effective.pullRequestNumber, effective.headSha)
-        : [];
+    let cancelledClaims: ReturnType<typeof processCiObservation>["cancelledClaims"] = [];
     if (effective.status === "CANCELLED") {
-      if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
+      if (requiresPassedCi(repository)) cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
       else
         repositories.recordCiSnapshot(
           effective.repositoryId,
@@ -677,8 +674,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           undefined,
           effective,
         );
-    } else processCiObservation(repositories, effective);
-    for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
+    } else cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
+    for (const claim of cancelledClaims) runtime.abortReviewJob?.(claim.jobId, "CI is no longer valid for this head");
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
   };
   const refreshPendingCi = async (refreshedExactHeads = new Set<string>()): Promise<void> => {
@@ -1186,7 +1183,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     pullRequestNumber: refreshed.pullRequestNumber,
                     headSha: refreshed.headSha,
                     baseSha: refreshed.baseSha ?? "",
-                    reviewConfigId: refreshed.reviewConfigId ?? repository.reviewConfigId ?? "",
+                    ...(refreshed.reviewConfigId === undefined ? {} : { reviewConfigId: refreshed.reviewConfigId }),
                     ...(refreshed.policyDigest === undefined ? {} : { policyDigest: refreshed.policyDigest }),
                     requestAuthority: "assignment",
                     requestEpoch: revalidated.requestEpoch,
@@ -1198,7 +1195,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     projectionDigest: refreshed.projectionDigest ?? "",
                     ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
                   });
-                  if (outcome.outcome !== "unchanged")
+                  if (outcome.outcome !== "unchanged" && outcome.outcome !== "stale")
                     for (const jobId of runningAutomatic) runtime.abortReviewJob?.(jobId, "PR description changed");
                   repositories.appendAudit(
                     refreshed.repositoryId,
@@ -1235,16 +1232,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   observation.reviewRequestAt !== undefined || requestAt === undefined
                     ? observation
                     : { ...observation, reviewRequestAt: requestAt };
-                const revokedJobs =
-                  requiresPassedCi(repository) && (effective.status !== "PASSED" || effective.running)
-                    ? repositories.runningReviewJobIds(
-                        effective.repositoryId,
-                        effective.pullRequestNumber,
-                        effective.headSha,
-                      )
-                    : [];
+                let cancelledClaims: ReturnType<typeof processCiObservation>["cancelledClaims"] = [];
                 if (effective.status === "CANCELLED") {
-                  if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
+                  if (requiresPassedCi(repository))
+                    cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
                   else
                     repositories.recordCiSnapshot(
                       effective.repositoryId,
@@ -1269,8 +1260,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       undefined,
                       effective,
                     );
-                } else processCiObservation(repositories, effective);
-                for (const jobId of revokedJobs) runtime.abortReviewJob?.(jobId, "CI is no longer valid for this head");
+                } else cancelledClaims = processCiObservation(repositories, effective).cancelledClaims;
+                for (const claim of cancelledClaims)
+                  runtime.abortReviewJob?.(claim.jobId, "CI is no longer valid for this head");
                 repositories.appendAudit(
                   effective.repositoryId,
                   "ci.refreshed",
@@ -1396,7 +1388,11 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                           undefined,
                           effective,
                         );
-                    } else processCiObservation(repositories, effective);
+                    } else {
+                      const result = processCiObservation(repositories, effective);
+                      for (const claim of result.cancelledClaims)
+                        runtime.abortReviewJob?.(claim.jobId, "CI is no longer valid for this head");
+                    }
                   })
                   .catch((error) => {
                     if (!state.stopped) runtime.diagnose?.({ component: "webhook", error });

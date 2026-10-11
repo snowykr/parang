@@ -27,6 +27,7 @@ import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
 function startDaemonLifecycle(
@@ -1162,6 +1163,853 @@ test("daemon runs at most three reviews concurrently and starts queued work as a
 const reviewIdentity = reviewJobIdentity(baseSha, repository.reviewConfigId);
 const dispatchPassedReview = (repositories: Repositories) =>
   createProductionPassedReviewDispatcher(repositories, "p".repeat(64));
+
+test("stale negative CI evidence cannot insert a description or alter a current-policy running job", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const captured = { ...repository, reviewConfigId: "a".repeat(64), policyDigest: "1".repeat(64) };
+    const current = { ...captured, reviewConfigId: "b".repeat(64), policyDigest: "2".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(captured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: captured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    repositories.upsertRepository(current);
+    const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
+    const currentJob = repositories.recordCiAndEnqueue(captured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: current.reviewConfigId,
+      policyDigest: current.policyDigest,
+      requestEpoch,
+      observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+      projectionDigest: currentDescription.projection.projectionDigest,
+    });
+    if (!currentJob) throw new Error("expected a current-policy job");
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
+    const currentJobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(currentJob.id);
+    const staleDescription = createDescriptionObservationV1({ title: "Stale", body: "Captured policy A" });
+    const staleObservation = {
+      repositoryId: captured.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "FAILED" as const,
+      running: true,
+      sourceUrl: "https://ci.example/stale-run",
+      baseSha,
+      reviewConfigId: captured.reviewConfigId,
+      policyDigest: captured.policyDigest,
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "e".repeat(64),
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: captured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+      }),
+      observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+      projectionDigest: staleDescription.projection.projectionDigest,
+      intentProjection: staleDescription.projection,
+    };
+
+    expect(processCiObservation(repositories, staleObservation).job).toBeNull();
+    expect(
+      database.sqlite
+        .query(
+          "SELECT status, running, source_url, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({
+      status: "FAILED",
+      running: 1,
+      source_url: "https://ci.example/stale-run",
+      authorization_fingerprint: "e".repeat(64),
+      review_config_id: captured.reviewConfigId,
+      policy_digest: captured.policyDigest,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(currentJob.id)).toEqual(
+      currentJobBefore,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("CI policy digests remain opaque while base and review-config identities stay validated", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const opaquePolicyDigest = "controller-policy:release/v2";
+    const configured = { ...repository };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const description = createDescriptionObservationV1({ title: "Opaque", body: "Policy digest" });
+    const observation = {
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
+      baseSha,
+      reviewConfigId: configured.reviewConfigId,
+      policyDigest: opaquePolicyDigest,
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "e".repeat(64),
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+      }),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    };
+    expect(processCiObservation(repositories, observation).job).toMatchObject({
+      state: "QUEUED",
+      policyDigest: opaquePolicyDigest,
+    });
+
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-25T00:00:00.000Z",
+    });
+    expect(
+      () =>
+        processCiObservation(repositories, {
+          repositoryId: configured.id,
+          pullRequestNumber: 8,
+          headSha,
+          status: "PASSED",
+          baseSha: "invalid-base",
+          reviewConfigId: "invalid-config",
+        }).job,
+    ).toThrow(TypeError);
+    expect(
+      database.sqlite
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM ci_snapshots WHERE pull_request_number = 8")
+        .get(),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test("periodic CI policy rotation at the storage boundary does not abort a fresh claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const captured = {
+      ...repository,
+      reviewConfigId: "a".repeat(64),
+      policyDigest: "1".repeat(64),
+      requirePassedCi: true,
+    };
+    const current = { ...captured, reviewConfigId: "b".repeat(64), policyDigest: "2".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(captured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
+    const staleDescription = createDescriptionObservationV1({ title: "Stale", body: "Captured policy A" });
+    const aborts: string[] = [];
+    let currentJobId: string | undefined;
+    const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
+    let rotated = false;
+    repositories.recordCiObservationWithAuthority = (input) => {
+      if (!rotated) {
+        rotated = true;
+        repositories.upsertRepository(current);
+        const currentJob = repositories.recordCiAndEnqueue(current.id, 7, headSha, "PASSED", undefined, {
+          baseSha,
+          reviewConfigId: current.reviewConfigId,
+          policyDigest: current.policyDigest,
+          requestEpoch,
+          observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+          projectionDigest: currentDescription.projection.projectionDigest,
+        });
+        if (!currentJob) throw new Error("expected a current-policy job");
+        currentJobId = currentJob.id;
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
+      }
+      return recordCiObservation(input);
+    };
+    const stop = startControlPlaneLifecycle(repositories, {
+      discoverOpenPullRequests: async () => [
+        {
+          repositoryId: captured.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PENDING" as const,
+          reviewRequestAt: requestEpoch,
+        },
+      ],
+      refreshCi: async () => ({
+        repositoryId: captured.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "FAILED" as const,
+        running: true,
+        sourceUrl: "https://ci.example/stale-failure",
+        baseSha,
+        reviewConfigId: captured.reviewConfigId,
+        policyDigest: captured.policyDigest,
+        reviewRequestAt: requestEpoch,
+        ciFingerprint: "e".repeat(64),
+        snapshotKey: makeDescriptionSnapshotKey({
+          repositoryId: captured.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+        }),
+        observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+        projectionDigest: staleDescription.projection.projectionDigest,
+        intentProjection: staleDescription.projection,
+      }),
+      abortReviewJob: (jobId: string) => aborts.push(jobId),
+      reconciliationIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await stop();
+
+    if (!currentJobId) throw new Error("the periodic observation did not cross the storage boundary");
+    expect(aborts).toEqual([]);
+    expect(
+      database.sqlite
+        .query("SELECT status, running, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
+        .get(),
+    ).toEqual({
+      status: "FAILED",
+      running: 1,
+      review_config_id: captured.reviewConfigId,
+      policy_digest: captured.policyDigest,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite
+        .query<{ state: string; policy_digest: string }, []>(
+          "SELECT state, policy_digest FROM review_jobs ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({ state: "RUNNING", policy_digest: current.policyDigest });
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(currentJobId)).toEqual({
+      state: "RUNNING",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("atomic CI admission rejects a descriptor outside its observed identity without writes", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, policyDigest: "1".repeat(64) };
+    repositories.upsertRepository(configured);
+    const description = createDescriptionObservationV1({ title: "Current", body: "Exact CI source" });
+    const snapshot = {
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    };
+    const input = {
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
+      identity: {
+        baseSha,
+        reviewConfigId: configured.reviewConfigId,
+        policyDigest: configured.policyDigest,
+        observedDescriptionDigest: snapshot.observedDescriptionDigest,
+        projectionDigest: snapshot.projectionDigest,
+      },
+      observationPolicy: configured,
+    };
+    for (const mismatch of [
+      { repositoryId: "another-repository" },
+      { pullRequestNumber: 8 },
+      { headSha: "f".repeat(40) },
+      { baseSha: "f".repeat(40) },
+      { observedDescriptionDigest: "f".repeat(64) },
+      { projectionDigest: "f".repeat(64) },
+    ]) {
+      expect(() =>
+        repositories.recordCiObservationWithAuthority({
+          ...input,
+          descriptionSnapshot: { ...snapshot, ...mismatch },
+        }),
+      ).toThrow(TypeError);
+    }
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_description_snapshots").get()).toEqual({
+      count: 0,
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test("current negative CI aborts only the claim committed cancelled by its observation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const configured = { ...repository, requirePassedCi: true, policyDigest: "1".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(configured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const description = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
+    const job = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: configured.reviewConfigId,
+      policyDigest: configured.policyDigest,
+      requestEpoch,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("expected a current-policy job");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("expected a running review claim");
+    const aborts: string[] = [];
+    const stop = startControlPlaneLifecycle(repositories, {
+      discoverOpenPullRequests: async () => [
+        {
+          repositoryId: configured.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "PENDING" as const,
+          reviewRequestAt: requestEpoch,
+        },
+      ],
+      refreshCi: async () => ({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "FAILED" as const,
+        running: true,
+        baseSha,
+        reviewConfigId: configured.reviewConfigId,
+        policyDigest: configured.policyDigest,
+        reviewRequestAt: requestEpoch,
+      }),
+      abortReviewJob: (jobId: string) => {
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(jobId)).toEqual({
+          state: "CANCELLED",
+        });
+        aborts.push(jobId);
+      },
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      reconciliationIntervalMs: 60_000,
+      reviewPollIntervalMs: 60_000,
+    });
+    await stop.startupReady;
+    await stop();
+
+    expect(aborts).toEqual([claimed.id]);
+    expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({
+      state: "CANCELLED",
+      claim_token: null,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("PR webhook CI policy rotation at the storage boundary does not abort a fresh claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const captured = {
+      ...repository,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      useWebhook: true,
+      requirePassedCi: true,
+      reviewConfigId: "a".repeat(64),
+      policyDigest: "1".repeat(64),
+    };
+    const current = { ...captured, reviewConfigId: "b".repeat(64), policyDigest: "2".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(captured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: captured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
+    const staleDescription = createDescriptionObservationV1({ title: "Stale", body: "Captured policy A" });
+    const aborts: string[] = [];
+    let currentJobId: string | undefined;
+    const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
+    let rotated = false;
+    repositories.recordCiObservationWithAuthority = (input) => {
+      if (!rotated) {
+        rotated = true;
+        repositories.upsertRepository(current);
+        const currentJob = repositories.recordCiAndEnqueue(captured.id, 7, headSha, "PASSED", undefined, {
+          baseSha,
+          reviewConfigId: current.reviewConfigId,
+          policyDigest: current.policyDigest,
+          requestEpoch,
+          observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+          projectionDigest: currentDescription.projection.projectionDigest,
+        });
+        if (!currentJob) throw new Error("expected a current-policy job");
+        currentJobId = currentJob.id;
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
+      }
+      return recordCiObservation(input);
+    };
+    const webhook = {
+      deliveryId: "policy-rotation-before-ci-authority",
+      event: "pull_request" as const,
+      payload: {
+        action: "synchronize",
+        number: 7,
+        repository: { full_name: captured.externalId },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+      },
+    };
+
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [captured] },
+      {
+        isReviewRequested: async () => true,
+        refreshCi: async () => ({
+          repositoryId: captured.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "FAILED" as const,
+          running: true,
+          sourceUrl: "https://ci.example/stale-webhook-failure",
+          baseSha,
+          reviewConfigId: captured.reviewConfigId,
+          policyDigest: captured.policyDigest,
+          reviewRequestAt: requestEpoch,
+          ciFingerprint: "e".repeat(64),
+          snapshotKey: makeDescriptionSnapshotKey({
+            repositoryId: captured.id,
+            pullRequestNumber: 7,
+            headSha,
+            baseSha,
+            observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+          }),
+          observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+          projectionDigest: staleDescription.projection.projectionDigest,
+          intentProjection: staleDescription.projection,
+        }),
+        abortReviewJob: (jobId: string) => aborts.push(jobId),
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      },
+      webhook,
+    );
+
+    if (!currentJobId) throw new Error("the PR webhook observation did not cross the storage boundary");
+    expect(aborts).toEqual([]);
+    expect(
+      database.sqlite
+        .query("SELECT status, running, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
+        .get(),
+    ).toEqual({
+      status: "FAILED",
+      running: 1,
+      review_config_id: captured.reviewConfigId,
+      policy_digest: captured.policyDigest,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite.query("SELECT state, policy_digest FROM review_jobs WHERE id = ?").get(currentJobId),
+    ).toEqual({
+      state: "RUNNING",
+      policy_digest: current.policyDigest,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("stale PASSED callback retains captured provenance without admitting stale description identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const captured = { ...repository, reviewConfigId: "a".repeat(64), policyDigest: "1".repeat(64) };
+    const current = { ...captured, reviewConfigId: "b".repeat(64), policyDigest: "2".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(current);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: current.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
+    const currentJob = repositories.recordCiAndEnqueue(current.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: current.reviewConfigId,
+      policyDigest: current.policyDigest,
+      requestEpoch,
+      observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+      projectionDigest: currentDescription.projection.projectionDigest,
+    });
+    if (!currentJob) throw new Error("expected a current-policy job");
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
+    const currentJobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(currentJob.id);
+    const staleDescription = createDescriptionObservationV1({ title: "Stale pass", body: "Captured policy A" });
+    const observation = {
+      repositoryId: captured.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
+      running: true,
+      sourceUrl: "https://ci.example/stale-pass",
+      baseSha,
+      reviewConfigId: captured.reviewConfigId,
+      policyDigest: captured.policyDigest,
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "f".repeat(64),
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: captured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+      }),
+      observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+      projectionDigest: staleDescription.projection.projectionDigest,
+      intentProjection: staleDescription.projection,
+    };
+
+    await createProductionPassedReviewDispatcher(
+      repositories,
+      current.policyDigest,
+    )({
+      ...observation,
+      reviewConfigId: current.reviewConfigId,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT status, running, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1")
+        .get(),
+    ).toEqual({
+      status: "PASSED",
+      running: 1,
+      review_config_id: current.reviewConfigId,
+      policy_digest: captured.policyDigest,
+    });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(currentJob.id)).toEqual(
+      currentJobBefore,
+    );
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    await createProductionPassedReviewDispatcher(repositories, captured.policyDigest)(observation);
+
+    expect(
+      database.sqlite
+        .query(
+          "SELECT status, running, source_url, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({
+      status: "PASSED",
+      running: 1,
+      source_url: "https://ci.example/stale-pass",
+      authorization_fingerprint: "f".repeat(64),
+      review_config_id: captured.reviewConfigId,
+      policy_digest: captured.policyDigest,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(currentJob.id)).toEqual(
+      currentJobBefore,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("edited webhook with an obsolete same-config digest records evidence without cancelling current work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const captured = {
+      ...repository,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      useWebhook: true,
+      requirePassedCi: true,
+      policyDigest: "3".repeat(64),
+    };
+    const current = { ...captured, policyDigest: "4".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(captured);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: captured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const staleDescription = createDescriptionObservationV1({ title: "Edited", body: "Old policy digest" });
+    const currentDescription = createDescriptionObservationV1({ title: "Current", body: "New policy digest" });
+    const aborts: string[] = [];
+    const webhook = {
+      deliveryId: "edited-old-policy-digest",
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: captured.externalId },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
+        sender: { login: "owner" },
+      },
+    };
+    const listActiveReviewJobs = repositories.listActiveReviewJobs.bind(repositories);
+    let currentJobId: string | undefined;
+    let policyChanged = false;
+    repositories.listActiveReviewJobs = (repositoryId, limit) => {
+      if (!policyChanged) {
+        policyChanged = true;
+        repositories.upsertRepository(current);
+        const currentJob = repositories.recordCiAndEnqueue(current.id, 7, headSha, "PASSED", undefined, {
+          baseSha,
+          reviewConfigId: current.reviewConfigId!,
+          policyDigest: current.policyDigest,
+          requestEpoch,
+          observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+          projectionDigest: currentDescription.projection.projectionDigest,
+        });
+        if (!currentJob) throw new Error("expected a current-policy job");
+        currentJobId = currentJob.id;
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
+      }
+      return listActiveReviewJobs(repositoryId, limit);
+    };
+
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [captured] },
+      {
+        isReviewRequested: async () => ({ requested: true, requestEpoch }),
+        refreshCi: async () => {
+          return {
+            repositoryId: captured.id,
+            pullRequestNumber: 7,
+            headSha,
+            baseSha,
+            reviewConfigId: captured.reviewConfigId,
+            policyDigest: captured.policyDigest,
+            status: "PASSED" as const,
+            running: true,
+            sourceUrl: "https://ci.example/old-policy-edit",
+            ciFingerprint: "f".repeat(64),
+            observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+            projectionDigest: staleDescription.projection.projectionDigest,
+            intentProjection: staleDescription.projection,
+          };
+        },
+        abortReviewJob: (jobId: string) => aborts.push(jobId),
+        executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+      },
+      webhook,
+    );
+
+    if (!currentJobId) throw new Error("the edit callback did not reach current-job reconciliation");
+    expect(aborts).toEqual([]);
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT status, running, source_url, authorization_fingerprint, review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({
+      status: "PASSED",
+      running: 1,
+      source_url: "https://ci.example/old-policy-edit",
+      authorization_fingerprint: "f".repeat(64),
+      review_config_id: captured.reviewConfigId,
+      policy_digest: captured.policyDigest,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT state, policy_digest, observed_description_digest FROM review_jobs ORDER BY rowid DESC LIMIT 1")
+        .get(),
+    ).toEqual({
+      state: "RUNNING",
+      policy_digest: current.policyDigest,
+      observed_description_digest: currentDescription.observedDescriptionDigest,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("edited webhook preserves missing source policy fields and cannot cancel current-policy work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const captured = {
+      ...repository,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      useWebhook: true,
+      requirePassedCi: true,
+      reviewConfigId: "a".repeat(64),
+      policyDigest: "1".repeat(64),
+    };
+    const current = { ...captured, reviewConfigId: "b".repeat(64), policyDigest: "2".repeat(64) };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(current);
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: captured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+    });
+    const currentDescription = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
+    const staleDescription = createDescriptionObservationV1({ title: "Stale edit", body: "Unattributed source" });
+    const currentJob = repositories.recordCiAndEnqueue(captured.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: current.reviewConfigId,
+      policyDigest: current.policyDigest,
+      requestEpoch,
+      observedDescriptionDigest: currentDescription.observedDescriptionDigest,
+      projectionDigest: currentDescription.projection.projectionDigest,
+    });
+    if (!currentJob) throw new Error("expected a current-policy job");
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
+    const aborts: string[] = [];
+    let refreshCount = 0;
+    const webhook = (deliveryId: string) => ({
+      deliveryId,
+      event: "pull_request" as const,
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: captured.externalId },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha }, title: "ignored", body: "ignored" },
+        sender: { login: "owner" },
+      },
+    });
+    const runtime = {
+      isReviewRequested: async () => ({ requested: true, requestEpoch }),
+      refreshCi: async () => {
+        refreshCount += 1;
+        return {
+          repositoryId: captured.id,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          status: "PASSED" as const,
+          running: true,
+          sourceUrl: `https://ci.example/unattributed-edit-${refreshCount}`,
+          ...(refreshCount === 1 ? {} : { policyDigest: "3".repeat(64) }),
+          ciFingerprint: "f".repeat(64),
+          observedDescriptionDigest: staleDescription.observedDescriptionDigest,
+          projectionDigest: staleDescription.projection.projectionDigest,
+          intentProjection: staleDescription.projection,
+        };
+      },
+      abortReviewJob: (jobId: string) => aborts.push(jobId),
+      executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
+    };
+
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [captured] },
+      runtime,
+      webhook("missing-source-policy"),
+    );
+    await dispatchDaemonWebhook(
+      repositories,
+      { providers: {}, repositories: [captured] },
+      runtime,
+      webhook("missing-config-old-digest"),
+    );
+
+    expect(refreshCount).toBe(2);
+    expect(aborts).toEqual([]);
+    expect(
+      database.sqlite
+        .query("SELECT review_config_id, policy_digest FROM ci_snapshots ORDER BY rowid DESC LIMIT 2")
+        .all(),
+    ).toEqual([
+      { review_config_id: null, policy_digest: "3".repeat(64) },
+      { review_config_id: null, policy_digest: null },
+    ]);
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_description_snapshots WHERE observed_description_digest = ?")
+        .get(staleDescription.observedDescriptionDigest),
+    ).toEqual({ count: 0 });
+    expect(
+      database.sqlite.query("SELECT state, policy_digest FROM review_jobs WHERE id = ?").get(currentJob.id),
+    ).toEqual({
+      state: "RUNNING",
+      policy_digest: current.policyDigest,
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("webhook events are ignored for the default polling-only repository", async () => {
   const database = new ParangDatabase(":memory:");
   try {
