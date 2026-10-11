@@ -477,6 +477,7 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).toMatchObject({
       kind: "QUEUED",
       gate: { kind: "NONE" },
+      ciBypass: true,
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).not.toHaveProperty("ciObservation");
   } finally {
@@ -644,6 +645,367 @@ test("manual deferred publication retains exact-head CI evidence without imposin
         ciObservation: { status, running: false, requirePassedCi: false },
       });
     }
+  } finally {
+    database.close();
+  }
+});
+
+test("ownerless pending automatic publications retain only fresh exact-head CI and current-policy evidence", () => {
+  const cases: readonly {
+    readonly name: string;
+    readonly status?: "PASSED" | "FAILED" | "CANCELLED" | "PENDING";
+    readonly running?: boolean;
+    readonly reviewConfigId?: string;
+    readonly policyDigest?: string;
+    readonly wrongHead?: boolean;
+    readonly nearbyManual?: boolean;
+    readonly expected?: {
+      readonly status: "PASSED" | "FAILED" | "CANCELLED" | "PENDING";
+      readonly running: boolean;
+      readonly requirePassedCi: boolean;
+      readonly policyCurrent: boolean;
+    };
+  }[] = [
+    {
+      name: "running CI",
+      status: "PENDING",
+      running: true,
+      expected: { status: "PENDING", running: true, requirePassedCi: true, policyCurrent: true },
+    },
+    {
+      name: "required failed CI",
+      status: "FAILED",
+      running: false,
+      expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    },
+    {
+      name: "required cancelled CI",
+      status: "CANCELLED",
+      running: false,
+      expected: { status: "CANCELLED", running: false, requirePassedCi: true, policyCurrent: true },
+    },
+    {
+      name: "stale-policy passed CI",
+      status: "PASSED",
+      running: false,
+      reviewConfigId: "1".repeat(64),
+      policyDigest: "2".repeat(64),
+      expected: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: false },
+    },
+    {
+      name: "stale-policy pending CI",
+      status: "PENDING",
+      running: false,
+      reviewConfigId: "1".repeat(64),
+      policyDigest: "2".repeat(64),
+      expected: { status: "PENDING", running: false, requirePassedCi: true, policyCurrent: false },
+    },
+    { name: "missing CI" },
+    {
+      name: "ownerless action does not inherit a nearby manual bypass",
+      status: "FAILED",
+      running: false,
+      nearbyManual: true,
+      expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    },
+    { name: "latest CI is for another head", status: "PASSED", wrongHead: true },
+    {
+      name: "fresh passed CI",
+      status: "PASSED",
+      running: false,
+      expected: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true },
+    },
+  ] as const;
+
+  for (const [index, scenario] of cases.entries()) {
+    const { database, repositories } = fixture();
+    try {
+      const pullRequestNumber = 614 + index;
+      const sha = head(String(index + 1));
+      const claimed =
+        scenario.name === "missing CI"
+          ? undefined
+          : queueAutomaticClaim(database, repositories, pullRequestNumber, sha).claimed;
+      if (claimed && (!claimed.evidenceEpoch || !claimed.requestEpoch || !claimed.ciFingerprint))
+        throw new Error("expected exact automatic claim identity");
+      const publication = {
+        ...publicationIdentity(pullRequestNumber, sha, String(index + 1)),
+        ...(claimed === undefined
+          ? {}
+          : {
+              evidenceEpoch: claimed.evidenceEpoch!,
+              requestEpoch: claimed.requestEpoch!,
+              ciFingerprint: claimed.ciFingerprint!,
+            }),
+        descriptionSnapshotKey: makeDescriptionSnapshotKey({
+          repositoryId: repository.id,
+          pullRequestNumber,
+          headSha: sha,
+          baseSha,
+          observedDescriptionDigest: identity.observedDescriptionDigest,
+        }),
+      };
+      const intent = materialize(repositories, publication, `ownerless automatic publication ${pullRequestNumber}`);
+      expect(
+        database.sqlite
+          .query<{ owner_job_id: string | null; owner_job_epoch: string | null }, [string]>(
+            "SELECT owner_job_id, owner_job_epoch FROM action_reservations WHERE id = ?",
+          )
+          .get(intent.action.actionId),
+      ).toEqual({ owner_job_id: null, owner_job_epoch: null });
+
+      repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      if (scenario.name !== "missing CI") {
+        if (scenario.status === undefined) throw new Error("expected a CI status");
+        if (scenario.nearbyManual) {
+          const manualSnapshotId = repositories.recordCiSnapshot(
+            repository.id,
+            pullRequestNumber,
+            sha,
+            "PASSED",
+            undefined,
+            false,
+            undefined,
+            { reviewConfigId, policyDigest: "f".repeat(64) },
+          );
+          const nearbyManual = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            pullRequestNumber,
+            sha,
+            { ...identity, policyDigest: "f".repeat(64) },
+            manualSnapshotId,
+            true,
+            0,
+            "manual",
+          );
+          if (!nearbyManual) throw new Error("expected a nearby manual queue");
+        }
+        repositories.recordCiSnapshot(
+          repository.id,
+          pullRequestNumber,
+          scenario.wrongHead ? head("f") : sha,
+          scenario.status,
+          undefined,
+          scenario.running ?? false,
+          undefined,
+          {
+            reviewConfigId: scenario.reviewConfigId ?? reviewConfigId,
+            policyDigest: scenario.policyDigest ?? "f".repeat(64),
+          },
+        );
+      }
+
+      const projected = cards(repositories).filter((candidate) => candidate.pullRequestNumber === pullRequestNumber);
+      expect(projected).toHaveLength(1);
+      const card = projected[0];
+      expect(card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        gate: { kind: "NONE" },
+        publicationState: "PENDING",
+        headSha: sha,
+      });
+      expect(card).not.toHaveProperty("ciBypass");
+      if (scenario.expected) expect(card).toMatchObject({ ciObservation: scenario.expected });
+      else expect(card).not.toHaveProperty("ciObservation");
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("pending publication changes follow exact-head CI boundaries without polling churn", async () => {
+  const { database, repositories } = fixture();
+  try {
+    const pullRequestNumber = 626;
+    const sha = head("9");
+    const { claimed } = queueAutomaticClaim(database, repositories, pullRequestNumber, sha);
+    if (!claimed.evidenceEpoch || !claimed.requestEpoch || !claimed.ciFingerprint)
+      throw new Error("expected exact automatic identity");
+    materialize(
+      repositories,
+      {
+        ...publicationIdentity(pullRequestNumber, sha, "9"),
+        evidenceEpoch: claimed.evidenceEpoch,
+        requestEpoch: claimed.requestEpoch,
+        ciFingerprint: claimed.ciFingerprint,
+      },
+      "pending publication timestamps",
+    );
+    repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
+    const initial = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
+    await Bun.sleep(5);
+    const snapshotId = repositories.recordCiSnapshot(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      "FAILED",
+      undefined,
+      false,
+      undefined,
+      {
+        reviewConfigId,
+        policyDigest: "f".repeat(64),
+      },
+    );
+    const observation = database.sqlite
+      .query<{ observed_at: string }, [string]>("SELECT observed_at FROM ci_snapshots WHERE id = ?")
+      .get(snapshotId);
+    if (!observation) throw new Error("expected changed CI observation");
+    const changed = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
+    expect(changed?.updatedAt).toBe(observation.observed_at);
+    expect(changed?.updatedAt).not.toBe(initial?.updatedAt);
+    await Bun.sleep(5);
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "FAILED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest: "f".repeat(64),
+    });
+    expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)?.updatedAt).toBe(
+      changed?.updatedAt,
+    );
+    await Bun.sleep(5);
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, head("a"), "PASSED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest: "f".repeat(64),
+    });
+    const wrongHead = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
+    expect(wrongHead).not.toHaveProperty("ciObservation");
+    expect(wrongHead?.updatedAt).toBe(initial?.updatedAt);
+  } finally {
+    database.close();
+  }
+});
+
+test("only an exact owner binding retains pending manual CI bypass apart from deferred CI wait", async () => {
+  const { database, repositories } = fixture();
+  try {
+    repositories.upsertRepository({ ...repository, requirePassedCi: true, policyDigest: "f".repeat(64) });
+    const pullRequestNumber = 624;
+    const sha = head("8");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha: sha,
+      source: "poll",
+    });
+    const snapshotId = repositories.recordCiSnapshot(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      {
+        reviewConfigId,
+        policyDigest: "f".repeat(64),
+      },
+    );
+    database.sqlite
+      .query(
+        "INSERT INTO review_description_snapshots (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, '{}', ?)",
+      )
+      .run(
+        repository.id,
+        pullRequestNumber,
+        sha,
+        baseSha,
+        identity.observedDescriptionDigest,
+        identity.projectionDigest,
+        new Date().toISOString(),
+      );
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      { ...identity, policyDigest: "f".repeat(64) },
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken || !claimed.evidenceEpoch || !claimed.ciFingerprint)
+      throw new Error("expected an exact manual claim");
+    const publication = {
+      ...publicationIdentity(pullRequestNumber, sha, "8"),
+      evidenceEpoch: claimed.evidenceEpoch,
+      ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+      ciFingerprint: claimed.ciFingerprint,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: sha,
+        baseSha,
+        observedDescriptionDigest: identity.observedDescriptionDigest,
+      }),
+    };
+    const intent = materialize(repositories, publication, "pending manual publication");
+    const reservation = repositories.reservePublicationIntentV2(intent.action.intentId, intent.action.actionId, {
+      jobId: queued.id,
+      jobEpoch: claimed.evidenceEpoch,
+      jobClaimToken: claimed.claimToken,
+    });
+    if (!reservation) throw new Error("expected exact manual publication ownership");
+    expect(
+      database.sqlite
+        .query<{ owner_job_id: string | null; owner_job_epoch: string | null }, [string]>(
+          "SELECT owner_job_id, owner_job_epoch FROM action_reservations WHERE id = ?",
+        )
+        .get(intent.action.actionId),
+    ).toEqual({ owner_job_id: queued.id, owner_job_epoch: claimed.evidenceEpoch });
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "PENDING", undefined, true, undefined, {
+      reviewConfigId,
+      policyDigest: "f".repeat(64),
+    });
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferReviewJob(queued.id, claimed.claimToken, completion("ci_running"), retryNotBefore),
+    ).toBeTrue();
+    repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
+
+    const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber);
+    expect(card).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "NONE" },
+      publicationState: "PENDING",
+      ciBypass: true,
+    });
+    expect(card).not.toHaveProperty("ciObservation");
+
+    await Bun.sleep(5);
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "FAILED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest: "f".repeat(64),
+    });
+    expect(cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber)?.updatedAt).toBe(
+      card?.updatedAt,
+    );
+
+    const replacement = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      {
+        ...identity,
+        policyDigest: "f".repeat(64),
+        requestEpoch: new Date(Date.now() + 1).toISOString(),
+      },
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(replacement?.id).toBe(queued.id);
+    expect(replacement?.evidenceEpoch).not.toBe(claimed.evidenceEpoch);
+    const mismatched = cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber);
+    expect(mismatched).toMatchObject({
+      kind: "QUEUED",
+      publicationState: "PENDING",
+      ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    });
+    expect(mismatched).not.toHaveProperty("ciBypass");
   } finally {
     database.close();
   }

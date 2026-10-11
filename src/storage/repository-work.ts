@@ -307,6 +307,9 @@ type DashboardPublicationRow = {
   owner: string;
   name: string;
   github_host: string | null;
+  current_review_config_id: string | null;
+  current_policy_digest: string | null;
+  current_require_passed_ci: number;
 };
 
 function ciAllowsReview(
@@ -2991,7 +2994,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       CASE WHEN actions.state = 'CONFIRMED' THEN actions.confirmed_at
         WHEN actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING') THEN actions.post_fenced_at
         ELSE intents.updated_at END AS changed_at,
-      repositories.owner, repositories.name, repositories.github_host
+      repositories.owner, repositories.name, repositories.github_host,
+      repositories.review_config_id AS current_review_config_id,
+      repositories.policy_digest AS current_policy_digest,
+      repositories.require_passed_ci AS current_require_passed_ci
       FROM review_publication_intents AS intents
       JOIN action_reservations AS actions ON actions.publication_intent_id = intents.id AND actions.identity_digest = intents.identity_digest
       JOIN repositories ON repositories.id = intents.repository_id
@@ -3100,15 +3106,28 @@ export class RepositoryWork extends RepositoryLifecycle {
     const currentCiObservationForJob = (
       job: DashboardCardJobRow | undefined,
       ci: DashboardCurrentCiRow | undefined,
+      fallback?: {
+        readonly headSha: string;
+        readonly requirePassedCi: boolean;
+        readonly reviewConfigId: string | null;
+        readonly policyDigest: string | null;
+      },
     ): DashboardQueuedCard["ciObservation"] => {
-      if (job === undefined || ci === undefined || !sameHead(ci.head_sha, job.head_sha)) return undefined;
+      if (fallback !== undefined && job !== undefined && !sameHead(job.head_sha, fallback.headSha)) return undefined;
+      const headSha = job?.head_sha ?? fallback?.headSha;
+      if (headSha === undefined || ci === undefined || !sameHead(ci.head_sha, headSha)) return undefined;
+      const manualBypass = job?.request_authority === "manual";
+      const reviewConfigId = job === undefined ? (fallback?.reviewConfigId ?? null) : job.current_review_config_id;
+      const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
       return {
         status: ci.status,
         running: ci.running === 1,
-        requirePassedCi: job.require_passed_ci === 1 && job.request_authority !== "manual",
-        policyCurrent:
-          job.request_authority === "manual" ||
-          ciPolicyMatchesCurrent(ci, job.current_review_config_id, job.current_policy_digest),
+        requirePassedCi: manualBypass
+          ? false
+          : job === undefined
+            ? fallback?.requirePassedCi === true
+            : job.require_passed_ci === 1,
+        policyCurrent: manualBypass || ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
       };
     };
     const actionFields = (
@@ -3189,6 +3208,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         kind: "QUEUED",
         lane: "Queued",
         gate,
+        ...(job.request_authority === "manual" ? { ciBypass: true } : {}),
         ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: gate.tag,
         copy: gate.copy,
@@ -3379,13 +3399,37 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...identity,
         };
       }
+      const currentOwnerJob =
+        job !== undefined &&
+        publication.job_id === job.id &&
+        job.repository_id === publication.repository_id &&
+        job.pull_request_number === publication.pull_request_number &&
+        publication.owner_job_epoch !== null &&
+        job.evidence_epoch === publication.owner_job_epoch &&
+        publication.evidence_epoch === publication.owner_job_epoch &&
+        sameHead(job.head_sha, publication.head_sha)
+          ? job
+          : undefined;
+      const ci = ciByKey.get(keyOf(publication.repository_id, publication.pull_request_number));
+      const ciObservation =
+        currentOwnerJob?.request_authority === "manual"
+          ? undefined
+          : currentCiObservationForJob(currentOwnerJob, ci, {
+              headSha: publication.head_sha,
+              requirePassedCi: publication.current_require_passed_ci === 1,
+              reviewConfigId: publication.current_review_config_id,
+              policyDigest: publication.current_policy_digest,
+            });
       return {
         kind: "QUEUED",
         lane: "Queued",
         gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ...(currentOwnerJob?.request_authority === "manual" ? { ciBypass: true } : {}),
+        ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: "QUEUED",
         copy: "Queued for review.",
         ...identity,
+        ...changedAt(identity.updatedAt, ciObservation === undefined ? undefined : ci?.changed_at),
       };
     };
     const reviewStateFromVerdict = (verdict: Verdict | undefined | null): CompletedReviewState =>

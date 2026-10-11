@@ -598,6 +598,18 @@ test("dashboard PR cards render four static queued status badges", async () => {
       className: "queued-ci-running",
     },
     {
+      name: "admission card missing CI evidence",
+      item: {
+        kind: "REQUESTED_AWAITING_ADMISSION",
+        lane: "Queued",
+        tag: "CI OBSERVED",
+        copy: "CI observed · awaiting admission.",
+        ciRunning: false,
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
       name: "failed but running current-head CI",
       item: {
         kind: "REQUESTED_AWAITING_ADMISSION",
@@ -669,6 +681,19 @@ test("dashboard PR cards render four static queued status badges", async () => {
         tag: "QUEUED",
         copy: "Queued for review.",
         gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "explicit manual admission bypass",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciBypass: true,
       },
       label: "Ready",
       className: "queued-ready",
@@ -829,8 +854,8 @@ test("dashboard PR cards render four static queued status badges", async () => {
           retryNotBefore: "2999-01-01T00:00:00.000Z",
         },
       },
-      label: "Ready",
-      className: "queued-ready",
+      label: "Review requested",
+      className: "queued-review-requested",
       retryAfter: "2999-01-01T00:00:00.000Z",
     },
     {
@@ -846,8 +871,8 @@ test("dashboard PR cards render four static queued status badges", async () => {
           copy: "Publication retry is deferred.",
         },
       },
-      label: "Ready",
-      className: "queued-ready",
+      label: "Review requested",
+      className: "queued-review-requested",
     },
     {
       name: "declared publication verification gate",
@@ -862,8 +887,8 @@ test("dashboard PR cards render four static queued status badges", async () => {
           copy: "Publication requires reconciliation.",
         },
       },
-      label: "Ready",
-      className: "queued-ready",
+      label: "Review requested",
+      className: "queued-review-requested",
     },
   ];
   expect(new Set(cards.map((cardCase) => cardCase.label))).toEqual(
@@ -2189,7 +2214,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".toggle-switch input:checked::after");
   expect(page).toContain("input.disabled=true");
   expect(page).not.toContain("Promise.all([refreshRepositories(),refresh(true)])");
-  expect(page).toContain("const gate=item.gate;");
+  expect(page).toContain("item.ciBypass===true");
   expect(page).toContain("item.authorLogin");
   expect(page).toContain("'@'+String(item.authorLogin)");
   expect(page).toContain("item.kind==='COMPLETED'&&item.submittedAt");

@@ -656,6 +656,8 @@ export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
   readonly lane: "Queued";
   readonly gate: DashboardQueuedGate;
+  /** Explicit admission bypass for a known manual queue, never inferred from missing CI evidence. */
+  readonly ciBypass?: true;
   /** Latest exact-head CI evidence; eligibility is never inferred from job history. */
   readonly ciObservation?: {
     readonly status: CiStatus;

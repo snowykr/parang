@@ -622,6 +622,7 @@ function jsonInteractionType(body: string): number | undefined {
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
   const policyDigest = gjcReviewPolicyDigest();
+  const configuredRepositoryIds = new Set(config.repositories.map((repository) => repository.id));
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
@@ -632,6 +633,15 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
     });
     repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
     repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview, policyDigest);
+  }
+  for (const repository of repositories.listRepositories()) {
+    if (configuredRepositoryIds.has(repository.id)) continue;
+    repositories.reconcileRepositoryPolicy(
+      repository.id,
+      policyReviewConfigId(repository, config.providers),
+      repository.commentOnSelfReview,
+      policyDigest,
+    );
   }
 }
 

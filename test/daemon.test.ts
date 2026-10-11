@@ -342,6 +342,204 @@ test("normal policy seed projects current CI and repairs missing digest without 
   }
 });
 
+test("empty policy seed repairs DB-only repositories without changing history or operational settings", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const config: ParangConfig = {
+      providers: { github: { apiUrl: "https://api.github.com" } },
+      repositories: [],
+    };
+    const activeSettings = {
+      ...repository,
+      id: "db-only-old-digest",
+      externalId: "acme/old-digest",
+      enabled: true,
+      useWebhook: false,
+      ciSource: "graphql_status_check_rollup" as const,
+      requirePassedCi: true,
+      requiredCiChecks: ["Build"],
+      commentOnSelfReview: false,
+    };
+    const disabledSettings = {
+      ...activeSettings,
+      id: "db-only-null-digest",
+      externalId: "acme/null-digest",
+      enabled: false,
+      useWebhook: true,
+      ciSource: "rest_check_runs" as const,
+      requirePassedCi: false,
+      requiredCiChecks: ["Legacy"],
+      commentOnSelfReview: true,
+    };
+    const activeReviewConfigId = policyReviewConfigId(activeSettings, config.providers);
+    const disabledReviewConfigId = policyReviewConfigId(disabledSettings, config.providers);
+    const digest = gjcReviewPolicyDigest();
+    const oldDigest = "1".repeat(64);
+    repositories.upsertRepository({
+      ...activeSettings,
+      reviewConfigId: activeReviewConfigId,
+      policyDigest: oldDigest,
+    });
+    repositories.upsertRepository({
+      ...disabledSettings,
+      reviewConfigId: disabledReviewConfigId,
+    });
+
+    repositories.upsertReviewRequest({
+      repositoryId: activeSettings.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    const historicalSnapshotId = repositories.recordCiSnapshot(
+      activeSettings.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      { reviewConfigId: activeReviewConfigId, policyDigest: oldDigest },
+    );
+    const description = createDescriptionObservationV1({
+      title: "DB-only policy repair",
+      body: "Keep previous CI and review job identity",
+    });
+    const historicalJob = repositories.recordCiAndEnqueue(activeSettings.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: activeReviewConfigId,
+      policyDigest: oldDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!historicalJob) throw new Error("expected historical DB-only review job");
+    const historicalSnapshotBefore = database.sqlite
+      .query("SELECT * FROM ci_snapshots WHERE id = ?")
+      .get(historicalSnapshotId);
+    const historicalJobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(historicalJob.id);
+
+    seedRepositoryPolicies(config, repositories);
+
+    const repairedRepositories = repositories.listRepositories();
+    expect(repairedRepositories.find(({ id }) => id === activeSettings.id)).toMatchObject({
+      reviewConfigId: activeReviewConfigId,
+      policyDigest: digest,
+      enabled: true,
+      useWebhook: false,
+      ciSource: "graphql_status_check_rollup",
+      requirePassedCi: true,
+      requiredCiChecks: ["Build"],
+      commentOnSelfReview: false,
+    });
+    expect(repairedRepositories.find(({ id }) => id === disabledSettings.id)).toMatchObject({
+      reviewConfigId: disabledReviewConfigId,
+      policyDigest: digest,
+      enabled: false,
+      useWebhook: true,
+      ciSource: "rest_check_runs",
+      requirePassedCi: false,
+      requiredCiChecks: ["Legacy"],
+      commentOnSelfReview: true,
+    });
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(historicalSnapshotId)).toEqual(
+      historicalSnapshotBefore,
+    );
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(historicalJob.id)).toEqual(
+      historicalJobBefore,
+    );
+
+    const repositoryRowsBeforeRepeat = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
+    seedRepositoryPolicies(config, repositories);
+    expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(repositoryRowsBeforeRepeat);
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(historicalSnapshotId)).toEqual(
+      historicalSnapshotBefore,
+    );
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(historicalJob.id)).toEqual(
+      historicalJobBefore,
+    );
+
+    for (const [status, kind] of [
+      ["PASSED", "REQUESTED_AWAITING_ADMISSION"],
+      ["FAILED", "CI_BLOCKED"],
+    ] as const) {
+      repositories.recordCiSnapshot(activeSettings.id, 7, headSha, status, undefined, false, undefined, {
+        reviewConfigId: activeReviewConfigId,
+        policyDigest: digest,
+      });
+      expect(repositories.dashboardStatus().cards).toContainEqual(
+        expect.objectContaining({ repositoryId: activeSettings.id, kind }),
+      );
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("empty policy seed applies DB-only review identity transitions with normal job cancellation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const settings = {
+      ...repository,
+      id: "db-only-policy-transition",
+      externalId: "acme/policy-transition",
+      useWebhook: false,
+      requirePassedCi: true,
+      requiredCiChecks: ["Build"],
+    };
+    const previousProviders: ParangConfig["providers"] = {
+      github: { apiUrl: "https://previous.example" },
+    };
+    const config: ParangConfig = {
+      providers: { github: { apiUrl: "https://current.example" } },
+      repositories: [],
+    };
+    const previousReviewConfigId = policyReviewConfigId(settings, previousProviders);
+    const currentReviewConfigId = policyReviewConfigId(settings, config.providers);
+    expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
+    const digest = gjcReviewPolicyDigest();
+    repositories.upsertRepository({
+      ...settings,
+      reviewConfigId: previousReviewConfigId,
+      policyDigest: digest,
+    });
+    repositories.upsertReviewRequest({ repositoryId: settings.id, pullRequestNumber: 7, headSha, source: "poll" });
+    const description = createDescriptionObservationV1({
+      title: "DB-only identity transition",
+      body: "Cancel work authorized by previous policy identity",
+    });
+    const previousJob = repositories.recordCiAndEnqueue(settings.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: previousReviewConfigId,
+      policyDigest: digest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!previousJob) throw new Error("expected review job under the previous policy identity");
+
+    seedRepositoryPolicies(config, repositories);
+
+    expect(repositories.listRepositories().find(({ id }) => id === settings.id)).toMatchObject({
+      reviewConfigId: currentReviewConfigId,
+      policyDigest: digest,
+      useWebhook: false,
+      ciSource: "rest_check_runs",
+      requirePassedCi: true,
+      requiredCiChecks: ["Build"],
+    });
+    expect(
+      database.sqlite.query("SELECT state, error, completion_code FROM review_jobs WHERE id = ?").get(previousJob.id),
+    ).toEqual({
+      state: "CANCELLED",
+      error: "review_config_changed",
+      completion_code: "review_config_changed",
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("daemon ingress target provider follows repository add, remove, and disabled state", () => {
   const database = new ParangDatabase(":memory:");
   try {

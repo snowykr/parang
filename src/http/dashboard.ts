@@ -567,16 +567,19 @@ function renderTypedCard(item){
       ? {label:'CI in progress',className:'queued-ci-running'}
       : {label:'Review requested',className:'queued-review-requested'};
   }else if(item.kind==='REQUESTED_AWAITING_ADMISSION'){
-    presentation=item.ciRunning===true
-      ? {label:'CI in progress',className:'queued-ci-running'}
-      : {label:'Ready',className:'queued-ready'};
+    if(item.ciRunning===true){
+      presentation={label:'CI in progress',className:'queued-ci-running'};
+    }else if(item.ciRunning!==false||!item.ciStatus){
+      presentation={label:'Review requested',className:'queued-review-requested'};
+    }else{
+      presentation={label:'Ready',className:'queued-ready'};
+    }
   }else if(item.kind==='CI_BLOCKED'){
     presentation={
       label:'CI failed',
       className:'queued-ci-failed',
     };
   }else if(item.kind==='QUEUED'){
-    const gate=item.gate;
     const ciObservation=item.ciObservation;
     if(ciObservation){
       if(ciObservation.running||(ciObservation.policyCurrent===true&&ciObservation.status==='PENDING')){
@@ -588,10 +591,10 @@ function renderTypedCard(item){
       }else{
         presentation={label:'Ready',className:'queued-ready'};
       }
-    }else if(gate.kind==='CI_RUNNING'){
-      presentation={label:'Review requested',className:'queued-review-requested'};
-    }else{
+    }else if(item.ciBypass===true){
       presentation={label:'Ready',className:'queued-ready'};
+    }else{
+      presentation={label:'Review requested',className:'queued-review-requested'};
     }
   }
   const chip=document.createElement('span');
