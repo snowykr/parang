@@ -663,16 +663,20 @@ export async function getPullRequestReviews(run: Run, pr: PullRequestRef): Promi
   );
   if (values.length > REVIEW_AUTHORITY_HISTORY_LIMIT)
     throw new Error("Pull request review history exceeds the supported limit");
-  return values.map((entry) => {
+  return values.flatMap((entry) => {
     const review = object(entry);
-    return {
-      id: number(review.id, "id"),
-      state: string(review.state, "state"),
-      commitId: string(review.commit_id, "commit_id"),
-      login: string(object(review.user).login, "user.login"),
-      submittedAt: string(review.submitted_at, "submitted_at"),
-      ...(typeof review.body === "string" ? { body: review.body } : {}),
-    };
+    const state = string(review.state, "state");
+    if (state.toUpperCase() === "PENDING") return [];
+    return [
+      {
+        id: number(review.id, "id"),
+        state,
+        commitId: string(review.commit_id, "commit_id"),
+        login: string(object(review.user).login, "user.login"),
+        submittedAt: string(review.submitted_at, "submitted_at"),
+        ...(typeof review.body === "string" ? { body: review.body } : {}),
+      },
+    ];
   });
 }
 
