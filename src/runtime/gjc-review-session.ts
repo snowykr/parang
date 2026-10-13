@@ -1,10 +1,13 @@
 import { readFileSync } from "node:fs";
+import { lstat, mkdir, open, unlink } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import type { CommandRunner } from "../github-user/types.js";
 
 export const GJC_REVIEW_PROMPT = readFileSync(new URL("./gjc-review-prompt.txt", import.meta.url), "utf8");
+export const GJC_REVIEW_CRITIC = readFileSync(new URL("./gjc-review-critic.txt", import.meta.url), "utf8");
 export const GJC_REVIEW_PROTOCOL = "gjc-single-turn-v1" as const;
 
 const commentReviewHeadPattern = /^[0-9a-f]{40}$/;
@@ -104,6 +107,7 @@ After all subagents have completed and their results have been synthesized:
 const policyTemplateHead = "0".repeat(40);
 export const GJC_REVIEW_PROMPT_DIGEST = sha256Hex(
   canonicalizeJson({
+    critic: GJC_REVIEW_CRITIC,
     formal: renderGjcReviewPrompt(),
     comment: {
       self_authored: renderGjcReviewPrompt({ headSha: policyTemplateHead, reason: "self_authored" }),
@@ -134,32 +138,52 @@ function processEnvironment(source: Readonly<Record<string, string | undefined>>
 export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise<GjcReviewSessionResult> {
   const command = input.command ?? fileURLToPath(new URL("../../node_modules/.bin/gjc", import.meta.url));
   const prompt = renderGjcReviewPrompt(input.commentReview);
-  const result = await input.runner({
-    command,
-    args: ["--print", "--no-session", "--no-title", "--mpreset", input.preset, `${input.pullRequestUrl}\n${prompt}`],
-    cwd: input.cwd,
-    env: {
-      ...processEnvironment(input.environment),
-      GJC_CODING_AGENT_DIR: input.agentDir,
-      GH_HOST: input.githubHost,
-      GH_TOKEN: input.githubToken,
-      GITHUB_TOKEN: input.githubToken,
-      ...(input.githubHost === "github.com" ? {} : { GH_ENTERPRISE_TOKEN: input.githubToken }),
-    },
-    timeoutMs: null,
-    truncateOutput: true,
-    maxStdoutBytes: 16_384,
-    maxStderrBytes: 65_536,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  });
-  if (result.exitCode !== 0) {
-    const diagnostic = result.stderr
-      .replace(/[\u0000-\u001F\u007F]/g, " ")
-      .trim()
-      .slice(-4_000);
-    throw new Error(
-      `GJC review session exited with code ${result.exitCode}${diagnostic.length === 0 ? "" : `: ${diagnostic}`}`,
-    );
+  // Project agents override bundled roles without changing shared provider state.
+  const configDir = join(input.cwd, ".gjc");
+  const agentsDir = join(configDir, "agents");
+  for (const directory of [configDir, agentsDir]) {
+    try {
+      await mkdir(directory);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+    }
+    if (!(await lstat(directory)).isDirectory())
+      throw new Error("GJC review agent directory must be a real directory, not a symlink");
   }
-  return { stdout: result.stdout, stderr: result.stderr };
+  const criticPath = join(agentsDir, "critic.md");
+  const criticFile = await open(criticPath, "wx", 0o600);
+  try {
+    await criticFile.writeFile(GJC_REVIEW_CRITIC);
+    const result = await input.runner({
+      command,
+      args: ["--print", "--no-session", "--no-title", "--mpreset", input.preset, `${input.pullRequestUrl}\n${prompt}`],
+      cwd: input.cwd,
+      env: {
+        ...processEnvironment(input.environment),
+        GJC_CODING_AGENT_DIR: input.agentDir,
+        GH_HOST: input.githubHost,
+        GH_TOKEN: input.githubToken,
+        GITHUB_TOKEN: input.githubToken,
+        ...(input.githubHost === "github.com" ? {} : { GH_ENTERPRISE_TOKEN: input.githubToken }),
+      },
+      timeoutMs: null,
+      truncateOutput: true,
+      maxStdoutBytes: 16_384,
+      maxStderrBytes: 65_536,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (result.exitCode !== 0) {
+      const diagnostic = result.stderr
+        .replace(/[\u0000-\u001F\u007F]/g, " ")
+        .trim()
+        .slice(-4_000);
+      throw new Error(
+        `GJC review session exited with code ${result.exitCode}${diagnostic.length === 0 ? "" : `: ${diagnostic}`}`,
+      );
+    }
+    return { stdout: result.stdout, stderr: result.stderr };
+  } finally {
+    await criticFile.close();
+    await unlink(criticPath);
+  }
 }

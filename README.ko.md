@@ -61,6 +61,8 @@ flowchart LR
 
 기본 [리뷰 프롬프트](src/runtime/gjc-review-prompt.txt)는 다음 다섯 축을 다룹니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
 
+각 레인은 `critic` 모델 역할을 사용합니다. Parang은 실행 중 일회성 리뷰 체크아웃의 `.gjc/agents/critic.md`에 읽기 전용 [PR 코드 리뷰 critic 계약](src/runtime/gjc-review-critic.txt)을 제공하여, GJC의 기본 계획 검토 계약 대신 프로젝트 에이전트로 로드합니다. 실행 종료 시 해당 파일을 제거하며 공유 모델 인증 상태와 프리셋 매핑은 변경하지 않습니다. 기존 critic 파일이나 심볼릭 링크인 에이전트 디렉터리는 덮어쓰지 않고 실행을 중단합니다. 부모 프롬프트와 critic 계약 모두 리뷰 정책 식별자에 반영됩니다.
+
 | 축 | 확인하는 것 |
 | :--- | :--- |
 | **Intent & Contract** | 변경 의도, 정책, API·데이터 계약 |
