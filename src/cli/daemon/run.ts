@@ -665,20 +665,18 @@ export async function provisionSeededRepositories(
   if (rateLimitGate?.isBlocked()) return;
   for (const repository of repositories.listRepositories()) {
     try {
-      if (repository.useWebhook === true && repository.enabled) {
-        if (repository.webhookState === "enabled" && lifecycle.ensureWebhookEvents)
-          await lifecycle.ensureWebhookEvents(policyRepository(repository));
-        else if (lifecycle.setUseWebhook) await lifecycle.setUseWebhook(repository.id, true);
-      } else if (repository.webhookId !== undefined && lifecycle.setUseWebhook) {
-        // Legacy records are deliberately OFF after migration. Cleanup is
-        // best-effort and never blocks polling/startup.
-        await lifecycle.setUseWebhook(repository.id, false);
-      }
+      const current = repositories.listRepositories().find((candidate) => candidate.id === repository.id);
+      if (current === undefined || lifecycle.ensureWebhookEvents === undefined) continue;
+      if (
+        (current.enabled && current.useWebhook === true) ||
+        current.webhookId !== undefined ||
+        (current.webhookState !== "disabled" && current.webhookState !== "enabled")
+      )
+        await lifecycle.ensureWebhookEvents(policyRepository(current));
     } catch (error) {
       const classified = classifyGhError(error);
       if (classified) {
         rateLimitGate?.recordBlocked(classified.kind, classified.retryAtMs);
-        repositories.failWebhookLifecycle(repository.id, classified.message, repository.useWebhook === true);
         repositories.appendAudit(
           repository.id,
           repository.useWebhook === true ? "webhook.provision_rate_limited" : "webhook.migration_rate_limited",
@@ -687,11 +685,6 @@ export async function provisionSeededRepositories(
         );
         break;
       }
-      repositories.failWebhookLifecycle(
-        repository.id,
-        error instanceof Error ? error.message : String(error),
-        repository.useWebhook === true,
-      );
       repositories.appendAudit(
         repository.id,
         repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed",

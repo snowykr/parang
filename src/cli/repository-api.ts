@@ -285,72 +285,71 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     const result = await requestReview(stopped.pullRequestUrl, stopped);
     return result.retryOutcome ?? "blocked_stale";
   };
-  const ensureWebhookEvents = async (repository: RepositoryConfig): Promise<void> => {
-    const normalized = policy(repository);
-    if (!normalized.enabled || normalized.useWebhook !== true) return;
-    if (createPullRequestWebhook === undefined)
-      throw new ConfigError("GitHub gateway does not support webhook provisioning");
-    const webhook = mutationWebhook();
-    const reconciled = await createPullRequestWebhook(normalized, webhook.url, webhook.secret);
-    options.repositories.completeWebhookLifecycle(normalized.id, true, { id: reconciled.id, url: webhook.url });
+  const webhookOperations = new Map<string, Promise<unknown>>();
+  const enqueueWebhookOperation = <T>(repositoryId: string, operation: () => Promise<T>): Promise<T> => {
+    const previous = webhookOperations.get(repositoryId);
+    const queued = (previous === undefined ? Promise.resolve() : previous.catch(() => undefined)).then(operation);
+    webhookOperations.set(repositoryId, queued);
+    return queued.finally(() => {
+      if (webhookOperations.get(repositoryId) === queued) webhookOperations.delete(repositoryId);
+    });
   };
-  const webhookOperations = new Map<string, Promise<"updated" | "not_found" | "pending">>();
-  const performSetUseWebhook = async (
-    repositoryId: string,
-    useWebhook: boolean,
-  ): Promise<"updated" | "not_found" | "pending"> => {
-    const current = options.repositories.listRepositories().find((candidate) => candidate.id === repositoryId);
-    if (!current) return "not_found";
-    const intent = options.repositories.setUseWebhookIntent(repositoryId, useWebhook);
-    if (intent === "not_found") return intent;
-    if (useWebhook) {
-      try {
-        await ensureWebhookEvents(policy({ ...current, useWebhook: true }));
-        return "updated";
-      } catch (error) {
-        options.repositories.failWebhookLifecycle(
-          repositoryId,
-          error instanceof Error ? error.message : String(error),
-          true,
-        );
-        return "pending";
-      }
-    }
+  const reconcileCurrentWebhookIntent = async (repositoryId: string): Promise<"updated" | "not_found"> => {
+    const current = repositoryById(repositoryId);
+    if (current === undefined) return "not_found";
+    const attemptedIntent = current.useWebhook === true;
+    const removedHook = current.webhookId === undefined ? undefined : { id: current.webhookId };
     try {
+      if (attemptedIntent) {
+        if (!current.enabled) return "updated";
+        if (createPullRequestWebhook === undefined)
+          throw new ConfigError("GitHub gateway does not support webhook provisioning");
+        const webhook = mutationWebhook();
+        const reconciled = await createPullRequestWebhook(policy(current), webhook.url, webhook.secret);
+        options.repositories.completeWebhookLifecycle(repositoryId, true, { id: reconciled.id, url: webhook.url });
+        return "updated";
+      }
       if (current.webhookId !== undefined) {
         if (removePullRequestWebhooks === undefined)
           throw new ConfigError("GitHub gateway does not support webhook removal");
         await removePullRequestWebhooks(policy(current), current.webhookId);
       }
-      options.repositories.completeWebhookLifecycle(repositoryId, false);
-      return "updated";
+      options.repositories.completeWebhookLifecycle(repositoryId, false, removedHook);
     } catch (error) {
-      if (/\b404\b|not found/i.test(error instanceof Error ? error.message : String(error))) {
-        options.repositories.completeWebhookLifecycle(repositoryId, false);
+      if (!attemptedIntent && /\b404\b|not found/i.test(error instanceof Error ? error.message : String(error))) {
+        options.repositories.completeWebhookLifecycle(repositoryId, false, removedHook);
         return "updated";
       }
-      // The desired OFF state is durable and polling remains usable even if
-      // GitHub cleanup is temporarily unavailable.
       options.repositories.failWebhookLifecycle(
         repositoryId,
         error instanceof Error ? error.message : String(error),
-        false,
+        attemptedIntent,
       );
-      return "pending";
+      throw error;
+    }
+    return "updated";
+  };
+  const enqueueWebhookReconciliation = (repositoryId: string) =>
+    enqueueWebhookOperation(repositoryId, () => reconcileCurrentWebhookIntent(repositoryId));
+  const ensureWebhookEvents = async (repository: RepositoryConfig): Promise<void> => {
+    await enqueueWebhookReconciliation(repository.id);
+  };
+  const performSetUseWebhook = async (repositoryId: string): Promise<"updated" | "not_found" | "pending"> => {
+    try {
+      return await reconcileCurrentWebhookIntent(repositoryId);
+    } catch {
+      const latest = repositoryById(repositoryId);
+      if (latest === undefined) return "not_found";
+      return webhookIsPending(latest) ? "pending" : "updated";
     }
   };
   const setUseWebhook = async (
     repositoryId: string,
     useWebhook: boolean,
   ): Promise<"updated" | "not_found" | "pending"> => {
-    const previous = webhookOperations.get(repositoryId);
-    const operation = (previous ?? Promise.resolve()).then(() => performSetUseWebhook(repositoryId, useWebhook));
-    webhookOperations.set(repositoryId, operation);
-    try {
-      return await operation;
-    } finally {
-      if (webhookOperations.get(repositoryId) === operation) webhookOperations.delete(repositoryId);
-    }
+    const intent = options.repositories.setUseWebhookIntent(repositoryId, useWebhook);
+    if (intent === "not_found") return intent;
+    return enqueueWebhookOperation(repositoryId, () => performSetUseWebhook(repositoryId));
   };
   const repositoryById = (id: string): RepositoryInput | undefined =>
     options.repositories.listRepositories().find((repository) => repository.id === id);
@@ -471,32 +470,20 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (patch.useWebhook === true && !parsed.enabled)
         throw new ControlError("USAGE", "a disabled repository cannot have webhooks enabled");
 
-      let webhookOutcome: "updated" | "pending" | undefined;
-      if (patch.enabled === false) options.repositories.removeRepository(id);
-
-      const beforeWrite = repositoryById(id);
-      if (beforeWrite === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
-      options.repositories.upsertRepository({
-        ...beforeWrite,
-        ...parsed,
-        // The old identity must remain in place until reconciliation cancels/requeues stale work.
-        ...(beforeWrite.reviewConfigId === undefined ? {} : { reviewConfigId: beforeWrite.reviewConfigId }),
-        // Webhook intent is changed only by the durable lifecycle below.
-        useWebhook: beforeWrite.useWebhook === true,
-      });
       const reviewConfigId = policyReviewConfigId(parsed, options.config.providers);
-      options.repositories.reconcileRepositoryPolicy(id, reviewConfigId, parsed.commentOnSelfReview);
+      const webhookIntent = patch.enabled === false ? false : patch.useWebhook;
+      if (!options.repositories.applyRepositoryPolicy({ ...current, ...parsed }, reviewConfigId, webhookIntent))
+        throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
 
-      if (patch.enabled === false || Object.hasOwn(patch, "useWebhook")) {
-        const webhookResult = await setUseWebhook(id, patch.enabled === false ? false : patch.useWebhook!);
+      if (webhookIntent !== undefined) {
+        const webhookResult = await enqueueWebhookOperation(id, () => performSetUseWebhook(id));
         if (webhookResult === "not_found") throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
-        if (webhookResult === "pending") webhookOutcome = "pending";
       }
       const updated = repositoryById(id);
       if (updated === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
       return {
         repository: policy(updated),
-        outcome: webhookOutcome === "pending" || webhookIsPending(updated) ? "pending" : "updated",
+        outcome: webhookIsPending(updated) ? "pending" : "updated",
       };
     },
     async add(repository): Promise<void> {
@@ -511,21 +498,30 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         if (preflightRepository === undefined)
           throw new ConfigError("GitHub gateway does not support repository preflight");
         await preflightRepository(normalized, options.expectedLogin);
-        await setUseWebhook(normalized.id, true);
       } catch (error) {
         options.repositories.failWebhookLifecycle(
           normalized.id,
           error instanceof Error ? error.message : String(error),
           true,
         );
+        return;
       }
+      await enqueueWebhookOperation(normalized.id, () => performSetUseWebhook(normalized.id));
     },
     async remove(id): Promise<boolean> {
       const repository = options.repositories.listRepositories().find((candidate) => candidate.id === id);
       if (!repository) return false;
-      const removed = repository.enabled ? options.repositories.removeRepository(id) : true;
-      await setUseWebhook(id, false);
-      return removed || !options.repositories.getEnabledRepository(id);
+      const disabled = { ...repository, enabled: false };
+      if (
+        !options.repositories.applyRepositoryPolicy(
+          disabled,
+          policyReviewConfigId(disabled, options.config.providers),
+          false,
+        )
+      )
+        return false;
+      await enqueueWebhookOperation(id, () => performSetUseWebhook(id));
+      return true;
     },
     list(): readonly RepositoryConfig[] {
       return options.repositories.listRepositories().map(policy);

@@ -35,6 +35,8 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
       WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED'
       WHEN actions.state IN ('POST_FENCED','AMBIGUOUS') THEN 'AMBIGUOUS'
       WHEN actions.state = 'RECONCILING' THEN 'RECONCILING'
+      WHEN actions.state = 'RELEASED' THEN 'RELEASED'
+      WHEN actions.state = 'ABSENT' THEN NULL
       WHEN intents.state = 'DEFERRED' THEN 'DEFERRED'
       ELSE 'PENDING' END
     FROM action_reservations AS actions
@@ -72,6 +74,7 @@ const safeCompletionCodes = new Set([
   "claim_cancelled",
   "completed_publication",
   "controller_lanes_exhausted",
+  "controller_policy_changed",
   "description_changed",
   "gjc_formal_review_submitted",
   "head_changed",
@@ -90,9 +93,11 @@ const safeCompletionCodes = new Set([
   "publication_retry_exhausted",
   "remote_review_verified",
   "request_not_active",
+  "review_config_changed",
   "review_owner_confirmation_required",
   "review_request_removed",
   "review_session_stale",
+  "runtime_failure",
   "runtime_recovery",
   "self_review_unpublishable",
   "superseded_live_job",

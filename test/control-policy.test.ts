@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { ControlError } from "../src/control/protocol.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -43,6 +47,34 @@ function apiFor(
     webhookUrl: "https://parang.example/webhook",
     webhookSecret: "webhook-secret",
   });
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+function reviewGateway(): GhGateway {
+  return {
+    getPullRequest: async () => ({
+      number: 7,
+      headRefOid: "a".repeat(40),
+      baseRefOid: "b".repeat(40),
+      baseRefName: "main",
+      title: "Policy regression",
+      body: "Authenticated fresh observation",
+      authorLogin: "author",
+      requestedReviewers: [],
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
+    }),
+    getPullRequestChecks: async () => [{ name: "Durable CI", bucket: "pass", state: "SUCCESS" }],
+    getPullRequestGraphQlChecks: async () => [{ name: "Durable CI", bucket: "pass", state: "SUCCESS" }],
+  } as unknown as GhGateway;
 }
 
 test("repository onboarding reads canonical GitHub metadata and applies parseRepository defaults", async () => {
@@ -265,7 +297,7 @@ test("seeding preserves durable repository mutations and reconciles identity wit
   }
 });
 
-test("seeding reconciles CLI-only repositories against changed provider policy", () => {
+test("seeding revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -321,7 +353,13 @@ test("seeding reconciles CLI-only repositories against changed provider policy",
           "SELECT review_config_id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED','RUNNING')",
         )
         .all(baseRepository.id),
-    ).toContainEqual({ review_config_id: policyReviewConfigId(persisted, changedConfig.providers) });
+    ).toEqual([]);
+    const api = apiFor(repositories, reviewGateway(), changedConfig);
+    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      reviewConfigId: persisted.reviewConfigId,
+      requestAuthority: "manual",
+    });
   } finally {
     database.close();
   }
@@ -431,6 +469,356 @@ test("queued disable wins over an in-flight webhook provision without restoring 
       ciSource: "graphql_status_check_rollup",
       requiredCiChecks: ["Updated CI"],
       webhookState: "disabled",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+for (const failure of [false, true]) {
+  test(`queued OFF is durable across reopen while reconciliation ${failure ? "fails" : "creates a late hook"}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "parang-policy-intent-"));
+    const path = join(root, "parang.sqlite");
+    const database = new ParangDatabase(path);
+    const started = gate();
+    const response = gate();
+    const networkError = new GhRateLimitedError("secondary", 123_456, "gated reconciliation failure");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...baseRepository, useWebhook: true, webhookState: "enabled" });
+      const hooks = new Set<number>();
+      const gateway = makeGateway();
+      gateway.createPullRequestWebhook = async () => {
+        started.release();
+        await response.promise;
+        if (failure) throw networkError;
+        hooks.add(81);
+        return { id: 81, active: true, url: "https://parang.example/webhook", events: ["pull_request"] };
+      };
+      gateway.removePullRequestWebhooks = async (_repository, id) => {
+        expect(repositories.listRepositories()[0]).toMatchObject({
+          useWebhook: false,
+          webhookId: 81,
+          webhookUrl: "https://parang.example/webhook",
+          webhookState: "cleanup_pending",
+        });
+        hooks.delete(id);
+      };
+      const api = apiFor(repositories, gateway);
+      const reconciliation = api.ensureWebhookEvents!({ ...baseRepository, useWebhook: true });
+      // Attach rejection handling before releasing the failing network call.
+      const observed = reconciliation.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await started.promise;
+      const off = api.update!(baseRepository.id, { useWebhook: false });
+      expect(repositories.listRepositories()[0]?.useWebhook).toBe(false);
+      const reopened = new ParangDatabase(path);
+      try {
+        expect(new Repositories(reopened).listRepositories()[0]?.useWebhook).toBe(false);
+      } finally {
+        reopened.close();
+      }
+      response.release();
+      const error = await observed;
+      if (failure) expect(error).toBe(networkError);
+      else expect(error).toBeUndefined();
+      await off;
+      expect(hooks.size).toBe(0);
+      expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookState: "disabled" });
+      // A rejected reconciliation must not poison the queue, nor may stale ON input replay intent.
+      await api.ensureWebhookEvents!({ ...baseRepository, useWebhook: true });
+      expect(repositories.listRepositories()[0]?.useWebhook).toBe(false);
+    } finally {
+      response.release();
+      database.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`new ON survives an older gated DELETE ${failure ? "failure" : "success"} and remote hooks converge`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "parang-policy-delete-"));
+    const path = join(root, "parang.sqlite");
+    const database = new ParangDatabase(path);
+    const started = gate();
+    const response = gate();
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...baseRepository, useWebhook: true, webhookId: 72, webhookState: "enabled" });
+      const hooks = new Set([72]);
+      let creates = 0;
+      const gateway = makeGateway();
+      gateway.removePullRequestWebhooks = async (_repository, id) => {
+        started.release();
+        await response.promise;
+        if (failure) throw new Error("gated deletion failure");
+        hooks.delete(id);
+      };
+      gateway.createPullRequestWebhook = async () => {
+        creates += 1;
+        expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: true, webhookState: "enabling" });
+        const id = hooks.has(72) ? 72 : 81;
+        hooks.add(id);
+        return { id, active: true, url: "https://parang.example/webhook", events: ["pull_request"] };
+      };
+      const api = apiFor(repositories, gateway);
+      const off = api.update!(baseRepository.id, { useWebhook: false });
+      await started.promise;
+      const on = api.update!(baseRepository.id, { useWebhook: true });
+      expect(repositories.listRepositories()[0]?.useWebhook).toBe(true);
+      expect(creates).toBe(0);
+      const reopened = new ParangDatabase(path);
+      try {
+        expect(new Repositories(reopened).listRepositories()[0]?.useWebhook).toBe(true);
+      } finally {
+        reopened.close();
+      }
+      response.release();
+      await Promise.all([off, on]);
+      const stored = repositories.listRepositories()[0]!;
+      expect(stored).toMatchObject({ useWebhook: true, webhookState: "enabled" });
+      expect(stored.webhookLastError).toBeUndefined();
+      expect(hooks).toEqual(new Set([stored.webhookId!]));
+      expect(creates).toBe(1);
+    } finally {
+      response.release();
+      database.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("ON OFF ON supersession never replays a captured queued OFF", async () => {
+  const database = new ParangDatabase(":memory:");
+  const started = gate();
+  const response = gate();
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(baseRepository);
+    const hooks = new Set<number>();
+    let creates = 0;
+    let deletes = 0;
+    const gateway = makeGateway();
+    gateway.createPullRequestWebhook = async () => {
+      creates += 1;
+      if (creates === 1) {
+        started.release();
+        await response.promise;
+      }
+      hooks.add(81);
+      return { id: 81, active: true, url: "https://parang.example/webhook", events: ["pull_request"] };
+    };
+    gateway.removePullRequestWebhooks = async (_repository, id) => {
+      deletes += 1;
+      hooks.delete(id);
+    };
+    const api = apiFor(repositories, gateway);
+    const first = api.setUseWebhook!(baseRepository.id, true);
+    await started.promise;
+    const second = api.setUseWebhook!(baseRepository.id, false);
+    expect(repositories.listRepositories()[0]?.useWebhook).toBe(false);
+    const third = api.setUseWebhook!(baseRepository.id, true);
+    expect(repositories.listRepositories()[0]?.useWebhook).toBe(true);
+    response.release();
+    await Promise.all([first, second, third]);
+    expect(deletes).toBe(0);
+    expect(hooks).toEqual(new Set([81]));
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: true, webhookState: "enabled" });
+  } finally {
+    response.release();
+    database.close();
+  }
+});
+
+test("add preflight completion cannot replay ON after newer OFF", async () => {
+  const database = new ParangDatabase(":memory:");
+  const started = gate();
+  const response = gate();
+  try {
+    const repositories = new Repositories(database);
+    let creates = 0;
+    const gateway = makeGateway();
+    gateway.preflightRepository = async () => {
+      started.release();
+      await response.promise;
+      return { login: "reviewer", defaultBranch: "main", requiredChecks: ["CI"] };
+    };
+    gateway.createPullRequestWebhook = async () => {
+      creates += 1;
+      return { id: 81, active: true, url: "https://parang.example/webhook", events: ["pull_request"] };
+    };
+    const api = apiFor(repositories, gateway);
+    const adding = api.add({ ...baseRepository, useWebhook: true });
+    await started.promise;
+    await api.update!(baseRepository.id, { useWebhook: false });
+    response.release();
+    await adding;
+    expect(creates).toBe(0);
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookState: "disabled" });
+  } finally {
+    response.release();
+    database.close();
+  }
+});
+
+test("policy A B A cancels queued jobs without replay and fresh authenticated requests re-admit", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const initial = { ...baseRepository, requirePassedCi: false, commentOnSelfReview: true };
+    const identityA = policyReviewConfigId(initial);
+    repositories.upsertRepository({ ...initial, reviewConfigId: identityA });
+    const api = apiFor(repositories, reviewGateway());
+    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
+    const jobs = () =>
+      database.sqlite
+        .query<{ id: string; state: string; review_config_id: string }, []>(
+          "SELECT id, state, review_config_id FROM review_jobs ORDER BY rowid",
+        )
+        .all();
+    const original = jobs()[0]!;
+    await api.update!(baseRepository.id, { commentOnSelfReview: false });
+    const identityB = repositories.listRepositories()[0]!.reviewConfigId;
+    expect(jobs()).toEqual([{ ...original, state: "CANCELLED" }]);
+    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
+    expect(jobs().find((job) => job.review_config_id === identityB)?.state).toBe("QUEUED");
+    await api.update!(baseRepository.id, { commentOnSelfReview: true });
+    const stored = repositories.listRepositories()[0]!;
+    expect(stored.reviewConfigId).toBe(identityA);
+    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored));
+    expect(jobs().every((job) => job.state === "CANCELLED")).toBe(true);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    // Explicit manual authority uses a millisecond request epoch; make this request materially newer.
+    await new Promise<void>((resolve) => setTimeout(resolve, 2));
+    expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ reviewConfigId: identityA, requestAuthority: "manual" });
+  } finally {
+    database.close();
+  }
+});
+
+for (const transition of ["disable", "enable", "ci"] as const) {
+  test(`policy transaction rolls back fields generation jobs metadata and intent on reconcile failure (${transition})`, async () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const enabled = transition !== "enable";
+      const initial = { ...baseRepository, enabled, requirePassedCi: false, useWebhook: enabled };
+      repositories.upsertRepository({
+        ...initial,
+        reviewConfigId: policyReviewConfigId(initial),
+        policyDigest: "e".repeat(64),
+        githubHost: "github.example.com",
+        webhookId: 72,
+        webhookUrl: "https://parang.example/webhook",
+        webhookState: enabled ? "enabled" : "cleanup_pending",
+      });
+      if (enabled) {
+        const snapshot = repositories.recordCiSnapshot(baseRepository.id, 7, "a".repeat(40), "PASSED");
+        expect(
+          repositories.enqueueReviewForPassedHead(
+            baseRepository.id,
+            7,
+            "a".repeat(40),
+            {
+              baseSha: "b".repeat(40),
+              reviewConfigId: policyReviewConfigId(initial),
+            },
+            snapshot,
+            true,
+            0,
+            "manual",
+          ),
+        ).not.toBeNull();
+      }
+      const before = repositories.listRepositories();
+      const jobs = () => database.sqlite.query("SELECT * FROM review_jobs").all();
+      const beforeJobs = jobs();
+      const auditCount = () =>
+        database.sqlite.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM audit_log").get()!.count;
+      const beforeAudit = auditCount();
+      const reconcile = repositories.reconcileRepositoryPolicy.bind(repositories);
+      repositories.reconcileRepositoryPolicy = (id, hash, comment) => {
+        reconcile(id, hash, comment);
+        throw new Error("injected reconcile failure after revocation");
+      };
+      await expect(
+        apiFor(repositories).update!(baseRepository.id, {
+          enabled: transition !== "disable",
+          requiredCiChecks: ["Changed CI"],
+          commentOnSelfReview: false,
+          useWebhook: !enabled,
+        }),
+      ).rejects.toThrow("injected reconcile failure");
+      expect(repositories.listRepositories()).toEqual(before);
+      expect(jobs()).toEqual(beforeJobs);
+      expect(auditCount()).toBe(beforeAudit);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("webhook receipts preserve current intent and deletion clears only its own hook", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...baseRepository, useWebhook: false });
+    repositories.completeWebhookLifecycle(baseRepository.id, true, { id: 81, url: "https://parang.example/webhook" });
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      useWebhook: false,
+      webhookId: 81,
+      webhookState: "cleanup_pending",
+    });
+    expect(repositories.failWebhookLifecycle(baseRepository.id, "obsolete enable failure", true)).toBe(false);
+    repositories.setUseWebhookIntent(baseRepository.id, true);
+    expect(repositories.failWebhookLifecycle(baseRepository.id, "obsolete delete failure", false)).toBe(false);
+    repositories.completeWebhookLifecycle(baseRepository.id, false, { id: 81 });
+    expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: true, webhookState: "enabling" });
+    repositories.completeWebhookLifecycle(baseRepository.id, true, { id: 82, url: "https://parang.example/webhook" });
+    repositories.completeWebhookLifecycle(baseRepository.id, false, { id: 81 });
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      useWebhook: true,
+      webhookId: 82,
+      webhookState: "enabled",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("reconciliation preserves rate-limit classification and records failure once without poisoning its queue", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...baseRepository, useWebhook: true, webhookState: "enabled" });
+    const failure = new GhRateLimitedError("rest_primary", 123_456);
+    let calls = 0;
+    const gateway = makeGateway(undefined, async () => {
+      calls += 1;
+      if (calls === 1) throw failure;
+      return { id: 81, active: true, url: "https://parang.example/webhook", events: ["pull_request"] };
+    });
+    const api = apiFor(repositories, gateway);
+    await expect(api.ensureWebhookEvents!({ ...baseRepository, useWebhook: true })).rejects.toBe(failure);
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      useWebhook: true,
+      webhookState: "enable_retry",
+      webhookAttempts: 1,
+    });
+    expect(
+      database.sqlite
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'webhook.lifecycle_failed'",
+        )
+        .get()?.count,
+    ).toBe(1);
+    await api.ensureWebhookEvents!({ ...baseRepository, useWebhook: true });
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      useWebhook: true,
+      webhookState: "enabled",
+      webhookAttempts: 0,
     });
   } finally {
     database.close();

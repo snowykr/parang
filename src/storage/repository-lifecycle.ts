@@ -287,7 +287,33 @@ export class RepositoryLifecycle {
         );
     });
   }
-  /** Replaces policy identity and rotates stale queued review work without changing repository lifecycle state. */
+  /** Applies policy fields, intent, job revocation, and identity rotation atomically. */
+  applyRepositoryPolicy(input: RepositoryInput, nextReviewConfigId: string, webhookIntent?: boolean): boolean {
+    return this.database.transaction(() => {
+      const current = this.listRepositories().find((repository) => repository.id === input.id);
+      if (current === undefined) return false;
+      if (input.enabled === false && current.enabled !== false) this.removeRepository(input.id);
+      const nextWebhookIntent = webhookIntent ?? current.useWebhook === true;
+      const { reviewConfigId: _reviewConfigId, ...fields } = input;
+      this.upsertRepository({
+        ...current,
+        ...fields,
+        // The old identity remains authoritative until stale work is revoked below.
+        useWebhook: nextWebhookIntent,
+      });
+      if (webhookIntent !== undefined) {
+        const intent = this.setUseWebhookIntent(input.id, nextWebhookIntent);
+        if (intent === "not_found") throw new Error("Repository disappeared during policy update");
+      }
+      this.reconcileRepositoryPolicy(input.id, nextReviewConfigId, input.commentOnSelfReview);
+      if (
+        this.listRepositories().find((repository) => repository.id === input.id)?.reviewConfigId !== nextReviewConfigId
+      )
+        throw new Error("Repository policy generation was not reconciled");
+      return true;
+    });
+  }
+  /** Revokes obsolete work without replaying its sealed admission authority. */
   reconcileRepositoryPolicy(id: string, reviewConfigId: string, commentOnSelfReview = true): boolean {
     return this.database.transaction(() => {
       const current = this.database.sqlite
@@ -304,52 +330,15 @@ export class RepositoryLifecycle {
         .query<
           {
             id: string;
-            pull_request_number: number;
-            head_sha: string;
-            base_sha: string;
             review_config_id: string;
-            ci_snapshot_id: string | null;
-            authorization_status: "PENDING" | "PASSED" | "FAILED" | "CANCELLED" | null;
-            authorization_running: number | null;
           },
           [string, string]
-        >(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id, authorization.status AS authorization_status, authorization.running AS authorization_running
+        >(`SELECT jobs.id, jobs.review_config_id
         FROM review_jobs AS jobs
-        LEFT JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id
         WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED', 'RUNNING') AND jobs.review_config_id != ?`)
         .all(id, reviewConfigId);
-      for (const stale of staleLive) {
+      for (const stale of staleLive)
         this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
-        if (current.enabled !== 1) continue;
-        if (stale.authorization_status !== "PASSED" || stale.authorization_running !== 0) continue;
-        if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stale.base_sha)) continue;
-        const liveForPullRequest = this.database.sqlite
-          .query<{ id: string }, [string, number]>(
-            "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
-          )
-          .get(id, stale.pull_request_number);
-        if (liveForPullRequest !== null && liveForPullRequest !== undefined) continue;
-        const replacement = this.database.sqlite
-          .query<{ id: string }, [string, number, string, string, string]>(
-            "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ? AND state IN ('QUEUED', 'RUNNING')",
-          )
-          .get(id, stale.pull_request_number, stale.head_sha, stale.base_sha, reviewConfigId);
-        if (replacement !== null && replacement !== undefined) continue;
-        this.database.sqlite
-          .query(
-            "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)",
-          )
-          .run(
-            randomUUID(),
-            id,
-            stale.pull_request_number,
-            stale.head_sha,
-            stale.base_sha,
-            reviewConfigId,
-            stale.ci_snapshot_id,
-            timestamp,
-          );
-      }
       return (
         this.database.sqlite
           .query(
@@ -412,18 +401,36 @@ export class RepositoryLifecycle {
     if (hook !== undefined && (!Number.isSafeInteger(hook.id) || hook.id < 1))
       throw new TypeError("webhook id must be a positive safe integer");
     return this.database.transaction(() => {
-      const state = useWebhook ? "enabled" : "disabled";
+      const current = this.database.sqlite
+        .query<{ use_webhook: number; webhook_id: number | null }, [string]>(
+          "SELECT use_webhook, webhook_id FROM repositories WHERE id = ?",
+        )
+        .get(id);
+      if (current === null) return false;
+      const knownHookId = hook?.id ?? current.webhook_id;
+      const state =
+        current.use_webhook === 1
+          ? knownHookId === null
+            ? "enabling"
+            : "enabled"
+          : knownHookId === null
+            ? "disabled"
+            : "cleanup_pending";
       const result = useWebhook
         ? this.database.sqlite
             .query(
-              "UPDATE repositories SET use_webhook = 1, webhook_state = ?, webhook_id = COALESCE(?, webhook_id), webhook_url = COALESCE(?, webhook_url), webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?",
+              "UPDATE repositories SET webhook_state = ?, webhook_id = COALESCE(?, webhook_id), webhook_url = COALESCE(?, webhook_url), webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?",
             )
             .run(state, hook?.id ?? null, hook?.url ?? null, now(), id)
         : this.database.sqlite
             .query(
-              "UPDATE repositories SET use_webhook = 0, webhook_state = ?, webhook_id = NULL, webhook_url = NULL, webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?",
+              `UPDATE repositories SET
+                webhook_state = CASE WHEN use_webhook = 1 THEN 'enabling' ELSE 'disabled' END,
+                webhook_url = NULL, webhook_id = NULL,
+                webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL,
+                updated_at = ? WHERE id = ? AND webhook_id IS ?`,
             )
-            .run(state, now(), id);
+            .run(now(), id, hook?.id ?? null);
       return result.changes === 1;
     });
   }
@@ -434,13 +441,22 @@ export class RepositoryLifecycle {
         .trim()
         .slice(0, 1_000) || "webhook lifecycle failed";
     return this.database.transaction(() => {
-      const state = useWebhook ? "enable_retry" : "cleanup_pending";
+      const current = this.database.sqlite
+        .query<{ use_webhook: number }, [string]>("SELECT use_webhook FROM repositories WHERE id = ?")
+        .get(id);
+      if (current === null || current.use_webhook !== webhookBool(useWebhook)) return false;
+      const state = current.use_webhook === 1 ? "enable_retry" : "cleanup_pending";
       const result = this.database.sqlite
         .query(
-          "UPDATE repositories SET use_webhook = ?, webhook_state = ?, webhook_last_error = ?, webhook_attempts = MIN(webhook_attempts + 1, 20), webhook_next_attempt_at = ?, updated_at = ? WHERE id = ?",
+          "UPDATE repositories SET webhook_state = ?, webhook_last_error = ?, webhook_attempts = MIN(webhook_attempts + 1, 20), webhook_next_attempt_at = ?, updated_at = ? WHERE id = ?",
         )
-        .run(bool(useWebhook), state, bounded, new Date(Date.now() + 60_000).toISOString(), now(), id);
-      if (result.changes === 1) this.appendWebhookAudit(id, "webhook.lifecycle_failed", { useWebhook, error: bounded });
+        .run(state, bounded, new Date(Date.now() + 60_000).toISOString(), now(), id);
+      if (result.changes === 1)
+        this.appendWebhookAudit(id, "webhook.lifecycle_failed", {
+          attemptedUseWebhook: useWebhook,
+          useWebhook: current.use_webhook === 1,
+          error: bounded,
+        });
       return result.changes === 1;
     });
   }
@@ -533,9 +549,7 @@ export class RepositoryLifecycle {
     );
   }
 
-  repositoryStatus(
-    id?: string,
-  ): readonly {
+  repositoryStatus(id?: string): readonly {
     readonly id: string;
     readonly enabled: boolean;
     readonly pendingCi: number;

@@ -1864,6 +1864,22 @@ const encodeNormalizedReviewDocumentSafe = (document: NormalizedReviewDocument):
   encodeNormalizedReviewDocument(document);
 
 export class RepositoryWork extends RepositoryLifecycle {
+  /** Queue incarnation identity, not a wall-clock event or admission epoch. */
+  private nextQueueRequestedAt(jobId: string): string {
+    const current = now();
+    const prior = this.database.sqlite
+      .query<{ requested_at: string }, [string]>("SELECT requested_at FROM review_jobs WHERE id = ?")
+      .get(jobId);
+    if (!prior) return current;
+    const previousTime = Date.parse(prior.requested_at);
+    if (!Number.isFinite(previousTime) || new Date(previousTime).toISOString() !== prior.requested_at)
+      throw new TypeError("persisted queue timestamp is invalid");
+    if (Date.parse(current) > previousTime) return current;
+    const next = new Date(previousTime + 1);
+    if (!Number.isFinite(next.getTime())) throw new TypeError("queue timestamp cannot advance");
+    return next.toISOString();
+  }
+
   /**
    * Operator stop/release events and durable cancellation records establish
    * PR-scoped authority independently of the current job's admission epoch.
@@ -4257,7 +4273,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         );
         return "blocked_stale";
       }
-      const requestedAt = now();
+      const requestedAt = this.nextQueueRequestedAt(jobId);
       const result = this.database.sqlite
         .query(`UPDATE review_jobs SET state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, base_sha = COALESCE(?, base_sha) WHERE id = ? AND state = 'FAILED'
         AND NOT EXISTS (SELECT 1 FROM action_reservations actions WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
@@ -4913,15 +4929,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(input.repositoryId, input.pullRequestNumber);
       if (blockingLive) return { outcome: "not_admitted" };
-      const requestedAt = now();
+      const jobId =
+        current !== null &&
+        current !== undefined &&
+        current.base_sha.toLowerCase() === input.baseSha.toLowerCase() &&
+        current.review_config_id === input.reviewConfigId
+          ? current.id
+          : randomUUID();
+      const requestedAt = this.nextQueueRequestedAt(jobId);
       const job: ReviewJob = {
-        id:
-          current !== null &&
-          current !== undefined &&
-          current.base_sha.toLowerCase() === input.baseSha.toLowerCase() &&
-          current.review_config_id === input.reviewConfigId
-            ? current.id
-            : randomUUID(),
+        id: jobId,
         repositoryId: input.repositoryId,
         pullRequestNumber: input.pullRequestNumber,
         headSha: input.headSha,
@@ -5312,7 +5329,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         completed.evidence_epoch === epoch.digest
       )
         return null;
-      const requestedAt = now();
+      const requestedAt = this.nextQueueRequestedAt(completed.id);
       const result = this.database.sqlite
         .query(
           "UPDATE review_jobs SET state = 'QUEUED', requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, completion_code = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ? WHERE id = ? AND state = 'COMPLETED'",
@@ -5554,12 +5571,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (!force || existing.state !== "QUEUED") return mapJob(existing);
       }
       if (existing) {
-        const requestedAt = now();
+        const requestedAt = this.nextQueueRequestedAt(existing.id);
         this.database.sqlite
           .query(
             "UPDATE review_runs SET state = 'CANCELLED', finished_at = ?, error = 'superseded_evidence_epoch', outcome_kind = 'claim_cancelled', outcome_code = 'superseded_evidence_epoch', phase = 'admission' WHERE job_id = ? AND state = 'RUNNING'",
           )
-          .run(requestedAt, existing.id);
+          .run(now(), existing.id);
         this.database.sqlite
           .query(
             "UPDATE review_jobs SET state = 'QUEUED', priority = ?, requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, completion_code = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, ci_snapshot_id = ?, evidence_epoch = ?, request_epoch = ?, ci_fingerprint = ?, policy_digest = ?, observed_description_digest = COALESCE(?, observed_description_digest), projection_digest = COALESCE(?, projection_digest), request_authority = ? WHERE id = ?",
@@ -6041,7 +6058,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               WHERE other.repository_id = review_jobs.repository_id
                 AND other.pull_request_number = review_jobs.pull_request_number
                 AND other.id <> review_jobs.id AND other.state IN ('QUEUED','RUNNING'))`)
-          .run(now(), job.id).changes;
+          .run(this.nextQueueRequestedAt(job.id), job.id).changes;
       }
       return requeued;
     });
@@ -11427,7 +11444,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query(
             "UPDATE review_jobs SET state = 'QUEUED', requested_at = ?, started_at = NULL, finished_at = NULL, error = NULL, completion_code = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state IN ('FAILED','CANCELLED')",
           )
-          .run(timestamp, row.job_id).changes;
+          .run(this.nextQueueRequestedAt(row.job_id), row.job_id).changes;
       }
       return requeued;
     });

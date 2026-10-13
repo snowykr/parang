@@ -4,6 +4,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { ParangDatabase } from "../src/storage/database.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 import {
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
@@ -56,14 +57,19 @@ function enqueue(repositories: Repositories, repositoryId: string, pullRequestNu
   return created;
 }
 
-function requestPublicationFence(repositories: Repositories, database: ParangDatabase) {
-  const configured = repository("fenced", "acme", "fenced");
+function requestPublication(
+  repositories: Repositories,
+  database: ParangDatabase,
+  pullRequestNumber: number,
+  fenced: boolean,
+) {
+  const configured = repository(`fenced-${pullRequestNumber}`, "acme", `fenced-${pullRequestNumber}`);
   repositories.upsertRepository(configured);
   const requestEpoch = "2026-10-13T00:00:00.000Z";
   const description = createDescriptionObservationV1({ title: "Publication", body: "Review publication fence" });
   repositories.upsertReviewRequest({
     repositoryId: configured.id,
-    pullRequestNumber: 99,
+    pullRequestNumber,
     headSha,
     source: "poll",
     requestedAt: requestEpoch,
@@ -71,14 +77,14 @@ function requestPublicationFence(repositories: Repositories, database: ParangDat
   });
   const descriptionSnapshotKey = makeDescriptionSnapshotKey({
     repositoryId: configured.id,
-    pullRequestNumber: 99,
+    pullRequestNumber,
     headSha,
     baseSha,
     observedDescriptionDigest: description.observedDescriptionDigest,
   });
   repositories.insertOrGetReviewDescriptionSnapshot({
     repositoryId: configured.id,
-    pullRequestNumber: 99,
+    pullRequestNumber,
     headSha,
     baseSha,
     observedDescriptionDigest: description.observedDescriptionDigest,
@@ -88,7 +94,7 @@ function requestPublicationFence(repositories: Repositories, database: ParangDat
   const ciFingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
   const queued = repositories.recordCiAndEnqueue(
     configured.id,
-    99,
+    pullRequestNumber,
     headSha,
     "PASSED",
     undefined,
@@ -115,7 +121,7 @@ function requestPublicationFence(repositories: Repositories, database: ParangDat
   const identity = {
     channel: "ci_failure" as const,
     repositoryId: configured.id,
-    pullRequestNumber: 99,
+    pullRequestNumber,
     headSha,
     baseSha,
     verdict: "APPROVED" as const,
@@ -137,6 +143,7 @@ function requestPublicationFence(repositories: Repositories, database: ParangDat
   });
   if (!reservation) throw new Error("Expected publication reservation");
   if (
+    fenced &&
     !repositories.fencePublicationV2({
       intentId: action.intentId,
       actionId: action.actionId,
@@ -148,7 +155,13 @@ function requestPublicationFence(repositories: Repositories, database: ParangDat
     })
   )
     throw new Error("Expected publication fence");
-  return { id: job.id, claimToken: job.claimToken };
+  return {
+    id: job.id,
+    claimToken: job.claimToken,
+    intentId: action.intentId,
+    actionId: action.actionId,
+    reservationClaimToken: reservation.claimToken,
+  };
 }
 
 test("control review reads expose completed jobs independently of dashboard feeds and redact errors", () => {
@@ -168,7 +181,15 @@ test("control review reads expose completed jobs independently of dashboard feed
     const failed = enqueue(repositories, "acme/widget", 8);
     const failureClaim = repositories.claimNextReviewJob();
     if (!failureClaim?.claimToken) throw new Error("Expected claim for failed review fixture");
-    repositories.failReviewJob(failed.id, failureClaim.claimToken, secret);
+    const unknownCode = "unreviewed_failure_category";
+    const unknownDetail = { phase: "controller", code: unknownCode, error: secret } as const;
+    repositories.failReviewJob(failed.id, failureClaim.claimToken, secret, unknownDetail, {
+      kind: "runtime_failure",
+      code: unknownCode,
+      detail: unknownDetail,
+      retry: "none",
+      phase: "controller",
+    });
 
     const reader = createControlReviewReader(database);
     const result = reader.get(completed.id);
@@ -187,6 +208,86 @@ test("control review reads expose completed jobs independently of dashboard feed
     expect(encoded).not.toContain(secret);
     expect(encoded).not.toContain("claimToken");
     expect(reader.get(failed.id)).not.toHaveProperty("completionCode");
+  } finally {
+    database.close();
+  }
+});
+
+test("control review reads expose safe scheduler failures without their credential-bearing errors", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository("scheduler-failure", "acme", "scheduler-failure"));
+    const queued = enqueue(repositories, "scheduler-failure", 9);
+    const secret = "credential=private-token";
+    await expect(
+      runOneReview(repositories, async () => {
+        throw new Error(secret);
+      }),
+    ).rejects.toThrow(secret);
+
+    const reader = createControlReviewReader(database);
+    expect(reader.get(queued.id)).toMatchObject({
+      id: queued.id,
+      state: "FAILED",
+      completionCode: "runtime_failure",
+    });
+    expect(reader.list({ state: "FAILED" })).toMatchObject([{ id: queued.id, completionCode: "runtime_failure" }]);
+    expect(JSON.stringify(reader.get(queued.id))).not.toContain(secret);
+    expect(JSON.stringify(reader.list({ state: "FAILED" }))).not.toContain(secret);
+  } finally {
+    database.close();
+  }
+});
+
+test("publication projections report release and omit observed absence without lifting its cancellation fence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const released = requestPublication(repositories, database, 100, false);
+    expect(
+      repositories.releasePublicationReservationV2(
+        released.intentId,
+        released.actionId,
+        released.reservationClaimToken,
+      ),
+    ).toBeTrue();
+
+    const reader = createControlReviewReader(database);
+    expect(reader.get(released.id)).toMatchObject({ publicationState: "RELEASED" });
+    expect(reader.list({}).find((job) => job.id === released.id)).toMatchObject({ publicationState: "RELEASED" });
+
+    const absent = requestPublication(repositories, database, 101, true);
+    expect(repositories.markPublicationPostAmbiguousV2(absent.intentId, absent.actionId, "formal_review")).toBeTrue();
+    const firstObservation = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!firstObservation) throw new Error("Expected first publication reconciliation observation");
+    expect(
+      repositories.applyPublicationReconciliationObservation({
+        ...firstObservation,
+        observation: "NOT_OBSERVED",
+      }),
+    ).toBe("inconclusive");
+
+    database.sqlite
+      .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", absent.actionId);
+    const secondObservation = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!secondObservation) throw new Error("Expected quiescent publication reconciliation observation");
+    expect(
+      repositories.applyPublicationReconciliationObservation({
+        ...secondObservation,
+        observation: "NOT_OBSERVED",
+      }),
+    ).toBe("absent");
+
+    const retrievedAbsent = reader.get(absent.id);
+    if (!retrievedAbsent) throw new Error("Expected absent publication review projection");
+    expect(retrievedAbsent).not.toHaveProperty("publicationState");
+    expect(retrievedAbsent).toMatchObject({ cancellation: null, cancellable: false });
+    const listedAbsent = reader.list({}).find((job) => job.id === absent.id);
+    if (!listedAbsent) throw new Error("Expected absent publication in review list");
+    expect(listedAbsent).not.toHaveProperty("publicationState");
+    expect(listedAbsent).toMatchObject({ cancellation: null, cancellable: false });
   } finally {
     database.close();
   }
@@ -276,7 +377,7 @@ test("cancellation identities require live exact claims or pristine queues and s
     database.sqlite
       .query("UPDATE review_jobs SET state = 'COMPLETED', finished_at = ? WHERE id = ?")
       .run("2026-10-13T00:00:10.000Z", terminal.id);
-    const fenced = requestPublicationFence(repositories, database);
+    const fenced = requestPublication(repositories, database, 99, true);
 
     const reader = createControlReviewReader(database);
     const queuedProjection = reader.get(queued.id);

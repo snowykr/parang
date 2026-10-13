@@ -175,6 +175,57 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
     expect(new Repositories(database).getDashboardConcurrency()).toBe(0);
     expect((await call("runtime.concurrency.set", { value: 33 })).status).toBe(400);
     expect(repositories.getDashboardConcurrency()).toBe(0);
+    expect((await call("runtime.concurrency.set", { value: 1 })).status).toBe(200);
+
+    const staleJobs: { id: string; code: "review_config_changed" | "controller_policy_changed" }[] = [];
+    for (const [pullRequestNumber, code] of [
+      [9, "review_config_changed"],
+      [10, "controller_policy_changed"],
+    ] as const) {
+      const stale = repositories.recordCiAndEnqueue(
+        repository.id,
+        pullRequestNumber,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        {
+          baseSha: "b".repeat(40),
+          reviewConfigId: repository.reviewConfigId,
+          policyDigest: "d".repeat(64),
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+      );
+      if (!stale) throw new Error("Expected stale-policy review job");
+      const staleClaim = repositories.claimNextReviewJob();
+      if (!staleClaim?.claimToken || staleClaim.id !== stale.id)
+        throw new Error("Expected exact claim for stale-policy review job");
+      const detail = { phase: "admission", code, reason: "Admitted review policy is stale" } as const;
+      repositories.cancelReviewJob(stale.id, staleClaim.claimToken, code, detail, {
+        kind: "stale_policy",
+        code,
+        detail,
+        retry: "none",
+        phase: "admission",
+      });
+      staleJobs.push({ id: stale.id, code });
+    }
+
+    const reviewReader = createControlReviewReader(database);
+    for (const stale of staleJobs) {
+      expect(reviewReader.get(stale.id)).toMatchObject({ state: "CANCELLED", completionCode: stale.code });
+      expect(reviewReader.list({ state: "CANCELLED" }).find((review) => review.id === stale.id)).toMatchObject({
+        completionCode: stale.code,
+      });
+      const shown = await (await call("review.show", { jobId: stale.id })).json();
+      expect(shown).toMatchObject({ ok: true, data: { id: stale.id, state: "CANCELLED", completionCode: stale.code } });
+    }
+    const listed = await (await call("review.list", { state: "CANCELLED", limit: 10, offset: 0 })).json();
+    for (const stale of staleJobs) {
+      expect(listed.data.find((review: { id: string }) => review.id === stale.id)).toMatchObject({
+        completionCode: stale.code,
+      });
+    }
   } finally {
     server.stop(true);
     database.close();

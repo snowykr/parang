@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,10 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
-async function fixture(databasePath = ":memory:") {
+async function fixture(
+  databasePath = ":memory:",
+  options: { queued?: boolean; initialObservation?: () => Promise<void> } = {},
+) {
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
   const repository = {
@@ -31,6 +34,7 @@ async function fixture(databasePath = ":memory:") {
   const gateway = {
     getPullRequest: async () => {
       reads++;
+      if (reads === 1) await options.initialObservation?.();
       if (failure) throw new Error("GitHub unavailable");
       return {
         number: 7,
@@ -50,12 +54,17 @@ async function fixture(databasePath = ":memory:") {
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
   await api.requestReview!("https://github.com/acme/widget/pull/7");
-  const claimed = repositories.claimNextReviewJob();
+  const claimed = options.queued
+    ? repositories.listActiveReviewJobs(repository.id)[0]
+    : repositories.claimNextReviewJob();
   if (!claimed) {
     database.close();
     throw new Error("Initial review was not claimable");
   }
-  expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+  const cancellation = options.queued
+    ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
+    : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
+  expect(cancellation.outcome).toBe("cancelled");
   const controls = createDashboardControls(
     repositories,
     {
@@ -247,5 +256,97 @@ test("concurrent retry clicks release one stop and admit only one review", async
     expect(f.repositories.claimNextReviewJob()).toBeNull();
   } finally {
     f.database.close();
+  }
+});
+
+test.each([
+  "not-a-timestamp",
+  "2026-02-30T00:00:00.000Z",
+])("retry fails closed for invalid persisted queue time %s", async (timestamp) => {
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
+  try {
+    const start = Date.parse("2026-10-01T00:00:00.000Z");
+    setSystemTime(start);
+    f = await fixture();
+    const stop = f.repositories.getOperatorStoppedReview(f.claimed.id);
+    f.database.sqlite.query("UPDATE review_jobs SET requested_at = ? WHERE id = ?").run(timestamp, f.claimed.id);
+    setSystemTime(start + 1_000);
+    await expect(f.api.retryReview!(f.claimed.id)).rejects.toThrow("persisted queue timestamp is invalid");
+    expect(f.repositories.getOperatorStoppedReview(f.claimed.id)).toEqual(stop);
+    expect(f.repositories.listActiveReviewJobs("repo")).toEqual([]);
+    expect(
+      f.database.sqlite.query("SELECT state, requested_at FROM review_jobs WHERE id = ?").get(f.claimed.id),
+    ).toEqual({
+      state: "CANCELLED",
+      requested_at: timestamp,
+    });
+  } finally {
+    setSystemTime();
+    f?.database.close();
+  }
+});
+
+test.each([0, -1_000])("queued cancellation fences survive durable retry with clock offset %s", async (offset) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-queue-fence-"));
+  const path = join(directory, "state.sqlite");
+  const queueTime = Date.parse("2026-10-01T00:00:10.000Z");
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
+  let reopened: ParangDatabase | undefined;
+  try {
+    const schema = new ParangDatabase(":memory:");
+    try {
+      writeFileSync(path, schema.sqlite.serialize());
+    } finally {
+      schema.close();
+    }
+    let observed!: () => void;
+    let release!: () => void;
+    const observationStarted = new Promise<void>((resolve) => {
+      observed = resolve;
+    });
+    const observationGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The request epoch predates queue admission, allowing a genuinely fresh
+    // retry epoch even when the queue clock does not advance (or goes back).
+    setSystemTime(queueTime - 10_000);
+    const pending = fixture(path, {
+      queued: true,
+      initialObservation: async () => {
+        observed();
+        await observationGate;
+      },
+    });
+    await observationStarted;
+    setSystemTime(queueTime);
+    release();
+    f = await pending;
+    expect(f.claimed.requestedAt).toBe(new Date(queueTime).toISOString());
+    expect(f.claimed.requestEpoch).toBe(new Date(queueTime - 10_000).toISOString());
+    setSystemTime(queueTime + offset);
+    expect((await f.retry()).status).toBe(202);
+    const queued = f.repositories.listActiveReviewJobs("repo")[0]!;
+    expect(queued.id).toBe(f.claimed.id);
+    expect(queued.requestEpoch).toBe(new Date(queueTime + offset).toISOString());
+    expect(queued.evidenceEpoch).not.toBe(f.claimed.evidenceEpoch);
+    expect(queued.requestedAt).toBe(new Date(queueTime + 1).toISOString());
+    expect(f.database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs").get()).toEqual({ count: 0 });
+    // Reopen the actual SQLite file before exercising both cancellation identities.
+    reopened = new ParangDatabase(path);
+    const repositories = new Repositories(reopened);
+    expect(repositories.listActiveReviewJobs("repo")[0]).toEqual(queued);
+    expect(
+      repositories.cancelDashboardQueuedJob(queued.id, "cancelled_by_dashboard", f.claimed.requestedAt, 0).outcome,
+    ).toBe("terminal"); // Storage's stale-identity result; control maps it to CONFLICT.
+    expect(repositories.listActiveReviewJobs("repo")[0]).toEqual(queued);
+    expect(
+      repositories.cancelDashboardQueuedJob(queued.id, "cancelled_by_dashboard", queued.requestedAt, 0).outcome,
+    ).toBe("cancelled");
+    expect(repositories.listActiveReviewJobs("repo")).toEqual([]);
+  } finally {
+    setSystemTime();
+    reopened?.close();
+    f?.database.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });

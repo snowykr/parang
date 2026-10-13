@@ -1626,7 +1626,7 @@ test("webhook intent is durable and known-hook cleanup is idempotent", () => {
       webhookId: 17,
       webhookState: "disabling",
     });
-    expect(repositories.completeWebhookLifecycle(repository.id, false)).toBeTrue();
+    expect(repositories.completeWebhookLifecycle(repository.id, false, { id: 17 })).toBeTrue();
     expect(repositories.listRepositories()[0]).toMatchObject({ useWebhook: false, webhookState: "disabled" });
   } finally {
     database.close();

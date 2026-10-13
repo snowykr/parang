@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import { type DaemonRuntime, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -131,19 +134,29 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
     const repositories = new Repositories(database);
     const config = { providers: {}, repositories: [{ ...repository, enabled: true, useWebhook: true }] };
     repositories.seedRepository({ ...repository, useWebhook: true });
-    await expect(
-      provisionSeededRepositories(config, repositories, {
-        add: async () => {
-          throw new Error("GitHub API rate limit exceeded");
-        },
-        setUseWebhook: async () => {
-          throw new Error("GitHub API rate limit exceeded");
-        },
-        remove: () => false,
-        list: () => [],
-        status: () => ({}),
-      }),
-    ).resolves.toBeUndefined();
+    let attempted = 0;
+    const gateway = {
+      createPullRequestWebhook: async () => {
+        attempted += 1;
+        throw new GhRateLimitedError("rest_primary");
+      },
+    } as unknown as GhGateway;
+    const lifecycle = createProductionRepositoryCliApi({
+      config,
+      repositories,
+      gateway,
+      webhookUrl: "https://parang.example/webhook",
+      webhookSecret: "fixture-secret",
+    });
+    const rateLimit = new RateLimitGate();
+    await expect(provisionSeededRepositories(config, repositories, lifecycle, rateLimit)).resolves.toBeUndefined();
+    expect(attempted).toBe(1);
+    expect(rateLimit.isBlocked()).toBeTrue();
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      useWebhook: true,
+      webhookState: "enable_retry",
+      webhookAttempts: 1,
+    });
   } finally {
     database.close();
   }
@@ -164,6 +177,66 @@ test("startup repository seeding surfaces conflicting local repository identitie
       ),
     ).toThrow(RepositoryIdentityConflictError);
     expect(repositories.listRepositories()).toMatchObject([repository]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a reconciliation cycle never reauthors an intent captured before an earlier repository awaited GitHub", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const first = { ...repository, id: "a", externalId: "acme/alpha", name: "alpha", enabled: true, useWebhook: true };
+    const second = { ...repository, id: "b", externalId: "acme/beta", name: "beta", enabled: true, useWebhook: true };
+    repositories.upsertRepository({ ...first, webhookId: 72, webhookState: "enabled" });
+    repositories.upsertRepository({ ...second, webhookId: 73, webhookState: "enabling" });
+    let started!: () => void;
+    let release!: () => void;
+    const began = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const created: string[] = [];
+    const removed: number[] = [];
+    const gateway = {
+      createPullRequestWebhook: async (candidate: { id: string }) => {
+        created.push(candidate.id);
+        if (candidate.id === "a") {
+          started();
+          await gate;
+        }
+        return {
+          id: candidate.id === "a" ? 72 : 73,
+          active: true,
+          url: "https://parang.example/webhook",
+          events: ["pull_request"],
+        };
+      },
+      removePullRequestWebhooks: async (_candidate: unknown, id: number) => {
+        removed.push(id);
+      },
+    } as unknown as GhGateway;
+    const config = { providers: {}, repositories: [first, second] };
+    const lifecycle = createProductionRepositoryCliApi({
+      config,
+      repositories,
+      gateway,
+      webhookUrl: "https://parang.example/webhook",
+      webhookSecret: "fixture-secret",
+    });
+    const reconciling = provisionSeededRepositories(config, repositories, lifecycle);
+    await began;
+    await lifecycle.update!("b", { useWebhook: false });
+    release();
+    await reconciling;
+    expect(repositories.listRepositories().find((candidate) => candidate.id === "b")).toMatchObject({
+      useWebhook: false,
+      webhookState: "disabled",
+    });
+    expect(created).toEqual(["a"]);
+    expect(removed).toEqual([73]);
   } finally {
     database.close();
   }
