@@ -31,7 +31,6 @@ export interface RepositoryCliApi {
   status(id?: string): Promise<unknown> | unknown;
   requestReview?(pullRequestUrl: string): Promise<unknown> | unknown;
   retryReview?(jobId: string): Promise<RetryReviewOutcome>;
-  cancelReview?(sessionId: string): Promise<boolean> | boolean;
   ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
   setUseWebhook?(
     repositoryId: string,
@@ -534,9 +533,6 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     },
     requestReview,
     retryReview,
-    cancelReview(sessionId: string): boolean {
-      return options.repositories.cancelReviewSession(sessionId, "cancelled_by_cli");
-    },
   };
 }
 

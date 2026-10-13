@@ -210,15 +210,30 @@ The saved dashboard target survives restarts and overrides `maxConcurrentReviews
 <details>
 <summary><strong>Optional: CLI access for scripts and terminal workflows</strong></summary>
 
-The dashboard is recommended for day-to-day operation. The CLI is available when you need scripting or terminal access. Apply the same environment before running these commands:
+The CLI is a daemon client suitable for external agents. Help works without a daemon, configuration, database, or credentials. Set a separate random `PARANG_CONTROL_TOKEN` in the daemon environment to enable the machine API, then give the CLI only that token and the daemon URL:
 
 ```bash
-bun run cli -- repo list
-bun run cli -- review status
-bun run cli -- review https://github.com/YOUR_ORG/YOUR_REPO/pull/123
+bun run cli -- --help
+bun run cli -- repo update --help
+export PARANG_CONTROL_URL=http://127.0.0.1:8787
+export PARANG_CONTROL_TOKEN='<same dedicated token as daemon>'
+bun run cli -- repo add YOUR_ORG/YOUR_REPO --json
+bun run cli -- repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
+bun run cli -- review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+bun run cli -- review list --repo YOUR_ORG/YOUR_REPO --json
+bun run cli -- review show '<job-id>' --json
+bun run cli -- runtime concurrency set 0 --json
 ```
 
-CLI manual admission checks `requirePassedCi`; it is not identical to the dashboard's manual-admission path. These commands access the same durable state, not a separate queue.
+The CLI and dashboard share the same daemon control operations, including the existing explicit manual-review admission behavior. Automatic review admission still uses the repository CI policy; CLI requests do not add a new force/bypass flag. Acceptance is not review completion. Read the returned outcome and query the job; do not automatically retry mutations after connection failure.
+
+Use the `cancellation` identity returned by `review show`: running work requires `review cancel <job-id> --attempt <n>`; queued work requires `--queued-at <timestamp> --after-attempt <n>`. A stale identity conflicts rather than stopping newer work. `review retry` retries operator-stopped work, not arbitrary terminal failures. `repo remove` disables a repository and requests known webhook cleanup; it does not delete its history. Webhook changes can return `pending` while the durable intent awaits reconciliation.
+
+Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
+
+Repository policy edits are durable in SQLite. TOML seeds missing repositories; restarting does not overwrite saved policy edits. The CLI never opens or seeds SQLite. Remote access requires HTTPS (or an SSH tunnel to loopback); `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+
+`--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message}}` on stderr. Exit codes: `0` success, `2` usage, `3` not found, `4` conflict, `5` connection/authentication unavailable, `1` unexpected failure. A successful RPC may still report a blocked/stale/pending domain outcome; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.
 
 </details>
 

@@ -1,8 +1,14 @@
-import { ConfigError, loadConfigFile, parseRepository } from "../config/load.js";
+import { ConfigError, loadConfigFile } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import {
+  ControlError,
+  type ControlErrorCode,
+  type ControlOperation,
+  type ControlService,
+} from "../control/protocol.js";
+import { parseGitHubPullRequestUrl } from "../ingress/github.js";
 import { runDaemon } from "./daemon/run.js";
 import { runReviewWorker } from "./review-worker.js";
-import type { RepositoryCliApi } from "./repository-api.js";
 
 export interface CliIo {
   writeStdout(value: string): void;
@@ -10,186 +16,637 @@ export interface CliIo {
 }
 
 export interface CliDependencies {
-  readonly repositories?: RepositoryCliApi;
+  readonly control?: ControlService;
   readonly loadConfig?: (path: string) => Promise<{ readonly repositories: readonly RepositoryConfig[] }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
   readonly io?: CliIo;
 }
 
+interface ParsedArguments {
+  readonly positionals: readonly unknown[];
+  readonly options: Readonly<Record<string, unknown>>;
+}
+
+type ValueParser = (raw: string, label: string) => unknown;
+interface ValueDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly parse: ValueParser;
+}
+interface OptionDefinition extends ValueDefinition {
+  readonly valueName: string;
+}
+interface CommandBase {
+  readonly path: readonly string[];
+  readonly usage: string;
+  readonly summary: string;
+  readonly details: readonly string[];
+  readonly positionals: readonly ValueDefinition[];
+  readonly options: readonly OptionDefinition[];
+}
+interface OperationalCommand extends CommandBase {
+  readonly kind: "control";
+  readonly operation: ControlOperation;
+  readonly validate?: (parsed: ParsedArguments) => void;
+  readonly input: (parsed: ParsedArguments) => Readonly<Record<string, unknown>>;
+}
+interface LocalCommand extends CommandBase {
+  readonly kind: "local";
+  readonly run: (parsed: ParsedArguments, dependencies: CliDependencies) => Promise<unknown>;
+  readonly writesOutput: boolean;
+}
+type CommandDefinition = OperationalCommand | LocalCommand;
+
+const stringValue: ValueParser = (raw, label) => {
+  if (raw.length === 0 || raw.length > 256 || raw !== raw.trim() || /[\u0000-\u001f\u007f]/.test(raw))
+    throw new CliUsageError(`${label} must be non-empty text without surrounding whitespace or control characters`);
+  return raw;
+};
+const booleanValue: ValueParser = (raw, label) => {
+  if (raw !== "true" && raw !== "false") throw new CliUsageError(`${label} must be true or false`);
+  return raw === "true";
+};
+function enumValue(values: readonly string[]): ValueParser {
+  return (raw, label) => {
+    if (!values.includes(raw)) throw new CliUsageError(`${label} must be one of ${values.join(", ")}`);
+    return raw;
+  };
+}
+function integerValue(min: number, max: number): ValueParser {
+  return (raw, label) => {
+    if (!/^(0|[1-9]\d*)$/.test(raw)) throw new CliUsageError(`${label} must be an integer from ${min} to ${max}`);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < min || value > max)
+      throw new CliUsageError(`${label} must be an integer from ${min} to ${max}`);
+    return value;
+  };
+}
+const positiveIntegerValue = integerValue(1, Number.MAX_SAFE_INTEGER);
+const nonnegativeIntegerValue = integerValue(0, Number.MAX_SAFE_INTEGER);
+function urlValue(raw: string, label: string): string {
+  if (raw.length > 2_048 || raw !== raw.trim())
+    throw new CliUsageError(`${label} must be a bounded HTTPS GitHub pull-request URL`);
+  try {
+    parseGitHubPullRequestUrl(raw);
+  } catch {
+    throw new CliUsageError(`${label} must be an HTTPS GitHub pull-request URL in /owner/repository/pull/number form`);
+  }
+  return raw;
+}
+function slugValue(raw: string, label: string): string {
+  if (
+    raw.length > 142 ||
+    !/^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/.test(raw)
+  )
+    throw new CliUsageError(`${label} must be a valid GitHub owner/repository pair`);
+  return raw;
+}
+const pathValue: ValueParser = (raw, label) => {
+  if (raw.length === 0) throw new CliUsageError(`${label} must not be empty`);
+  return raw;
+};
+function timestampValue(raw: string, label: string): string {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
+      raw,
+    );
+  if (match === null || !Number.isFinite(Date.parse(raw)))
+    throw new CliUsageError(`${label} must be an ISO 8601 timestamp with a timezone`);
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const monthDays = [
+    31,
+    year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  if (month < 1 || month > 12 || day < 1 || day > (monthDays[month - 1] ?? 0))
+    throw new CliUsageError(`${label} must be a valid ISO 8601 timestamp`);
+  return raw;
+}
+function stringArrayValue(raw: string, label: string): readonly string[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new CliUsageError(`${label} must be a JSON string array`);
+  }
+  if (
+    !Array.isArray(value) ||
+    value.some((item) => typeof item !== "string" || item.length === 0 || item.length > 256 || item.trim() !== item) ||
+    new Set(value).size !== value.length
+  )
+    throw new CliUsageError(`${label} must be a JSON array of unique non-empty exact check names`);
+  return value;
+}
+const positional = (name: string, description: string, parse: ValueParser = stringValue): ValueDefinition => ({
+  name,
+  description,
+  parse,
+});
+const option = (
+  name: string,
+  description: string,
+  parse: ValueParser = stringValue,
+  valueName = "value",
+): OptionDefinition => ({ name, description, parse, valueName });
+const noPositionals: readonly ValueDefinition[] = [];
+const noOptions: readonly OptionDefinition[] = [];
+
+const controlCommands: readonly OperationalCommand[] = [
+  {
+    kind: "control",
+    path: ["status"],
+    usage: "status",
+    summary: "Show control-plane status.",
+    details: [],
+    operation: "status",
+    positionals: noPositionals,
+    options: noOptions,
+    input: () => ({}),
+  },
+  {
+    kind: "control",
+    path: ["review", "request"],
+    usage: "review request <url>",
+    summary: "Queue a manual pull-request review.",
+    details: [
+      "Example: parang review request https://github.com/owner/repo/pull/123",
+      "Returns {outcome, jobs}; outcome is accepted, duplicate, or stale. accepted means admitted, not completed.",
+      "Inspect returned jobs with review show. Deferred webhook outcomes may remain queued; mutations are not retried automatically.",
+    ],
+    operation: "review.request",
+    positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
+    options: noOptions,
+    input: ({ positionals }) => ({ url: positionals[0] as string }),
+  },
+  {
+    kind: "control",
+    path: ["review", "list"],
+    usage: "review list [--repo <id>] [--state <state>] [--limit <n>] [--offset <n>]",
+    summary: "List review jobs, optionally filtered by repository and state.",
+    details: [
+      "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED. Newest requests first; filters apply before pagination.",
+      "Default limit is 200 (1..500); offset defaults to 0. review show looks up a known id regardless of page boundaries.",
+    ],
+    operation: "review.list",
+    positionals: noPositionals,
+    options: [
+      option("repo", "Filter by repository id", stringValue, "id"),
+      option(
+        "state",
+        "Filter by review-job state",
+        enumValue(["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]),
+        "state",
+      ),
+      option("limit", "Maximum jobs (default 200)", integerValue(1, 500), "1..500"),
+      option("offset", "Skip jobs after filtering (default 0)", nonnegativeIntegerValue, "nonnegative-int"),
+    ],
+    input: ({ options }) => ({
+      ...(options.repo === undefined ? {} : { repositoryId: options.repo as string }),
+      ...(options.state === undefined ? {} : { state: options.state as string }),
+      ...(options.limit === undefined ? {} : { limit: options.limit as number }),
+      ...(options.offset === undefined ? {} : { offset: options.offset as number }),
+    }),
+  },
+  {
+    kind: "control",
+    path: ["review", "show"],
+    usage: "review show <job-id>",
+    summary: "Show a review job and its cancellation identity.",
+    details: [
+      "Example: parang review show <job-id>",
+      "The result includes cancellation: {kind: execution, attempt} or {kind: queued, queuedAt, afterAttempt}.",
+      "Use that identity with review cancel; refresh this view after a stale-identity conflict.",
+    ],
+    operation: "review.show",
+    positionals: [positional("job-id", "Review job id")],
+    options: noOptions,
+    input: ({ positionals }) => ({ jobId: positionals[0] as string }),
+  },
+  {
+    kind: "control",
+    path: ["review", "cancel"],
+    usage:
+      "review cancel <job-id> (--attempt <positive-int> | --queued-at <timestamp> --after-attempt <nonnegative-int>)",
+    summary: "Cancel a review job using its current identity.",
+    details: [
+      "Copy cancellation identity from review show.",
+      "Provide --attempt, or provide both --queued-at and --after-attempt; the forms cannot be mixed.",
+      "Examples: parang review cancel <job-id> --attempt 2; parang review cancel <job-id> --queued-at 2026-10-12T14:00:00.000Z --after-attempt 0.",
+      "Success returns {status: cancelled, jobId}; a stale identity or terminal job returns CONFLICT.",
+    ],
+    operation: "review.cancel",
+    positionals: [positional("job-id", "Review job id")],
+    options: [
+      option("attempt", "Positive attempt number", positiveIntegerValue, "positive-int"),
+      option("queued-at", "Queued-at timestamp copied from review show", timestampValue, "timestamp"),
+      option(
+        "after-attempt",
+        "Nonnegative attempt boundary copied from review show",
+        nonnegativeIntegerValue,
+        "nonnegative-int",
+      ),
+    ],
+    validate: ({ options }) => {
+      const hasAttempt = options.attempt !== undefined;
+      const hasQueuedAt = options["queued-at"] !== undefined;
+      const hasAfterAttempt = options["after-attempt"] !== undefined;
+      if (hasAttempt && !hasQueuedAt && !hasAfterAttempt) return;
+      if (!hasAttempt && hasQueuedAt && hasAfterAttempt) return;
+      throw new CliUsageError("review cancel requires --attempt or both --queued-at and --after-attempt");
+    },
+    input: ({ positionals, options }) => ({
+      jobId: positionals[0] as string,
+      ...(options.attempt === undefined
+        ? { queuedAt: options["queued-at"] as string, afterAttempt: options["after-attempt"] as number }
+        : { attempt: options.attempt as number }),
+    }),
+  },
+  {
+    kind: "control",
+    path: ["review", "retry"],
+    usage: "review retry <job-id>",
+    summary: "Explicitly request a retry for a review job.",
+    details: ["Retries are explicit; jobs are not retried automatically."],
+    operation: "review.retry",
+    positionals: [positional("job-id", "Review job id")],
+    options: noOptions,
+    input: ({ positionals }) => ({ jobId: positionals[0] as string }),
+  },
+  {
+    kind: "control",
+    path: ["repo", "list"],
+    usage: "repo list",
+    summary: "List repositories.",
+    details: [],
+    operation: "repo.list",
+    positionals: noPositionals,
+    options: noOptions,
+    input: () => ({}),
+  },
+  {
+    kind: "control",
+    path: ["repo", "show"],
+    usage: "repo show <id>",
+    summary: "Show one repository.",
+    details: ["Returns saved policy and, when available, runtime reconciliation status including webhookState."],
+    operation: "repo.show",
+    positionals: [positional("id", "Repository id")],
+    options: noOptions,
+    input: ({ positionals }) => ({ id: positionals[0] as string }),
+  },
+  {
+    kind: "control",
+    path: ["repo", "add"],
+    usage: "repo add <owner/name> [--id <id>] [--default-branch <branch>]",
+    summary: "Add a repository from its owner/name slug.",
+    details: [
+      "Example: parang repo add acme/widget --json",
+      "Default id is the supplied owner/name. The default branch is discovered from GitHub; an explicit branch must match.",
+      "Creates an enabled repository with passed CI required, REST checks, no webhook, and self-review comments allowed.",
+      "Returns {repository, outcome}. Existing ids or repository identities conflict; they are never overwritten.",
+    ],
+    operation: "repo.add",
+    positionals: [positional("owner/name", "Repository slug", slugValue)],
+    options: [
+      option("id", "Optional repository id", stringValue, "id"),
+      option("default-branch", "Optional default branch", stringValue, "branch"),
+    ],
+    input: ({ positionals, options }) => ({
+      slug: positionals[0] as string,
+      ...(options.id === undefined ? {} : { id: options.id as string }),
+      ...(options["default-branch"] === undefined ? {} : { defaultBranch: options["default-branch"] as string }),
+    }),
+  },
+  {
+    kind: "control",
+    path: ["repo", "update"],
+    usage:
+      "repo update <id> [--enabled <bool>] [--require-passed-ci <bool>] [--use-webhook <bool>] [--comment-on-self-review <bool>] [--ci-source <source>] [--required-ci-checks <json-array>]",
+    summary: "Update repository policy fields.",
+    details: [
+      "Example: parang repo update widget --enabled true --required-ci-checks '[\"CI\"]'",
+      "Returns {repository, outcome}; outcome is updated or pending. pending means policy was saved but webhook setup/cleanup has not converged.",
+      "--required-ci-checks takes a JSON string array; pass [] to clear required checks. Mutations are not retried automatically.",
+      "Boolean values are exactly true or false. Only supplied fields change; saved policies survive daemon restart.",
+      "Disabling stops durable review work. Webhook enable/disable creates or deletes known GitHub hooks; disabled repositories cannot enable hooks.",
+    ],
+    operation: "repo.update",
+    positionals: [positional("id", "Repository id")],
+    options: [
+      option("enabled", "Enable or disable review admission", booleanValue, "bool"),
+      option("require-passed-ci", "Require passing CI", booleanValue, "bool"),
+      option("use-webhook", "Enable or disable webhook delivery", booleanValue, "bool"),
+      option("comment-on-self-review", "Allow comments on self-reviews", booleanValue, "bool"),
+      option(
+        "ci-source",
+        "CI source",
+        enumValue(["rest_check_runs", "graphql_status_check_rollup"]),
+        "rest_check_runs|graphql_status_check_rollup",
+      ),
+      option("required-ci-checks", "JSON array of required check names ([] clears)", stringArrayValue, "json-array"),
+    ],
+    validate: ({ options }) => {
+      if (Object.keys(options).length === 0) throw new CliUsageError("repo update requires at least one policy option");
+    },
+    input: ({ positionals, options }) => {
+      const patch: Record<string, unknown> = {};
+      if (options.enabled !== undefined) patch.enabled = options.enabled;
+      if (options["require-passed-ci"] !== undefined) patch.requirePassedCi = options["require-passed-ci"];
+      if (options["use-webhook"] !== undefined) patch.useWebhook = options["use-webhook"];
+      if (options["comment-on-self-review"] !== undefined)
+        patch.commentOnSelfReview = options["comment-on-self-review"];
+      if (options["ci-source"] !== undefined) patch.ciSource = options["ci-source"];
+      if (options["required-ci-checks"] !== undefined) patch.requiredCiChecks = options["required-ci-checks"];
+      return { id: positionals[0] as string, patch };
+    },
+  },
+  {
+    kind: "control",
+    path: ["repo", "remove"],
+    usage: "repo remove <id>",
+    summary: "Soft-disable a repository.",
+    details: [
+      "Removal is a soft-disable that stops durable review work and requests known webhook cleanup; it does not delete repository history.",
+    ],
+    operation: "repo.remove",
+    positionals: [positional("id", "Repository id")],
+    options: noOptions,
+    input: ({ positionals }) => ({ id: positionals[0] as string }),
+  },
+  {
+    kind: "control",
+    path: ["runtime", "concurrency", "get"],
+    usage: "runtime concurrency get",
+    summary: "Show runtime review concurrency.",
+    details: ["The supported concurrency range is 0 through 32."],
+    operation: "runtime.concurrency.get",
+    positionals: noPositionals,
+    options: noOptions,
+    input: () => ({}),
+  },
+  {
+    kind: "control",
+    path: ["runtime", "concurrency", "set"],
+    usage: "runtime concurrency set <value>",
+    summary: "Set runtime review concurrency.",
+    details: [
+      "Value must be an integer from 0 through 32. Zero pauses new starts; active reviews drain rather than being cancelled.",
+    ],
+    operation: "runtime.concurrency.set",
+    positionals: [positional("value", "Concurrency from 0 through 32", integerValue(0, 32))],
+    options: noOptions,
+    input: ({ positionals }) => ({ value: positionals[0] as number }),
+  },
+];
+
+const localCommands: readonly LocalCommand[] = [
+  {
+    kind: "local",
+    path: ["daemon"],
+    usage: "daemon",
+    summary: "Start the daemon using PARANG_CONFIG_PATH or /etc/parang/config.toml.",
+    details: ["Set PARANG_CONFIG_PATH to select a non-default config file."],
+    positionals: noPositionals,
+    options: noOptions,
+    writesOutput: false,
+    run: async (_parsed, dependencies) => {
+      await (dependencies.startDaemon ?? runDaemon)(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
+      return undefined;
+    },
+  },
+  {
+    kind: "local",
+    path: ["review-worker"],
+    usage: "review-worker",
+    summary: "Start the review worker using PARANG_CONFIG_PATH or /etc/parang/config.toml.",
+    details: ["Set PARANG_CONFIG_PATH to select a non-default config file."],
+    positionals: noPositionals,
+    options: noOptions,
+    writesOutput: false,
+    run: async (_parsed, dependencies) => {
+      await (dependencies.startReviewWorker ?? runReviewWorker)(
+        process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml",
+      );
+      return undefined;
+    },
+  },
+  {
+    kind: "local",
+    path: ["config", "validate"],
+    usage: "config validate <path>",
+    summary: "Validate a configuration file without contacting the control service.",
+    details: [],
+    positionals: [positional("path", "Configuration file path", pathValue)],
+    options: noOptions,
+    writesOutput: true,
+    run: async ({ positionals }, dependencies) => {
+      const config = await (dependencies.loadConfig ?? loadConfigFile)(positionals[0] as string);
+      return { valid: true, repositories: config.repositories.length };
+    },
+  },
+];
+const commandDefinitions: readonly CommandDefinition[] = [...controlCommands, ...localCommands];
+
 const defaultIo: CliIo = {
   writeStdout: (value) => process.stdout.write(value),
   writeStderr: (value) => process.stderr.write(value),
 };
-const json = (value: unknown): string => `${JSON.stringify(value)}\n`;
-const fail = (io: CliIo, code: string, message: string, exitCode = 2): number => {
-  io.writeStderr(json({ error: { code, message } }));
-  return exitCode;
+const exitCodes: Readonly<Record<ControlErrorCode, number>> = {
+  USAGE: 2,
+  NOT_FOUND: 3,
+  CONFLICT: 4,
+  UNAUTHORIZED: 5,
+  UNAVAILABLE: 5,
+  FAILED: 1,
 };
+const helpFlags = new Set(["--help", "-h"]);
 
 export async function runCli(argv: readonly string[], dependencies: CliDependencies = {}): Promise<number> {
   const io = dependencies.io ?? defaultIo;
+  const terminator = argv.indexOf("--");
+  const globalArgs = terminator === -1 ? argv : argv.slice(0, terminator);
+  const jsonOutput = globalArgs.includes("--json");
   try {
-    const [noun, command, ...rest] = argv;
-    if (noun === "config" && command === "validate") {
-      const path = oneArgument(rest, "config validate requires exactly one path");
-      const config = await (dependencies.loadConfig ?? loadConfigFile)(path);
-      io.writeStdout(json({ valid: true, repositories: config.repositories.length }));
+    const args = withoutJsonFlag(argv);
+    const explicitHelp = args[0] === "help";
+    const helpTerminator = args.indexOf("--");
+    const hasHelpFlag = (helpTerminator === -1 ? args : args.slice(0, helpTerminator)).some((token) =>
+      helpFlags.has(token),
+    );
+    if (args.length === 0 || explicitHelp || hasHelpFlag) {
+      const target = explicitHelp
+        ? args.slice(args.indexOf("help") + 1).filter((token) => !helpFlags.has(token))
+        : args.filter((token) => !helpFlags.has(token));
+      io.writeStdout(renderHelp(target, explicitHelp || hasHelpFlag));
       return 0;
     }
-    if (noun === "daemon") {
-      if (command !== undefined || rest.length !== 0)
-        return fail(
-          io,
-          "USAGE",
-          "daemon accepts zero arguments; set PARANG_CONFIG_PATH to override /etc/parang/config.toml",
-        );
-      await (dependencies.startDaemon ?? runDaemon)(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
-      return 0;
-    }
-    if (noun === "review-worker") {
-      if (command !== undefined || rest.length !== 0)
-        return fail(
-          io,
-          "USAGE",
-          "review-worker accepts zero arguments; set PARANG_CONFIG_PATH to override /etc/parang/config.toml",
-        );
-      await (dependencies.startReviewWorker ?? runReviewWorker)(
-        process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml",
-      );
-      return 0;
-    }
-    const api = dependencies.repositories;
-    if (noun === "review") {
-      if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
-      if (command === undefined) throw new CliUsageError("review requires exactly one pull request URL");
-      if (command === "status") {
-        if (rest.length > 1) return fail(io, "USAGE", "review status accepts zero or one repository id");
-        io.writeStdout(json({ status: await api.status(rest[0]) }));
-        return 0;
-      }
-      if (command === "cancel") {
-        const sessionId = oneArgument(rest, "review cancel requires exactly one controller session id");
-        if (!api.cancelReview) return fail(io, "UNAVAILABLE", "Review cancellation is not configured", 1);
-        if (!(await api.cancelReview(sessionId)))
-          return fail(io, "NOT_FOUND", `Review session ${sessionId} does not exist or is terminal`, 1);
-        io.writeStdout(json({ cancelled: sessionId }));
-        return 0;
-      }
-      const url = oneArgument([command, ...rest], "review requires exactly one pull request URL");
-      if (!api.requestReview) return fail(io, "UNAVAILABLE", "Manual review ingress is not configured", 1);
-      io.writeStdout(json({ review: await api.requestReview(url) }));
-      return 0;
-    }
-    if (noun !== "repo" || command === undefined)
-      return fail(
-        io,
-        "USAGE",
-        "Expected daemon, review-worker, config validate <path>, review <PR URL>|status|cancel, or repo <add|remove|list|status>",
-      );
-    if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
-    if (command === "add") return await addRepository(rest, api, io);
-    if (command === "remove") {
-      const id = oneArgument(rest, "repo remove requires exactly one repository id");
-      if (!(await api.remove(id))) return fail(io, "NOT_FOUND", `Repository ${id} does not exist`, 1);
-      io.writeStdout(json({ removed: id }));
-      return 0;
-    }
-    if (command === "list") {
-      if (rest.length !== 0) return fail(io, "USAGE", "repo list accepts no arguments");
-      const repositories = [...(await api.list())].sort((left, right) => left.id.localeCompare(right.id));
-      io.writeStdout(json({ repositories }));
-      return 0;
-    }
-    if (command === "status") {
-      if (rest.length > 1) return fail(io, "USAGE", "repo status accepts zero or one repository id");
-      io.writeStdout(json({ status: await api.status(rest[0]) }));
-      return 0;
-    }
-    return fail(io, "USAGE", `Unknown repo command ${command}`);
-  } catch (error) {
-    if (error instanceof CliUsageError) return fail(io, "USAGE", error.message);
-    if (error instanceof ConfigError) return fail(io, "CONFIG_INVALID", error.message);
-    return fail(io, "FAILED", error instanceof Error ? error.message : String(error), 1);
-  }
-}
 
-async function addRepository(arguments_: readonly string[], api: RepositoryCliApi, io: CliIo): Promise<number> {
-  const values = parseFlags(arguments_);
-  const allowed = [
-    "id",
-    "provider",
-    "external-id",
-    "owner",
-    "name",
-    "default-branch",
-    "enabled",
-    "use-webhook",
-    "ci-source",
-    "comment-on-self-review",
-  ];
-  for (const key of Object.keys(values)) if (!allowed.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
-  try {
-    const repository = parseRepository({
-      id: required(values, "id"),
-      provider: required(values, "provider"),
-      externalId: required(values, "external-id"),
-      owner: required(values, "owner"),
-      name: required(values, "name"),
-      defaultBranch: required(values, "default-branch"),
-      enabled: required(values, "enabled") === "true",
-      useWebhook: values["use-webhook"] === "true",
-      ...(values["ci-source"] === undefined ? {} : { ciSource: values["ci-source"] }),
-      ...(values["comment-on-self-review"] === undefined
-        ? {}
-        : { commentOnSelfReview: values["comment-on-self-review"] === "true" }),
-    });
-    if (values.enabled !== "true" && values.enabled !== "false")
-      throw new CliUsageError("--enabled must be true or false; defaults are not applied");
-    if (values["use-webhook"] !== undefined && values["use-webhook"] !== "true" && values["use-webhook"] !== "false")
-      throw new CliUsageError("--use-webhook must be true or false");
-    if (
-      values["ci-source"] !== undefined &&
-      values["ci-source"] !== "rest_check_runs" &&
-      values["ci-source"] !== "graphql_status_check_rollup"
-    )
-      throw new CliUsageError("--ci-source must be rest_check_runs or graphql_status_check_rollup");
-    if (
-      values["comment-on-self-review"] !== undefined &&
-      values["comment-on-self-review"] !== "true" &&
-      values["comment-on-self-review"] !== "false"
-    )
-      throw new CliUsageError("--comment-on-self-review must be true or false");
-    await api.add(repository);
-    io.writeStdout(json({ added: repository }));
+    const command = findCommand(args);
+    if (command === undefined) throw new CliUsageError("Unknown command; run parang --help for usage");
+    const parsed = parseArguments(command, args.slice(command.path.length));
+    if (command.kind === "local") {
+      const result = await command.run(parsed, dependencies);
+      if (command.writesOutput) writeSuccess(io, result, jsonOutput);
+      return 0;
+    }
+
+    if (dependencies.control === undefined) throw new ControlError("UNAVAILABLE", "Control service is not configured");
+    const result = await dependencies.control.execute(command.operation, command.input(parsed));
+    writeSuccess(io, result, jsonOutput);
     return 0;
   } catch (error) {
-    if (error instanceof ConfigError) throw new CliUsageError(error.message);
-    throw error;
+    if (error instanceof CliUsageError) return writeFailure(io, "USAGE", error.message, 2, jsonOutput);
+    if (error instanceof ControlError)
+      return writeFailure(io, error.code, error.message, exitCodes[error.code], jsonOutput);
+    if (error instanceof ConfigError) return writeFailure(io, "USAGE", error.message, 2, jsonOutput);
+    return writeFailure(io, "FAILED", "Command failed", 1, jsonOutput);
   }
 }
 
-class CliUsageError extends Error {}
-function oneArgument(arguments_: readonly string[], message: string): string {
-  if (arguments_.length !== 1 || arguments_[0] === undefined) throw new CliUsageError(message);
-  return arguments_[0];
+function withoutJsonFlag(argv: readonly string[]): string[] {
+  const terminator = argv.indexOf("--");
+  const globals = terminator === -1 ? argv : argv.slice(0, terminator);
+  const literals = terminator === -1 ? [] : argv.slice(terminator);
+  const occurrences = globals.filter((token) => token === "--json").length;
+  if (occurrences > 1) throw new CliUsageError("--json may be supplied only once");
+  return [...globals.filter((token) => token !== "--json"), ...literals];
 }
-function required(values: Readonly<Record<string, string>>, key: string): string {
-  const value = values[key];
-  if (value === undefined || value === "") throw new CliUsageError(`--${key} is required`);
-  return value;
-}
-function parseFlags(arguments_: readonly string[]): Record<string, string> {
-  if (arguments_.length % 2 !== 0) throw new CliUsageError("Options must be supplied as --name value pairs");
-  const values: Record<string, string> = {};
-  for (let index = 0; index < arguments_.length; index += 2) {
-    const flag = arguments_[index];
-    const value = arguments_[index + 1];
-    if (flag === undefined || value === undefined || !flag.startsWith("--") || flag.length === 2)
-      throw new CliUsageError("Options must be supplied as --name value pairs");
-    const key = flag.slice(2);
-    if (key in values) throw new CliUsageError(`Option --${key} was supplied more than once`);
-    values[key] = value;
+
+function parseArguments(command: CommandDefinition, argv: readonly string[]): ParsedArguments {
+  const definitions = new Map(command.options.map((definition) => [definition.name, definition]));
+  const rawOptions = new Map<string, string>();
+  const rawPositionals: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === undefined) continue;
+    if (token === "--") {
+      rawPositionals.push(...argv.slice(index + 1));
+      break;
+    }
+    if (token.startsWith("--")) {
+      const name = token.slice(2);
+      const definition = definitions.get(name);
+      if (definition === undefined) throw new CliUsageError(`Unknown option ${token}`);
+      if (rawOptions.has(name)) throw new CliUsageError(`Option --${name} was supplied more than once`);
+      const rawValue = argv[index + 1];
+      if (rawValue === undefined || rawValue.startsWith("--"))
+        throw new CliUsageError(`Option --${name} requires a value`);
+      rawOptions.set(name, rawValue);
+      index += 1;
+    } else if (token.startsWith("-")) {
+      throw new CliUsageError(`Unknown option ${token}`);
+    } else {
+      rawPositionals.push(token);
+    }
   }
-  return values;
+
+  if (rawPositionals.length !== command.positionals.length) {
+    throw new CliUsageError(
+      `${command.usage}: expected ${command.positionals.length} positional argument(s), got ${rawPositionals.length}`,
+    );
+  }
+  const parsedPositionals = command.positionals.map((definition, index) =>
+    definition.parse(rawPositionals[index] as string, `<${definition.name}>`),
+  );
+  const parsedOptions: Record<string, unknown> = {};
+  for (const definition of command.options) {
+    const raw = rawOptions.get(definition.name);
+    if (raw === undefined) continue;
+    parsedOptions[definition.name] = definition.parse(raw, `--${definition.name}`);
+  }
+  const parsed = { positionals: parsedPositionals, options: parsedOptions };
+  if (command.kind === "control") command.validate?.(parsed);
+  return parsed;
 }
+
+function findCommand(args: readonly string[]): CommandDefinition | undefined {
+  return [...commandDefinitions]
+    .sort((left, right) => right.path.length - left.path.length)
+    .find((command) => command.path.every((part, index) => args[index] === part));
+}
+
+function renderHelp(target: readonly string[], allowTrailing: boolean): string {
+  if (target.length === 0) return renderTopLevelHelp();
+  const exact = commandDefinitions
+    .filter(
+      (command) => command.path.length <= target.length && command.path.every((part, index) => target[index] === part),
+    )
+    .sort((left, right) => right.path.length - left.path.length)[0];
+  if (exact !== undefined && (allowTrailing || exact.path.length === target.length)) return renderCommandHelp(exact);
+
+  const namespace = commandDefinitions.filter(
+    (command) => target.length < command.path.length && target.every((part, index) => command.path[index] === part),
+  );
+  if (
+    namespace.length > 0 &&
+    (allowTrailing || namespace.some((command) => command.path.length === target.length + 1))
+  ) {
+    const prefix = target.join(" ");
+    const children = namespace
+      .map((command) => command.path[target.length])
+      .filter((value, index, values): value is string => value !== undefined && values.indexOf(value) === index);
+    return `Usage: parang ${prefix} <command>\n\nCommands:\n${namespace
+      .filter((command) => children.includes(command.path[target.length] ?? ""))
+      .map((command) => `  ${command.usage.padEnd(92)} ${command.summary}`)
+      .join("\n")}\n`;
+  }
+  throw new CliUsageError(`Unknown help topic: ${target.join(" ")}`);
+}
+
+function renderTopLevelHelp(): string {
+  return `Usage: parang <command> [arguments]\n\nCommands:\n${commandDefinitions
+    .map((command) => `  ${command.usage.padEnd(92)} ${command.summary}`)
+    .join(
+      "\n",
+    )}\n\nGlobal options:\n  --json       Wrap command results in {ok:true,data} / {ok:false,error}. ok:true means the operation returned; inspect data.outcome/status for domain results such as stale, duplicate, or pending.\n  --help, -h   Show help for a command or command group.\n  --endpoint <url>  Override PARANG_CONTROL_URL for this invocation.\n\nControl connection:\n  PARANG_CONTROL_TOKEN  Required bearer token for control operations.\n  PARANG_CONTROL_URL   Optional base URL; default http://127.0.0.1:8787. Use HTTP on loopback or HTTPS, without a path.\n\nMutations are not automatically retried; inspect outcomes before repeating a command.\nExit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.\n\nRun parang help <command> for full command options and behavior.\n`;
+}
+
+function renderCommandHelp(command: CommandDefinition): string {
+  const lines = [`Usage: parang ${command.usage}`, "", command.summary];
+  lines.push(...command.details);
+  if (command.positionals.length > 0) {
+    lines.push("", "Arguments:");
+    for (const definition of command.positionals) lines.push(`  <${definition.name}>  ${definition.description}`);
+  }
+  if (command.options.length > 0) {
+    lines.push("", "Options:");
+    for (const definition of command.options) {
+      const display = `--${definition.name} <${definition.valueName}>`;
+      lines.push(`  ${display.padEnd(42)} ${definition.description}`);
+    }
+  }
+  lines.push("", "Global options: --json, --help, --endpoint <url>");
+  lines.push(
+    "Use -- before literal positional arguments beginning with a dash; put all options before that separator.",
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+function writeSuccess(io: CliIo, data: unknown, jsonOutput: boolean): void {
+  const value = data === undefined ? null : data;
+  io.writeStdout(jsonOutput ? `${JSON.stringify({ ok: true, data: value })}\n` : `${JSON.stringify(value, null, 2)}\n`);
+}
+function writeFailure(
+  io: CliIo,
+  code: ControlErrorCode,
+  message: string,
+  exitCode: number,
+  jsonOutput: boolean,
+): number {
+  if (jsonOutput) io.writeStderr(`${JSON.stringify({ ok: false, error: { code, message } })}\n`);
+  else io.writeStderr(`${code}: ${message}\n`);
+  return exitCode;
+}
+class CliUsageError extends Error {}

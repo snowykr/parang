@@ -1,15 +1,9 @@
 import { expect, test } from "bun:test";
 
-import {
-  createProductionRepositoryCliApiFromEnvironment,
-  runCli,
-  type CliIo,
-  type RepositoryCliApi,
-} from "../src/cli/main.js";
-import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
-import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories } from "../src/storage/repositories.js";
-import type { CommandRunner } from "../src/github-user/types.js";
+import { runCli, type CliDependencies, type CliIo } from "../src/cli/main.js";
+import { ControlError, type ControlOperation, type ControlService } from "../src/control/protocol.js";
+import type { RepositoryConfig } from "../src/config/types.js";
+import { ConfigError } from "../src/config/load.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -21,308 +15,302 @@ function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   };
 }
 
-const repository: RepositoryConfig = {
-  id: "widget",
-  provider: "github",
-  externalId: "acme/widget",
-  owner: "acme",
-  name: "widget",
-  defaultBranch: "main",
-  enabled: true,
-  useWebhook: false,
-  ciSource: "rest_check_runs",
-  requirePassedCi: true,
-  requiredCiChecks: [],
-  commentOnSelfReview: true,
-};
-
-test("internal review-worker CLI routes without repository API and rejects arguments", async () => {
-  const output = fakeIo();
-  const paths: string[] = [];
-  const dependencies = {
-    io: output.io,
-    startReviewWorker: async (path: string) => {
-      paths.push(path);
+function fakeControl(
+  result: (operation: ControlOperation, input: Readonly<Record<string, unknown>>) => unknown = () => null,
+) {
+  const calls: { operation: ControlOperation; input: Readonly<Record<string, unknown>> }[] = [];
+  const control: ControlService = {
+    async execute(operation, input) {
+      calls.push({ operation, input });
+      return result(operation, input);
     },
   };
-  expect(await runCli(["review-worker"], dependencies)).toBe(0);
-  expect(paths).toEqual([process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"]);
-  expect(await runCli(["review-worker", "start"], dependencies)).toBe(2);
-  expect(await runCli(["review-worker", "--config", "other.toml"], dependencies)).toBe(2);
-  expect(paths).toHaveLength(1);
-  expect(output.stdout).toEqual([]);
-  expect(output.stderr.map((line) => JSON.parse(line).error.code)).toEqual(["USAGE", "USAGE"]);
+  return { control, calls };
+}
+
+function jsonError(output: ReturnType<typeof fakeIo>, index = 0) {
+  return JSON.parse(output.stderr[index]!) as { ok: false; error: { code: string; message: string } };
+}
+
+test("literal positional ids are not consumed as global flags and pagination is validated", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  for (const id of ["-widget", "--help", "--json", "--endpoint", "help"]) {
+    expect(await runCli(["--json", "repo", "show", "--", id], { control, io: output.io })).toBe(0);
+    expect(calls.at(-1)).toEqual({ operation: "repo.show", input: { id } });
+  }
+  expect(
+    await runCli(["review", "list", "--state", "COMPLETED", "--limit", "25", "--offset", "200"], {
+      control,
+      io: output.io,
+    }),
+  ).toBe(0);
+  expect(calls.at(-1)).toEqual({ operation: "review.list", input: { state: "COMPLETED", limit: 25, offset: 200 } });
+  const before = calls.length;
+  for (const argv of [
+    ["review", "list", "--limit", "0"],
+    ["review", "list", "--limit", "501"],
+    ["review", "list", "--offset", "-1"],
+    ["repo", "update", "widget", "--required-ci-checks", '["CI","CI"]'],
+    ["repo", "update", "widget", "--required-ci-checks", '[" CI "]'],
+  ]) {
+    expect(await runCli(argv, { control, io: output.io })).toBe(2);
+  }
+  expect(calls.length).toBe(before);
 });
 
-test("CLI drives repository lifecycle with JSON output through an injected API", async () => {
-  const state = new Map<string, RepositoryConfig>();
-  const calls: string[] = [];
-  const api: RepositoryCliApi = {
-    add: (item) => {
-      calls.push(`add:${item.id}`);
-      state.set(item.id, item);
+test("top-level and nested help expose the command contract without dependencies", async () => {
+  const output = fakeIo();
+  let accessed = false;
+  const dependencies: CliDependencies = {
+    io: output.io,
+    loadConfig: async () => {
+      accessed = true;
+      return { repositories: [] };
     },
-    remove: (id) => {
-      calls.push(`remove:${id}`);
-      return state.delete(id);
+    startDaemon: async () => {
+      accessed = true;
     },
-    list: () => {
-      calls.push("list");
-      return [...state.values()];
-    },
-    status: (id) => {
-      calls.push(`status:${id ?? "all"}`);
-      return { id, count: state.size };
+    control: {
+      async execute() {
+        accessed = true;
+        return null;
+      },
     },
   };
-  const output = fakeIo();
-  const dependencies = { repositories: api, io: output.io };
 
-  expect(
-    await runCli(
-      [
+  expect(await runCli([], dependencies)).toBe(0);
+  expect(output.stdout[0]).toContain("Usage: parang <command>");
+  expect(output.stdout[0]).toContain("review request <url>");
+  expect(output.stdout[0]).toContain("runtime concurrency set <value>");
+  expect(await runCli(["--help"], { io: output.io })).toBe(0);
+  expect(await runCli(["help", "repo", "update"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("--required-ci-checks <json-array>");
+  expect(output.stdout.at(-1)).toContain("[] to clear required checks");
+  expect(await runCli(["review", "cancel", "--help"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("Copy cancellation identity from review show");
+  expect(await runCli(["help", "review", "request"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("accepted means admitted, not completed");
+  expect(output.stdout[0]).toContain("PARANG_CONTROL_TOKEN");
+  expect(output.stdout[0]).toContain("http://127.0.0.1:8787");
+  expect(output.stdout[0]).toContain(
+    "Exit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.",
+  );
+  expect(await runCli(["repo", "remove", "--help"], { io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("soft-disable");
+  expect(accessed).toBeFalse();
+  expect(output.stderr).toEqual([]);
+});
+
+test("every operational command routes exact protocol operation and payload", async () => {
+  const cases: {
+    readonly argv: readonly string[];
+    readonly operation: ControlOperation;
+    readonly input: Readonly<Record<string, unknown>>;
+  }[] = [
+    { argv: ["--json", "status"], operation: "status", input: {} },
+    {
+      argv: ["review", "request", "https://github.com/acme/widget/pull/23", "--json"],
+      operation: "review.request",
+      input: { url: "https://github.com/acme/widget/pull/23" },
+    },
+    {
+      argv: ["review", "list", "--repo", "widget", "--state", "RUNNING", "--json"],
+      operation: "review.list",
+      input: { repositoryId: "widget", state: "RUNNING" },
+    },
+    { argv: ["--json", "review", "show", "job-1"], operation: "review.show", input: { jobId: "job-1" } },
+    {
+      argv: ["review", "cancel", "job-1", "--attempt", "2", "--json"],
+      operation: "review.cancel",
+      input: { jobId: "job-1", attempt: 2 },
+    },
+    {
+      argv: ["review", "cancel", "job-2", "--queued-at", "2026-10-12T14:00:00.000Z", "--after-attempt", "0", "--json"],
+      operation: "review.cancel",
+      input: { jobId: "job-2", queuedAt: "2026-10-12T14:00:00.000Z", afterAttempt: 0 },
+    },
+    { argv: ["review", "retry", "job-3", "--json"], operation: "review.retry", input: { jobId: "job-3" } },
+    { argv: ["repo", "list", "--json"], operation: "repo.list", input: {} },
+    { argv: ["--json", "repo", "show", "widget"], operation: "repo.show", input: { id: "widget" } },
+    { argv: ["repo", "show", "help", "--json"], operation: "repo.show", input: { id: "help" } },
+    {
+      argv: ["repo", "add", "acme/widget", "--id", "widget", "--default-branch", "trunk", "--json"],
+      operation: "repo.add",
+      input: { slug: "acme/widget", id: "widget", defaultBranch: "trunk" },
+    },
+    { argv: ["repo", "add", "acme/help", "--json"], operation: "repo.add", input: { slug: "acme/help" } },
+    {
+      argv: [
         "repo",
-        "add",
-        "--id",
+        "update",
         "widget",
-        "--provider",
-        "github",
-        "--external-id",
-        "acme/widget",
-        "--owner",
-        "acme",
-        "--name",
-        "widget",
-        "--default-branch",
-        "main",
         "--enabled",
         "true",
-      ],
-      dependencies,
-    ),
-  ).toBe(0);
-  expect(await runCli(["repo", "list"], dependencies)).toBe(0);
-  expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
-  expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
-
-  expect(calls).toEqual(["add:widget", "list", "status:widget", "remove:widget"]);
-  expect(output.stderr).toEqual([]);
-  expect(output.stdout.map((line) => JSON.parse(line))).toEqual([
-    { added: repository },
-    { repositories: [repository] },
-    { status: { id: "widget", count: 1 } },
-    { removed: "widget" },
-  ]);
-});
-
-test("CLI refuses malformed lifecycle input without calling the repository API", async () => {
-  const output = fakeIo();
-  let called = false;
-  const api: RepositoryCliApi = {
-    add: () => {
-      called = true;
-    },
-    remove: () => {
-      called = true;
-      return true;
-    },
-    list: () => {
-      called = true;
-      return [];
-    },
-    status: () => {
-      called = true;
-      return {};
-    },
-  };
-
-  expect(await runCli(["repo", "add", "--id", "widget"], { repositories: api, io: output.io })).toBe(2);
-  expect(called).toBeFalse();
-  expect(output.stdout).toEqual([]);
-  expect(output.stderr.map((line) => JSON.parse(line))).toEqual([
-    { error: { code: "USAGE", message: "--provider is required" } },
-  ]);
-});
-test("CLI persists formal-review repository lifecycle configuration", async () => {
-  let added: RepositoryConfig | undefined;
-  const output = fakeIo();
-  const api: RepositoryCliApi = {
-    add: (item) => {
-      added = item;
-    },
-    remove: () => false,
-    list: () => [],
-    status: () => ({}),
-  };
-  expect(
-    await runCli(
-      [
-        "repo",
-        "add",
-        "--id",
-        "widget-review",
-        "--provider",
-        "github",
-        "--external-id",
-        "acme/widget",
-        "--owner",
-        "acme",
-        "--name",
-        "widget",
-        "--default-branch",
-        "main",
-        "--enabled",
+        "--require-passed-ci",
+        "false",
+        "--use-webhook",
         "true",
         "--comment-on-self-review",
         "false",
+        "--ci-source",
+        "graphql_status_check_rollup",
+        "--required-ci-checks",
+        '["CI","Lint"]',
+        "--json",
       ],
-      { repositories: api, io: output.io },
-    ),
-  ).toBe(0);
-  expect(added).toMatchObject({ id: "widget-review", commentOnSelfReview: false });
-  expect(output.stderr).toEqual([]);
-});
-test("CLI production repository lifecycle uses an injected GitHub USER runner and durable state", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const calls: string[][] = [];
-    const runner: CommandRunner = async ({ args }) => {
-      calls.push([...args]);
-      const endpoint = args[1];
-      if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
-      if (endpoint === "repos/acme/widget")
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            default_branch: "main",
-            allow_squash_merge: true,
-            allow_merge_commit: false,
-            allow_rebase_merge: false,
-          }),
-          stderr: "",
-        };
-      if (endpoint?.includes("/permission"))
-        return { exitCode: 0, stdout: JSON.stringify({ permission: "admin" }), stderr: "" };
-      if (endpoint?.endsWith("/protection"))
-        return { exitCode: 0, stdout: JSON.stringify({ required_status_checks: { contexts: ["CI"] } }), stderr: "" };
-      if (endpoint?.includes("/rules/branches/")) return { exitCode: 0, stdout: "[[]]", stderr: "" };
-      if (endpoint?.includes("/hooks?") && args.includes("GET"))
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
-            [{ id: 7, config: { url: "https://parang.example/webhook" }, events: ["pull_request"] }],
-          ]),
-          stderr: "",
-        };
-      if (endpoint?.endsWith("/hooks/7") && args.includes("PATCH"))
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            id: 7,
-            active: true,
-            config: { url: "https://parang.example/webhook" },
-            events: ["pull_request"],
-          }),
-          stderr: "",
-        };
-      return { exitCode: 0, stdout: "", stderr: "" };
-    };
-    const config: ParangConfig = { providers: {}, repositories: [] };
-    const api = createProductionRepositoryCliApiFromEnvironment(
-      config,
-      new Repositories(database),
-      {
-        PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_GITHUB_USER_LOGIN: "owner",
-        PARANG_GITHUB_WEBHOOK_URL: "https://parang.example/webhook",
-        PARANG_GITHUB_WEBHOOK_SECRET: "secret",
+      operation: "repo.update",
+      input: {
+        id: "widget",
+        patch: {
+          enabled: true,
+          requirePassedCi: false,
+          useWebhook: true,
+          commentOnSelfReview: false,
+          ciSource: "graphql_status_check_rollup",
+          requiredCiChecks: ["CI", "Lint"],
+        },
       },
-      runner,
-    );
-    const output = fakeIo();
-    const dependencies = { repositories: api, io: output.io };
-    expect(
-      await runCli(
-        [
-          "repo",
-          "add",
-          "--id",
-          "widget",
-          "--provider",
-          "github",
-          "--external-id",
-          "acme/widget",
-          "--owner",
-          "acme",
-          "--name",
-          "widget",
-          "--default-branch",
-          "main",
-          "--enabled",
-          "true",
-          "--use-webhook",
-          "true",
-        ],
-        dependencies,
-      ),
-    ).toBe(0);
-    expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
-    expect(await runCli(["repo", "remove", "widget"], dependencies)).toBe(0);
-    expect(calls.some((args) => args.includes("--input"))).toBeTrue();
-    expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();
-    expect(calls.some((args) => args.includes("DELETE"))).toBeTrue();
-    expect(output.stderr).toEqual([]);
-  } finally {
-    database.close();
-  }
-});
-test("new CLI instances retain SQLite lifecycle changes rather than TOML repository defaults", async () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const first = new Repositories(database);
-    const firstApi: RepositoryCliApi = {
-      add: (item) => first.upsertRepository(item),
-      remove: (id) => first.removeRepository(id),
-      list: () => first.listRepositories().map(() => repository),
-      status: (id) => first.repositoryStatus(id),
-    };
-    expect(
-      await runCli(
-        [
-          "repo",
-          "add",
-          "--id",
-          "widget",
-          "--provider",
-          "github",
-          "--external-id",
-          "acme/widget",
-          "--owner",
-          "acme",
-          "--name",
-          "widget",
-          "--default-branch",
-          "main",
-          "--enabled",
-          "true",
-        ],
-        { repositories: firstApi, io: fakeIo().io },
-      ),
-    ).toBe(0);
+    },
+    { argv: ["repo", "remove", "widget", "--json"], operation: "repo.remove", input: { id: "widget" } },
+    { argv: ["runtime", "concurrency", "get", "--json"], operation: "runtime.concurrency.get", input: {} },
+    {
+      argv: ["runtime", "concurrency", "set", "32", "--json"],
+      operation: "runtime.concurrency.set",
+      input: { value: 32 },
+    },
+  ];
+  const output = fakeIo();
+  const { control, calls } = fakeControl((operation, input) => ({ operation, input }));
 
-    const second = new Repositories(database);
-    const secondApi: RepositoryCliApi = {
-      add: (item) => second.upsertRepository(item),
-      remove: (id) => second.removeRepository(id),
-      list: () => second.listRepositories().map(() => repository),
-      status: (id) => second.repositoryStatus(id),
-    };
-    const output = fakeIo();
-    expect(await runCli(["repo", "list"], { repositories: secondApi, io: output.io })).toBe(0);
-    expect(JSON.parse(output.stdout[0]!)).toEqual({ repositories: [repository] });
-    expect(await runCli(["repo", "remove", "widget"], { repositories: secondApi, io: output.io })).toBe(0);
-    expect(second.listEnabledRepositories()).toEqual([]);
-  } finally {
-    database.close();
+  for (const item of cases) expect(await runCli(item.argv, { control, io: output.io })).toBe(0);
+
+  expect(calls).toEqual(cases.map(({ operation, input }) => ({ operation, input })));
+  expect(output.stderr).toEqual([]);
+  expect(output.stdout).toHaveLength(cases.length);
+  expect(output.stdout.map((line) => JSON.parse(line))).toEqual(
+    cases.map(({ operation, input }) => ({ ok: true, data: { operation, input } })),
+  );
+  expect(output.stdout.every((line) => line.trim().split("\n").length === 1)).toBeTrue();
+});
+
+test("syntax and value validation finish before control access", async () => {
+  const invalid: readonly (readonly string[])[] = [
+    ["repo", "list", "--unknown", "x"],
+    ["review", "list", "--repo", "widget", "--repo", "other"],
+    ["review", "cancel", "job", "--attempt", "0"],
+    ["review", "cancel", "job", "--queued-at", "not-a-time", "--after-attempt", "0"],
+    ["review", "cancel", "job", "--queued-at", "2026-10-12T14:00:00Z"],
+    ["review", "request", "not-a-url"],
+    ["repo", "add", "owner-only"],
+    ["repo", "update", "widget"],
+    ["repo", "update", "widget", "--enabled", "yes"],
+    ["repo", "update", "widget", "--required-ci-checks", "[1]"],
+    ["repo", "update", "widget", "--required-ci-checks", "not-json"],
+    ["runtime", "concurrency", "set", "33"],
+    ["runtime", "concurrency", "set", "1.5"],
+    ["status", "unexpected"],
+    ["status", "--json", "--json"],
+  ];
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+
+  for (const argv of invalid) {
+    expect(await runCli([...argv, "--json"], { control, io: output.io })).toBe(2);
   }
+
+  expect(calls).toEqual([]);
+  expect(output.stdout).toEqual([]);
+  expect(output.stderr).toHaveLength(invalid.length);
+  for (const line of output.stderr) expect(JSON.parse(line).error.code).toBe("USAGE");
+});
+
+test("JSON and human output modes and protocol error exit codes are stable", async () => {
+  const human = fakeIo();
+  const { control } = fakeControl(() => ({ state: "ready" }));
+  expect(await runCli(["status"], { control, io: human.io })).toBe(0);
+  expect(human.stdout[0]).toBe('{\n  "state": "ready"\n}\n');
+
+  const jsonOutput = fakeIo();
+  expect(await runCli(["status", "--json"], { control, io: jsonOutput.io })).toBe(0);
+  expect(jsonOutput.stdout).toEqual(['{"ok":true,"data":{"state":"ready"}}\n']);
+
+  const errors: readonly ["USAGE" | "NOT_FOUND" | "CONFLICT" | "UNAUTHORIZED" | "UNAVAILABLE" | "FAILED", number][] = [
+    ["USAGE", 2],
+    ["NOT_FOUND", 3],
+    ["CONFLICT", 4],
+    ["UNAUTHORIZED", 5],
+    ["UNAVAILABLE", 5],
+    ["FAILED", 1],
+  ];
+  for (const [code, exitCode] of errors) {
+    const output = fakeIo();
+    const failingControl: ControlService = {
+      async execute() {
+        throw new ControlError(code, `failure ${code}`);
+      },
+    };
+    expect(await runCli(["status", "--json"], { control: failingControl, io: output.io })).toBe(exitCode);
+    expect(jsonError(output)).toEqual({ ok: false, error: { code, message: `failure ${code}` } });
+    expect(output.stdout).toEqual([]);
+  }
+
+  const unavailable = fakeIo();
+  expect(await runCli(["status", "--json"], { io: unavailable.io })).toBe(5);
+  expect(jsonError(unavailable).error.code).toBe("UNAVAILABLE");
+});
+
+test("local daemon, worker, and config validation remain independent from control", async () => {
+  const output = fakeIo();
+  const started: string[] = [];
+  let loadedPath: string | undefined;
+  const configuredRepository: RepositoryConfig = {
+    id: "widget",
+    provider: "github",
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+    enabled: true,
+    useWebhook: false,
+    ciSource: "rest_check_runs",
+    requirePassedCi: true,
+    requiredCiChecks: [],
+    commentOnSelfReview: true,
+  };
+  const dependencies: CliDependencies = {
+    io: output.io,
+    startDaemon: async (path) => {
+      started.push(`daemon:${path}`);
+    },
+    startReviewWorker: async (path) => {
+      started.push(`worker:${path}`);
+    },
+    loadConfig: async (path) => {
+      loadedPath = path;
+      return { repositories: [configuredRepository, { ...configuredRepository, id: "other" }] };
+    },
+  };
+  expect(await runCli(["daemon"], dependencies)).toBe(0);
+  expect(await runCli(["review-worker"], dependencies)).toBe(0);
+  expect(started).toEqual([
+    `daemon:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
+    `worker:${process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml"}`,
+  ]);
+  expect(await runCli(["config", "validate", "custom.toml"], dependencies)).toBe(0);
+  expect(loadedPath).toBe("custom.toml");
+  expect(JSON.parse(output.stdout[0]!)).toEqual({ valid: true, repositories: 2 });
+  expect(await runCli(["review-worker", "extra"], dependencies)).toBe(2);
+  expect(started).toHaveLength(2);
+
+  const invalidConfig = fakeIo();
+  expect(
+    await runCli(["config", "validate", "bad.toml", "--json"], {
+      io: invalidConfig.io,
+      loadConfig: async () => {
+        throw new ConfigError("invalid config");
+      },
+    }),
+  ).toBe(2);
+  expect(jsonError(invalidConfig)).toEqual({ ok: false, error: { code: "USAGE", message: "invalid config" } });
 });

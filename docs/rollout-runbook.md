@@ -150,9 +150,10 @@ TLS.
 Use the configured public HTTPS address for GitHub:
 
 ```sh
-parang repo add --id example-owner-example-repository --provider github \
-  --external-id example-owner/example-repository --owner example-owner \
-  --name example-repository --default-branch main --enabled true
+export PARANG_CONTROL_URL=http://127.0.0.1:8787
+# Set PARANG_CONTROL_TOKEN to the daemon's dedicated random control token.
+parang repo add example-owner/example-repository --json
+parang repo update example-owner/example-repository --use-webhook true --json
 ```
 
 GitHub delivers to `/webhook`; Discord and Slack use `/ingress/discord` and
@@ -183,7 +184,23 @@ the old target, including a retry that returns the same job to the queue. Refres
 and confirm the current card after a conflict; neither endpoint accepts an
 unfenced job-only cancellation. Both require the existing authentication and
 same-origin checks. The legacy session-cancel HTTP route is removed; intentional
-CLI/chat/lifecycle job cancellation remains internal and unchanged.
+chat/lifecycle cancellation remains internal. CLI cancellation now uses the same
+attempt/queue-fenced daemon controls through authenticated `POST /control/v1`.
+
+The machine endpoint is enabled only when `PARANG_CONTROL_TOKEN` is set; an
+explicit empty token is invalid. Use a separate long random token and restrict
+`/control/*` at the proxy/firewall. Browser Origin requests are rejected. There
+is no dashboard-auth or trusted-tailnet bypass. Remote CLI connections must use
+HTTPS or an SSH tunnel to loopback HTTP; CLI clients need no SQLite or GitHub
+credentials and never initialize repository state. `parang --help` and nested
+help work without production environment variables. Use `--json` for agents and
+read domain outcomes as well as exit codes. There are no automatic mutation
+retries, transport request-id deduplication, or wait/watch commands.
+
+TOML seeds missing repositories; durable policy edits survive restart. Provider
+and bundled review-policy identity are still reconciled against durable policies
+to revoke stale queued work. `repo remove` disables rather than deletes history;
+webhook intent can remain pending until the normal reconciliation loop succeeds.
 
 Overview's **Updated** row has a right-aligned **Newest first / Oldest first**
 toggle. Each status column is sorted independently by the card's recorded

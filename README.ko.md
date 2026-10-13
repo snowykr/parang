@@ -210,15 +210,30 @@ bun run cli -- review-worker
 <details>
 <summary><strong>선택 사항: 스크립트·터미널용 CLI</strong></summary>
 
-일상적인 운영에는 대시보드를 권장합니다. 스크립트나 터미널 접근이 필요한 경우 CLI를 사용할 수 있습니다. 아래 명령에는 동일한 실행 환경을 적용하세요.
+CLI는 외부 에이전트가 사용할 수 있는 데몬 클라이언트입니다. help는 데몬·설정·DB·자격증명 없이 동작합니다. 데몬 환경에 별도의 긴 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 활성화한 뒤, CLI에는 해당 토큰과 데몬 URL만 전달하세요.
 
 ```bash
-bun run cli -- repo list
-bun run cli -- review status
-bun run cli -- review https://github.com/YOUR_ORG/YOUR_REPO/pull/123
+bun run cli -- --help
+bun run cli -- repo update --help
+export PARANG_CONTROL_URL=http://127.0.0.1:8787
+export PARANG_CONTROL_TOKEN='<데몬과 동일한 전용 토큰>'
+bun run cli -- repo add YOUR_ORG/YOUR_REPO --json
+bun run cli -- repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
+bun run cli -- review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+bun run cli -- review list --repo YOUR_ORG/YOUR_REPO --json
+bun run cli -- review show '<job-id>' --json
+bun run cli -- runtime concurrency set 0 --json
 ```
 
-CLI 수동 접수는 `requirePassedCi`를 확인하므로 대시보드의 수동 접수 경로와 완전히 같지는 않습니다. 별도 큐가 아니라 동일한 DB 상태를 사용합니다.
+CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
+
+취소에는 `review show`가 반환한 `cancellation` 식별자를 사용합니다. 실행 중에는 `review cancel <job-id> --attempt <n>`, 대기 중에는 `--queued-at <timestamp> --after-attempt <n>`이 필요합니다. 오래된 식별자는 새 작업을 중단하지 않고 충돌합니다. `review retry`는 운영자가 중단한 작업의 재시도이며 임의의 종료 실패를 재실행하지 않습니다. `repo remove`는 저장소 비활성화와 알려진 webhook 정리를 요청하며 이력을 삭제하지 않습니다. Webhook 변경은 조정 대기 중 `pending`을 반환할 수 있습니다.
+
+리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
+
+저장소 정책 변경은 SQLite에 유지됩니다. TOML은 없는 저장소를 초기 등록하며 재시작해도 저장된 정책을 덮어쓰지 않습니다. CLI는 DB를 열거나 seed하지 않습니다. 원격 연결에는 HTTPS 또는 loopback으로 연결하는 SSH 터널이 필요합니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`을 덮어씁니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1` 인증에 사용되지 않습니다.
+
+`--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message}}`를 반환합니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 blocked/stale/pending일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
 
 </details>
 
