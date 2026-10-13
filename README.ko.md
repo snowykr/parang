@@ -284,12 +284,14 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 ## 개발
 
 ```bash
-bun run check   # Biome lint + TypeScript
+bun run check   # Biome 포맷·import·lint + TypeScript
 bun test        # 전체 테스트
 bun run cli -- config validate config/parang.example.toml
 ```
 
-CI는 PR의 실제 head SHA를 checkout해 검증합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
+`CI` 워크플로는 모든 브랜치 push와 모든 대상 브랜치의 PR에서 `Check`와 `Test`를 실행하며, draft·stacked PR도 포함합니다. PR 생성·커밋 갱신·재개·수정(대상 브랜치 변경 포함)이 검증을 실행합니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지합니다. 열린 PR에 push하면 push·PR 실행이 모두 생길 수 있으며, 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 ShellCheck로 워크플로·shell 문법도 검사합니다.
+
+CI는 가상의 merge 결과가 아닌 PR의 실제 head SHA를 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
 ```text
 src/cli/             CLI · control plane · worker 진입점

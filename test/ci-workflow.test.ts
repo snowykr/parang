@@ -1,0 +1,106 @@
+import { describe, expect, test } from "bun:test";
+
+type Step = {
+  name?: string;
+  uses?: string;
+  run?: string;
+  env?: Record<string, string>;
+  with?: Record<string, unknown>;
+};
+
+type Job = {
+  name: string;
+  if?: string;
+  permissions?: unknown;
+  env: Record<string, string>;
+  steps: Step[];
+};
+
+type Workflow = {
+  name: string;
+  on: Record<string, Record<string, unknown> | null>;
+  permissions: Record<string, string>;
+  concurrency: { group: string; "cancel-in-progress": boolean };
+  jobs: Record<string, Job>;
+};
+
+const workflow = Bun.YAML.parse(
+  await Bun.file(new URL("../.github/workflows/ci.yml", import.meta.url)).text(),
+) as Workflow;
+const { scripts } = (await Bun.file(new URL("../package.json", import.meta.url)).json()) as {
+  scripts: Record<string, string>;
+};
+
+describe("CI workflow contracts", () => {
+  test("covers every branch push and PR target, including retargeted PRs, without tag builds", () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(["pull_request", "push", "workflow_dispatch"]);
+    expect(workflow.on.push).toEqual({ branches: ["**"] });
+    expect(workflow.on.pull_request).toEqual({ types: ["opened", "synchronize", "reopened", "edited"] });
+  });
+
+  test("isolates cancellation by event and PR or full ref", () => {
+    expect(workflow.concurrency).toEqual({
+      group: `\${{ github.workflow }}-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.ref }}`,
+      "cancel-in-progress": true,
+    });
+  });
+
+  test("preserves required checks without draft skips, elevated permissions, or unpinned actions", () => {
+    expect(workflow.name).toBe("CI");
+    expect(workflow.permissions).toEqual({ contents: "read" });
+    expect(Object.keys(workflow.jobs).sort()).toEqual(["check", "test"]);
+    expect(workflow.jobs.check!.name).toBe("Check");
+    expect(workflow.jobs.test!.name).toBe("Test");
+    for (const job of Object.values(workflow.jobs)) {
+      expect(job.if).toBeUndefined();
+      expect(job.permissions).toBeUndefined();
+      for (const step of job.steps) {
+        if (step.uses !== undefined) expect(step.uses).toMatch(/^[\w-]+\/[\w-]+@[a-f0-9]{40}$/);
+      }
+    }
+  });
+
+  for (const id of ["check", "test"]) {
+    test(`${id} validates the exact source head with the pinned runtime and safe installation`, () => {
+      const job = workflow.jobs[id]!;
+      const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+      const setup = job.steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"));
+      const source = `\${{ github.event.pull_request.head.sha || github.sha }}`;
+      expect(job.env.CI_SOURCE_SHA).toBe(source);
+      expect(checkout?.with).toEqual({ ref: source, "persist-credentials": false });
+      expect(setup?.with?.["bun-version"]).toBe("1.3.14");
+      const runs = job.steps.flatMap((step) => (step.run === undefined ? [] : [step.run]));
+      expect(runs).toContain("bun install --frozen-lockfile --ignore-scripts");
+      const verify = job.steps.find((step) => step.name === "Verify checked-out source head");
+      expect(verify?.run).toContain("git rev-parse HEAD");
+      expect(verify?.run).toContain('test "$head" = "$CI_SOURCE_SHA"');
+      expect(verify?.run).toContain("exit 1");
+    });
+  }
+
+  test("checks formatting and types and retains the complete suite and CLI smoke", () => {
+    expect(scripts.check).toBe("biome check . && bun run check:types");
+    expect(scripts["check:types"]).toBe("tsc --noEmit");
+    expect(workflow.jobs.check!.steps.map((step) => step.run)).toContain("bun run check");
+    const runs = workflow.jobs.test!.steps.map((step) => step.run);
+    expect(runs).toContain("bun test");
+    expect(runs).toContain("bun run cli -- config validate config/parang.example.toml");
+  });
+
+  test("verifies the pinned workflow linter checksum and requires ShellCheck", () => {
+    const step = workflow.jobs.check!.steps.find(
+      (entry) => entry.name === "Validate workflow syntax and shell scripts",
+    );
+    expect(step?.env).toEqual({
+      ACTIONLINT_VERSION: "1.7.12",
+      ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+    });
+    expect(step?.run).toContain(`https://github.com/rhysd/actionlint/releases/download/v\${ACTIONLINT_VERSION}/`);
+    expect(step?.run).toContain(`actionlint_\${ACTIONLINT_VERSION}_linux_amd64.tar.gz`);
+    expect(step?.run).toContain('"$ACTIONLINT_SHA256" "$archive" | sha256sum --check');
+    expect(step?.run).toContain("command -v shellcheck");
+    expect(step?.run).toContain('"$shellcheck_path" --version');
+    expect(step?.run).toContain('-shellcheck "$shellcheck_path" .github/workflows/ci.yml');
+    expect(step?.run).not.toContain("|| true");
+  });
+});
