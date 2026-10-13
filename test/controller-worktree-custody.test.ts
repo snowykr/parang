@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { ParangDatabase } from "../src/storage/database.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
 const repository = {

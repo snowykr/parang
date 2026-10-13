@@ -27,8 +27,8 @@ import {
   TelegramTransport,
 } from "../../notifications/outbox.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
-import { createProductionControlRuntime } from "../../runtime/production.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
+import { createProductionControlRuntime } from "../../runtime/production.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
 import type { CiObservation } from "../../workers/ci-gate.js";

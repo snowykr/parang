@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
-import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { commentReviewMarker } from "../src/runtime/gjc-review-session.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 

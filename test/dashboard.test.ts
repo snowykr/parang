@@ -1663,12 +1663,49 @@ test("dashboard exposes strict administration controls and renders the PR card U
     },
   ]);
   for (const body of [
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code/", defaultBranch: "main", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: " main", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "main ", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "a".repeat(257), enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "main", enabled: true, requirePassedCi: true, commentOnSelfReview: true, id: "legacy" },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code/",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: " main",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "main ",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "a".repeat(257),
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+      id: "legacy",
+    },
   ]) {
     expect((await dashboard(request("/dashboard/api/repositories", "POST", body))).status).toBe(400);
   }
@@ -1676,10 +1713,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/sessions", "GET"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
-  expect(calls).toEqual([
-    "add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809",
-    "remove:repo",
-  ]);
+  expect(calls).toEqual(["add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809", "remove:repo"]);
 });
 
 test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {
@@ -1687,8 +1721,13 @@ test("dashboard repository creation never reports a derived ID for a conflicting
   try {
     const repositories = new Repositories(database);
     repositories.seedRepository({
-      id: "legacy-widget", provider: "github", externalId: "acme/widget",
-      owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+      id: "legacy-widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
     });
     const dashboard = handler({
       repositories: {
@@ -1698,14 +1737,18 @@ test("dashboard repository creation never reports a derived ID for a conflicting
         remove: (id) => repositories.removeRepository(id),
       },
     });
-    const request = (name: string) => new Request("http://localhost/dashboard/api/repositories", {
-      method: "POST",
-      headers: { authorization: auth, "content-type": "application/json" },
-      body: JSON.stringify({
-        repositoryUrl: `https://github.com/acme/${name}`,
-        defaultBranch: "develop", enabled: false, requirePassedCi: true, commentOnSelfReview: true,
-      }),
-    });
+    const request = (name: string) =>
+      new Request("http://localhost/dashboard/api/repositories", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          repositoryUrl: `https://github.com/acme/${name}`,
+          defaultBranch: "develop",
+          enabled: false,
+          requirePassedCi: true,
+          commentOnSelfReview: true,
+        }),
+      });
 
     const conflict = await dashboard(request("widget"));
     expect(conflict.status).toBe(422);
@@ -1716,7 +1759,7 @@ test("dashboard repository creation never reports a derived ID for a conflicting
 
     const created = await dashboard(request("other"));
     expect(created.status).toBe(201);
-    const response = await created.json() as { id: string; status: string };
+    const response = (await created.json()) as { id: string; status: string };
     expect(response.status).toBe("added");
     expect(repositories.listRepositories().find((row) => row.externalId === "acme/other")?.id).toBe(response.id);
     const repeated = await dashboard(request("other"));
@@ -1821,13 +1864,15 @@ test("dashboard repository form submits only the URL creation contract", async (
   let refreshes = 0;
   class FakeFormData {
     get(name: string): string | null {
-      return {
-        repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
-        defaultBranch: "release/2026.09",
-        enabled: null,
-        requirePassedCi: "on",
-        commentOnSelfReview: null,
-      }[name] ?? null;
+      return (
+        {
+          repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+          defaultBranch: "release/2026.09",
+          enabled: null,
+          requirePassedCi: "on",
+          commentOnSelfReview: null,
+        }[name] ?? null
+      );
     }
   }
   new Function("$", "FormData", "call", "jsonOptions", "say", "refreshRepositories", script.slice(start, end))(

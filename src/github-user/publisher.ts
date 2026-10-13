@@ -1,8 +1,5 @@
 import type { GhGateway } from "./gh-gateway.js";
-import {
-  assertHeadSha,
-  assertPullRequestRef, type HeadPullRequestRef, repositorySlug,
-  type Verdict } from "./types.js";
+import { assertHeadSha, assertPullRequestRef, type HeadPullRequestRef, repositorySlug, type Verdict } from "./types.js";
 
 export interface PublishedVerdict {
   readonly verdict: Verdict;
@@ -26,21 +23,39 @@ export class PublicationFailure extends Error {
 
 function publicationMarker(body: string): PublicationMarker {
   const matches = body.match(/<!-- parang:([A-Za-z0-9._:-]+) -->/g);
-  if (!matches || matches.length !== 1) throw new TypeError("publication body must contain exactly one deterministic Parang marker");
+  if (!matches || matches.length !== 1)
+    throw new TypeError("publication body must contain exactly one deterministic Parang marker");
   return matches[0] as PublicationMarker;
 }
 
-function matchingFormalReview(value: unknown, marker: PublicationMarker, body: string, login: string, verdict: Verdict, headSha: string,
+function matchingFormalReview(
+  value: unknown,
+  marker: PublicationMarker,
+  body: string,
+  login: string,
+  verdict: Verdict,
+  headSha: string,
 ): boolean {
-  if (Array.isArray(value)) return value.some((item) => matchingFormalReview(item, marker, body, login, verdict, headSha));
+  if (Array.isArray(value))
+    return value.some((item) => matchingFormalReview(item, marker, body, login, verdict, headSha));
   if (value === null || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   const user = record.user;
-  if (record.body !== body || publicationMarkers(record.body).length !== 1 || publicationMarkers(record.body)[0] !== marker || user === null || typeof user !== "object" || Array.isArray(user)) return false;
+  if (
+    record.body !== body ||
+    publicationMarkers(record.body).length !== 1 ||
+    publicationMarkers(record.body)[0] !== marker ||
+    user === null ||
+    typeof user !== "object" ||
+    Array.isArray(user)
+  )
+    return false;
   if (String((user as Record<string, unknown>).login).toLowerCase() !== login.toLowerCase()) return false;
   const event = verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED";
   return (
-    (record.state === event || record.state === "DISMISSED") && typeof record.commit_id === "string" && record.commit_id.toLowerCase() === headSha.toLowerCase()
+    (record.state === event || record.state === "DISMISSED") &&
+    typeof record.commit_id === "string" &&
+    record.commit_id.toLowerCase() === headSha.toLowerCase()
   );
 }
 
@@ -50,13 +65,13 @@ function matchingPullRequestComment(value: unknown, marker: PublicationMarker, b
   const record = value as Record<string, unknown>;
   const user = record.user;
   return (
-    record.body === body
-    && publicationMarkers(record.body).length === 1
-    && publicationMarkers(record.body)[0] === marker
-    && user !== null
-    && typeof user === "object"
-    && !Array.isArray(user)
-    && String((user as Record<string, unknown>).login).toLowerCase() === login.toLowerCase()
+    record.body === body &&
+    publicationMarkers(record.body).length === 1 &&
+    publicationMarkers(record.body)[0] === marker &&
+    user !== null &&
+    typeof user === "object" &&
+    !Array.isArray(user) &&
+    String((user as Record<string, unknown>).login).toLowerCase() === login.toLowerCase()
   );
 }
 
@@ -77,11 +92,11 @@ export type BeforePost = (target: PublicationTarget) => void;
 
 export type PublicationReconciliation =
   | {
-  readonly kind: "MATCH";
-  readonly publication: PublishedVerdict }
+      readonly kind: "MATCH";
+      readonly publication: PublishedVerdict;
+    }
   | { readonly kind: "NOT_OBSERVED" }
-  | { readonly kind: "INCONCLUSIVE";
-  readonly error: unknown };
+  | { readonly kind: "INCONCLUSIVE"; readonly error: unknown };
 
 async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<unknown> {
   let result: Awaited<ReturnType<GhGateway["run"]>>;
@@ -104,16 +119,24 @@ async function publicationRecords(gateway: GhGateway, endpoint: string): Promise
  * deliberately read-only: endpoint selection is never re-derived during
  * recovery and an unreadable response is not absence evidence.
  */
-export async function reconcilePublishedVerdict(gateway: GhGateway,
-  target: PublicationTarget, verdict: Verdict, pr: HeadPullRequestRef, body: string,
+export async function reconcilePublishedVerdict(
+  gateway: GhGateway,
+  target: PublicationTarget,
+  verdict: Verdict,
+  pr: HeadPullRequestRef,
+  body: string,
 ): Promise<PublicationReconciliation> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
-  if (target !== "formal_review" && target !== "pr_comment") return { kind: "INCONCLUSIVE", error: new PublicationFailure("preflight", "GitHub publication reconciliation target is invalid") };
+  if (target !== "formal_review" && target !== "pr_comment")
+    return {
+      kind: "INCONCLUSIVE",
+      error: new PublicationFailure("preflight", "GitHub publication reconciliation target is invalid"),
+    };
   const marker = publicationMarker(body);
   try {
     const identity = await gateway.verifyUser();
-  const endpoint =
+    const endpoint =
       target === "formal_review"
         ? `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`
         : `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`;
@@ -160,8 +183,12 @@ export async function publishVerdict(
     }
     try {
       await gateway.run([
-        "api", `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`, "--method", "POST",
-        "--raw-field", `body=${body}`,
+        "api",
+        `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`,
+        "--method",
+        "POST",
+        "--raw-field",
+        `body=${body}`,
       ]);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") throw error;
@@ -176,10 +203,16 @@ export async function publishVerdict(
   }
   try {
     await gateway.run([
-      "api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`, "--method", "POST",
-      "--raw-field", `event=${verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
-      "--raw-field", `body=${body}`,
-      "--raw-field", `commit_id=${pr.headSha}`,
+      "api",
+      `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`,
+      "--method",
+      "POST",
+      "--raw-field",
+      `event=${verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
+      "--raw-field",
+      `body=${body}`,
+      "--raw-field",
+      `commit_id=${pr.headSha}`,
     ]);
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;

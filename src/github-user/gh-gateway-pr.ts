@@ -1,12 +1,3 @@
-import {
-  assertHeadSha,
-  assertPullRequestRef,
-  repositorySlug,
-  type CommandResult,
-  type PullRequestRef,
-  type RepositoryRef,
-} from "./types.js";
-import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import type {
   OpenPullRequest,
   PullRequestCheck,
@@ -14,12 +5,21 @@ import type {
   PullRequestReview,
   PullRequestReviewRequest,
 } from "./gh-gateway.js";
+import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import {
   CoherentPullRequestObservationError,
   createDescriptionObservationV1,
   type DescriptionObservationV1,
 } from "./pr-intent.js";
 import { classifyGhError } from "./rate-limit.js";
+import {
+  assertHeadSha,
+  assertPullRequestRef,
+  type CommandResult,
+  type PullRequestRef,
+  type RepositoryRef,
+  repositorySlug,
+} from "./types.js";
 
 type Run = (args: readonly string[]) => Promise<CommandResult>;
 export type ObservePullRequestChecks = (

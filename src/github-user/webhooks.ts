@@ -28,13 +28,23 @@ export function verifyGitHubWebhook(
   const signature = headers["x-hub-signature-256"];
   const deliveryId = headers["x-github-delivery"];
   const event = headers["x-github-event"];
-  if (typeof signature !== "string" || typeof deliveryId !== "string" || typeof event !== "string" || deliveryId.length === 0 || event.length === 0) {
+  if (
+    typeof signature !== "string" ||
+    typeof deliveryId !== "string" ||
+    typeof event !== "string" ||
+    deliveryId.length === 0 ||
+    event.length === 0
+  ) {
     throw new Error("Missing required GitHub webhook headers");
   }
   const expected = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
   if (!equalSignature(signature, expected)) throw new Error("Invalid GitHub webhook signature");
   try {
-    return { deliveryId, event, payload: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody)) as unknown };
+    return {
+      deliveryId,
+      event,
+      payload: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody)) as unknown,
+    };
   } catch {
     throw new Error("GitHub webhook body is not valid UTF-8 JSON");
   }

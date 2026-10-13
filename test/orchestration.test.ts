@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
 
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { publishReview, type PublicationDependencies } from "../src/workers/publication.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
-import { Repositories } from "../src/storage/repositories.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
-import { runOneReview } from "../src/workers/scheduler.js";
+import { Repositories } from "../src/storage/repositories.js";
 import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
+import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);

@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import {
   createProductionReviewWorkerRuntime,
   resolveReviewRequestAuthority,
   reviewRequestEpochsConverge,
 } from "../src/runtime/production.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
