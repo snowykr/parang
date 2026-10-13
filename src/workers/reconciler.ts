@@ -1,5 +1,11 @@
 import { sha256Hex } from "../contracts/canonical.js";
-import type { Repositories, ReviewTreeRepairCandidateV2, ReviewTreeRepairLaunchV2, ReviewTreeRepairWorkV2, StartupReconciliation } from "../storage/repositories.js";
+import type {
+  Repositories,
+  ReviewTreeRepairCandidateV2,
+  ReviewTreeRepairLaunchV2,
+  ReviewTreeRepairWorkV2,
+  StartupReconciliation,
+} from "../storage/repositories.js";
 
 export interface StartupReconcilerDependencies {
   readonly repositories: Repositories;
@@ -41,10 +47,15 @@ export interface NativeTreeRepairDispatcherDependencies {
  */
 export async function dispatchNativeTreeRepairs(dependencies: NativeTreeRepairDispatcherDependencies): Promise<void> {
   const limit = dependencies.limit ?? 25;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000) throw new TypeError("repair dispatch limit is invalid");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000)
+    throw new TypeError("repair dispatch limit is invalid");
   if (dependencies.workerId.length === 0) throw new TypeError("repair worker ID is required");
   for (const candidate of dependencies.repositories.scanStrandedReviewTreesV2(limit)) {
-    const work = dependencies.repositories.claimReviewTreeRepairWorkV2({ treeId: candidate.treeId, launchId: candidate.launchId, workerId: dependencies.workerId });
+    const work = dependencies.repositories.claimReviewTreeRepairWorkV2({
+      treeId: candidate.treeId,
+      launchId: candidate.launchId,
+      workerId: dependencies.workerId,
+    });
     if (work === undefined) {
       dependencies.onOutcome?.("claim_lost");
       continue;
@@ -60,7 +71,11 @@ export async function dispatchNativeTreeRepairs(dependencies: NativeTreeRepairDi
     if (preflight.kind === "owner_confirmation") {
       const detailDigest = sha256Hex(preflight.reason.slice(0, 1_000));
       try {
-        dependencies.repositories.terminalizeReviewTreeRepairMaterialFailureV2({ repairWorkId: work.id, claimToken: work.claimToken, detailDigest });
+        dependencies.repositories.terminalizeReviewTreeRepairMaterialFailureV2({
+          repairWorkId: work.id,
+          claimToken: work.claimToken,
+          detailDigest,
+        });
         dependencies.onOutcome?.("owner_confirmation");
       } catch {
         // Another exact owner may have terminalized the idempotent repair first.
@@ -71,7 +86,12 @@ export async function dispatchNativeTreeRepairs(dependencies: NativeTreeRepairDi
     let launch: ReviewTreeRepairLaunchV2;
     try {
       launch = await dependencies.bind(work);
-      if (launch.id !== work.id || launch.treeId !== candidate.treeId || launch.launchId !== candidate.launchId || launch.claimToken !== work.claimToken) {
+      if (
+        launch.id !== work.id ||
+        launch.treeId !== candidate.treeId ||
+        launch.launchId !== candidate.launchId ||
+        launch.claimToken !== work.claimToken
+      ) {
         throw new Error("repair bind returned a different exact work claim");
       }
     } catch {

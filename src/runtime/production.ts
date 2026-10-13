@@ -31,6 +31,7 @@ import {
   hasExpectedControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "./gjc-controller-worktree.js";
+import { gjcReviewPolicyDigest, isCommentReviewCompletion, runGjcReviewSession } from "./gjc-review-session.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -42,7 +43,6 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
-import { gjcReviewPolicyDigest, isCommentReviewCompletion, runGjcReviewSession } from "./gjc-review-session.js";
 
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 

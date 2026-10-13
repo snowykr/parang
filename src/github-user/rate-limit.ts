@@ -5,7 +5,11 @@ export class GhRateLimitedError extends Error {
   readonly kind: "graphql_primary" | "rest_primary" | "secondary";
   readonly retryAtMs: number | undefined;
 
-  constructor(kind: "graphql_primary" | "rest_primary" | "secondary", retryAtMs?: number, message = "GitHub rate limit exceeded") {
+  constructor(
+    kind: "graphql_primary" | "rest_primary" | "secondary",
+    retryAtMs?: number,
+    message = "GitHub rate limit exceeded",
+  ) {
     super(message);
     this.name = "GhRateLimitedError";
     this.kind = kind;
@@ -24,7 +28,9 @@ function parsedGraphQlErrors(value: unknown): readonly Record<string, unknown>[]
   if (value === null || typeof value !== "object" || Array.isArray(value)) return [];
   const errors = (value as Record<string, unknown>).errors;
   if (!Array.isArray(errors)) return [];
-  return errors.filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object" && !Array.isArray(entry));
+  return errors.filter(
+    (entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object" && !Array.isArray(entry),
+  );
 }
 
 /** Classifies only the GitHub rate/abuse-limit shapes; ordinary API failures
@@ -32,16 +38,29 @@ function parsedGraphQlErrors(value: unknown): readonly Record<string, unknown>[]
  * fail-closed behaviour. */
 export function classifyGhError(error: unknown): GhRateLimitedError | undefined {
   if (error instanceof GhRateLimitedError) return error;
-  const candidate = error as { readonly stderr?: unknown; readonly stdout?: unknown; readonly message?: unknown } | null;
+  const candidate = error as {
+    readonly stderr?: unknown;
+    readonly stdout?: unknown;
+    readonly message?: unknown;
+  } | null;
   const stderr = typeof candidate?.stderr === "string" ? candidate.stderr : "";
   const stdout = typeof candidate?.stdout === "string" ? candidate.stdout : "";
-  const message = typeof candidate?.message === "string" ? candidate.message : error instanceof Error ? error.message : String(error);
+  const message =
+    typeof candidate?.message === "string" ? candidate.message : error instanceof Error ? error.message : String(error);
   let payload: unknown;
   if (stdout.length > 0) {
-    try { payload = JSON.parse(stdout); } catch { /* gh may return plain stderr */ }
+    try {
+      payload = JSON.parse(stdout);
+    } catch {
+      /* gh may return plain stderr */
+    }
   }
   const errors = parsedGraphQlErrors(payload ?? error);
-  const graphqlRate = errors.some((entry) => String(entry.type ?? "").toUpperCase() === "RATE_LIMITED" || /rate limit|rate-limit|too many requests/i.test(String(entry.message ?? "")));
+  const graphqlRate = errors.some(
+    (entry) =>
+      String(entry.type ?? "").toUpperCase() === "RATE_LIMITED" ||
+      /rate limit|rate-limit|too many requests/i.test(String(entry.message ?? "")),
+  );
   if (graphqlRate || (/graphql/i.test(message) && /rate limit|rate-limit|too many requests/i.test(message))) {
     return new GhRateLimitedError("graphql_primary", retryAfterMs(stderr) ?? retryAfterMs(message), message);
   }
@@ -80,7 +99,7 @@ export class RateLimitGate {
 
   recordBlocked(kind: GhRateLimitedError["kind"], retryAtMs?: number, nowMs = Date.now()): number {
     this.consecutiveFailures += 1;
-    const exponential = Math.min(30_000 * (2 ** Math.max(0, this.consecutiveFailures - 1)), 15 * 60_000);
+    const exponential = Math.min(30_000 * 2 ** Math.max(0, this.consecutiveFailures - 1), 15 * 60_000);
     const jitter = Math.min(15 * 60_000, exponential * (0.9 + Math.random() * 0.2));
     const fallback = nowMs + Math.ceil(jitter);
     this.blockedUntilValue = retryAtMs !== undefined && retryAtMs > nowMs ? retryAtMs : fallback;
@@ -88,7 +107,13 @@ export class RateLimitGate {
     return this.blockedUntilValue;
   }
 
-  blockedUntil(): number | undefined { return this.blockedUntilValue; }
-  isBlocked(nowMs = Date.now()): boolean { return this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue; }
-  consecutiveFailureCount(): number { return this.consecutiveFailures; }
+  blockedUntil(): number | undefined {
+    return this.blockedUntilValue;
+  }
+  isBlocked(nowMs = Date.now()): boolean {
+    return this.blockedUntilValue !== undefined && nowMs < this.blockedUntilValue;
+  }
+  consecutiveFailureCount(): number {
+    return this.consecutiveFailures;
+  }
 }

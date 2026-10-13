@@ -24,7 +24,8 @@ export function boolean(value: unknown, field: string): boolean {
 }
 
 export function number(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`gh JSON field ${field} must be an integer`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value))
+    throw new Error(`gh JSON field ${field} must be an integer`);
   return value;
 }
 

@@ -11,8 +11,8 @@ import type { HeadPullRequestRef, Verdict } from "../github-user/types.js";
 import {
   type AcceptedReviewTreePublicationAuthorityV1,
   type PublicationDescriptionIdentityInput,
-  type PublicationIntentV2Identity,
   PublicationIdentityConflictError,
+  type PublicationIntentV2Identity,
   type PublicationStoreV2,
   type PublicationTarget,
   publicationActionKeyV2,

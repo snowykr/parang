@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import {
+  createDescriptionObservationV1,
   MAX_RETAINED_PR_BODY_BYTES,
   PullRequestIntentError,
-  createDescriptionObservationV1,
 } from "../src/github-user/pr-intent.js";
 
 test("PR intent observations normalize line endings and Unicode before hashing", () => {
@@ -21,7 +21,10 @@ test("full observation digest sees omitted suffix changes while projection diges
 });
 
 test("projection cuts only at Unicode scalar boundaries", () => {
-  const observation = createDescriptionObservationV1({ title: "Title", body: `${"x".repeat(MAX_RETAINED_PR_BODY_BYTES - 1)}😀` });
+  const observation = createDescriptionObservationV1({
+    title: "Title",
+    body: `${"x".repeat(MAX_RETAINED_PR_BODY_BYTES - 1)}😀`,
+  });
   expect(observation.projection.body.text.endsWith("😀")).toBeFalse();
   expect(observation.projection.body.retainedUtf8Bytes).toBe(MAX_RETAINED_PR_BODY_BYTES - 1);
 });

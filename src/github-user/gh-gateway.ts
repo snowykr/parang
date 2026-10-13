@@ -1,32 +1,32 @@
+import { object, parseJson, string } from "./gh-gateway-json.js";
+import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
+import {
+  type CoherentPullRequestObservation,
+  getCoherentPullRequestObservation,
+  getPullRequest,
+  getPullRequestCommitMessages,
+  getPullRequestCommitShas,
+  getPullRequestGraphQlChecks,
+  getPullRequestHeads,
+  getPullRequestRestChecks,
+  getPullRequestReviewRequests,
+  getPullRequestReviews,
+  listReviewedByMePullRequests,
+  listReviewRequestedPullRequests,
+  type ObservePullRequestChecks,
+} from "./gh-gateway-pr.js";
+import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
+import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
 import {
   assertHeadSha,
   assertPullRequestRef,
-  repositorySlug,
   type CommandResult,
   type CommandRunner,
   type GitHubUserCredential,
   type PullRequestRef,
   type RepositoryRef,
+  repositorySlug,
 } from "./types.js";
-import { object, parseJson, string } from "./gh-gateway-json.js";
-import {
-  getCoherentPullRequestObservation,
-  getPullRequest,
-  getPullRequestRestChecks,
-  getPullRequestGraphQlChecks,
-  getPullRequestCommitMessages,
-  getPullRequestCommitShas,
-  getPullRequestHeads,
-  getPullRequestReviewRequests,
-  getPullRequestReviews,
-  listReviewedByMePullRequests,
-  listReviewRequestedPullRequests,
-  type CoherentPullRequestObservation,
-  type ObservePullRequestChecks,
-} from "./gh-gateway-pr.js";
-import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
-import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
-import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 
 export interface GitHubUserIdentity {
   readonly login: string;

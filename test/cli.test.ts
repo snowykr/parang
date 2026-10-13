@@ -1,15 +1,15 @@
 import { expect, test } from "bun:test";
 
 import {
-  createProductionRepositoryCliApiFromEnvironment,
-  runCli,
   type CliIo,
+  createProductionRepositoryCliApiFromEnvironment,
   type RepositoryCliApi,
+  runCli,
 } from "../src/cli/main.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import type { CommandRunner } from "../src/github-user/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import type { CommandRunner } from "../src/github-user/types.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];

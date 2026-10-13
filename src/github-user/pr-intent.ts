@@ -89,7 +89,8 @@ function assertWellFormed(value: string, field: "title" | "body"): void {
     if (code === 0) throw new PullRequestIntentError(`Pull request ${field} contains U+0000`);
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = value.charCodeAt(index + 1);
-      if (!Number.isInteger(next) || next < 0xdc00 || next > 0xdfff) throw new PullRequestIntentError(`Pull request ${field} contains an unpaired surrogate`);
+      if (!Number.isInteger(next) || next < 0xdc00 || next > 0xdfff)
+        throw new PullRequestIntentError(`Pull request ${field} contains an unpaired surrogate`);
       index += 1;
     } else if (code >= 0xdc00 && code <= 0xdfff) {
       throw new PullRequestIntentError(`Pull request ${field} contains an unpaired surrogate`);
@@ -129,13 +130,18 @@ function retainedPrefix(value: string, maxBytes: number): PullRequestIntentField
 function assertWithinObservationLimits(title: string, body: string): void {
   const titleBytes = utf8Bytes(title);
   const bodyBytes = utf8Bytes(body);
-  if (titleBytes > MAX_PR_TITLE_BYTES) throw new PullRequestIntentError("Pull request title exceeds the description observation limit");
-  if (bodyBytes > MAX_PR_BODY_BYTES) throw new PullRequestIntentError("Pull request body exceeds the description observation limit");
-  if (titleBytes + bodyBytes > MAX_PR_DESCRIPTION_BYTES) throw new PullRequestIntentError("Pull request description exceeds the combined observation limit");
+  if (titleBytes > MAX_PR_TITLE_BYTES)
+    throw new PullRequestIntentError("Pull request title exceeds the description observation limit");
+  if (bodyBytes > MAX_PR_BODY_BYTES)
+    throw new PullRequestIntentError("Pull request body exceeds the description observation limit");
+  if (titleBytes + bodyBytes > MAX_PR_DESCRIPTION_BYTES)
+    throw new PullRequestIntentError("Pull request description exceeds the combined observation limit");
 }
 
 /** Creates both identities from one authenticated GitHub observation. */
-export function createDescriptionObservationV1(input: Readonly<{ title: string; body: string }>): DescriptionObservationV1 {
+export function createDescriptionObservationV1(
+  input: Readonly<{ title: string; body: string }>,
+): DescriptionObservationV1 {
   const title = normalizePullRequestIntentText(input.title, "title");
   const body = normalizePullRequestIntentText(input.body, "body");
   assertWithinObservationLimits(title, body);
@@ -152,12 +158,14 @@ export function createDescriptionObservationV1(input: Readonly<{ title: string; 
     // Retained evidence identity deliberately excludes total byte counts so a
     // suffix-only edit cannot masquerade as changed A1-visible evidence. The
     // full observation digest below owns freshness for every accepted byte.
-    projectionDigest: sha256Hex(canonicalizeJson({
-      schemaVersion: PR_INTENT_SCHEMA_VERSION,
-      untrustedData: true,
-      title: titleProjection.text,
-      body: bodyProjection.text,
-    })),
+    projectionDigest: sha256Hex(
+      canonicalizeJson({
+        schemaVersion: PR_INTENT_SCHEMA_VERSION,
+        untrustedData: true,
+        title: titleProjection.text,
+        body: bodyProjection.text,
+      }),
+    ),
   });
   return Object.freeze({
     schemaVersion: PR_INTENT_SCHEMA_VERSION,

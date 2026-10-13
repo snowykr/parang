@@ -1,12 +1,12 @@
+import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
 import {
+  type CiStatus,
   descriptionIdentityIsCurrent,
   makeDescriptionSnapshotKey,
-  type CiStatus,
   type Repositories,
   type ReviewIdentity,
   type ReviewJob,
 } from "../storage/repositories.js";
-import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
 
 export interface CiCheckFailure {
   readonly name: string;
