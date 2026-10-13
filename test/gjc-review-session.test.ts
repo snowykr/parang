@@ -23,7 +23,7 @@ async function capture(commentReview?: GjcReviewSessionInput["commentReview"]): 
     },
     cwd: "/reviews/acme-widget-pr7",
     agentDir: "/var/lib/parang/gjc-agent",
-    preset: "all-astra",
+    preset: "review-low",
     pullRequestUrl: "https://github.com/acme/widget/pull/7",
     githubToken: "secret",
     githubHost: "github.com",
@@ -57,7 +57,7 @@ test("binds common instructions and every rendered submission mode into policy",
 
 test("runs one URL-newline turn with only formal submission rules for requested reviews", async () => {
   const request = await capture();
-  expect(request.args.slice(0, 5)).toEqual(["--print", "--no-session", "--no-title", "--mpreset", "all-astra"]);
+  expect(request.args.slice(0, 5)).toEqual(["--print", "--no-session", "--no-title", "--mpreset", "review-low"]);
   expect(request.args.at(-1)!.startsWith("https://github.com/acme/widget/pull/7\nDO NOT MOVE SESSION\n")).toBeTrue();
   const prompt = promptOf(request);
   expect(prompt).toContain("runtime selected formal review mode");
@@ -77,6 +77,24 @@ test("runs one URL-newline turn with only formal submission rules for requested 
   });
   expect(request.timeoutMs).toBeNull();
   expect(request.truncateOutput).toBeTrue();
+});
+
+test.each([
+  undefined,
+  "self_authored",
+  "not_requested",
+] as const)("requires critic task lanes in review mode %s without overriding the supplied preset", async (reason) => {
+  const request = await capture(reason === undefined ? undefined : { headSha: "a".repeat(40), reason });
+  const prompt = promptOf(request);
+  expect(request.args.slice(0, 5)).toEqual(["--print", "--no-session", "--no-title", "--mpreset", "review-low"]);
+  expect(prompt).toContain('`task` subagents with `agent: "critic"` for every review lane');
+  expect(prompt).toContain("Use the critic role for retries, replacements, and follow-up analysis as well");
+  expect(prompt).toContain("do not substitute architect subagents");
+  expect(prompt).toContain("its assigned review axes, and the Finding Quality Bar");
+  expect(prompt).toContain("PR code review, not execution-plan approval");
+  expect(prompt).toContain("evidence-backed code findings or an explicit no-actionable-defect result");
+  expect(prompt).toContain("`yield.result.data`");
+  expect(prompt).toContain("Wait for **every** subagent to finish");
 });
 
 const head = "a".repeat(40);
