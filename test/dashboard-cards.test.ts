@@ -756,6 +756,176 @@ test("deferred publication CI cards use the current observation for the associat
   }
 });
 
+test("deferred automatic publication cannot borrow a same-ID manual replacement epoch", async () => {
+  const { database, repositories } = fixture();
+  try {
+    const pullRequestNumber = 629;
+    const sha = head("9");
+    const policyDigest = gjcReviewPolicyDigest();
+    const policy = { ...repository, requiredCiChecks: ["Required check"], policyDigest };
+    const currentReviewConfigId = policyReviewConfigId(policy);
+    repositories.upsertRepository({ ...policy, reviewConfigId: currentReviewConfigId });
+    repositories.upsertReviewRequest({ repositoryId: repository.id, pullRequestNumber, headSha: sha, source: "poll" });
+    const description = createDescriptionObservationV1({ title: "Automatic request", body: "Current description." });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha: sha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const checks = [{ name: "Required check", state: "SUCCESS", bucket: "pass" }] as const;
+    const authorizationFingerprint = ciAuthorizationFingerprint(policy, sha, baseSha, checks);
+    const snapshotId = repositories.recordCiSnapshot(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      authorizationFingerprint,
+      {},
+    );
+    const reviewIdentity = {
+      baseSha,
+      reviewConfigId: currentReviewConfigId,
+      policyDigest,
+      ciFingerprint: authorizationFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      reviewIdentity,
+      snapshotId,
+      false,
+      0,
+      "assignment",
+    );
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken || !claimed.evidenceEpoch || !claimed.ciFingerprint)
+      throw new Error("expected an exact automatic claim");
+    const publication = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha: sha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: claimed.evidenceEpoch,
+      ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+      ciFingerprint: claimed.ciFingerprint,
+      reviewConfigId: currentReviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber,
+        headSha: sha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+      }),
+    } satisfies PublicationIntentV2Identity;
+    const intent = materialize(repositories, publication, "retained automatic publication");
+    const reservation = repositories.reservePublicationIntentV2(intent.action.intentId, intent.action.actionId, {
+      jobId: queued.id,
+      jobEpoch: claimed.evidenceEpoch,
+      jobClaimToken: claimed.claimToken,
+    });
+    if (!reservation) throw new Error("expected exact automatic publication reservation");
+    const publicationDeadline = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferPublicationReservationV2(
+        intent.action.intentId,
+        intent.action.actionId,
+        reservation.claimToken,
+        publicationDeadline,
+        "deferred while CI was running",
+      ),
+    ).toBeTrue();
+    expect(
+      repositories.deferReviewJob(queued.id, claimed.claimToken, completion("ci_running"), publicationDeadline),
+    ).toBeTrue();
+    repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
+    const runningSnapshot = repositories.recordCiSnapshot(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      "PENDING",
+      undefined,
+      true,
+      undefined,
+      { reviewConfigId: currentReviewConfigId, policyDigest },
+    );
+    await Bun.sleep(5);
+    const replacement = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      pullRequestNumber,
+      sha,
+      { ...reviewIdentity, requestEpoch: new Date(Date.now() + 1).toISOString() },
+      runningSnapshot,
+      true,
+      50,
+      "manual",
+    );
+    expect(replacement?.id).toBe(queued.id);
+    expect(replacement?.evidenceEpoch).not.toBe(claimed.evidenceEpoch);
+    const replacementClaim = repositories.claimNextReviewJob();
+    if (!replacement || !replacementClaim?.claimToken || !replacementClaim.evidenceEpoch)
+      throw new Error("expected the replacement manual claim");
+    expect(replacementClaim.id).toBe(queued.id);
+    expect(replacementClaim.evidenceEpoch).not.toBe(claimed.evidenceEpoch);
+    const replacementDeadline = "2999-02-01T00:00:00.000Z";
+    expect(
+      repositories.deferReviewJob(
+        replacement.id,
+        replacementClaim.claimToken,
+        completion("ci_running"),
+        replacementDeadline,
+      ),
+    ).toBeTrue();
+    const retainedCard = () => cards(repositories).filter((card) => card.pullRequestNumber === pullRequestNumber);
+    const beforeSettled = retainedCard();
+    expect(beforeSettled).toHaveLength(1);
+    await Bun.sleep(5);
+    repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "FAILED", undefined, false, undefined, {
+      reviewConfigId: currentReviewConfigId,
+      policyDigest,
+    });
+    const projected = retainedCard();
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({
+      kind: "PUBLICATION_RETRYING",
+      lane: "In progress",
+      tag: "PUBLICATION RETRY",
+      publicationState: "DEFERRED",
+      evidenceEpoch: claimed.evidenceEpoch,
+      retryNotBefore: publicationDeadline,
+      cancellable: false,
+    });
+    for (const field of [
+      "ciObservation",
+      "ciBypass",
+      "cancellation",
+      "jobId",
+      "priority",
+      "retryable",
+      "requestedAt",
+      "gate",
+    ])
+      expect(projected[0]).not.toHaveProperty(field);
+    expect(projected[0]?.updatedAt).toBe(beforeSettled[0]?.updatedAt);
+    expect(projected[0]?.updatedAt).not.toBe(replacementClaim.requestedAt);
+  } finally {
+    database.close();
+  }
+});
+
 test("manual deferred publication follows settled exact-head CI recency without imposing required-CI policy", async () => {
   const { database, repositories } = fixture();
   try {
@@ -1916,15 +2086,20 @@ test("an expired durable row does not consume durable claim capacity", () => {
   }
 });
 
-test("a running row with revoked CI authority does not consume durable claim capacity", () => {
+test("a live running row consumes durable claim capacity after CI changes until completion", () => {
   const { database, repositories } = fixture(false);
   try {
     repositories.setDashboardConcurrencyTarget(1);
     const first = repositories.recordCiAndEnqueue(repository.id, 85, head("5"), "PASSED", undefined, identity);
-    expect(repositories.claimNextReviewJob()?.id).toBe(first?.id);
+    const claimed = repositories.claimNextReviewJob();
+    if (!first || !claimed?.claimToken || claimed.id !== first.id) throw new Error("expected first live claim");
     repositories.recordCiSnapshot(repository.id, 85, head("5"), "FAILED");
 
     const second = repositories.recordCiAndEnqueue(repository.id, 86, head("6"), "PASSED", undefined, identity);
+    expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
+    expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeFalse();
     expect(repositories.claimNextReviewJob()?.id).toBe(second?.id);
   } finally {
     database.close();

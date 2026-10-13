@@ -3342,7 +3342,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
     const publicationCard = (publication: DashboardPublicationRow, requestedAt?: string): DashboardCard => {
       const job =
-        publication.job_id === null ? undefined : jobs.find((candidate) => candidate.id === publication.job_id);
+        publication.job_id === null
+          ? undefined
+          : jobs.find(
+              (candidate) =>
+                candidate.id === publication.job_id &&
+                candidate.repository_id === publication.repository_id &&
+                candidate.pull_request_number === publication.pull_request_number &&
+                publication.owner_job_epoch !== null &&
+                candidate.evidence_epoch === publication.owner_job_epoch &&
+                publication.evidence_epoch === publication.owner_job_epoch &&
+                sameHead(candidate.head_sha, publication.head_sha),
+            );
       const live = job !== undefined && liveReviewRun(job);
       const terminal = job !== undefined && (job.state === "FAILED" || job.state === "CANCELLED");
       const identity = {
@@ -3359,12 +3370,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(requestedAt === undefined ? {} : { requestedAt }),
         // Reconciliation updated_at also records lease claims and inconclusive
         // polls. The durable post fence is stable until confirmation.
-        ...changedAt(
-          publication.changed_at,
-          job !== undefined && job.evidence_epoch === publication.owner_job_epoch
-            ? jobChangedAt(job).updatedAt
-            : undefined,
-        ),
+        ...changedAt(publication.changed_at, job === undefined ? undefined : jobChangedAt(job).updatedAt),
         ...(publication.request_epoch === null ? {} : { requestEpoch: publication.request_epoch }),
         evidenceEpoch: publication.evidence_epoch,
         publicationState: publication.state,
@@ -3431,21 +3437,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...identity,
         };
       }
-      const currentOwnerJob =
-        job !== undefined &&
-        publication.job_id === job.id &&
-        job.repository_id === publication.repository_id &&
-        job.pull_request_number === publication.pull_request_number &&
-        publication.owner_job_epoch !== null &&
-        job.evidence_epoch === publication.owner_job_epoch &&
-        publication.evidence_epoch === publication.owner_job_epoch &&
-        sameHead(job.head_sha, publication.head_sha)
-          ? job
-          : undefined;
       const ciObservation =
-        currentOwnerJob?.request_authority === "manual"
+        job?.request_authority === "manual"
           ? undefined
-          : currentCiObservationForJob(currentOwnerJob, ci, {
+          : currentCiObservationForJob(job, ci, {
               headSha: publication.head_sha,
               requirePassedCi: publication.current_require_passed_ci === 1,
               reviewConfigId: publication.current_review_config_id,
@@ -3455,7 +3450,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         kind: "QUEUED",
         lane: "Queued",
         gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
-        ...(currentOwnerJob?.request_authority === "manual" ? { ciBypass: true } : {}),
+        ...(job?.request_authority === "manual" ? { ciBypass: true } : {}),
         ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: "QUEUED",
         copy: "Queued for review.",
@@ -5219,11 +5214,13 @@ export class RepositoryWork extends RepositoryLifecycle {
             ci_fingerprint: string | null;
           },
           [string, number, string]
-        >(`SELECT jobs.id AS job_id, jobs.claim_token, jobs.evidence_epoch, jobs.request_epoch, jobs.ci_fingerprint
+        >(`SELECT jobs.id AS job_id, jobs.claim_token, runs.evidence_epoch, runs.request_epoch, runs.ci_fingerprint
           FROM review_jobs AS jobs
           JOIN review_runs AS runs ON runs.id = jobs.claim_token AND runs.job_id = jobs.id
           WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = lower(?)
             AND jobs.state = 'RUNNING' AND runs.state = 'RUNNING'
+            AND length(jobs.claim_token) > 0 AND length(runs.evidence_epoch) > 0
+            AND runs.evidence_epoch = jobs.evidence_epoch AND runs.request_epoch IS jobs.request_epoch
             AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')`)
         .all(input.repositoryId, input.pullRequestNumber, input.headSha);
 
@@ -6042,24 +6039,9 @@ export class RepositoryWork extends RepositoryLifecycle {
           this.database.sqlite
             .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count
               FROM review_jobs AS jobs
-              JOIN repositories ON repositories.id = jobs.repository_id
-              JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
-                SELECT MAX(current.rowid) FROM ci_snapshots AS current
-                WHERE current.repository_id = jobs.repository_id
-                  AND current.pull_request_number = jobs.pull_request_number
-                  AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
-                  AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
-              )
               WHERE jobs.state = 'RUNNING'
                 AND jobs.claim_token IS NOT NULL
                 AND jobs.lease_expires_at > ?
-                AND repositories.enabled = 1
-                AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
-                AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
-                AND lower(latest_ci.head_sha) = lower(jobs.head_sha)
-                AND (jobs.request_authority = 'manual' OR latest_ci.running = 0)
-                AND (jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
-                AND (jobs.request_authority = 'manual' OR jobs.ci_fingerprint IS NULL OR jobs.ci_fingerprint = latest_ci.authorization_fingerprint)
                 AND EXISTS (
                   SELECT 1 FROM review_runs AS runs
                   WHERE runs.job_id = jobs.id

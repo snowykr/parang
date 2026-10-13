@@ -24,6 +24,7 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
@@ -1482,7 +1483,12 @@ test("atomic CI admission rejects a descriptor outside its observed identity wit
 test("current negative CI aborts only the claim committed cancelled by its observation", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const configured = { ...repository, requirePassedCi: true, policyDigest: "1".repeat(64) };
+    const configured = {
+      ...repository,
+      requirePassedCi: true,
+      requiredCiChecks: ["build"],
+      policyDigest: "1".repeat(64),
+    };
     const repositories = new Repositories(database);
     repositories.upsertRepository(configured);
     const requestEpoch = "2026-08-25T00:00:00.000Z";
@@ -1494,17 +1500,67 @@ test("current negative CI aborts only the claim committed cancelled by its obser
       requestedAt: requestEpoch,
     });
     const description = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
-    const job = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "PASSED", undefined, {
+    const checksA = [{ name: "build", state: "SUCCESS", bucket: "pass" }];
+    const checksB = [...checksA, { name: "lint", state: "SUCCESS", bucket: "pass" }];
+    const checksFailed = [{ name: "build", state: "FAILURE", bucket: "fail" }, checksB[1]!];
+    const fingerprintA = ciAuthorizationFingerprint(configured, headSha, baseSha, checksA);
+    const fingerprintB = ciAuthorizationFingerprint(configured, headSha, baseSha, checksB);
+    expect(fingerprintB).not.toBe(fingerprintA);
+    const observation = {
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED" as const,
       baseSha,
       reviewConfigId: configured.reviewConfigId,
       policyDigest: configured.policyDigest,
-      requestEpoch,
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: fingerprintA,
+      ciEvidence: checksA,
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: configured.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+      }),
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
-    });
+      intentProjection: description.projection,
+    };
+    const { job } = processCiObservation(repositories, observation);
     if (!job) throw new Error("expected a current-policy job");
     const claimed = repositories.claimNextReviewJob();
-    if (!claimed?.claimToken) throw new Error("expected a running review claim");
+    if (!claimed?.claimToken || !claimed.evidenceEpoch) throw new Error("expected a sealed running review claim");
+    await createProductionPassedReviewDispatcher(
+      repositories,
+      configured.policyDigest,
+    )({
+      ...observation,
+      ciFingerprint: fingerprintB,
+      ciEvidence: checksB,
+    });
+    expect(
+      database.sqlite
+        .query(`SELECT jobs.ci_fingerprint AS job_fingerprint, runs.ci_fingerprint AS run_fingerprint,
+          jobs.claim_token, jobs.evidence_epoch AS job_epoch, runs.evidence_epoch AS run_epoch
+          FROM review_jobs jobs JOIN review_runs runs ON runs.id = jobs.claim_token AND runs.job_id = jobs.id
+          WHERE jobs.id = ?`)
+        .get(claimed.id),
+    ).toEqual({
+      job_fingerprint: fingerprintB,
+      run_fingerprint: fingerprintA,
+      claim_token: claimed.claimToken,
+      job_epoch: claimed.evidenceEpoch,
+      run_epoch: claimed.evidenceEpoch,
+    });
+    const cancelledClaims: Array<ReturnType<typeof processCiObservation>["cancelledClaims"][number]> = [];
+    const recordCiObservation = repositories.recordCiObservationWithAuthority.bind(repositories);
+    repositories.recordCiObservationWithAuthority = (input) => {
+      const result = recordCiObservation(input);
+      cancelledClaims.push(...result.cancelledClaims);
+      return result;
+    };
     const aborts: string[] = [];
     const stop = startControlPlaneLifecycle(repositories, {
       discoverOpenPullRequests: async () => [
@@ -1517,15 +1573,11 @@ test("current negative CI aborts only the claim committed cancelled by its obser
         },
       ],
       refreshCi: async () => ({
-        repositoryId: configured.id,
-        pullRequestNumber: 7,
-        headSha,
+        ...observation,
         status: "FAILED" as const,
-        running: true,
-        baseSha,
-        reviewConfigId: configured.reviewConfigId,
-        policyDigest: configured.policyDigest,
-        reviewRequestAt: requestEpoch,
+        running: false,
+        ciFingerprint: ciAuthorizationFingerprint(configured, headSha, baseSha, checksFailed),
+        ciEvidence: checksFailed,
       }),
       abortReviewJob: (jobId: string) => {
         expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(jobId)).toEqual({
@@ -1540,10 +1592,31 @@ test("current negative CI aborts only the claim committed cancelled by its obser
     await stop.startupReady;
     await stop();
 
+    expect(cancelledClaims).toEqual([
+      {
+        jobId: claimed.id,
+        claimToken: claimed.claimToken,
+        evidenceEpoch: claimed.evidenceEpoch,
+        requestEpoch,
+        ciFingerprint: fingerprintA,
+      },
+    ]);
     expect(aborts).toEqual([claimed.id]);
     expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(claimed.id)).toEqual({
       state: "CANCELLED",
       claim_token: null,
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, evidence_epoch, request_epoch, ci_fingerprint FROM review_runs WHERE id = ? AND job_id = ?",
+        )
+        .get(claimed.claimToken, claimed.id),
+    ).toEqual({
+      state: "CANCELLED",
+      evidence_epoch: claimed.evidenceEpoch,
+      request_epoch: requestEpoch,
+      ci_fingerprint: fingerprintA,
     });
   } finally {
     database.close();

@@ -648,6 +648,146 @@ test("foreign-policy revocations neither alter fresh-pass authority nor hide run
   }
 });
 
+for (const authority of ["assignment", "manual"] as const) {
+  for (const freshCi of [false, true]) {
+    test(`digest-only rotation retains live ${authority} capacity with ${freshCi ? "current" : "no current"} PR CI`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const policyD1 = { reviewConfigId: repository.reviewConfigId, policyDigest: "d".repeat(64) };
+        const policyD2 = { ...policyD1, policyDigest: "e".repeat(64) };
+        repositories.upsertRepository({ ...repository, ...policyD1, requirePassedCi: true, commentOnSelfReview: true });
+        repositories.setDashboardConcurrencyTarget(0);
+
+        const queuePassedJob = (
+          pullRequestNumber: number,
+          policy: typeof policyD1,
+          requestAuthority: "assignment" | "manual",
+        ) => {
+          const requestEpoch = `2026-09-0${pullRequestNumber - 6}T00:00:00.000Z`;
+          if (requestAuthority === "assignment")
+            repositories.upsertReviewRequest({
+              repositoryId: repository.id,
+              pullRequestNumber,
+              headSha,
+              source: "webhook",
+              requestedAt: requestEpoch,
+              requestEpoch,
+            });
+          const observation = sealedCiObservation(repositories, "PASSED", { pullRequestNumber });
+          const snapshotId = repositories.recordCiSnapshot(
+            repository.id,
+            pullRequestNumber,
+            headSha,
+            "PASSED",
+            undefined,
+            false,
+            observation.ciFingerprint,
+            policy,
+          );
+          const queued = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            pullRequestNumber,
+            headSha,
+            {
+              baseSha: observation.baseSha!,
+              ...policy,
+              requestEpoch,
+              ciFingerprint: observation.ciFingerprint!,
+              observedDescriptionDigest: observation.observedDescriptionDigest!,
+              projectionDigest: observation.projectionDigest!,
+            },
+            snapshotId,
+            requestAuthority === "manual",
+            0,
+            requestAuthority,
+          );
+          if (!queued) throw new Error("expected policy-bound queued job");
+          return queued;
+        };
+
+        const first = queuePassedJob(7, policyD1, authority);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        repositories.setDashboardConcurrencyTarget(1);
+        const running = repositories.claimNextReviewJob();
+        if (!running?.claimToken) throw new Error("expected D1 review claim");
+        expect(running).toMatchObject({
+          id: first.id,
+          policyDigest: policyD1.policyDigest,
+          requestAuthority: authority,
+        });
+        const originalJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id);
+        const originalRun = database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken);
+        expect(originalJob).toMatchObject({
+          state: "RUNNING",
+          policy_digest: policyD1.policyDigest,
+          claim_token: running.claimToken,
+        });
+        expect(originalRun).toMatchObject({ id: running.claimToken, job_id: running.id, state: "RUNNING" });
+
+        expect(
+          repositories.reconcileRepositoryPolicy(repository.id, policyD1.reviewConfigId, true, policyD2.policyDigest),
+        ).toBeTrue();
+        if (freshCi)
+          repositories.recordCiSnapshot(
+            repository.id,
+            7,
+            headSha,
+            "PASSED",
+            undefined,
+            false,
+            running.ciFingerprint,
+            policyD2,
+          );
+        const second = queuePassedJob(8, policyD2, "assignment");
+        expect(second.policyDigest).toBe(policyD2.policyDigest);
+        expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeTrue();
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(running.id)).toEqual(originalJob);
+        expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(running.claimToken)).toEqual(
+          originalRun,
+        );
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(second.id)).toEqual({
+          state: "QUEUED",
+        });
+
+        if (freshCi) {
+          expect(
+            repositories.deferReviewJob(running.id, running.claimToken, {
+              kind: "ci_running",
+              code: "ci_running",
+              detail: { reason: "original execution deferred" },
+              retry: "defer",
+              phase: "admission",
+            }),
+          ).toBeTrue();
+          expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(running.claimToken)).toEqual({
+            state: "CANCELLED",
+          });
+        } else {
+          repositories.completeReviewJob(running.id, running.claimToken, "APPROVED", {
+            reason: "original execution completed",
+          });
+          expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(running.claimToken)).toEqual({
+            state: "COMPLETED",
+          });
+        }
+        expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeFalse();
+        repositories.setDashboardConcurrencyTarget(0);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        repositories.setDashboardConcurrencyTarget(1);
+        expect(repositories.claimNextReviewJob()).toMatchObject({
+          id: second.id,
+          state: "RUNNING",
+          policyDigest: policyD2.policyDigest,
+        });
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
 test("same-config stale digest edits cannot replace current job or publication authority", () => {
   const database = new ParangDatabase(":memory:");
   try {
