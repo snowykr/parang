@@ -178,6 +178,61 @@ test("gateway preserves string review bodies and ignores missing or non-string b
   for (const value of reviews.slice(1)) expect("body" in value).toBeFalse();
 });
 
+test("gateway excludes pending drafts without losing submitted review evidence across pages", async () => {
+  const entry = {
+    id: 1,
+    state: "PENDING",
+    commit_id: head,
+    user: { login: "reviewer" },
+    submitted_at: null,
+  };
+  const reviews = await getPullRequestReviews(
+    async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify([
+        [entry],
+        [{ ...entry, id: 2, state: "COMMENTED", submitted_at: review.submittedAt, body: review.body }],
+      ]),
+      stderr: "",
+    }),
+    { owner: "acme", repo: "widget", number: 7 },
+  );
+  expect(reviews).toHaveLength(1);
+  expect(reviews[0]).toMatchObject({ id: 2, state: "COMMENTED", submittedAt: review.submittedAt });
+  expect(isCommentReviewCompletion(reviews[0]!)).toBeTrue();
+});
+
+test("gateway pending-only history is not a formal verdict", async () => {
+  expect(
+    await getPullRequestReviews(
+      async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify([[{ id: 1, state: "PENDING", submitted_at: null }]]),
+        stderr: "",
+      }),
+      { owner: "acme", repo: "widget", number: 7 },
+    ),
+  ).toEqual([]);
+});
+
+test.each([
+  "COMMENTED",
+  "APPROVED",
+  "CHANGES_REQUESTED",
+  "DISMISSED",
+])("gateway rejects missing submitted time for %s", async (state) => {
+  await expect(
+    getPullRequestReviews(
+      async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify([[{ id: 1, state, commit_id: head, user: { login: "reviewer" }, submitted_at: null }]]),
+        stderr: "",
+      }),
+      { owner: "acme", repo: "widget", number: 7 },
+    ),
+  ).rejects.toThrow("gh JSON field submitted_at must be a string");
+});
+
 test("propagates unsuccessful GJC execution", async () => {
   await expect(
     runGjcReviewSession({
