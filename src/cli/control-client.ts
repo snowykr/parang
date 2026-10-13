@@ -1,3 +1,5 @@
+// Explicit npm entry avoids Bun's built-in, fetch-backed undici shim.
+import { Client, type Dispatcher } from "undici/index.js";
 import {
   ControlError,
   controlOperations,
@@ -10,6 +12,9 @@ import {
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8787";
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+type TransportResponse = Pick<Response, "headers" | "ok" | "status"> & {
+  readonly body: Response["body"] | Dispatcher.ResponseData["body"];
+};
 
 const statusesByErrorCode: Readonly<Record<ControlErrorCode, readonly number[]>> = {
   USAGE: [400, 405, 413, 415],
@@ -49,34 +54,71 @@ export function createControlClient(options: ControlClientOptions = {}): Control
         throw new ControlError("USAGE", "Control operation input is not JSON-serializable");
       }
 
-      let response: Response;
+      let client: Client | undefined;
       try {
-        response = await fetcher(`${endpoint}${controlPath}`, {
-          method: "POST",
-          headers: {
-            Accept: "application/json",
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body,
-          redirect: "error",
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        });
-      } catch {
-        throw new ControlError("UNAVAILABLE", "Control service request failed or timed out");
-      }
+        let response: TransportResponse;
+        try {
+          const url = new URL(`${endpoint}${controlPath}`);
+          const init = {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body,
+            redirect: "error" as const,
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          };
+          if (url.protocol === "http:") {
+            client = new Client(url.origin, { pipelining: 0 });
+            response = await requestLoopback(client, init);
+          } else {
+            response = await fetcher(url, init);
+          }
+        } catch {
+          throw new ControlError("UNAVAILABLE", "Control service request failed or timed out");
+        }
 
-      const responseText = await readBoundedResponse(response);
-      const envelope = parseEnvelope(responseText);
-      if (envelope.ok) {
-        if (!response.ok) throw inconsistentResponse();
-        return envelope.data;
-      }
+        const responseText = await readBoundedResponse(response);
+        const envelope = parseEnvelope(responseText);
+        if (envelope.ok) {
+          if (!response.ok) throw inconsistentResponse();
+          return envelope.data;
+        }
 
-      if (!statusesByErrorCode[envelope.error.code].includes(response.status)) throw inconsistentResponse();
-      throw new ControlError(envelope.error.code, redactToken(envelope.error.message, token));
+        if (!statusesByErrorCode[envelope.error.code].includes(response.status)) throw inconsistentResponse();
+        throw new ControlError(envelope.error.code, redactToken(envelope.error.message, token));
+      } finally {
+        await client?.destroy();
+      }
     },
   };
+}
+
+async function requestLoopback(
+  client: Client,
+  init: { headers: Record<string, string>; body: string; signal: AbortSignal },
+): Promise<TransportResponse> {
+  const incoming = await client.request({
+    path: controlPath,
+    method: "POST",
+    headers: init.headers,
+    body: init.body,
+    signal: init.signal,
+    idempotent: false,
+  });
+  const status = incoming.statusCode;
+  if (status >= 300 && status < 400) throw new Error("Control service redirect rejected");
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(incoming.headers)) {
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(name, item);
+    } else if (value !== undefined) {
+      headers.append(name, value);
+    }
+  }
+  return { body: incoming.body, status, ok: status >= 200 && status < 300, headers };
 }
 
 function validateEndpoint(value: string): string {
@@ -110,41 +152,34 @@ function validateEndpoint(value: string): string {
   return url.origin;
 }
 
-async function readBoundedResponse(response: Response): Promise<string> {
+async function readBoundedResponse(response: TransportResponse): Promise<string> {
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null && /^\d+$/.test(contentLength) && Number(contentLength) > MAX_RESPONSE_BYTES) {
     try {
-      await response.body?.cancel();
+      if (response.body !== null && "dump" in response.body) {
+        await response.body.dump({ limit: MAX_RESPONSE_BYTES });
+      } else {
+        await response.body?.cancel();
+      }
     } catch {}
     throw new ControlError("FAILED", "Control service response exceeds the size limit");
   }
 
   if (response.body === null) return "";
 
-  const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    for await (const value of response.body) {
       total += value.byteLength;
       if (total > MAX_RESPONSE_BYTES) {
-        try {
-          await reader.cancel();
-        } catch {}
         throw new ControlError("FAILED", "Control service response exceeds the size limit");
       }
       chunks.push(value);
     }
   } catch (error) {
-    try {
-      await reader.cancel();
-    } catch {}
     if (error instanceof ControlError) throw error;
     throw new ControlError("UNAVAILABLE", "Control service response could not be read");
-  } finally {
-    reader.releaseLock();
   }
 
   const bytes = new Uint8Array(total);

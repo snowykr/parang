@@ -231,7 +231,7 @@ Use the `cancellation` identity returned by `review show`: running work requires
 
 Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
 
-Repository policy edits are durable in SQLite. TOML seeds missing repositories; restarting does not overwrite saved policy edits. The CLI never opens or seeds SQLite. Remote access requires HTTPS (or an SSH tunnel to loopback); `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+Repository policy edits are durable in SQLite. TOML seeds missing repositories; restarting does not overwrite saved policy edits. The CLI never opens or seeds SQLite. Loopback HTTP connects directly, ignoring proxy environment variables. Remote access requires HTTPS (or an SSH tunnel to loopback); `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
 
 `--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message}}` on stderr. Exit codes: `0` success, `2` usage, `3` not found, `4` conflict, `5` connection/authentication unavailable, `1` unexpected failure. A successful RPC may still report a blocked/stale/pending domain outcome; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.
 

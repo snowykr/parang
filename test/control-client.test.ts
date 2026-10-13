@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
+import { createServer, type RequestListener } from "node:http";
 import { ControlError } from "../src/control/protocol.js";
 import { createControlClient } from "../src/cli/control-client.js";
 
-const endpoint = "http://127.0.0.1:8787";
+const endpoint = "https://control.example.com";
 const token = "test-bearer-token";
 
 function successResponse(data: unknown = { ready: true }): Response {
@@ -70,7 +71,7 @@ test("control client sends the protocol request once with dedicated bearer auth"
     state: "ok",
   });
   expect(callCount).toBe(1);
-  expect(requestUrl).toBe("http://127.0.0.1:8787/control/v1");
+  expect(requestUrl).toBe("https://control.example.com/control/v1");
   expect(requestInit?.method).toBe("POST");
   expect(new Headers(requestInit?.headers).get("authorization")).toBe(`Bearer ${token}`);
   expect(new Headers(requestInit?.headers).get("content-type")).toBe("application/json");
@@ -163,3 +164,271 @@ test("control client bounds response consumption", async () => {
   expect(error.code).toBe("FAILED");
   expect(error.message).not.toContain("x".repeat(100));
 });
+
+test("bounded web response iteration cancels oversized bodies and releases locks", async () => {
+  for (const declaredLength of [false, true]) {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024 + 1));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(body, {
+      headers: declaredLength ? { "Content-Length": String(1024 * 1024 + 1) } : {},
+    });
+    const client = createControlClient({ endpoint, token, fetch: async () => response });
+    const error = await rejectedError(client.execute("status", {}));
+    expect(error.code).toBe("FAILED");
+    expect(cancelled).toBe(true);
+    expect(body.locked).toBe(false);
+  }
+});
+
+async function localServer(listener: RequestListener) {
+  const server = createServer(listener);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "::", resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("Expected TCP server address");
+  return {
+    port: address.port,
+    endpoint: `http://127.0.0.1:${address.port}`,
+    async close() {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+test("plaintext loopback control mutations ignore inherited uppercase and lowercase proxies", async () => {
+  const requests: {
+    authorization: string | undefined;
+    url: string | undefined;
+    method: string | undefined;
+    body: string;
+  }[] = [];
+  let proxyRequests = 0;
+  const control = await localServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      requests.push({ authorization: request.headers.authorization, url: request.url, method: request.method, body });
+      response.end(JSON.stringify({ ok: true, data: { accepted: true } }));
+    });
+  });
+  const proxy = await localServer((_request, response) => {
+    proxyRequests += 1;
+    response.end(JSON.stringify({ ok: true, data: { captured: true } }));
+  });
+  const names = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+  ];
+  const source = `
+    const { createControlClient } = await import(${JSON.stringify(new URL("../src/cli/control-client.ts", import.meta.url).href)});
+    const results = [];
+    try {
+      for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
+        const client = createControlClient({ endpoint: "http://" + host + ":" + process.env.CONTROL_TEST_PORT });
+        results.push(await client.execute("review.request", { url: "https://github.com/acme/widget/pull/4" }));
+      }
+      console.log(JSON.stringify({ results }));
+    } catch {
+      console.log(JSON.stringify({ failed: true }));
+      process.exitCode = 1;
+    }
+  `;
+  try {
+    for (const variant of ["uppercase", "lowercase"]) {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        PARANG_CONTROL_TOKEN: token,
+        CONTROL_TEST_PORT: String(control.port),
+      };
+      for (const name of names) env[name] = "";
+      for (const name of variant === "uppercase"
+        ? ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        : ["http_proxy", "https_proxy", "all_proxy"]) {
+        env[name] = proxy.endpoint;
+      }
+      const before = requests.length;
+      const child = Bun.spawn([process.execPath, "--eval", source], { env, stdout: "pipe", stderr: "pipe" });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      expect(exitCode).toBe(0);
+      expect(stderr).not.toContain(token);
+      expect(JSON.parse(stdout)).toEqual({ results: [{ accepted: true }, { accepted: true }, { accepted: true }] });
+      expect(requests.length).toBe(before + 3);
+      for (const request of requests.slice(before)) {
+        expect(request).toEqual({
+          authorization: `Bearer ${token}`,
+          method: "POST",
+          url: "/control/v1",
+          body: JSON.stringify({
+            operation: "review.request",
+            input: { url: "https://github.com/acme/widget/pull/4" },
+          }),
+        });
+        expect(proxyRequests).toBe(0);
+      }
+    }
+  } finally {
+    await Promise.all([control.close(), proxy.close()]);
+  }
+}, 60_000);
+
+test("direct loopback transport rejects redirects without following or retrying", async () => {
+  let destinationRequests = 0;
+  let controlRequests = 0;
+  const destination = await localServer((_request, response) => {
+    destinationRequests += 1;
+    response.end(JSON.stringify({ ok: true, data: {} }));
+  });
+  const control = await localServer((request, response) => {
+    controlRequests += 1;
+    expect(request.headers.authorization).toBe(`Bearer ${token}`);
+    response.writeHead(307, { Location: `${destination.endpoint}/control/v1` });
+    response.end();
+  });
+  try {
+    const error = await rejectedError(
+      createControlClient({ endpoint: control.endpoint, token }).execute("repo.update", {
+        id: "widget",
+        patch: { enabled: false },
+      }),
+    );
+    expect(error.code).toBe("UNAVAILABLE");
+    expect(error.message).not.toContain(token);
+    expect(controlRequests).toBe(1);
+    expect(destinationRequests).toBe(0);
+  } finally {
+    await Promise.all([control.close(), destination.close()]);
+  }
+});
+
+test("direct loopback transport retains bounded reading and strict response validation", async () => {
+  const cases: { status?: number; headers?: Record<string, string>; body: string | Uint8Array; message: string }[] = [
+    { headers: { "Content-Length": String(1024 * 1024 + 1) }, body: "x", message: "exceeds the size limit" },
+    { body: "x".repeat(1024 * 1024 + 1), message: "exceeds the size limit" },
+    { body: "not-json", message: "invalid response" },
+    { body: new Uint8Array([0xff]), message: "invalid response" },
+    { body: JSON.stringify({ ok: true, data: {}, extra: true }), message: "invalid response" },
+    { body: JSON.stringify({ ok: false, error: { code: "OTHER", message: token } }), message: "invalid response" },
+    {
+      body: JSON.stringify({ ok: false, error: { code: "UNAUTHORIZED", message: token } }),
+      message: "inconsistent response",
+    },
+    { status: 500, body: JSON.stringify({ ok: true, data: {} }), message: "inconsistent response" },
+  ];
+  for (const fixture of cases) {
+    let requests = 0;
+    const control = await localServer((_request, response) => {
+      requests += 1;
+      response.writeHead(fixture.status ?? 200, fixture.headers);
+      response.write(fixture.body);
+      response.end();
+    });
+    try {
+      const error = await rejectedError(
+        createControlClient({ endpoint: control.endpoint, token }).execute("status", {}),
+      );
+      expect(error.code).toBe("FAILED");
+      expect(error.message).toContain(fixture.message);
+      expect(error.message).not.toContain(token);
+      expect(requests).toBe(1);
+    } finally {
+      await control.close();
+    }
+  }
+});
+
+test("direct loopback transport redacts daemon errors and sanitizes interrupted body reads", async () => {
+  for (const interrupted of [false, true]) {
+    let requests = 0;
+    const control = await localServer((_request, response) => {
+      requests += 1;
+      response.writeHead(403);
+      response.write(JSON.stringify({ ok: false, error: { code: "UNAUTHORIZED", message: `denied ${token}` } }));
+      if (interrupted) setImmediate(() => response.destroy(new Error(`interrupted ${token}`)));
+      else response.end();
+    });
+    try {
+      const error = await rejectedError(
+        createControlClient({ endpoint: control.endpoint, token }).execute("status", {}),
+      );
+      expect(error.code).toBe(interrupted ? "UNAVAILABLE" : "UNAUTHORIZED");
+      expect(error.message).not.toContain(token);
+      expect(requests).toBe(1);
+    } finally {
+      await control.close();
+    }
+  }
+});
+
+test("direct loopback transport accepts a response exactly at the byte limit", async () => {
+  const overhead = JSON.stringify({ ok: true, data: "" }).length;
+  const data = "x".repeat(1024 * 1024 - overhead);
+  let requests = 0;
+  const control = await localServer((_request, response) => {
+    requests += 1;
+    response.writeHead(200, { "Content-Length": String(1024 * 1024) });
+    response.end(JSON.stringify({ ok: true, data }));
+  });
+  try {
+    const result = await createControlClient({ endpoint: control.endpoint, token }).execute("status", {});
+    expect(result).toBe(data);
+    expect(requests).toBe(1);
+  } finally {
+    await control.close();
+  }
+});
+
+test("direct loopback timeout bounds waiting for headers and reading the body", async () => {
+  let requests = 0;
+  const control = await localServer((request, response) => {
+    requests += 1;
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      if (JSON.parse(body).input.headers) return;
+      response.writeHead(200);
+      response.write('{"ok":true,"data":');
+    });
+  });
+  try {
+    const client = createControlClient({ endpoint: control.endpoint, token });
+    const errors = await Promise.all([
+      rejectedError(client.execute("status", { headers: true })),
+      rejectedError(client.execute("status", { headers: false })),
+    ]);
+    for (const error of errors) {
+      expect(error.code).toBe("UNAVAILABLE");
+      expect(error.message).not.toContain(token);
+    }
+    expect(requests).toBe(2);
+  } finally {
+    await control.close();
+  }
+}, 20_000);

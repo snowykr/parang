@@ -231,7 +231,7 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
 
-저장소 정책 변경은 SQLite에 유지됩니다. TOML은 없는 저장소를 초기 등록하며 재시작해도 저장된 정책을 덮어쓰지 않습니다. CLI는 DB를 열거나 seed하지 않습니다. 원격 연결에는 HTTPS 또는 loopback으로 연결하는 SSH 터널이 필요합니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`을 덮어씁니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1` 인증에 사용되지 않습니다.
+저장소 정책 변경은 SQLite에 유지됩니다. TOML은 없는 저장소를 초기 등록하며 재시작해도 저장된 정책을 덮어쓰지 않습니다. CLI는 DB를 열거나 seed하지 않습니다. Loopback HTTP는 프록시 환경변수와 무관하게 데몬에 직접 연결합니다. 원격 연결에는 HTTPS 또는 loopback으로 연결하는 SSH 터널이 필요합니다. `--endpoint <URL>`은 `PARANG_CONTROL_URL`을 덮어씁니다. 대시보드 Basic 인증과 trusted-tailnet 모드는 `/control/v1` 인증에 사용되지 않습니다.
 
 `--json`은 stdout에 `{ok:true,data}`, 오류 시 stderr에 `{ok:false,error:{code,message}}`를 반환합니다. 종료 코드는 성공 `0`, 사용법 `2`, 미발견 `3`, 충돌 `4`, 연결·인증 불가 `5`, 예상 밖 오류 `1`입니다. RPC가 성공해도 `data`의 도메인 결과가 blocked/stale/pending일 수 있으므로 확인하세요. 자격증명은 명령 인자가 아닌 환경변수로 전달합니다. MCP, wait/watch, 통신 요청 중복 제거, Unix socket은 구현 범위에 포함하지 않습니다.
 

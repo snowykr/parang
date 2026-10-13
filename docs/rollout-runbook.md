@@ -192,7 +192,9 @@ explicit empty token is invalid. Use a separate long random token and restrict
 `/control/*` at the proxy/firewall. Browser Origin requests are rejected. There
 is no dashboard-auth or trusted-tailnet bypass. Remote CLI connections must use
 HTTPS or an SSH tunnel to loopback HTTP; CLI clients need no SQLite or GitHub
-credentials and never initialize repository state. `parang --help` and nested
+credentials and never initialize repository state. Loopback HTTP connects directly
+and ignores proxy environment variables, keeping the bearer token off inherited
+HTTP proxies. `parang --help` and nested
 help work without production environment variables. Use `--json` for agents and
 read domain outcomes as well as exit codes. There are no automatic mutation
 retries, transport request-id deduplication, or wait/watch commands.

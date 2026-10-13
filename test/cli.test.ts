@@ -32,6 +32,97 @@ function jsonError(output: ReturnType<typeof fakeIo>, index = 0) {
   return JSON.parse(output.stderr[index]!) as { ok: false; error: { code: string; message: string } };
 }
 
+test("global parsing preserves option adjacency and formats syntax errors without dependencies", async () => {
+  const endpoint = "http://127.0.0.1:8787";
+  const cases: { argv: string[]; json: boolean }[] = [
+    { argv: ["repo", "update", "widget", "--enabled", "--json", "true"], json: true },
+    { argv: ["repo", "update", "widget", "--enabled", "--endpoint", endpoint, "true"], json: false },
+    { argv: ["repo", "update", "widget", "--enabled", "--endpoint", endpoint, "true", "--json"], json: true },
+    { argv: ["status", "--endpoint"], json: false },
+    { argv: ["--json", "status", "--endpoint"], json: true },
+    { argv: ["status", "--endpoint", "--json"], json: true },
+    { argv: ["status", "--endpoint", endpoint, "--endpoint", endpoint], json: false },
+    { argv: ["status", "--endpoint", endpoint, "--endpoint", endpoint, "--json"], json: true },
+    { argv: ["status", "--endpoint", endpoint, "--endpoint", "--json"], json: true },
+    { argv: ["status", "--endpoint", "--", "--json"], json: false },
+    { argv: ["repo", "update", "widget", "--enabled", "yes", "--json"], json: true },
+    { argv: ["--json", "status", "--json"], json: true },
+    { argv: ["status", "--help", "-h"], json: false },
+  ];
+  for (const item of cases) {
+    const output = fakeIo();
+    let accesses = 0;
+    const dependencies: CliDependencies = {
+      io: output.io,
+      get control(): ControlService {
+        accesses += 1;
+        throw new Error("Invalid syntax must not select a control service");
+      },
+      createControl: () => {
+        accesses += 1;
+        throw new Error("Invalid syntax must not construct a control client");
+      },
+      loadConfig: async () => {
+        accesses += 1;
+        throw new Error("Invalid syntax must not load configuration");
+      },
+    };
+    expect(await runCli(item.argv, dependencies)).toBe(2);
+    expect(accesses).toBe(0);
+    expect(output.stdout).toEqual([]);
+    expect(output.stderr).toHaveLength(1);
+    if (item.json) expect(jsonError(output).error.code).toBe("USAGE");
+    else expect(output.stderr[0]).toStartWith("USAGE: ");
+  }
+});
+
+test("one parser accepts globals around command paths and consumes short help flags as values", async () => {
+  const endpoint = "http://127.0.0.1:8787";
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  const endpoints: (string | undefined)[] = [];
+  const dependencies: CliDependencies = {
+    io: output.io,
+    createControl: (value) => {
+      endpoints.push(value);
+      return control;
+    },
+  };
+  const placements = [
+    ["--endpoint", endpoint, "--json", "repo", "show", "widget"],
+    ["repo", "--json", "--endpoint", endpoint, "show", "widget"],
+    ["repo", "show", "widget", "--endpoint", endpoint, "--json"],
+    ["repo", "show", "--endpoint", endpoint, "--json", "--", "--help"],
+  ];
+  for (const argv of placements) expect(await runCli(argv, dependencies)).toBe(0);
+  expect(endpoints).toEqual(placements.map(() => endpoint));
+  expect(calls.map((call) => call.input)).toEqual([
+    { id: "widget" },
+    { id: "widget" },
+    { id: "widget" },
+    { id: "--help" },
+  ]);
+  expect(await runCli(["repo", "add", "acme/widget", "--id", "-h", "--json"], dependencies)).toBe(0);
+  expect(calls.at(-1)).toEqual({ operation: "repo.add", input: { slug: "acme/widget", id: "-h" } });
+  expect(endpoints.at(-1)).toBeUndefined();
+  expect(output.stderr).toEqual([]);
+  expect(output.stdout.every((line) => JSON.parse(line).ok === true)).toBeTrue();
+
+  const before = endpoints.length;
+  expect(await runCli(["--endpoint", endpoint, "repo", "update", "--help"], dependencies)).toBe(0);
+  expect(await runCli(["repo", "update", "--enabled", "--help"], dependencies)).toBe(0);
+  expect(endpoints).toHaveLength(before);
+  expect(
+    await runCli(["config", "validate", "test.toml"], {
+      ...dependencies,
+      loadConfig: async () => ({ repositories: [] }),
+    }),
+  ).toBe(0);
+  expect(endpoints).toHaveLength(before);
+  expect(await runCli(["status", "--endpoint", endpoint], { ...dependencies, control })).toBe(0);
+  expect(endpoints).toHaveLength(before);
+});
+
 test("literal positional ids are not consumed as global flags and pagination is validated", async () => {
   const output = fakeIo();
   const { control, calls } = fakeControl();

@@ -17,6 +17,7 @@ export interface CliIo {
 
 export interface CliDependencies {
   readonly control?: ControlService;
+  readonly createControl?: (endpoint?: string) => ControlService;
   readonly loadConfig?: (path: string) => Promise<{ readonly repositories: readonly RepositoryConfig[] }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
@@ -475,35 +476,28 @@ const helpFlags = new Set(["--help", "-h"]);
 
 export async function runCli(argv: readonly string[], dependencies: CliDependencies = {}): Promise<number> {
   const io = dependencies.io ?? defaultIo;
-  const terminator = argv.indexOf("--");
-  const globalArgs = terminator === -1 ? argv : argv.slice(0, terminator);
-  const jsonOutput = globalArgs.includes("--json");
+  const invocation = parseInvocation(argv);
+  const { jsonOutput } = invocation;
   try {
-    const args = withoutJsonFlag(argv);
-    const explicitHelp = args[0] === "help";
-    const helpTerminator = args.indexOf("--");
-    const hasHelpFlag = (helpTerminator === -1 ? args : args.slice(0, helpTerminator)).some((token) =>
-      helpFlags.has(token),
-    );
+    if (invocation.globalError !== undefined) throw invocation.globalError;
+    const { args, command, explicitHelp, hasHelpFlag } = invocation;
     if (args.length === 0 || explicitHelp || hasHelpFlag) {
-      const target = explicitHelp
-        ? args.slice(args.indexOf("help") + 1).filter((token) => !helpFlags.has(token))
-        : args.filter((token) => !helpFlags.has(token));
-      io.writeStdout(renderHelp(target, explicitHelp || hasHelpFlag));
+      io.writeStdout(renderHelp(explicitHelp ? args.slice(1) : args, explicitHelp || hasHelpFlag));
       return 0;
     }
 
-    const command = findCommand(args);
+    if (invocation.error !== undefined) throw invocation.error;
     if (command === undefined) throw new CliUsageError("Unknown command; run parang --help for usage");
-    const parsed = parseArguments(command, args.slice(command.path.length));
+    const parsed = parseValues(command, invocation.rawPositionals, invocation.rawOptions);
     if (command.kind === "local") {
       const result = await command.run(parsed, dependencies);
       if (command.writesOutput) writeSuccess(io, result, jsonOutput);
       return 0;
     }
 
-    if (dependencies.control === undefined) throw new ControlError("UNAVAILABLE", "Control service is not configured");
-    const result = await dependencies.control.execute(command.operation, command.input(parsed));
+    const control = dependencies.control ?? dependencies.createControl?.(invocation.endpoint);
+    if (control === undefined) throw new ControlError("UNAVAILABLE", "Control service is not configured");
+    const result = await control.execute(command.operation, command.input(parsed));
     writeSuccess(io, result, jsonOutput);
     return 0;
   } catch (error) {
@@ -515,43 +509,99 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
   }
 }
 
-function withoutJsonFlag(argv: readonly string[]): string[] {
-  const terminator = argv.indexOf("--");
-  const globals = terminator === -1 ? argv : argv.slice(0, terminator);
-  const literals = terminator === -1 ? [] : argv.slice(terminator);
-  const occurrences = globals.filter((token) => token === "--json").length;
-  if (occurrences > 1) throw new CliUsageError("--json may be supplied only once");
-  return [...globals.filter((token) => token !== "--json"), ...literals];
-}
-
-function parseArguments(command: CommandDefinition, argv: readonly string[]): ParsedArguments {
-  const definitions = new Map(command.options.map((definition) => [definition.name, definition]));
+function parseInvocation(argv: readonly string[]) {
+  const args: string[] = [];
   const rawOptions = new Map<string, string>();
   const rawPositionals: string[] = [];
+  let command: CommandDefinition | undefined;
+  let jsonOutput = false;
+  let endpoint: string | undefined;
+  let endpointSeen = false;
+  let hasHelpFlag = false;
+  let error: CliUsageError | undefined;
+  let globalError: CliUsageError | undefined;
+  const fail = (message: string, global = false) => {
+    if (global) globalError ??= new CliUsageError(message);
+    else error ??= new CliUsageError(message);
+  };
+  // Continue after syntax errors to determine output mode, but never remove a
+  // global from a command option's value slot and repair malformed adjacency.
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     if (token === undefined) continue;
     if (token === "--") {
+      args.push(...argv.slice(index));
       rawPositionals.push(...argv.slice(index + 1));
       break;
     }
+    if (token === "--json") {
+      if (jsonOutput) fail("--json may be supplied only once", true);
+      jsonOutput = true;
+      continue;
+    }
+    if (token === "--endpoint") {
+      if (endpointSeen) fail("Option --endpoint was supplied more than once", true);
+      endpointSeen = true;
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        fail("Option --endpoint requires a URL", true);
+      } else {
+        endpoint = value;
+        index += 1;
+      }
+      continue;
+    }
+    if (helpFlags.has(token)) {
+      if (hasHelpFlag) fail("--help may be supplied only once", true);
+      hasHelpFlag = true;
+      continue;
+    }
+    args.push(token);
+    if (command === undefined) {
+      command = findCommand(args[0] === "help" ? args.slice(1) : args);
+      continue;
+    }
     if (token.startsWith("--")) {
       const name = token.slice(2);
-      const definition = definitions.get(name);
-      if (definition === undefined) throw new CliUsageError(`Unknown option ${token}`);
-      if (rawOptions.has(name)) throw new CliUsageError(`Option --${name} was supplied more than once`);
+      const definition = command.options.find((candidate) => candidate.name === name);
+      if (definition === undefined) {
+        fail(`Unknown option ${token}`);
+        continue;
+      }
+      if (rawOptions.has(name)) fail(`Option --${name} was supplied more than once`);
       const rawValue = argv[index + 1];
-      if (rawValue === undefined || rawValue.startsWith("--"))
-        throw new CliUsageError(`Option --${name} requires a value`);
-      rawOptions.set(name, rawValue);
-      index += 1;
+      if (rawValue === undefined || rawValue.startsWith("--")) {
+        fail(`Option --${name} requires a value`);
+      } else {
+        rawOptions.set(name, rawValue);
+        args.push(rawValue);
+        index += 1;
+      }
     } else if (token.startsWith("-")) {
-      throw new CliUsageError(`Unknown option ${token}`);
+      fail(`Unknown option ${token}`);
     } else {
       rawPositionals.push(token);
     }
   }
+  return {
+    args,
+    command,
+    rawOptions,
+    rawPositionals,
+    jsonOutput,
+    endpoint,
+    explicitHelp: args[0] === "help",
+    hasHelpFlag,
+    error,
+    globalError,
+  };
+}
 
+function parseValues(
+  command: CommandDefinition,
+  rawPositionals: readonly string[],
+  rawOptions: ReadonlyMap<string, string>,
+): ParsedArguments {
   if (rawPositionals.length !== command.positionals.length) {
     throw new CliUsageError(
       `${command.usage}: expected ${command.positionals.length} positional argument(s), got ${rawPositionals.length}`,
