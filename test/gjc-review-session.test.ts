@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
@@ -8,8 +8,8 @@ import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import {
   commentReviewMarker,
-  GJC_REVIEW_PROMPT,
   GJC_REVIEW_CRITIC,
+  GJC_REVIEW_PROMPT,
   GJC_REVIEW_PROMPT_DIGEST,
   type GjcReviewSessionInput,
   gjcReviewPolicyBinding,
