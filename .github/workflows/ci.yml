@@ -1,3 +1,4 @@
+# Temporary event-verification fixture; not part of the rollout PRs.
 name: CI
 
 on:
