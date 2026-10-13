@@ -2,8 +2,9 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { RepositoryConfig } from "../config/types.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
-import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
+import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
+
 export type { DashboardCard } from "../storage/repository-types.js";
 
 /** The bounded status projection returned by the daemon's dashboard controls. */

@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DaemonLifecycleStop, DaemonRuntime } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -13,8 +15,6 @@ import {
   seedRepositoryPolicies,
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
-import type { DaemonRuntime, DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
-import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
@@ -23,9 +23,9 @@ import { createDashboardHandler } from "../src/http/dashboard.js";
 
 import { ReviewIngressDispatcher } from "../src/ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";

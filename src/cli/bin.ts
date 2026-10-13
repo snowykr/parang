@@ -9,7 +9,8 @@ const argv = Bun.argv.slice(2);
 try {
   if (argv[0] === "repo" || argv[0] === "review") {
     const databasePath = process.env.PARANG_DATABASE_PATH;
-    if (databasePath === undefined || databasePath.length === 0) throw new ConfigError("PARANG_DATABASE_PATH must be set");
+    if (databasePath === undefined || databasePath.length === 0)
+      throw new ConfigError("PARANG_DATABASE_PATH must be set");
     const database = new ParangDatabase(databasePath);
     try {
       const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");

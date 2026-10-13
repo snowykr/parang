@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../src/contracts/canonical.js";
 import { seedRepositoryPolicies } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { ParangConfig } from "../src/config/types.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import {
   GJC_REVIEW_PROMPT_DIGEST,
   gjcReviewPolicyBinding,

@@ -1,3 +1,4 @@
+import { resolveGjcPreset } from "./gjc-preset.js";
 import type {
   ChatIngressConfig,
   CiSource,
@@ -7,7 +8,6 @@ import type {
   ProviderConfig,
   RepositoryConfig,
 } from "./types.js";
-import { resolveGjcPreset } from "./gjc-preset.js";
 
 const PROVIDERS: ReadonlySet<string> = new Set(["github"]);
 const CI_SOURCES: ReadonlySet<string> = new Set(["rest_check_runs", "graphql_status_check_rollup"]);

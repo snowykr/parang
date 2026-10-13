@@ -7,9 +7,9 @@ import { renderCiFailureReview, renderFormalReview } from "../src/review/rendere
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  type FinalFindingV1,
   makeDescriptionSnapshotKey,
   publicationMarkerV2,
-  type FinalFindingV1,
   type TypedLimitationV1,
 } from "../src/storage/repository-types.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";

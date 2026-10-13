@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
-import type { CommandRequest } from "../src/github-user/types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { CommandRequest } from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 

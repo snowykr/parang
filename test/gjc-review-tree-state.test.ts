@@ -3,9 +3,9 @@ import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
-  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   type LaneArtifactV2,
   type RawFindingWireV1,
+  REVIEW_TREE_ADJUDICATION_MAX_ATTEMPTS_V1,
   type REVIEW_TREE_LANES_V2,
 } from "../src/storage/repository-types.js";
 

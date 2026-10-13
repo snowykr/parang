@@ -1,23 +1,22 @@
 import { expect, test } from "bun:test";
-
+import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import {
-  createProductionRepositoryCliApiFromEnvironment,
-  runCli,
   type CliIo,
+  createProductionRepositoryCliApiFromEnvironment,
   type RepositoryCliApi,
+  runCli,
 } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
-import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
+import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { CommandRunner } from "../src/github-user/types.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
-import type { CommandRunner } from "../src/github-user/types.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
