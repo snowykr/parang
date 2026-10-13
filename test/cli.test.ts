@@ -10,6 +10,7 @@ import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -43,9 +44,9 @@ const repository: RepositoryConfig = {
   commentOnSelfReview: true,
 };
 
-function productionCliRequestFixture(checks: readonly PullRequestCheck[]) {
+function productionCliRequestFixture(checks: readonly PullRequestCheck[], requirePassedCi = false) {
   const database = new ParangDatabase(":memory:");
-  const configuredRepository: RepositoryConfig = { ...repository, requirePassedCi: false };
+  const configuredRepository: RepositoryConfig = { ...repository, requirePassedCi };
   const config: ParangConfig = { providers: {}, repositories: [configuredRepository] };
   const repositories = new Repositories(database);
   seedRepositoryPolicies(config, repositories);
@@ -477,10 +478,15 @@ test("production CLI request persists running CI independently of manual admissi
   }
 });
 
-test("production CLI excludes needs-human checks from CI status, running, and fingerprints", async () => {
-  const scenarios: readonly { readonly name: string; readonly check: PullRequestCheck }[] = [
+test("optional manual CLI retains needs-human check evidence without treating the marker as authority", async () => {
+  const scenarios: readonly {
+    readonly check: PullRequestCheck;
+    readonly status: "PENDING" | "FAILED";
+    readonly running: number;
+  }[] = [
     {
-      name: "running",
+      status: "PENDING",
+      running: 1,
       check: {
         name: "External approval",
         state: "IN_PROGRESS",
@@ -492,7 +498,8 @@ test("production CLI excludes needs-human checks from CI status, running, and fi
       },
     },
     {
-      name: "settled failure",
+      status: "FAILED",
+      running: 0,
       check: {
         name: "External approval",
         state: "FAILURE",
@@ -514,12 +521,114 @@ test("production CLI excludes needs-human checks from CI status, running, and fi
         )
         .get();
       expect(snapshot).toEqual({
-        status: "PENDING",
-        running: 0,
-        authorization_fingerprint: ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, []),
+        status: scenario.status,
+        running: scenario.running,
+        authorization_fingerprint: ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, [
+          scenario.check,
+        ]),
       });
     } finally {
       fixture.database.close();
     }
+  }
+});
+
+test("strict manual CLI rejects failed checks carrying needs-human names or flags", async () => {
+  const passed: PullRequestCheck = {
+    name: "Lint",
+    state: "SUCCESS",
+    bucket: "pass",
+    link: null,
+    workflow: null,
+    running: false,
+  };
+  for (const marker of [{ name: "Tests needs-human" }, { name: "Tests", needsHuman: true }] as const) {
+    const failed: PullRequestCheck = {
+      ...marker,
+      state: "FAILURE",
+      bucket: "fail",
+      link: null,
+      workflow: null,
+      running: false,
+    };
+    const fixture = productionCliRequestFixture([passed, failed], true);
+    try {
+      expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "stale" });
+      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+      expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    } finally {
+      fixture.database.close();
+    }
+  }
+  const fixture = productionCliRequestFixture([passed], true);
+  try {
+    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("REST needs-human annotation cannot exempt a failed GitHub Actions check from manual admission", async () => {
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const checks = await getPullRequestRestChecks(
+    async (args) => {
+      let response: unknown;
+      if (args[0] === "pr" && args[1] === "view") {
+        response = {
+          number: 7,
+          author: { login: "author" },
+          reviewRequests: [],
+          headRefOid: headSha,
+          baseRefOid: baseSha,
+          baseRefName: "main",
+          title: "PR",
+          body: "body",
+          state: "OPEN",
+          isDraft: false,
+          mergeable: "MERGEABLE",
+        };
+      } else if (args[0] === "api" && args[1]?.includes("/annotations?")) {
+        response = [{ title: null, message: "needs-human", raw_details: null }];
+      } else if (args[0] === "api" && args[1]?.includes("/check-runs?")) {
+        response = {
+          total_count: 2,
+          check_runs: [
+            {
+              id: 1,
+              name: "Tests",
+              status: "COMPLETED",
+              conclusion: "FAILURE",
+              started_at: "2026-10-13T05:00:00Z",
+              details_url: null,
+              html_url: null,
+              app: { slug: "github-actions" },
+              output: { annotations_count: 1 },
+            },
+            {
+              id: 2,
+              name: "Lint",
+              status: "COMPLETED",
+              conclusion: "SUCCESS",
+              started_at: "2026-10-13T05:00:00Z",
+              details_url: null,
+              html_url: null,
+              app: { slug: "github-actions" },
+            },
+          ],
+        };
+      } else throw new Error(`Unexpected gateway read: ${args.join(" ")}`);
+      return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };
+    },
+    { owner: "acme", repo: "widget", number: 7 },
+    headSha,
+  );
+  expect(checks.find((check) => check.name === "Tests")).toMatchObject({ bucket: "fail", needsHuman: true });
+  const fixture = productionCliRequestFixture(checks, true);
+  try {
+    expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "stale" });
+    expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+  } finally {
+    fixture.database.close();
   }
 });
