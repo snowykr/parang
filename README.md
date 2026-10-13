@@ -284,12 +284,14 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 ## Development
 
 ```bash
-bun run check   # Biome lint + TypeScript
+bun run check   # Biome formatting, imports, lint + TypeScript
 bun test        # Full test suite
 bun run cli -- config validate config/parang.example.toml
 ```
 
-CI checks out and validates the PR's actual head SHA. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
+The `CI` workflow runs `Check` and `Test` on every branch push and on pull requests targeting any branch, including draft and stacked PRs. PR creation, updates, reopening, and edits (including target changes) trigger validation. Tag pushes do not trigger CI; manual runs remain available. A push to an open PR can produce both push and PR runs; cancellation is scoped to the event and PR/ref. `Check` also validates workflow syntax and shell scripts with checksum-pinned actionlint and ShellCheck.
+
+CI checks out and validates the PR's actual head SHA, not the simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
 
 ```text
 src/cli/             CLI, control plane, and worker entrypoints

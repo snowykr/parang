@@ -1,17 +1,17 @@
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
-import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { PullRequestReview } from "../src/github-user/gh-gateway.js";
+import { getPullRequestReviews } from "../src/github-user/gh-gateway-pr.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import {
+  commentReviewMarker,
   GJC_REVIEW_PROMPT,
   GJC_REVIEW_PROMPT_DIGEST,
+  type GjcReviewSessionInput,
   gjcReviewPolicyBinding,
   gjcReviewPolicyDigest,
   isCommentReviewCompletion,
   runGjcReviewSession,
-  commentReviewMarker,
-  type GjcReviewSessionInput,
 } from "../src/runtime/gjc-review-session.js";
 
 async function capture(commentReview?: GjcReviewSessionInput["commentReview"]): Promise<CommandRequest> {

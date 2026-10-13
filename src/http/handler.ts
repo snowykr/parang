@@ -1,12 +1,12 @@
-import {
-  verifyGitHubWebhook,
-  type GitHubWebhookHeaders,
-  type VerifiedGitHubWebhook,
-} from "../github-user/webhooks.js";
+import { type GitHubWebhookHeaders, type VerifiedGitHubWebhook, verifyGitHubWebhook } from "../github-user/webhooks.js";
 
-export type WebhookDispatch = (webhook: VerifiedGitHubWebhook) => Promise<void>
+export type WebhookDispatch = (webhook: VerifiedGitHubWebhook) => Promise<void>;
 
-export type WebhookVerifier = (rawBody: Uint8Array, headers: GitHubWebhookHeaders, secret: string) => VerifiedGitHubWebhook
+export type WebhookVerifier = (
+  rawBody: Uint8Array,
+  headers: GitHubWebhookHeaders,
+  secret: string,
+) => VerifiedGitHubWebhook;
 
 export interface WebhookHandlerOptions {
   readonly secret: string;
@@ -71,7 +71,11 @@ function headersFrom(request: Request): GitHubWebhookHeaders {
   };
 }
 
-function diagnose(options: WebhookHandlerOptions, component: "webhook-verifier" | "webhook-dispatch", error: unknown): void {
+function diagnose(
+  options: WebhookHandlerOptions,
+  component: "webhook-verifier" | "webhook-dispatch",
+  error: unknown,
+): void {
   try {
     options.diagnose?.(component, error);
   } catch {
@@ -83,12 +87,14 @@ function diagnose(options: WebhookHandlerOptions, component: "webhook-verifier" 
 export function createWebhookHandler(options: WebhookHandlerOptions): (request: Request) => Promise<Response> {
   if (options.secret.length === 0) throw new TypeError("GitHub webhook secret must not be empty");
   const maximum = options.maxBodyBytes ?? defaultMaxBodyBytes;
-  if (!Number.isSafeInteger(maximum) || maximum < 1) throw new TypeError("Webhook body limit must be a positive safe integer");
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new TypeError("Webhook body limit must be a positive safe integer");
   const verify = options.verify ?? verifyGitHubWebhook;
 
   return async (request: Request): Promise<Response> => {
     if (request.method !== "POST") return failure(405, "Method not allowed");
-    if (!isJsonContentType(request.headers.get("content-type"))) return failure(415, "Expected application/json content type");
+    if (!isJsonContentType(request.headers.get("content-type")))
+      return failure(415, "Expected application/json content type");
     const declaredLength = parseContentLength(request.headers.get("content-length"));
     if (Number.isNaN(declaredLength)) return failure(400, "Invalid content length");
     if (declaredLength !== null && declaredLength > maximum) return failure(413, "Webhook body too large");
@@ -97,7 +103,9 @@ export function createWebhookHandler(options: WebhookHandlerOptions): (request: 
     try {
       rawBody = await readBoundedBody(request, maximum);
     } catch (error) {
-      return error instanceof RangeError ? failure(413, "Webhook body too large") : failure(400, "Unable to read webhook body");
+      return error instanceof RangeError
+        ? failure(413, "Webhook body too large")
+        : failure(400, "Unable to read webhook body");
     }
 
     let webhook: VerifiedGitHubWebhook;

@@ -4,7 +4,7 @@ import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../../storage/repository-work.js";
 import { reconcileExpiredLeases } from "../../workers/reconciler.js";
-import { runOneReview, type ReviewExecution } from "../../workers/scheduler.js";
+import { type ReviewExecution, runOneReview } from "../../workers/scheduler.js";
 import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
 
 export interface ReviewWorkerRuntime {

@@ -1,6 +1,6 @@
-import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions } from "./handler.js";
-import { dashboardSecurityHeaders } from "./dashboard.js";
 import type { PrometheusMetrics } from "../observability/metrics.js";
+import { dashboardSecurityHeaders } from "./dashboard.js";
+import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions } from "./handler.js";
 
 export interface WebhookServerOptions extends Omit<WebhookHandlerOptions, "secret" | "dispatch"> {
   /** Optional: omit both secret and dispatch to run polling/dashboard-only. */
@@ -24,23 +24,28 @@ export function startWebhookServer(options: WebhookServerOptions) {
   const maxRequestBodySize = options.maxBodyBytes ?? defaultMaxBodyBytes;
   const secret = options.secret;
   const dispatch = options.dispatch;
-  const github = secret === undefined || dispatch === undefined
-    ? undefined
-    : createWebhookHandler({ ...options, secret, dispatch });
+  const github =
+    secret === undefined || dispatch === undefined ? undefined : createWebhookHandler({ ...options, secret, dispatch });
   const fetch = async (request: Request): Promise<Response> => {
     const path = new URL(request.url).pathname;
     let response: Response;
     if (path === "/metrics" && options.metrics !== undefined) {
-      response = request.method !== "GET"
-        ? new Response("Method not allowed", { status: 405 })
-        : new Response(options.metrics.render(), { headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" } });
+      response =
+        request.method !== "GET"
+          ? new Response("Method not allowed", { status: 405 })
+          : new Response(options.metrics.render(), {
+              headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" },
+            });
     } else if (options.dashboard !== undefined && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
       response = await options.dashboard(request);
     } else {
       const adapter = options.adapters?.[path];
-      response = adapter === undefined
-        ? github === undefined ? new Response("Not found", { status: 404 }) : await github(request)
-        : await adapter(request);
+      response =
+        adapter === undefined
+          ? github === undefined
+            ? new Response("Not found", { status: 404 })
+            : await github(request)
+          : await adapter(request);
     }
     return dashboardSecurityHeaders(response);
   };

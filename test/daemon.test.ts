@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DaemonLifecycleStop, DaemonRuntime } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import {
   createDashboardControls,
   createProductionPassedReviewDispatcher,
@@ -13,8 +15,6 @@ import {
   seedRepositoryPolicies,
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
-import type { DaemonRuntime, DaemonLifecycleStop } from "../src/cli/daemon/lifecycle.js";
-import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
