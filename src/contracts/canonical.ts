@@ -1,13 +1,7 @@
 import { createHash } from "node:crypto";
 
 /** Values accepted by the JSON Canonicalization Scheme. */
-export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly JsonValue[]
-  | { readonly [key: string]: JsonValue };
+export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
 function canonicalNumber(value: number): string {
   if (!Number.isFinite(value)) {

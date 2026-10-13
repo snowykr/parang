@@ -1,8 +1,8 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
 import { runDaemon } from "./daemon/run.js";
-import { runReviewWorker } from "./review-worker.js";
 import type { RepositoryCliApi } from "./repository-api.js";
+import { runReviewWorker } from "./review-worker.js";
 
 export interface CliIo {
   writeStdout(value: string): void;

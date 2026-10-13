@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
-import { access, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { CommandRunner } from "../src/github-user/types.js";
 import {
   ControllerWorktreeExistsError,
   controllerWorktreeMarker,
   createControllerWorktree,
   reclaimAuthorizedControllerWorktree,
 } from "../src/runtime/gjc-controller-worktree.js";
-import type { CommandRunner } from "../src/github-user/types.js";
 
 async function command(
   command: string,

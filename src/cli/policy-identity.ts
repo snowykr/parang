@@ -1,4 +1,4 @@
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../contracts/canonical.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 
 export interface PolicyRepositoryIdentityV1 {

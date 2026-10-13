@@ -1,12 +1,11 @@
-import { realpath } from "node:fs/promises";
-import { lstat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
+import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
-import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
 import { cleanupStaleArtifacts } from "../workers/cleanup.js";
@@ -16,7 +15,7 @@ import {
   registerProcessShutdown,
   requiredEnvironment,
 } from "./daemon/process.js";
-import { startReviewWorkerLifecycle, type ReviewWorkerRuntime } from "./daemon/review-worker.js";
+import { type ReviewWorkerRuntime, startReviewWorkerLifecycle } from "./daemon/review-worker.js";
 
 async function lstatOrAbsent(path: string) {
   try {
