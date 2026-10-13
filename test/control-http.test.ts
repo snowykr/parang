@@ -1,0 +1,208 @@
+import { expect, test } from "bun:test";
+import { ControlError, controlPath, type ControlOperation, type ControlService } from "../src/control/protocol.js";
+import { createControlHandler } from "../src/http/control.js";
+import { startWebhookServer } from "../src/http/server.js";
+
+const token = "control-secret-token";
+const endpoint = `http://localhost${controlPath}`;
+
+function service(
+  execute: ControlService["execute"] = async (operation, input) => ({ operation, input }),
+): ControlService {
+  return { execute };
+}
+
+function request(body: string, headers: Record<string, string> = {}): Request {
+  return new Request(endpoint, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers },
+    body,
+  });
+}
+
+function envelope(operation: string = "status", input: unknown = {}): string {
+  return JSON.stringify({ operation, input });
+}
+
+test("control API requires the dedicated bearer token without exposing credentials", async () => {
+  let calls = 0;
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      calls += 1;
+      return null;
+    }),
+  });
+  const missing = await handler(
+    new Request(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: envelope(),
+    }),
+  );
+  const wrong = await handler(request(envelope(), { authorization: "Bearer wrong-token" }));
+
+  expect(missing.status).toBe(401);
+  expect(wrong.status).toBe(401);
+  expect(await missing.text()).not.toContain(token);
+  expect(await wrong.text()).not.toContain("wrong-token");
+  expect(calls).toBe(0);
+  expect(() => createControlHandler({ token: "", service: service() })).toThrow(TypeError);
+  for (const invalid of [" ", "with spaces", "secret\n", "한글-token"]) {
+    expect(() => createControlHandler({ token: invalid, service: service() })).toThrow(TypeError);
+  }
+});
+
+test("control API rejects unsupported methods and non-control paths", async () => {
+  const handler = createControlHandler({ token, service: service() });
+  const method = await handler(new Request(endpoint, { headers: { authorization: `Bearer ${token}` } }));
+  const path = await handler(
+    new Request("http://localhost/control/v2", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: envelope(),
+    }),
+  );
+
+  expect(method.status).toBe(405);
+  expect(path.status).toBe(404);
+});
+
+test("control API validates the operation envelope and input object", async () => {
+  let calls = 0;
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      calls += 1;
+      return null;
+    }),
+  });
+  const unknownOperation = await handler(request(envelope("unknown.operation")));
+  const extraKey = await handler(request('{"operation":"status","input":{},"extra":true}'));
+  const missingInput = await handler(request('{"operation":"status"}'));
+  const arrayInput = await handler(request(envelope("status", [])));
+
+  expect(unknownOperation.status).toBe(400);
+  expect(extraKey.status).toBe(400);
+  expect(missingInput.status).toBe(400);
+  expect(arrayInput.status).toBe(400);
+  expect(calls).toBe(0);
+});
+
+test("control API rejects malformed, oversized, and non-JSON bodies", async () => {
+  const handler = createControlHandler({ token, service: service() });
+  const malformed = await handler(request("{"));
+  const oversized = await handler(request(" ".repeat(65_537)));
+  const wrongType = await handler(request(envelope(), { "content-type": "text/plain" }));
+
+  expect(malformed.status).toBe(400);
+  expect(oversized.status).toBe(413);
+  expect(wrongType.status).toBe(415);
+  expect(() => createControlHandler({ token, maxBodyBytes: 65_537, service: service() })).toThrow(TypeError);
+});
+
+test("control API rejects browser-origin requests", async () => {
+  let calls = 0;
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      calls += 1;
+      return null;
+    }),
+  });
+  const response = await handler(request(envelope(), { origin: "https://browser.example" }));
+
+  expect(response.status).toBe(403);
+  expect(calls).toBe(0);
+});
+
+test("control API maps service errors and hides unexpected failures", async () => {
+  const mappings = [
+    ["USAGE", 400],
+    ["NOT_FOUND", 404],
+    ["CONFLICT", 409],
+    ["UNAUTHORIZED", 401],
+    ["UNAVAILABLE", 503],
+    ["FAILED", 500],
+  ] as const;
+  for (const [code, status] of mappings) {
+    const handler = createControlHandler({
+      token,
+      service: service(async () => {
+        throw new ControlError(code, "controlled failure");
+      }),
+    });
+    const response = await handler(request(envelope()));
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({ ok: false, error: { code, message: "controlled failure" } });
+  }
+
+  const diagnostic: unknown[] = [];
+  const unexpected = createControlHandler({
+    token,
+    service: service(async () => {
+      throw new Error("internal-secret-detail");
+    }),
+    diagnose: (_component, error) => diagnostic.push(error),
+  });
+  const response = await unexpected(request(envelope()));
+  expect(response.status).toBe(500);
+  expect(await response.json()).toEqual({
+    ok: false,
+    error: { code: "FAILED", message: "Control operation failed" },
+  });
+  expect(diagnostic).toHaveLength(1);
+  expect(diagnostic[0]).toBeInstanceOf(Error);
+});
+
+test("control API dispatches allowed operations with the input object", async () => {
+  let received: { operation: ControlOperation; input: Readonly<Record<string, unknown>> } | undefined;
+  const handler = createControlHandler({
+    token,
+    service: service(async (operation, input) => {
+      received = { operation, input };
+      return { accepted: true };
+    }),
+  });
+  const response = await handler(request(envelope("repo.list", { includeDisabled: true })));
+
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true, data: { accepted: true } });
+  expect(received).toEqual({ operation: "repo.list", input: { includeDisabled: true } });
+});
+
+test("webhook server routes the control path and reserves the control prefix", async () => {
+  const portProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = portProbe.port!;
+  portProbe.stop(true);
+  let dispatched = 0;
+  const control = createControlHandler({ token, service: service() });
+  const server = startWebhookServer({
+    hostname: "127.0.0.1",
+    port,
+    secret: "webhook-secret",
+    dispatch: async () => {
+      dispatched += 1;
+    },
+    control,
+    adapters: {
+      [`${controlPath}/unknown`]: async () => Response.json({ adapter: true }),
+    },
+  });
+
+  try {
+    const success = await fetch(`http://127.0.0.1:${port}${controlPath}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: envelope(),
+    });
+    const reserved = await fetch(`http://127.0.0.1:${port}${controlPath}/unknown`);
+
+    expect(success.status).toBe(200);
+    expect(await success.json()).toMatchObject({ ok: true });
+    expect(reserved.status).toBe(404);
+    expect(dispatched).toBe(0);
+  } finally {
+    server.stop(true);
+  }
+});

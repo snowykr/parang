@@ -1,10 +1,12 @@
-import { ConfigError, githubApiHost } from "../config/load.js";
+import { ConfigError, githubApiHost, parseRepository } from "../config/load.js";
 import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
+import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
 import { bunCommandRunner } from "../runtime/production.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { policyReviewConfigId } from "./policy-identity.js";
+import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { manualGitHubReviewIntent } from "../ingress/github.js";
 import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
@@ -15,6 +17,15 @@ import type { RetryReviewOutcome } from "../storage/repository-types.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
+  addFromSlug?(
+    slug: string,
+    id?: string,
+    defaultBranch?: string,
+  ): Promise<{ readonly repository: RepositoryConfig; readonly outcome: "added" | "pending" }>;
+  update?(
+    id: string,
+    patch: RepositoryPolicyPatch,
+  ): Promise<{ readonly repository: RepositoryConfig; readonly outcome: "updated" | "pending" }>;
   remove(id: string): Promise<boolean> | boolean;
   list(): Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   status(id?: string): Promise<unknown> | unknown;
@@ -59,6 +70,44 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
 export function configuredGitHubHost(config: ParangConfig): string | undefined {
   const apiUrl = config.providers.github?.apiUrl;
   return apiUrl === undefined ? undefined : githubApiHost(apiUrl);
+}
+
+const repositorySlugPattern = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/;
+const policyPatchKeys = [
+  "enabled",
+  "useWebhook",
+  "requirePassedCi",
+  "requiredCiChecks",
+  "commentOnSelfReview",
+  "ciSource",
+] as const;
+
+function invalidPolicyPatch(patch: unknown): boolean {
+  if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return true;
+  const value = patch as Readonly<Record<string, unknown>>;
+  if (
+    Reflect.ownKeys(value).some(
+      (key) => typeof key !== "string" || !policyPatchKeys.includes(key as (typeof policyPatchKeys)[number]),
+    )
+  )
+    return true;
+  if (Object.keys(value).length === 0) return true;
+  for (const key of ["enabled", "useWebhook", "requirePassedCi", "commentOnSelfReview"] as const)
+    if (Object.hasOwn(value, key) && typeof value[key] !== "boolean") return true;
+  if (Object.hasOwn(value, "requiredCiChecks")) {
+    const checks = value.requiredCiChecks;
+    if (
+      !Array.isArray(checks) ||
+      checks.some((check) => typeof check !== "string" || check.length === 0 || check.trim() !== check) ||
+      new Set(checks).size !== checks.length
+    )
+      return true;
+  }
+  return (
+    Object.hasOwn(value, "ciSource") &&
+    value.ciSource !== "rest_check_runs" &&
+    value.ciSource !== "graphql_status_check_rollup"
+  );
 }
 
 /** Production repository administration backed by durable state and a GitHub USER gateway. */
@@ -244,14 +293,6 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     const webhook = mutationWebhook();
     const reconciled = await createPullRequestWebhook(normalized, webhook.url, webhook.secret);
     options.repositories.completeWebhookLifecycle(normalized.id, true, { id: reconciled.id, url: webhook.url });
-    options.repositories.upsertRepository({
-      ...normalized,
-      ...(githubHost === undefined ? {} : { githubHost }),
-      useWebhook: true,
-      webhookUrl: webhook.url,
-      webhookId: reconciled.id,
-      webhookState: "enabled",
-    });
   };
   const webhookOperations = new Map<string, Promise<"updated" | "not_found" | "pending">>();
   const performSetUseWebhook = async (
@@ -311,9 +352,153 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (webhookOperations.get(repositoryId) === operation) webhookOperations.delete(repositoryId);
     }
   };
+  const repositoryById = (id: string): RepositoryInput | undefined =>
+    options.repositories.listRepositories().find((repository) => repository.id === id);
+  const webhookIsPending = (repository: RepositoryInput): boolean =>
+    repository.webhookState !== undefined &&
+    repository.webhookState !== (repository.useWebhook === true ? "enabled" : "disabled");
   return {
     ensureWebhookEvents,
     setUseWebhook,
+    async addFromSlug(slug, requestedId, requestedBranch) {
+      const match = repositorySlugPattern.exec(slug);
+      if (!match) throw new ControlError("USAGE", "slug must be an owner/repository pair");
+      const requestedOwner = match[1]!;
+      const requestedName = match[2]!;
+      const id = requestedId ?? slug;
+      if (typeof id !== "string" || id.length === 0) throw new ControlError("USAGE", "id is invalid");
+      if (
+        requestedBranch !== undefined &&
+        (requestedBranch.length === 0 || requestedBranch.length > 256 || /[\u0000-\u001f\u007f]/.test(requestedBranch))
+      )
+        throw new ControlError("USAGE", "defaultBranch is invalid");
+      const conflictingRepository = options.repositories
+        .listRepositories()
+        .find(
+          (repository) =>
+            repository.id === id ||
+            (repository.provider === "github" && repository.externalId.toLowerCase() === slug.toLowerCase()),
+        );
+      if (conflictingRepository !== undefined)
+        throw new ControlError("CONFLICT", `Repository ${slug} or id ${id} is already configured`);
+
+      const metadata = object(
+        parseJson((await options.gateway.run(["api", `repos/${slug}`, "--method", "GET"])).stdout),
+      );
+      const fullName = string(metadata.full_name, "full_name");
+      const canonical = repositorySlugPattern.exec(fullName);
+      if (
+        !canonical ||
+        canonical[1]!.toLowerCase() !== requestedOwner.toLowerCase() ||
+        canonical[2]!.toLowerCase() !== requestedName.toLowerCase()
+      )
+        throw new ControlError("FAILED", "GitHub repository metadata did not match the requested slug");
+      const remoteDefaultBranch = string(metadata.default_branch, "default_branch");
+      if (
+        remoteDefaultBranch.length === 0 ||
+        remoteDefaultBranch.length > 256 ||
+        /[\u0000-\u001f\u007f]/.test(remoteDefaultBranch)
+      )
+        throw new ControlError("FAILED", "GitHub repository returned an invalid default branch");
+      if (requestedBranch !== undefined && requestedBranch !== remoteDefaultBranch)
+        throw new ControlError("USAGE", "defaultBranch must match the GitHub repository default branch");
+
+      let parsed: RepositoryConfig;
+      try {
+        parsed = parseRepository({
+          id,
+          provider: "github",
+          externalId: fullName,
+          owner: canonical[1],
+          name: canonical[2],
+          defaultBranch: requestedBranch ?? remoteDefaultBranch,
+          enabled: true,
+        });
+      } catch (error) {
+        throw new ControlError("USAGE", error instanceof Error ? error.message : "Repository metadata is invalid");
+      }
+      const existingRepository = options.repositories
+        .listRepositories()
+        .find(
+          (repository) =>
+            repository.id === id ||
+            (repository.provider === "github" &&
+              repository.externalId.toLowerCase() === parsed.externalId.toLowerCase()),
+        );
+      if (existingRepository !== undefined)
+        throw new ControlError("CONFLICT", `Repository ${parsed.externalId} or id ${id} is already configured`);
+      const normalized = {
+        ...parsed,
+        reviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+        ...(githubHost === undefined ? {} : { githubHost }),
+      };
+      try {
+        options.repositories.seedRepository(normalized);
+      } catch (error) {
+        const racedConflict = options.repositories
+          .listRepositories()
+          .some(
+            (repository) =>
+              repository.id === id ||
+              (repository.provider === "github" &&
+                repository.externalId.toLowerCase() === parsed.externalId.toLowerCase()),
+          );
+        if (racedConflict)
+          throw new ControlError("CONFLICT", `Repository ${parsed.externalId} or id ${id} is already configured`);
+        throw error;
+      }
+      const stored = repositoryById(id);
+      if (stored === undefined || stored.externalId.toLowerCase() !== parsed.externalId.toLowerCase())
+        throw new ControlError("CONFLICT", `Repository ${parsed.externalId} could not be added with id ${id}`);
+      return {
+        repository: policy(stored),
+        outcome: webhookIsPending(stored) ? "pending" : "added",
+      };
+    },
+    async update(id, rawPatch) {
+      if (typeof id !== "string" || id.length === 0) throw new ControlError("USAGE", "id is invalid");
+      if (invalidPolicyPatch(rawPatch)) throw new ControlError("USAGE", "patch is not a valid repository policy patch");
+      const patch = rawPatch as RepositoryPolicyPatch;
+      const current = repositoryById(id);
+      if (current === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
+      let parsed: RepositoryConfig;
+      try {
+        const { reviewConfigId: _reviewConfigId, ...currentPolicy } = policyRepository(current);
+        parsed = parseRepository({ ...currentPolicy, ...patch });
+      } catch (error) {
+        throw new ControlError("USAGE", error instanceof Error ? error.message : "Repository policy patch is invalid");
+      }
+      if (patch.useWebhook === true && !parsed.enabled)
+        throw new ControlError("USAGE", "a disabled repository cannot have webhooks enabled");
+
+      let webhookOutcome: "updated" | "pending" | undefined;
+      if (patch.enabled === false) options.repositories.removeRepository(id);
+
+      const beforeWrite = repositoryById(id);
+      if (beforeWrite === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
+      options.repositories.upsertRepository({
+        ...beforeWrite,
+        ...parsed,
+        // The old identity must remain in place until reconciliation cancels/requeues stale work.
+        ...(beforeWrite.reviewConfigId === undefined ? {} : { reviewConfigId: beforeWrite.reviewConfigId }),
+        // Webhook intent is changed only by the durable lifecycle below.
+        useWebhook: beforeWrite.useWebhook === true,
+      });
+      const reviewConfigId = policyReviewConfigId(parsed, options.config.providers);
+      options.repositories.reconcileRepositoryPolicy(id, reviewConfigId, parsed.commentOnSelfReview);
+
+      if (patch.enabled === false || Object.hasOwn(patch, "useWebhook")) {
+        const webhookResult = await setUseWebhook(id, patch.enabled === false ? false : patch.useWebhook!);
+        if (webhookResult === "not_found") throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
+        if (webhookResult === "pending") webhookOutcome = "pending";
+      }
+      const updated = repositoryById(id);
+      if (updated === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
+      return {
+        repository: policy(updated),
+        outcome: webhookOutcome === "pending" || webhookIsPending(updated) ? "pending" : "updated",
+      };
+    },
     async add(repository): Promise<void> {
       const normalized = policy(repository);
       options.repositories.upsertRepository({
@@ -338,9 +523,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     async remove(id): Promise<boolean> {
       const repository = options.repositories.listRepositories().find((candidate) => candidate.id === id);
       if (!repository) return false;
+      const removed = repository.enabled ? options.repositories.removeRepository(id) : true;
       await setUseWebhook(id, false);
-      if (!repository.enabled) return true;
-      return options.repositories.removeRepository(id) || !options.repositories.getEnabledRepository(id);
+      return removed || !options.repositories.getEnabledRepository(id);
     },
     list(): readonly RepositoryConfig[] {
       return options.repositories.listRepositories().map(policy);

@@ -1,0 +1,435 @@
+import { expect, test } from "bun:test";
+import { createControlService } from "../src/control/service.js";
+import type {
+  ControlError,
+  ControlOperation,
+  ControlReviewFilter,
+  ControlReviewJob,
+  ControlReviewReader,
+} from "../src/control/protocol.js";
+import type { RepositoryConfig } from "../src/config/types.js";
+import type { RepositoryCliApi } from "../src/cli/repository-api.js";
+import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
+import type { DashboardCard } from "../src/storage/repository-types.js";
+
+const pullRequestUrl = "https://github.com/acme/widget/pull/7";
+const repository: RepositoryConfig = {
+  id: "acme/widget",
+  provider: "github",
+  externalId: "acme/widget",
+  owner: "acme",
+  name: "widget",
+  defaultBranch: "main",
+  enabled: true,
+};
+
+function job(overrides: Partial<DashboardJob> = {}): DashboardJob {
+  return {
+    id: "job-7",
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    pullRequestUrl,
+    state: "QUEUED",
+    priority: 0,
+    requestedAt: "2026-10-13T00:00:00.000Z",
+    cancellable: true,
+    ...overrides,
+  };
+}
+
+function status(jobs: readonly DashboardJob[] = [], cards: readonly DashboardCard[] = []): DashboardStatus {
+  return {
+    cards,
+    jobs,
+    waitingForCi: [],
+    completedReviews: [],
+    queueDepth: jobs.length,
+    concurrency: { target: 3, active: 0 },
+  };
+}
+
+function reviewJobView(value: DashboardJob, cards: readonly DashboardCard[]): ControlReviewJob {
+  const card = cards.find((candidate) => candidate.jobId === value.id);
+  return { ...value, cancellation: card?.cancellation ?? null };
+}
+
+function queuedCard(): DashboardCard {
+  return {
+    kind: "QUEUED",
+    lane: "Queued",
+    gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+    tag: "QUEUED",
+    copy: "Queued for review.",
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    pullRequestUrl,
+    headSha: "a".repeat(40),
+    jobId: "job-7",
+    cancellable: true,
+    cancellation: { kind: "queued", queuedAt: "2026-10-13T00:00:00.000Z", afterAttempt: 2 },
+  };
+}
+
+function fixture(
+  options: {
+    readonly controls?: Partial<DashboardControl>;
+    readonly lifecycle?: Partial<RepositoryCliApi>;
+    readonly status?: DashboardStatus;
+    readonly reviews?: ControlReviewReader;
+  } = {},
+) {
+  const controls: DashboardControl = {
+    status: () => options.status ?? status(),
+    setPriority: () => "updated",
+    cancel: async () => "cancelled",
+    dismissMerged: () => "dismissed",
+    concurrency: () => ({ target: 3, active: 0 }),
+    setConcurrency: (value) => ({ target: value, active: 0 }),
+    submitReview: async () => "accepted" as const,
+    cancelQueued: async () => "cancelled",
+    retry: async () => "requeued" as const,
+    ...options.controls,
+  };
+  const lifecycle: RepositoryCliApi = {
+    add: () => undefined,
+    remove: () => true,
+    list: () => [repository],
+    status: () => undefined,
+    addFromSlug: async (slug, id, defaultBranch) => ({
+      repository: { ...repository, externalId: slug, id: id ?? repository.id, defaultBranch: defaultBranch ?? "main" },
+      outcome: "added",
+    }),
+    update: async (id, patch) => ({ repository: { ...repository, id, ...patch }, outcome: "updated" }),
+    ...options.lifecycle,
+  };
+  const dashboard = options.status ?? status();
+  const reviews: ControlReviewReader = options.reviews ?? {
+    list: (filter: ControlReviewFilter) =>
+      dashboard.jobs
+        .map((value) => reviewJobView(value, dashboard.cards))
+        .filter(
+          (value) =>
+            (filter.repositoryId === undefined || value.repositoryId === filter.repositoryId) &&
+            (filter.state === undefined || value.state === filter.state) &&
+            (filter.pullRequestNumber === undefined || value.pullRequestNumber === filter.pullRequestNumber),
+        )
+        .slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 200)),
+    get: (jobId) => {
+      const value = dashboard.jobs.find((candidate) => candidate.id === jobId);
+      return value === undefined ? undefined : reviewJobView(value, dashboard.cards);
+    },
+  };
+  return { service: createControlService(controls, lifecycle, reviews), controls, lifecycle, reviews };
+}
+
+async function expectControlError(
+  operation: ControlOperation,
+  input: Readonly<Record<string, unknown>>,
+  code: ControlError["code"],
+  service = fixture().service,
+): Promise<void> {
+  await expect(service.execute(operation, input)).rejects.toMatchObject({ code });
+}
+
+test("repo show exposes safe durable webhook reconciliation status", async () => {
+  const base = fixture();
+  const runtime = {
+    repositories: [
+      { id: repository.id, enabled: true, useWebhook: true, webhookState: "enabling", pendingCi: 0, queuedReviews: 0 },
+    ],
+  };
+  const { service } = fixture({
+    controls: {
+      repositories: {
+        list: base.lifecycle.list,
+        add: base.lifecycle.add,
+        remove: base.lifecycle.remove,
+        status: (id) => {
+          expect(id).toBe(repository.id);
+          return runtime;
+        },
+      },
+    },
+  });
+  expect(await service.execute("repo.show", { id: repository.id })).toEqual({ ...repository, runtime });
+});
+
+test("status and manual review request return dashboard projections without claiming completion", async () => {
+  const queued = job();
+  let submittedUrl = "";
+  const { service } = fixture({
+    status: status([queued], [queuedCard()]),
+    controls: {
+      submitReview: async (url) => {
+        submittedUrl = url;
+        return "accepted" as const;
+      },
+    },
+  });
+
+  expect(await service.execute("status", {})).toEqual(status([queued], [queuedCard()]));
+  expect(await service.execute("review.request", { url: pullRequestUrl })).toEqual({
+    outcome: "accepted",
+    jobs: [{ ...queued, cancellation: { kind: "queued", queuedAt: queued.requestedAt, afterAttempt: 2 } }],
+  });
+  expect(submittedUrl).toBe(pullRequestUrl);
+  for (const outcome of ["duplicate", "stale"] as const) {
+    const alternate = fixture({ controls: { submitReview: async () => outcome } }).service;
+    expect(await alternate.execute("review.request", { url: pullRequestUrl })).toEqual({ outcome, jobs: [] });
+  }
+  await expectControlError(
+    "review.request",
+    { url: "https://github.com/acme/widget/pull/7?token=secret" },
+    "USAGE",
+    service,
+  );
+  await expectControlError("status", { unexpected: true }, "USAGE", service);
+});
+
+test("manual review response uses repository and pull-request identity, not raw URL spelling", async () => {
+  const completed = job({ id: "job-done", state: "COMPLETED", pullRequestUrl });
+  const { service } = fixture({
+    status: status([completed]),
+    controls: { submitReview: async () => "duplicate" as const },
+  });
+  expect(await service.execute("review.request", { url: "https://GITHUB.com/ACME/WIDGET/pull/7/" })).toEqual({
+    outcome: "duplicate",
+    jobs: [{ ...completed, cancellation: null }],
+  });
+});
+
+test("manual review response excludes durable jobs whose output host differs from the requested host", async () => {
+  const wrongHost = reviewJobView(job({ pullRequestUrl: "https://github.com.enterprise/acme/widget/pull/7" }), []);
+  const { service } = fixture({
+    reviews: {
+      list: (filter) => {
+        expect(filter).toEqual({ repositoryId: repository.id, pullRequestNumber: 7 });
+        return [wrongHost];
+      },
+      get: () => undefined,
+    },
+  });
+  expect(await service.execute("review.request", { url: pullRequestUrl })).toEqual({ outcome: "accepted", jobs: [] });
+});
+
+test("review list filters actual job states and show exposes cancellation identity only from a matching card", async () => {
+  const queued = job();
+  const completed = job({ id: "job-done", state: "COMPLETED", cancellable: false });
+  const { service } = fixture({ status: status([queued, completed], [queuedCard()]) });
+
+  expect(await service.execute("review.list", { repositoryId: repository.id, state: "QUEUED" })).toEqual([
+    { ...queued, cancellation: { kind: "queued", queuedAt: queued.requestedAt, afterAttempt: 2 } },
+  ]);
+  expect(await service.execute("review.show", { jobId: "job-done" })).toEqual({ ...completed, cancellation: null });
+  await expectControlError("review.show", { jobId: "missing" }, "NOT_FOUND", service);
+  await expectControlError("review.list", { state: "ACTIVE" }, "USAGE", service);
+  await expectControlError("review.list", { unknown: true }, "USAGE", service);
+  await expectControlError("review.list", { repositoryId: undefined }, "USAGE", service);
+});
+
+test("review list forwards only public repository, state, and pagination filters exactly", async () => {
+  const filters: ControlReviewFilter[] = [];
+  const rows = [reviewJobView(job({ state: "COMPLETED" }), [])];
+  const reviews: ControlReviewReader = {
+    list: (filter) => {
+      filters.push(filter);
+      return rows;
+    },
+    get: () => undefined,
+  };
+  const { service } = fixture({ reviews });
+  expect(
+    await service.execute("review.list", {
+      repositoryId: repository.id,
+      state: "COMPLETED",
+      limit: 17,
+      offset: 34,
+    }),
+  ).toBe(rows);
+  expect(filters).toEqual([
+    {
+      repositoryId: repository.id,
+      state: "COMPLETED",
+      limit: 17,
+      offset: 34,
+    },
+  ]);
+  for (const invalid of [
+    { limit: 0 },
+    { limit: 501 },
+    { offset: -1 },
+    { offset: Number.MAX_SAFE_INTEGER + 1 },
+    { pullRequestNumber: 7 },
+  ])
+    await expectControlError("review.list", invalid, "USAGE", service);
+});
+
+test("review cancellation requires exactly one durable identity and maps stale outcomes", async () => {
+  const executions: Array<readonly [string, number]> = [];
+  const queuedIdentities: Array<readonly [string, string, number]> = [];
+  const { service } = fixture({
+    controls: {
+      cancel: async (id, attempt) => {
+        executions.push([id, attempt]);
+        return "cancelled";
+      },
+      cancelQueued: async (id, queuedAt, afterAttempt) => {
+        queuedIdentities.push([id, queuedAt, afterAttempt]);
+        return "cancelled";
+      },
+    },
+  });
+
+  expect(await service.execute("review.cancel", { jobId: "job-7", attempt: 3 })).toEqual({
+    status: "cancelled",
+    jobId: "job-7",
+  });
+  expect(
+    await service.execute("review.cancel", {
+      jobId: "job-7",
+      queuedAt: "2026-10-13T00:00:00.000Z",
+      afterAttempt: 2,
+    }),
+  ).toEqual({ status: "cancelled", jobId: "job-7" });
+  expect(executions).toEqual([["job-7", 3]]);
+  expect(queuedIdentities).toEqual([["job-7", "2026-10-13T00:00:00.000Z", 2]]);
+
+  const terminal = fixture({ controls: { cancel: async () => "terminal" } }).service;
+  await expect(terminal.execute("review.cancel", { jobId: "job-7", attempt: 1 })).rejects.toMatchObject({
+    code: "CONFLICT",
+    message: expect.stringContaining("refresh review show"),
+  });
+  const missing = fixture({ controls: { cancel: async () => "not_found" } }).service;
+  await expectControlError("review.cancel", { jobId: "job-7", attempt: 1 }, "NOT_FOUND", missing);
+  const queuedInput = { jobId: "job-7", queuedAt: "2026-10-13T00:00:00.000Z", afterAttempt: 2 };
+  const queuedTerminal = fixture({ controls: { cancelQueued: async () => "terminal" } }).service;
+  await expectControlError("review.cancel", queuedInput, "CONFLICT", queuedTerminal);
+  const queuedMissing = fixture({ controls: { cancelQueued: async () => "not_found" } }).service;
+  await expectControlError("review.cancel", queuedInput, "NOT_FOUND", queuedMissing);
+  await expectControlError("review.cancel", { jobId: "job-7", attempt: 0 }, "USAGE", service);
+  await expectControlError(
+    "review.cancel",
+    { jobId: "job-7", attempt: 1, queuedAt: "2026-10-13T00:00:00.000Z", afterAttempt: 2 },
+    "USAGE",
+    service,
+  );
+});
+
+test("retry preserves blocked outcomes rather than reporting an accepted retry", async () => {
+  const { service } = fixture({
+    status: status([job()]),
+    controls: { retry: async () => "blocked_publication_committed" as const },
+  });
+  expect(await service.execute("review.retry", { jobId: "job-7" })).toEqual({
+    outcome: "blocked_publication_committed",
+  });
+  await expectControlError("review.retry", { jobId: "absent" }, "NOT_FOUND", service);
+});
+
+test("repository operations validate before delegation and report removal as disabled", async () => {
+  const calls: string[] = [];
+  const { service } = fixture({
+    lifecycle: {
+      addFromSlug: async (slug, id, defaultBranch) => {
+        calls.push(`add:${slug}:${id ?? ""}:${defaultBranch ?? ""}`);
+        return {
+          repository: { ...repository, externalId: slug, id: id ?? slug, defaultBranch: defaultBranch ?? "main" },
+          outcome: "pending",
+        };
+      },
+      update: async (id) => {
+        calls.push(`update:${id}`);
+        return { repository, outcome: "pending" };
+      },
+      remove: (id) => {
+        calls.push(`remove:${id}`);
+        return id === repository.id;
+      },
+    },
+  });
+
+  expect(await service.execute("repo.list", {})).toEqual([repository]);
+  expect(await service.execute("repo.show", { id: repository.id })).toEqual(repository);
+  expect(
+    await service.execute("repo.add", { slug: "acme/widget", id: "custom/id", defaultBranch: "release/next" }),
+  ).toEqual({
+    repository: { ...repository, id: "custom/id", defaultBranch: "release/next" },
+    outcome: "pending",
+  });
+  expect(
+    await service.execute("repo.update", { id: repository.id, patch: { enabled: false, ciSource: "rest_check_runs" } }),
+  ).toEqual({
+    repository,
+    outcome: "pending",
+  });
+  expect(await service.execute("repo.update", { id: repository.id, patch: { commentOnSelfReview: false } })).toEqual({
+    repository,
+    outcome: "pending",
+  });
+  expect(await service.execute("repo.remove", { id: repository.id })).toEqual({
+    status: "disabled",
+    id: repository.id,
+  });
+  expect(calls).toEqual([
+    "add:acme/widget:custom/id:release/next",
+    `update:${repository.id}`,
+    `update:${repository.id}`,
+    `remove:${repository.id}`,
+  ]);
+
+  await expectControlError("repo.show", { id: "absent" }, "NOT_FOUND", service);
+  await expectControlError("repo.update", { id: "absent", patch: { enabled: false } }, "NOT_FOUND", service);
+  await expectControlError("repo.remove", { id: "absent" }, "NOT_FOUND", service);
+  await expectControlError("repo.add", { slug: "acme/widget", force: true }, "USAGE", service);
+  await expectControlError(
+    "repo.update",
+    { id: repository.id, patch: { enabled: false, secret: "no" } },
+    "USAGE",
+    service,
+  );
+  await expectControlError(
+    "repo.update",
+    { id: repository.id, patch: { requiredCiChecks: ["build", "build"] } },
+    "USAGE",
+    service,
+  );
+  expect(calls).toEqual([
+    "add:acme/widget:custom/id:release/next",
+    `update:${repository.id}`,
+    `update:${repository.id}`,
+    `remove:${repository.id}`,
+    "remove:absent",
+  ]);
+});
+
+test("optional repository onboarding and policy capabilities fail as unavailable", async () => {
+  const base = fixture();
+  const lifecycle: RepositoryCliApi = {
+    add: () => undefined,
+    remove: () => true,
+    list: () => [repository],
+    status: () => undefined,
+  };
+  const service = createControlService(base.controls, lifecycle, base.reviews);
+  await expectControlError("repo.add", { slug: "acme/widget" }, "UNAVAILABLE", service);
+  await expectControlError("repo.update", { id: repository.id, patch: { enabled: false } }, "UNAVAILABLE", service);
+});
+
+test("concurrency accepts only bounded safe integers", async () => {
+  const setValues: number[] = [];
+  const { service } = fixture({
+    controls: {
+      concurrency: () => ({ target: 2, active: 1 }),
+      setConcurrency: (value) => {
+        setValues.push(value);
+        return { target: value, active: 1 };
+      },
+    },
+  });
+  expect(await service.execute("runtime.concurrency.get", {})).toEqual({ target: 2, active: 1 });
+  expect(await service.execute("runtime.concurrency.set", { value: 32 })).toEqual({ target: 32, active: 1 });
+  expect(setValues).toEqual([32]);
+  await expectControlError("runtime.concurrency.set", { value: 1.5 }, "USAGE", service);
+  await expectControlError("runtime.concurrency.set", { value: 33 }, "USAGE", service);
+  expect(setValues).toEqual([32]);
+});

@@ -61,9 +61,11 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
     });
     const description = createDescriptionObservationV1({ title: "Process fixture", body: "Exact claim isolation" });
     const enqueue = (number: number) => {
+      const reviewConfigId = repositories.getEnabledRepository("process-repo")?.reviewConfigId;
+      if (reviewConfigId === undefined) throw new Error("Fixture repository policy identity is missing");
       const job = repositories.recordCiAndEnqueue("process-repo", number, "a".repeat(40), "PASSED", undefined, {
         baseSha: "b".repeat(40),
-        reviewConfigId: "c".repeat(64),
+        reviewConfigId,
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
       });

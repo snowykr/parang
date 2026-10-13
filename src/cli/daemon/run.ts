@@ -3,6 +3,8 @@ import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../.
 import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
+import { createControlHandler, validateControlToken } from "../../http/control.js";
+import { createControlService } from "../../control/service.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import {
   dispatchVerifiedChatEvent,
@@ -31,6 +33,7 @@ import { createProductionControlRuntime } from "../../runtime/production.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
+import { createControlReviewReader } from "../../storage/control-reviews.js";
 import type { CiObservation } from "../../workers/ci-gate.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
@@ -47,6 +50,8 @@ import {
   requiredEnvironment,
 } from "./process.js";
 export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntime): Promise<void> {
+  const controlToken = process.env.PARANG_CONTROL_TOKEN;
+  if (controlToken !== undefined) validateControlToken(controlToken);
   const config = await loadConfigFile(configPath);
   const databasePath = requiredEnvironment("PARANG_DATABASE_PATH");
   const webhookSecret = process.env.PARANG_GITHUB_WEBHOOK_SECRET;
@@ -105,6 +110,20 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     const dashboardUser = process.env.PARANG_DASHBOARD_USER;
     const dashboardPassword = process.env.PARANG_DASHBOARD_PASSWORD;
     const trustedTailnetDashboard = process.env.PARANG_DASHBOARD_TRUST_TAILNET === "true";
+    const controls = createDashboardControls(
+      repositories,
+      daemonRuntime,
+      initialConcurrency,
+      repositoryLifecycle,
+      ingress,
+    );
+    const control =
+      controlToken === undefined
+        ? undefined
+        : createControlHandler({
+            token: controlToken,
+            service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
+          });
     const dashboard =
       trustedTailnetDashboard ||
       (dashboardUser !== undefined &&
@@ -113,13 +132,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         dashboardPassword.length > 0)
         ? createDashboardHandler({
             ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
-            controls: createDashboardControls(
-              repositories,
-              daemonRuntime,
-              initialConcurrency,
-              repositoryLifecycle,
-              ingress,
-            ),
+            controls,
           })
         : undefined;
     let server: ReturnType<typeof startWebhookServer> | undefined;
@@ -138,6 +151,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
             }),
         ...(Object.keys(adapters).length === 0 ? {} : { adapters }),
         ...(dashboard === undefined ? {} : { dashboard }),
+        ...(control === undefined ? {} : { control }),
         metrics: prometheus,
       });
       await shutdown.wait;
@@ -304,7 +318,13 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
         await repositoryLifecycle.add(parsed);
       },
       remove: (id: string) => repositoryLifecycle.remove(id),
-      setRequirePassedCi: (repositoryId: string, requirePassedCi: boolean) => {
+      setRequirePassedCi: async (repositoryId: string, requirePassedCi: boolean) => {
+        if (repositoryLifecycle.update !== undefined) {
+          if (!(await repositoryLifecycle.list()).some((repository) => repository.id === repositoryId))
+            return "not_found";
+          await repositoryLifecycle.update(repositoryId, { requirePassedCi });
+          return "updated";
+        }
         const result = store.setRequirePassedCi?.(repositoryId, requirePassedCi);
         return result ?? "not_found";
       },
@@ -626,8 +646,13 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       reviewConfigId,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
-    repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
-    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview);
+  }
+  for (const persisted of repositories.listRepositories()) {
+    repositories.reconcileRepositoryPolicy(
+      persisted.id,
+      policyReviewConfigId(persisted, config.providers),
+      persisted.commentOnSelfReview,
+    );
   }
 }
 
