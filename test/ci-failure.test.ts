@@ -316,13 +316,8 @@ test("stale CI policy observations remain evidence without mutating current-poli
       });
     };
 
-    expect(processCiObservation(repositories, delayedPending).job).toBeNull();
-    expectCapturedSnapshot(delayedPending);
-    expect(currentJobRow()).toEqual(queuedBefore);
-    expect(matchingJobCount()).toBe(1);
-    expect(sideEffectCounts()).toEqual(sideEffectsBefore);
-
     for (const observation of [
+      delayedPending,
       makeObservation("FAILED", policyA),
       makeObservation("PASSED", policyA),
       makeObservation("FAILED", { reviewConfigId: policyB.reviewConfigId, policyDigest: policyA.policyDigest }),

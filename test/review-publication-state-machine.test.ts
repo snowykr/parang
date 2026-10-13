@@ -279,63 +279,14 @@ test("a current digest change blocks an older reserved job and intent despite co
   }
 });
 
-test("a current-policy CI failure blocks the owned publication fence", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
-    const identity = {
-      channel: "ci_failure" as const,
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha,
-      baseSha,
-      verdict: "APPROVED" as const,
-      evidenceEpoch: job.evidenceEpoch!,
-      requestEpoch: job.requestEpoch!,
-      ciFingerprint: job.ciFingerprint!,
-      reviewConfigId,
-      policyDigest,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-      descriptionSnapshotKey,
-    };
-    const body = `review\n${publicationMarkerV2(identity)}`;
-    const action = repositories.materializePublicationIntentV2({ ...identity, body });
-    const owner = { jobId: job.id, jobEpoch: job.evidenceEpoch!, jobClaimToken: job.claimToken! };
-    const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
-    if (!reservation) throw new Error("expected current-policy reservation");
-    const failedFingerprint = sha256Hex(
-      canonicalizeJson({ headSha: headSha.toLowerCase(), status: "FAILED", running: false }),
-    );
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, failedFingerprint, {
-      reviewConfigId,
-      policyDigest,
-    });
-
-    expect(
-      repositories.fencePublicationV2({
-        intentId: action.intentId,
-        actionId: action.actionId,
-        identityDigest: action.identityDigest,
-        actionKey: publicationActionKeyV2(identity),
-        bodyDigest: publicationBodyDigestV2(body),
-        claimToken: reservation.claimToken,
-        target: "formal_review",
-      }),
-    ).toBeFalse();
-  } finally {
-    database.close();
-  }
-});
-
-test("compatible wrong-head and unknown CI observations remain fence barriers", () => {
+test("current-policy failure, compatible wrong-head, and unknown CI observations remain owned fence barriers", () => {
   const scenarios: readonly {
     readonly headSha: string;
-    readonly status: "PASSED" | "PENDING";
+    readonly status: "FAILED" | "PASSED" | "PENDING";
     readonly running: boolean;
     readonly sourcePolicy?: { readonly reviewConfigId: string; readonly policyDigest: string };
   }[] = [
+    { headSha, status: "FAILED", running: false, sourcePolicy: { reviewConfigId, policyDigest } },
     { headSha: "f".repeat(40), status: "PASSED", running: false, sourcePolicy: { reviewConfigId, policyDigest } },
     { headSha, status: "PENDING", running: true },
   ];

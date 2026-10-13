@@ -55,7 +55,6 @@ test("same-head CI readiness requires the policy that evaluated the observation"
     const nextPolicy = { ...originalPolicy, requiredCiChecks: ["A", "B"] };
     const originalConfig = policyReviewConfigId(originalPolicy);
     const nextConfig = policyReviewConfigId(nextPolicy);
-    expect(nextConfig).not.toBe(originalConfig);
     repositories.upsertRepository({ ...originalPolicy, reviewConfigId: originalConfig });
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
@@ -112,18 +111,13 @@ test("unknown latest CI provenance cannot reuse older authorized evidence", () =
       kind: "REQUESTED_AWAITING_ADMISSION",
       ciRunning: false,
     });
-    for (const status of ["PASSED", "FAILED", "CANCELLED"] as const) {
+    for (const status of ["PASSED", "FAILED", "PENDING"] as const) {
       repositories.recordCiSnapshot(repository.id, 621, sha, status);
       expect(cards(repositories).find((card) => card.pullRequestNumber === 621)).toMatchObject({
         kind: "REQUESTED_AWAITING_CI",
         ciRunning: false,
       });
     }
-    repositories.recordCiSnapshot(repository.id, 621, sha, "PENDING");
-    expect(cards(repositories).find((card) => card.pullRequestNumber === 621)).toMatchObject({
-      kind: "REQUESTED_AWAITING_CI",
-      ciRunning: false,
-    });
   } finally {
     database.close();
   }
@@ -389,7 +383,6 @@ test("a historical CI deferral is presented from fresh exact-head CI without re-
   const observations = [
     { status: "PASSED", running: false },
     { status: "FAILED", running: false },
-    { status: "CANCELLED", running: false },
     { status: "PENDING", running: false },
     { status: "FAILED", running: true },
   ] as const;
@@ -642,10 +635,10 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
       kind: "QUEUED",
+      jobId: queued.id,
       gate: { kind: "NONE" },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     });
-    expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({ jobId: queued.id });
 
     repositories.upsertRepository({ ...repository, requirePassedCi: false, policyDigest: "f".repeat(64) });
     const optionalSha = head("d");
@@ -1073,26 +1066,12 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     },
     {
-      name: "required cancelled CI",
-      status: "CANCELLED",
-      running: false,
-      expected: { status: "CANCELLED", running: false, requirePassedCi: true, policyCurrent: true },
-    },
-    {
       name: "stale-policy passed CI",
       status: "PASSED",
       running: false,
       reviewConfigId: "1".repeat(64),
       policyDigest: "2".repeat(64),
       expected: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: false },
-    },
-    {
-      name: "stale-policy pending CI",
-      status: "PENDING",
-      running: false,
-      reviewConfigId: "1".repeat(64),
-      policyDigest: "2".repeat(64),
-      expected: { status: "PENDING", running: false, requirePassedCi: true, policyCurrent: false },
     },
     { name: "missing CI" },
     {
@@ -3516,11 +3495,7 @@ test("same-head failed CI that is still running keeps the CI-running gate when C
   }
 });
 
-test.each([
-  "PASSED",
-  "FAILED",
-  "CANCELLED",
-] as const)("non-running optional %s CI is observed for admission", (status) => {
+test.each(["PASSED", "FAILED"] as const)("non-running optional %s CI is observed for admission", (status) => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("b");

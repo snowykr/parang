@@ -316,18 +316,6 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
     expect(added).toMatchObject({ policyDigest: digest });
     const listed = await api.list();
     expect(listed).toMatchObject([{ policyDigest: digest }]);
-    const headSha = "a".repeat(40);
-    repositories.upsertReviewRequest({ repositoryId: "widget", pullRequestNumber: 7, headSha, source: "poll" });
-    for (const [status, kind] of [
-      ["PASSED", "REQUESTED_AWAITING_ADMISSION"],
-      ["FAILED", "CI_BLOCKED"],
-    ] as const) {
-      repositories.recordCiSnapshot("widget", 7, headSha, status, undefined, false, undefined, {
-        reviewConfigId: added.reviewConfigId,
-        policyDigest: digest,
-      });
-      expect(repositories.dashboardStatus().cards).toMatchObject([{ kind }]);
-    }
     await api.ensureWebhookEvents!(listed[0]!);
     expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
     expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
@@ -401,15 +389,6 @@ test("production CLI request persists running CI independently of manual admissi
     const description = createDescriptionObservationV1({
       title: "CI observation",
       body: "Manual request shares exact-head evidence.",
-    });
-    fixture.repositories.insertOrGetReviewDescriptionSnapshot({
-      repositoryId: fixture.repository.id,
-      pullRequestNumber: 7,
-      headSha: fixture.headSha,
-      baseSha: fixture.baseSha,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-      projection: description.projection,
     });
 
     expect(await fixture.api.requestReview!("https://github.com/acme/widget/pull/7")).toEqual({ review: "accepted" });

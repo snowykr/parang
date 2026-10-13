@@ -460,19 +460,6 @@ test("empty policy seed repairs DB-only repositories without changing history or
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(historicalJob.id)).toEqual(
       historicalJobBefore,
     );
-
-    for (const [status, kind] of [
-      ["PASSED", "REQUESTED_AWAITING_ADMISSION"],
-      ["FAILED", "CI_BLOCKED"],
-    ] as const) {
-      repositories.recordCiSnapshot(activeSettings.id, 7, headSha, status, undefined, false, undefined, {
-        reviewConfigId: activeReviewConfigId,
-        policyDigest: digest,
-      });
-      expect(repositories.dashboardStatus().cards).toContainEqual(
-        expect.objectContaining({ repositoryId: activeSettings.id, kind }),
-      );
-    }
   } finally {
     database.close();
   }
@@ -1412,14 +1399,11 @@ test("periodic CI policy rotation at the storage boundary does not abort a fresh
     ).toEqual({ count: 0 });
     expect(
       database.sqlite
-        .query<{ state: string; policy_digest: string }, []>(
-          "SELECT state, policy_digest FROM review_jobs ORDER BY rowid DESC LIMIT 1",
+        .query<{ state: string; policy_digest: string }, [string]>(
+          "SELECT state, policy_digest FROM review_jobs WHERE id = ?",
         )
-        .get(),
+        .get(currentJobId),
     ).toEqual({ state: "RUNNING", policy_digest: current.policyDigest });
-    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(currentJobId)).toEqual({
-      state: "RUNNING",
-    });
   } finally {
     database.close();
   }

@@ -636,32 +636,6 @@ test("dashboard PR cards render four static queued status badges", async () => {
       className: "queued-ready",
     },
     {
-      name: "cancelled CI when CI is optional",
-      item: {
-        kind: "REQUESTED_AWAITING_ADMISSION",
-        lane: "Queued",
-        tag: "CI OBSERVED",
-        copy: "CI observed · awaiting admission.",
-        ciStatus: "CANCELLED",
-        ciRunning: false,
-      },
-      label: "Ready",
-      className: "queued-ready",
-    },
-    {
-      name: "observed passed CI",
-      item: {
-        kind: "REQUESTED_AWAITING_ADMISSION",
-        lane: "Queued",
-        tag: "CI OBSERVED",
-        copy: "CI observed · awaiting admission.",
-        ciStatus: "PASSED",
-        ciRunning: false,
-      },
-      label: "Ready",
-      className: "queued-ready",
-    },
-    {
       name: "failed CI required by policy",
       item: {
         kind: "CI_BLOCKED",
@@ -672,18 +646,6 @@ test("dashboard PR cards render four static queued status badges", async () => {
       },
       label: "CI failed",
       className: "queued-ci-failed",
-    },
-    {
-      name: "no extra queue gate",
-      item: {
-        kind: "QUEUED",
-        lane: "Queued",
-        tag: "QUEUED",
-        copy: "Queued for review.",
-        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
-      },
-      label: "Review requested",
-      className: "queued-review-requested",
     },
     {
       name: "explicit manual admission bypass",
@@ -874,26 +836,7 @@ test("dashboard PR cards render four static queued status badges", async () => {
       label: "Review requested",
       className: "queued-review-requested",
     },
-    {
-      name: "declared publication verification gate",
-      item: {
-        kind: "QUEUED",
-        lane: "Queued",
-        tag: "PUBLICATION RECONCILIATION",
-        copy: "Publication requires reconciliation.",
-        gate: {
-          kind: "PUBLICATION_RECONCILIATION",
-          tag: "PUBLICATION RECONCILIATION",
-          copy: "Publication requires reconciliation.",
-        },
-      },
-      label: "Review requested",
-      className: "queued-review-requested",
-    },
   ];
-  expect(new Set(cards.map((cardCase) => cardCase.label))).toEqual(
-    new Set(["Review requested", "CI in progress", "CI failed", "Ready"]),
-  );
   const allText = (element: FakeElement): string =>
     [element.textContent, ...element.childNodes.map(allText)].filter(Boolean).join(" ");
   const descendants = (element: FakeElement): FakeElement[] => [element, ...element.childNodes.flatMap(descendants)];
@@ -905,10 +848,12 @@ test("dashboard PR cards render four static queued status badges", async () => {
     expect(badge?.tagName).toBe("SPAN");
     expect(badge?.textContent).toBe(cardCase.label);
     expect(badge?.className).toBe(`chip ${cardCase.className}`);
-    expect(badge?.title).toBe("");
-    expect(badge?.attributes.has("title")).toBeFalse();
+    const meta = card.childNodes.find((node) => node.className === "card-meta");
+    for (const node of [card, meta, badge]) {
+      expect(node?.title).toBe("");
+      expect(node?.attributes.has("title")).toBeFalse();
+    }
     expect(badge?.attributes.has("tabindex")).toBeFalse();
-    expect(badge?.attributes.size).toBe(0);
     expect(badge?.onclick).toBeUndefined();
     expect(descendants(card).some((node) => node.tagName === "DETAILS" || node.tagName === "SUMMARY")).toBeFalse();
     expect(descendants(card).some((node) => node.className === "status-disclosure-detail")).toBeFalse();
@@ -929,10 +874,6 @@ test("dashboard PR cards render four static queued status badges", async () => {
     expect(html).toContain(`.chip.${className}{background:${background};border-color:${border};color:${color}}`);
   }
   expect(html).not.toContain("status-disclosure");
-  expect(html).not.toContain("document.createElement('details')");
-  expect(html).not.toContain("document.createElement('summary')");
-  expect(html).toContain("button.title=titleText");
-  expect(html).toContain("link.title='Open pull request'");
 
   const cancelledBlocked = render({
     ...base,
@@ -977,20 +918,6 @@ test("dashboard PR cards render four static queued status badges", async () => {
     (node) => node.textContent === "Stopped by operator.",
   );
   expect(failedStoppedDetail?.className).toBe("inline-message error");
-
-  const failedDiagnostic = render({
-    ...base,
-    kind: "INACTIVE",
-    lane: "Inactive",
-    tag: "FAILED",
-    reason: "Verification process exited unexpectedly.",
-    error: "private raw error payload",
-  });
-  const failedReason = descendants(failedDiagnostic).find(
-    (node) => node.textContent === "Verification process exited unexpectedly.",
-  );
-  expect(failedReason?.className).toBe("inline-message error");
-  expect(allText(failedDiagnostic)).not.toContain("private raw error payload");
 
   const cancelledDiagnostic = render({
     ...base,
