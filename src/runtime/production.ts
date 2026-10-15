@@ -26,6 +26,7 @@ import { makeDescriptionSnapshotKey, type ReviewCompletion } from "../storage/re
 import type { CiObservation } from "../workers/ci-gate.js";
 import {
   controllerWorktreeMarker,
+  controllerWorktreeName,
   createControllerWorktree,
   hasExpectedControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
@@ -943,10 +944,14 @@ async function createProductionRoleRuntime(
         }
         return undefined;
       };
-      const worktreeGeneration = new Date(job.requestedAt).getTime();
-      if (!Number.isSafeInteger(worktreeGeneration) || worktreeGeneration <= 0)
-        throw new Error("review job requestedAt cannot bind a worktree generation");
-      const worktreeName = `${repository.owner}-${repository.name}-pr${job.pullRequestNumber}-g${worktreeGeneration}`;
+      if (typeof job.claimToken !== "string")
+        throw new Error("review job cannot bind a worktree without its claim token");
+      const attemptId = job.claimToken;
+      const worktreeName = controllerWorktreeName({
+        repository: { owner: repository.owner, name: repository.name },
+        pullRequestNumber: job.pullRequestNumber,
+        attemptId,
+      });
       const marker = controllerWorktreeMarker({
         workspaceRoot,
         checkoutName: worktreeName,
@@ -962,7 +967,7 @@ async function createProductionRoleRuntime(
         headSha: job.headSha,
         baseSha: job.baseSha,
         markerDigest: marker.digest,
-        claimToken: job.claimToken ?? "",
+        claimToken: attemptId,
         ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
       };
       if (options.seams?.createWorktree === undefined) options.repositories.controllerWorktrees.reserve(custody);
@@ -993,7 +998,7 @@ async function createProductionRoleRuntime(
             workspaceRoot,
             repository: { owner: repository.owner, name: repository.name },
             pullRequestNumber: job.pullRequestNumber,
-            generation: worktreeGeneration,
+            attemptId,
             headSha: job.headSha,
             baseSha: job.baseSha,
             runner,
@@ -1002,20 +1007,29 @@ async function createProductionRoleRuntime(
         } catch (error) {
           if (options.seams?.createWorktree === undefined) {
             const preserved = existsSync(durableWorktreePath);
-            if (!options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
+            const exactMarker =
+              preserved &&
+              (await hasExpectedControllerWorktreeMarker({
+                path: durableWorktreePath,
+                checkoutName: worktreeName,
+                markerText: marker.text,
+                markerDigest: marker.digest,
+              }));
+            if (!exactMarker && !options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
               throw new Error("controller worktree custody failure transition was lost", { cause: error });
           }
           throw error;
         }
         if (options.seams?.createWorktree === undefined) {
-          const materialized =
-            (await hasExpectedControllerWorktreeMarker({
-              path: worktree.path,
-              markerText: marker.text,
-              markerDigest: marker.digest,
-            })) && options.repositories.controllerWorktrees.markMaterialized(custody);
+          const exactMarker = await hasExpectedControllerWorktreeMarker({
+            path: worktree.path,
+            checkoutName: worktreeName,
+            markerText: marker.text,
+            markerDigest: marker.digest,
+          });
+          const materialized = exactMarker && options.repositories.controllerWorktrees.markMaterialized(custody);
           if (!materialized) {
-            options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
+            if (!exactMarker) options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
             throw new Error("controller worktree custody materialization was lost");
           }
         }

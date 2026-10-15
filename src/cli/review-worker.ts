@@ -2,6 +2,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfigFile } from "../config/load.js";
 import { startWebhookServer } from "../http/server.js";
+import { redactLogFields, StructuredLogger } from "../observability/logger.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics.js";
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
@@ -61,14 +62,64 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const workspaceRootIsSafe =
       workspaceMetadata !== undefined && !workspaceMetadata.isSymbolicLink() && workspaceMetadata.isDirectory();
     if (workspaceRootIsSafe) {
+      const diagnoseStartupCleanupFailure = (
+        cause: unknown,
+        phase: "incomplete" | "reaping",
+        checkoutName: string,
+        quarantineName?: string,
+      ): void => {
+        metrics.worktreeReclaim("failed");
+        const original =
+          cause instanceof Error
+            ? {
+                name: cause.name.slice(0, 128),
+                message: cause.message.slice(0, 1024),
+                ...("code" in cause && typeof cause.code === "string" ? { code: cause.code.slice(0, 64) } : {}),
+                ...("syscall" in cause && typeof cause.syscall === "string"
+                  ? { syscall: cause.syscall.slice(0, 64) }
+                  : {}),
+              }
+            : {
+                name: "ThrownValue",
+                message:
+                  typeof cause === "string" ? cause.slice(0, 1024) : `non-Error cleanup failure (${typeof cause})`,
+              };
+        const diagnostic = redactLogFields({
+          name: "StartupCleanupError",
+          message: "controller worktree startup cleanup deferred",
+          phase,
+          checkoutName: checkoutName.slice(0, 200),
+          ...(quarantineName === undefined ? {} : { quarantineName: quarantineName.slice(0, 256) }),
+          cause: original,
+        });
+        const log = (): void =>
+          new StructuredLogger().error("controller worktree startup cleanup deferred", {
+            component: "review-worker",
+            ...diagnostic,
+          });
+        try {
+          if (runtime?.diagnose) runtime.diagnose({ component: "review-worker", error: diagnostic });
+          else log();
+        } catch {
+          try {
+            log();
+          } catch {
+            // A diagnostic sink must not prevent independent custody records from recovering.
+          }
+        }
+      };
       for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
-        const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
-        if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
-          repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
-          metrics.worktreeReclaim("removed");
-        } else {
-          repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
-          metrics.worktreeReclaim("ambiguous");
+        try {
+          const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
+          if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
+            repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
+            metrics.worktreeReclaim("removed");
+          } else {
+            repositories.controllerWorktrees.preserveIncomplete(workspaceRoot, incomplete.checkoutName);
+            metrics.worktreeReclaim("ambiguous");
+          }
+        } catch (error) {
+          diagnoseStartupCleanupFailure(error, "incomplete", incomplete.checkoutName);
         }
       }
       const terminalReclaims = repositories.controllerWorktrees
@@ -81,37 +132,31 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         ...terminalReclaims,
         ...repositories.controllerWorktrees.listReapingCleanup(workspaceRoot),
       ]) {
-        const [source, quarantine] = await Promise.all([
-          lstatOrAbsent(join(workspaceRoot, reclaim.checkoutName)),
-          lstatOrAbsent(join(workspaceRoot, reclaim.quarantineName)),
-        ]);
-        if (source === undefined && quarantine === undefined) {
-          repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-          metrics.worktreeReclaim("removed");
-          continue;
+        try {
+          const marker = controllerWorktreeMarker({
+            workspaceRoot,
+            checkoutName: reclaim.checkoutName,
+            headSha: reclaim.headSha,
+            baseSha: reclaim.baseSha,
+          });
+          const commitmentMatches = marker.digest === reclaim.markerDigest;
+          const authorizedMarker = { text: marker.text, digest: reclaim.markerDigest };
+          const outcome = await reclaimAuthorizedControllerWorktree({
+            workspaceRoot,
+            name: reclaim.checkoutName,
+            quarantineName: reclaim.quarantineName,
+            marker: authorizedMarker,
+          });
+          if (outcome === "gone" || outcome === "removed") {
+            repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+            metrics.worktreeReclaim("removed");
+          } else {
+            repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+            metrics.worktreeReclaim(commitmentMatches ? "refused" : "ambiguous");
+          }
+        } catch (error) {
+          diagnoseStartupCleanupFailure(error, "reaping", reclaim.checkoutName, reclaim.quarantineName);
         }
-        const marker = controllerWorktreeMarker({
-          workspaceRoot,
-          checkoutName: reclaim.checkoutName,
-          headSha: reclaim.headSha,
-          baseSha: reclaim.baseSha,
-        });
-        if (marker.digest !== reclaim.markerDigest) {
-          repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-          metrics.worktreeReclaim("ambiguous");
-          continue;
-        }
-        const outcome = await reclaimAuthorizedControllerWorktree({
-          workspaceRoot,
-          name: reclaim.checkoutName,
-          quarantineName: reclaim.quarantineName,
-          marker,
-        });
-        if (outcome !== "refused")
-          repositories.controllerWorktrees.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-        else
-          repositories.controllerWorktrees.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-        metrics.worktreeReclaim(outcome === "removed" || outcome === "gone" ? "removed" : "refused");
       }
     }
     createdRuntime =

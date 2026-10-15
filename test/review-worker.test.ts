@@ -1,11 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type DaemonLifecycleStop, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { type ReviewExecution, runOneReview } from "../src/workers/scheduler.js";
@@ -253,15 +254,52 @@ console.log(JSON.stringify(starts));
   15_000,
 );
 
-test("worker startup resolves durable REAPING custody and exposes only aggregate reclaim outcomes", async () => {
+test.each([
+  "none",
+  "legacy",
+  "attempt",
+] as const)("worker startup resolves REAPING custody without blocking on %s FIFO marker evidence", async (layout) => {
   const f = fixture();
   let child: ReturnType<typeof Bun.spawn> | undefined;
+  let fifoQuarantine: string | undefined;
+  let fifoMarker: string | undefined;
+  let fifoName: string | undefined;
   try {
     const workspaceRoot = join(f.directory, "workspaces");
     mkdirSync(workspaceRoot);
     const removed = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr7-g1", 7, "d".repeat(64));
     const preserved = beginReapingCustody(f.control, workspaceRoot, "acme-widget-pr8-g1", 8, "e".repeat(64));
     mkdirSync(join(workspaceRoot, preserved.checkoutName));
+    const renamedName = "acme-widget-pr9-aclaim-9";
+    const renamedMarker = controllerWorktreeMarker({
+      workspaceRoot,
+      checkoutName: renamedName,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    });
+    const renamed = beginReapingCustody(f.control, workspaceRoot, renamedName, 9, renamedMarker.digest);
+    mkdirSync(join(workspaceRoot, renamedName, ".git"), { recursive: true });
+    await writeFile(join(workspaceRoot, renamedName, ".git", controllerWorktreeMarkerName), renamedMarker.text);
+    renameSync(join(workspaceRoot, renamedName), join(workspaceRoot, renamed.quarantineName));
+    if (layout !== "none") {
+      fifoName = layout === "legacy" ? "acme-widget-pr10-g1" : "acme-widget-pr10-aclaim-10";
+      const commitment = controllerWorktreeMarker({
+        workspaceRoot,
+        checkoutName: fifoName,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+      });
+      const fifo = beginReapingCustody(f.control, workspaceRoot, fifoName, 10, commitment.digest);
+      fifoQuarantine = join(workspaceRoot, fifo.quarantineName);
+      const markerDirectory = layout === "legacy" ? fifoQuarantine : join(fifoQuarantine, ".git");
+      mkdirSync(markerDirectory, { recursive: true });
+      fifoMarker = join(markerDirectory, controllerWorktreeMarkerName);
+      const created = Bun.spawnSync(["mkfifo", fifoMarker]);
+      expect(created.exitCode).toBe(0);
+      expect(lstatSync(fifoMarker).isFIFO()).toBe(true);
+      chmodSync(fifoQuarantine, 0o555);
+    }
+
     expect(f.control.controllerWorktrees.listReapingCleanup(workspaceRoot)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ checkoutName: removed.checkoutName }),
@@ -318,7 +356,8 @@ await running;
     const metricLines = (await stdout).split("\n").filter((line) => line.startsWith("parang_worktree_reclaims_total{"));
     expect(metricLines).toEqual([
       'parang_worktree_reclaims_total{outcome="ambiguous"} 1',
-      'parang_worktree_reclaims_total{outcome="removed"} 1',
+      ...(layout === "none" ? [] : ['parang_worktree_reclaims_total{outcome="refused"} 1']),
+      'parang_worktree_reclaims_total{outcome="removed"} 2',
     ]);
     expect(
       f.controlDb.sqlite
@@ -335,6 +374,157 @@ await running;
         .get(workspaceRoot, preserved.checkoutName),
     ).toEqual({ state: "PRESERVED" });
     expect(existsSync(join(workspaceRoot, preserved.checkoutName))).toBe(true);
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?")
+        .get(workspaceRoot, renamedName),
+    ).toEqual({ state: "RECLAIMED" });
+    expect(existsSync(join(workspaceRoot, renamedName))).toBe(false);
+    expect(existsSync(join(workspaceRoot, renamed.quarantineName))).toBe(false);
+    if (fifoName && fifoQuarantine && fifoMarker) {
+      expect(
+        f.controlDb.sqlite
+          .query("SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?")
+          .get(workspaceRoot, fifoName),
+      ).toEqual({ state: "PRESERVED" });
+      expect(lstatSync(fifoMarker).isFIFO()).toBe(true);
+      expect(lstatSync(fifoQuarantine).mode & 0o777).toBe(0o555);
+    }
+  } finally {
+    if (child?.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    f.controlDb.close();
+    f.workerDb.close();
+    if (fifoQuarantine && existsSync(fifoQuarantine)) chmodSync(fifoQuarantine, 0o700);
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test.each([
+  "runtime",
+  "fallback",
+  "throwing_sink",
+] as const)("startup cleanup retains failure context through %s diagnostics", async (sink) => {
+  const f = fixture();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const workspaceRoot = join(f.directory, "workspaces");
+    mkdirSync(workspaceRoot);
+    const failedName = "acme-widget-pr7-g1";
+    const failedMarker = controllerWorktreeMarker({
+      workspaceRoot,
+      checkoutName: failedName,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    });
+    const failed = beginReapingCustody(f.control, workspaceRoot, failedName, 7, failedMarker.digest);
+    const eligibleName = "acme-widget-pr8-g1";
+    const eligibleMarker = controllerWorktreeMarker({
+      workspaceRoot,
+      checkoutName: eligibleName,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    });
+    const eligible = beginReapingCustody(f.control, workspaceRoot, eligibleName, 8, eligibleMarker.digest);
+    const quarantine = join(workspaceRoot, failed.quarantineName);
+    mkdirSync(quarantine);
+    const inaccessibleMarker = join(quarantine, controllerWorktreeMarkerName);
+    await writeFile(inaccessibleMarker, failedMarker.text);
+    chmodSync(inaccessibleMarker, 0);
+
+    const configPath = join(f.directory, "config.toml");
+    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    const fixturePath = join(f.directory, "startup-cleanup-failure.ts");
+    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    await writeFile(
+      fixturePath,
+      `
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const running = runReviewWorker(process.env.CONFIG, {
+  maxConcurrentReviews: 0,
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  ${
+    sink === "fallback"
+      ? ""
+      : sink === "runtime"
+        ? 'diagnose: ({ component, error }) => console.log("startup-diagnostic:" + JSON.stringify({ component, error })),'
+        : 'diagnose: () => { throw new Error("diagnostic sink failed"); },'
+  }
+});
+for (let attempt = 0; attempt < 200; attempt += 1) {
+  try {
+    const response = await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics");
+    if (response.ok) {
+      console.log(await response.text());
+      process.kill(process.pid, "SIGTERM");
+      break;
+    }
+  } catch {}
+  await Bun.sleep(5);
+}
+await running;
+`,
+    );
+    const portProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = portProbe.port!;
+    portProbe.stop(true);
+    child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        CONFIG: configPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_WORKER_METRICS_PORT: String(port),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (typeof child.stdout === "number" || typeof child.stderr === "number")
+      throw new Error("expected worker output streams");
+    const stdout = await new Response(child.stdout).text();
+    const stderr = await new Response(child.stderr).text();
+    expect(await barrier(child.exited, 10_000)).toBe(0);
+    const reports =
+      sink === "runtime"
+        ? stdout
+            .split("\n")
+            .filter((line) => line.startsWith("startup-diagnostic:"))
+            .map((line) => JSON.parse(line.slice("startup-diagnostic:".length)))
+        : stderr
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line));
+    expect(reports).toHaveLength(1);
+    const diagnostic = sink === "runtime" ? reports[0].error : reports[0].fields;
+    expect(diagnostic).toMatchObject({
+      message: "controller worktree startup cleanup deferred",
+      phase: "reaping",
+      checkoutName: failed.checkoutName,
+      quarantineName: failed.quarantineName,
+      cause: { code: "EACCES", syscall: "open" },
+    });
+    expect(diagnostic.cause.message).toContain("EACCES");
+    expect(stderr).not.toContain("diagnostic sink failed");
+    if (sink === "runtime") expect(stderr).toBe("");
+    const metricLines = stdout.split("\n").filter((line) => line.startsWith("parang_worktree_reclaims_total{"));
+    expect(metricLines).toEqual([
+      'parang_worktree_reclaims_total{outcome="failed"} 1',
+      'parang_worktree_reclaims_total{outcome="removed"} 1',
+    ]);
+    expect(
+      f.controlDb.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(workspaceRoot, failed.checkoutName),
+    ).toEqual({ state: "REAPING" });
+    expect(
+      f.controlDb.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(workspaceRoot, eligible.checkoutName),
+    ).toEqual({ state: "RECLAIMED" });
   } finally {
     if (child?.exitCode === null) child.kill("SIGKILL");
     await child?.exited;

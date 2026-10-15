@@ -1,10 +1,10 @@
-import type { Dirent, Stats } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import type { Dirent } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
+import { resolve, sep } from "node:path";
 import {
-  controllerWorktreeMarkerName,
   isControllerWorktreeQuarantineName,
   parseControllerWorktreeName,
+  readControllerWorktreeMarker,
 } from "../runtime/gjc-controller-worktree.js";
 
 export interface StaleArtifactCleanupOptions {
@@ -21,17 +21,10 @@ export interface StaleArtifactCleanupResult {
 }
 
 async function hasControllerWorktreeMarker(root: string, name: string): Promise<boolean> {
-  const marker = join(root, name, controllerWorktreeMarkerName);
-  let metadata: Stats;
+  const text = await readControllerWorktreeMarker({ path: resolve(root, name), checkoutName: name });
+  if (text === undefined) return false;
   try {
-    metadata = await lstat(marker);
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
-    throw error;
-  }
-  if (metadata.isSymbolicLink() || !metadata.isFile()) return false;
-  try {
-    const value = JSON.parse(await readFile(marker, "utf8")) as Record<string, unknown>;
+    const value = JSON.parse(text) as Record<string, unknown>;
     return value.schemaVersion === 1 && value.workspaceRoot === root && value.checkoutName === name;
   } catch {
     return false;
@@ -78,7 +71,15 @@ async function removeStaleChildren(
     }
     const candidate = resolve(root, entry.name);
     if (!candidate.startsWith(`${root}${sep}`)) throw new Error("Cleanup path escapes its configured root");
-    const metadata = await lstat(candidate);
+    const metadata = await lstat(candidate).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (metadata === undefined) continue;
+    if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+      options.diagnose?.("preserving non-directory workspace child");
+      continue;
+    }
     if (metadata.mtimeMs > cutoff) continue;
     if (!isQuarantineName && !(await hasControllerWorktreeMarker(root, entry.name))) {
       options.diagnose?.("preserving unmarked workspace child");

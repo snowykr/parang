@@ -375,7 +375,7 @@ export class ControllerWorktreeCustody {
       if (
         row.state !== "MATERIALIZED" &&
         !(row.state === "RESERVED" && (ownerAuthorized || terminalAuthorized)) &&
-        !(row.state === "MATERIALIZING" && terminalAuthorized)
+        !(row.state === "MATERIALIZING" && (ownerAuthorized || terminalAuthorized))
       )
         return undefined;
       const quarantineName = `.reaping-${checkoutName}-${randomUUID()}`;
