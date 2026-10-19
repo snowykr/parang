@@ -288,7 +288,7 @@ export class RepositoryLifecycle {
         );
     });
   }
-  /** Replaces policy identity and rotates stale queued review work without changing repository lifecycle state. */
+  /** Replaces policy identity and cancels stale live review work without changing repository lifecycle state. */
   reconcileRepositoryPolicy(
     id: string,
     reviewConfigId: string,
@@ -302,13 +302,10 @@ export class RepositoryLifecycle {
             review_config_id: string | null;
             policy_digest: string | null;
             updated_at: string;
-            enabled: number;
             comment_on_self_review: number;
           },
           [string]
-        >(
-          "SELECT review_config_id, policy_digest, updated_at, enabled, comment_on_self_review FROM repositories WHERE id = ?",
-        )
+        >("SELECT review_config_id, policy_digest, updated_at, comment_on_self_review FROM repositories WHERE id = ?")
         .get(id);
       if (current === null) return false;
       const reviewIdentityChanged =
@@ -318,55 +315,13 @@ export class RepositoryLifecycle {
       const timestamp = now();
       const staleLive = reviewIdentityChanged
         ? this.database.sqlite
-            .query<
-              {
-                id: string;
-                pull_request_number: number;
-                head_sha: string;
-                base_sha: string;
-                review_config_id: string;
-                ci_snapshot_id: string | null;
-                authorization_status: "PENDING" | "PASSED" | "FAILED" | "CANCELLED" | null;
-                authorization_running: number | null;
-              },
-              [string, string]
-            >(`SELECT jobs.id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.ci_snapshot_id, authorization.status AS authorization_status, authorization.running AS authorization_running
-        FROM review_jobs AS jobs
-        LEFT JOIN ci_snapshots AS authorization ON authorization.id = jobs.ci_snapshot_id
-        WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED', 'RUNNING') AND jobs.review_config_id != ?`)
+            .query<{ id: string }, [string, string]>(
+              "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND review_config_id != ?",
+            )
             .all(id, reviewConfigId)
         : [];
       for (const stale of staleLive) {
         this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
-        if (current.enabled !== 1) continue;
-        if (stale.authorization_status !== "PASSED" || stale.authorization_running !== 0) continue;
-        if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stale.base_sha)) continue;
-        const liveForPullRequest = this.database.sqlite
-          .query<{ id: string }, [string, number]>(
-            "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
-          )
-          .get(id, stale.pull_request_number);
-        if (liveForPullRequest !== null && liveForPullRequest !== undefined) continue;
-        const replacement = this.database.sqlite
-          .query<{ id: string }, [string, number, string, string, string]>(
-            "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? AND base_sha = ? AND review_config_id = ? AND state IN ('QUEUED', 'RUNNING')",
-          )
-          .get(id, stale.pull_request_number, stale.head_sha, stale.base_sha, reviewConfigId);
-        if (replacement !== null && replacement !== undefined) continue;
-        this.database.sqlite
-          .query(
-            "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, ci_snapshot_id, state, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)",
-          )
-          .run(
-            randomUUID(),
-            id,
-            stale.pull_request_number,
-            stale.head_sha,
-            stale.base_sha,
-            reviewConfigId,
-            stale.ci_snapshot_id,
-            timestamp,
-          );
       }
       return (
         this.database.sqlite

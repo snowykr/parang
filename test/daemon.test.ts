@@ -529,6 +529,137 @@ test("empty policy seed applies DB-only review identity transitions with normal 
   }
 });
 
+test("DB-only policy reseeding waits for an authenticated PASSED refresh before sealing replacement work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const settings = {
+      ...repository,
+      id: "db-only-worker-policy-race",
+      externalId: "acme/worker-policy-race",
+      requirePassedCi: true,
+    };
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    const previousReviewConfigId = policyReviewConfigId(settings, config.providers);
+    const currentSettings = { ...settings, requirePassedCi: false };
+    const currentReviewConfigId = policyReviewConfigId(currentSettings, config.providers);
+    expect(currentReviewConfigId).not.toBe(previousReviewConfigId);
+    const policyDigest = gjcReviewPolicyDigest();
+    const requestEpoch = "2026-08-25T00:00:00.000Z";
+    repositories.upsertRepository({ ...settings, reviewConfigId: previousReviewConfigId, policyDigest });
+    repositories.upsertReviewRequest({
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    const previousJob = repositories.recordCiAndEnqueue(settings.id, 7, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: previousReviewConfigId,
+      policyDigest,
+      requestEpoch,
+      ciFingerprint: "1".repeat(64),
+      ...reviewDescriptionIdentity,
+    });
+    if (!previousJob) throw new Error("expected sealed review work under the previous DB-only policy");
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, evidence_epoch, request_epoch, policy_digest, observed_description_digest, projection_digest FROM review_jobs WHERE id = ?",
+        )
+        .get(previousJob.id),
+    ).toMatchObject({
+      state: "QUEUED",
+      evidence_epoch: expect.any(String),
+      request_epoch: requestEpoch,
+      policy_digest: policyDigest,
+      observed_description_digest: reviewDescriptionIdentity.observedDescriptionDigest,
+      projection_digest: reviewDescriptionIdentity.projectionDigest,
+    });
+
+    expect(repositories.setRequirePassedCi(settings.id, false)).toBe("updated");
+    seedRepositoryPolicies(config, repositories);
+
+    expect(repositories.getEnabledRepository(settings.id)).toMatchObject({
+      requirePassedCi: false,
+      reviewConfigId: currentReviewConfigId,
+    });
+    expect(
+      database.sqlite.query("SELECT state, error, completion_code FROM review_jobs WHERE id = ?").get(previousJob.id),
+    ).toEqual({
+      state: "CANCELLED",
+      error: "review_config_changed",
+      completion_code: "review_config_changed",
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    await createProductionPassedReviewDispatcher(
+      repositories,
+      policyDigest,
+    )({
+      ...reviewObservationIdentity(settings.id, 7, headSha, baseSha, currentReviewConfigId),
+      repositoryId: settings.id,
+      pullRequestNumber: 7,
+      headSha,
+      status: "PASSED",
+      reviewRequestAt: requestEpoch,
+      ciFingerprint: "2".repeat(64),
+    });
+
+    const replacement = database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          base_sha: string;
+          ci_snapshot_id: string | null;
+          ci_fingerprint: string | null;
+          evidence_epoch: string | null;
+          request_epoch: string | null;
+          review_config_id: string;
+          policy_digest: string | null;
+          observed_description_digest: string | null;
+          projection_digest: string | null;
+        },
+        [string, string]
+      >(
+        "SELECT id, state, base_sha, ci_snapshot_id, ci_fingerprint, evidence_epoch, request_epoch, review_config_id, policy_digest, observed_description_digest, projection_digest FROM review_jobs WHERE repository_id = ? AND review_config_id = ?",
+      )
+      .get(settings.id, currentReviewConfigId);
+    expect(replacement).toMatchObject({
+      id: expect.any(String),
+      state: "QUEUED",
+      base_sha: baseSha,
+      ci_snapshot_id: expect.any(String),
+      ci_fingerprint: expect.any(String),
+      evidence_epoch: expect.any(String),
+      request_epoch: requestEpoch,
+      review_config_id: currentReviewConfigId,
+      policy_digest: policyDigest,
+      observed_description_digest: reviewDescriptionIdentity.observedDescriptionDigest,
+      projection_digest: reviewDescriptionIdentity.projectionDigest,
+    });
+    expect(replacement?.id).not.toBe(previousJob.id);
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed).toMatchObject({
+      id: replacement?.id,
+      state: "RUNNING",
+      claimToken: expect.any(String),
+      evidenceEpoch: expect.any(String),
+      requestEpoch,
+      policyDigest,
+    });
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(previousJob.id)).toEqual({
+      state: "CANCELLED",
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("daemon ingress target provider follows repository add, remove, and disabled state", () => {
   const database = new ParangDatabase(":memory:");
   try {
