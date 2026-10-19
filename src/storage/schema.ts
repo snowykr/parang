@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 83;
+export const SCHEMA_VERSION = 84;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2759,6 +2759,20 @@ END;`,
     sql: `
 ALTER TABLE ci_snapshots ADD COLUMN review_config_id TEXT;
 ALTER TABLE ci_snapshots ADD COLUMN policy_digest TEXT;`,
+  },
+  {
+    version: 84,
+    sql: `
+ALTER TABLE controller_worktree_custody_v1 ADD COLUMN execution_protocol INTEGER NOT NULL DEFAULT 0 CHECK (execution_protocol IN (0, 1));
+CREATE TABLE controller_worktree_executions_v1 (
+  id TEXT PRIMARY KEY,
+  workspace_root TEXT NOT NULL,
+  checkout_name TEXT NOT NULL,
+  claim_token TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('OPEN', 'DRAINED')),
+  FOREIGN KEY (workspace_root, checkout_name) REFERENCES controller_worktree_custody_v1(workspace_root, checkout_name) ON DELETE RESTRICT
+);
+CREATE INDEX controller_worktree_executions_v1_open ON controller_worktree_executions_v1(workspace_root, checkout_name, state);`,
   },
 ];
 /*

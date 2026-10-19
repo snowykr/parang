@@ -123,7 +123,7 @@ export interface LiveControllerWorktreeCleanupResult {
 export async function cleanupLiveControllerWorktrees(options: {
   readonly workspaceRoot: string;
   readonly custody: ControllerWorktreeCustody;
-  /** Positive execution-drain proof from the singleton worker, required even for REAPING retries. */
+  /** Current-worker barrier; custody additionally requires durable descendant-drain proof. */
   readonly isWorktreeReclaimable: (name: string) => boolean;
   readonly afterCheckoutName?: string;
   readonly limit?: number;
@@ -138,7 +138,7 @@ export async function cleanupLiveControllerWorktrees(options: {
       trigger: candidate.lifecycleObservationId === undefined ? ("terminal" as const) : ("lifecycle" as const),
     };
     try {
-      // No await separates execution-drain proof and the transactionally fenced claim.
+      // No await separates the current-worker barrier and the durable, transactionally fenced claim.
       if (!options.isWorktreeReclaimable(candidate.checkoutName)) {
         attempts.push({ ...identity, outcome: "deferred" });
         continue;

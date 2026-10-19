@@ -7,6 +7,7 @@ import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
+import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
 import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts } from "../workers/cleanup.js";
@@ -44,7 +45,7 @@ function cleanupErrorDetails(cause: unknown) {
 /** Execution owns a kernel lock on the existing database, never the control listener. */
 export async function runReviewWorker(configPath: string, runtime?: ReviewWorkerRuntime): Promise<void> {
   const shutdown = registerProcessShutdown();
-  let releaseLock: (() => void) | undefined;
+  let releaseLock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
   let database: ParangDatabase | undefined;
   let createdRuntime: ReviewWorkerRuntime | undefined;
   let stopLifecycle: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
@@ -155,7 +156,15 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       }
     }
     createdRuntime =
-      runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));
+      runtime ??
+      (await createProductionReviewWorkerRuntime({
+        config,
+        configPath,
+        repositories,
+        metrics,
+        runner: createSupervisedCommandRunner(releaseLock.fd),
+        executionDatabasePath: databasePath,
+      }));
     if (shutdown.signal.aborted) return;
     const workerRuntime = {
       ...createdRuntime,

@@ -13,6 +13,75 @@ const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
 
+test("v84 preserves old checkout custody without inventing execution drain proof", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v84-execution-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec("BEGIN IMMEDIATE");
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+      for (const migration of migrations.filter((candidate) => candidate.version < 84)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, created_at, updated_at) VALUES (?, 'github', 'acme/v84', 'acme', 'v84', 'main', ?, ?)",
+        )
+        .run(repositoryId, timestamp, timestamp);
+      legacy
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('old-job', ?, 7, ?, ?, ?, 'FAILED', ?)",
+        )
+        .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp);
+      for (const state of ["MATERIALIZED", "REAPING"] as const) {
+        legacy
+          .query(
+            "INSERT INTO controller_worktree_custody_v1 (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, state, quarantine_name, created_at, updated_at, marker_digest, claim_token) VALUES ('/workspaces', ?, 'old-job', ?, 7, ?, ?, ?, ?, ?, ?, ?, 'old-claim')",
+          )
+          .run(
+            `old-${state}`,
+            repositoryId,
+            headSha,
+            baseSha,
+            state,
+            state === "REAPING" ? ".reaping-old" : null,
+            timestamp,
+            timestamp,
+            "d".repeat(64),
+          );
+      }
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const custody = new Repositories(migrated).controllerWorktrees;
+      expect(custody.hasExecutionDrainProof("/workspaces", "old-MATERIALIZED")).toBe(false);
+      expect(custody.claimTerminalCleanup("/workspaces", "old-MATERIALIZED")).toBeUndefined();
+      expect(custody.claimReapingCleanup("/workspaces", "old-REAPING")).toBeUndefined();
+      expect(custody.listReapingCleanup("/workspaces")).toEqual([]);
+      expect(
+        migrated.sqlite
+          .query("SELECT state, execution_protocol FROM controller_worktree_custody_v1 ORDER BY state")
+          .all(),
+      ).toEqual([
+        { state: "MATERIALIZED", execution_protocol: 0 },
+        { state: "REAPING", execution_protocol: 0 },
+      ]);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("v83 preserves legacy CI evidence without attributing the current repository policy", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v83-ci-policy-migration-"));
   const path = join(root, "parang.sqlite");
@@ -20,6 +89,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
     const legacy = new Database(path, { create: true, strict: true });
     let snapshotBefore: unknown;
     try {
+      legacy.exec("BEGIN IMMEDIATE");
       legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
       for (const migration of migrations.filter((candidate) => candidate.version < 83)) {
         if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
@@ -40,6 +110,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         )
         .run(repositoryId, headSha, timestamp, "d".repeat(64));
       snapshotBefore = legacy.query("SELECT * FROM ci_snapshots WHERE id = 'legacy-ci'").get();
+      legacy.exec("COMMIT");
     } finally {
       legacy.close();
     }
@@ -271,7 +342,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: 83,
+          version: 84,
         });
         migrated.sqlite
           .query(

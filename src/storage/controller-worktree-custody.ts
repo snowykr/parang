@@ -151,8 +151,8 @@ export class ControllerWorktreeCustody {
       this.database.sqlite
         .query(
           `INSERT INTO controller_worktree_custody_v1
-           (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, marker_digest, claim_token, evidence_epoch, state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)`,
+           (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, marker_digest, claim_token, evidence_epoch, state, created_at, updated_at, execution_protocol)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, 1)`,
         )
         .run(
           identity.workspaceRoot,
@@ -347,7 +347,8 @@ export class ControllerWorktreeCustody {
          WHERE workspace_root = ? AND state = 'REAPING' AND (checkout_name = ? OR quarantine_name = ?)`,
       )
       .get(workspaceRoot, pathName, pathName);
-    if (row?.quarantine_name == null) return undefined;
+    if (row?.quarantine_name == null || !this.hasExecutionDrainProof(workspaceRoot, row.checkout_name))
+      return undefined;
     return {
       workspaceRoot,
       checkoutName: row.checkout_name,
@@ -367,6 +368,7 @@ export class ControllerWorktreeCustody {
         "SELECT checkout_name, quarantine_name, head_sha, base_sha, marker_digest FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND state = 'REAPING' AND quarantine_name IS NOT NULL",
       )
       .all(workspaceRoot)
+      .filter((row) => this.hasExecutionDrainProof(workspaceRoot, row.checkout_name))
       .map((row) => ({
         workspaceRoot,
         checkoutName: row.checkout_name,
@@ -422,6 +424,62 @@ export class ControllerWorktreeCustody {
     );
   }
 
+  /** Commit before launch; only the isolated subreaper may attest DRAINED. */
+  beginExecution(identity: ControllerWorktreeCustodyIdentity): string {
+    return this.database.transaction(() => {
+      const owner = this.database.sqlite
+        .query<
+          { found: number },
+          [string, string, string, string, number, string, string, string, string, string | null]
+        >(
+          `SELECT 1 AS found FROM controller_worktree_custody_v1 custody
+           JOIN review_jobs job ON job.id = custody.job_id
+           WHERE custody.workspace_root = ? AND custody.checkout_name = ?
+             AND custody.job_id = ? AND custody.repository_id = ? AND custody.pull_request_number = ?
+             AND lower(custody.head_sha) = lower(?) AND lower(custody.base_sha) = lower(?)
+             AND custody.marker_digest = ? AND custody.claim_token = ? AND custody.evidence_epoch IS ?
+             AND custody.execution_protocol = 1 AND custody.state IN ('RESERVED','MATERIALIZING','MATERIALIZED')
+             AND job.state = 'RUNNING' AND job.claim_token = custody.claim_token
+             AND job.evidence_epoch IS custody.evidence_epoch`,
+        )
+        .get(
+          identity.workspaceRoot,
+          identity.checkoutName,
+          identity.jobId,
+          identity.repositoryId,
+          identity.pullRequestNumber,
+          identity.headSha,
+          identity.baseSha,
+          identity.markerDigest,
+          identity.claimToken,
+          identity.evidenceEpoch ?? null,
+        );
+      if (!owner) throw new Error("controller worktree execution requires the exact live custody owner");
+      const id = randomUUID();
+      this.database.sqlite
+        .query(
+          "INSERT INTO controller_worktree_executions_v1 (id, workspace_root, checkout_name, claim_token, state) VALUES (?, ?, ?, ?, 'OPEN')",
+        )
+        .run(id, identity.workspaceRoot, identity.checkoutName, identity.claimToken);
+      return id;
+    });
+  }
+
+  /** No process-local absence, elapsed lease, or missing helper is a drain certificate. */
+  hasExecutionDrainProof(workspaceRoot: string, checkoutName: string): boolean {
+    return (
+      this.database.sqlite
+        .query<{ found: number }, [string, string]>(
+          `SELECT 1 AS found FROM controller_worktree_custody_v1 custody
+         WHERE custody.workspace_root = ? AND custody.checkout_name = ? AND custody.execution_protocol = 1
+           AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 execution
+             WHERE execution.workspace_root = custody.workspace_root AND execution.checkout_name = custody.checkout_name
+               AND execution.state <> 'DRAINED')`,
+        )
+        .get(workspaceRoot, checkoutName)?.found === 1
+    );
+  }
+
   private claim(
     workspaceRoot: string,
     checkoutName: string,
@@ -430,6 +488,7 @@ export class ControllerWorktreeCustody {
     claimToken?: string,
   ): AuthorizedControllerWorktreeReclaim | undefined {
     return this.database.transaction(() => {
+      if (!this.hasExecutionDrainProof(workspaceRoot, checkoutName)) return undefined;
       const row = this.database.sqlite
         .query<
           {

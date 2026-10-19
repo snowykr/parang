@@ -138,7 +138,7 @@ from this **new lifecycle trigger**; this does not promise checkout retention
 against normal finally, independent terminal recovery, or existing cleanup.
 
 Every live removal still requires terminal job authority, positive execution
-drain proof from the singleton worker, exact durable root/name/marker identity,
+drain proof, exact durable root/name/marker identity,
 and the recorded quarantine. Deferred records retry on later passes; filesystem
 failures remain `REAPING` for retry/restart, while marker/path refusals become
 `PRESERVED`, never successful reclaims. Already-gone paths settle idempotently.
@@ -148,6 +148,27 @@ The generic filesystem janitor still scans hourly with the configured age delay
 marker identifies the tree but is not proof that a detached materializer exited.
 Live cancellations remain eligible for reclamation after the worker provides
 positive execution-drain proof.
+
+The directly invoked worker uses the same crash fence as managed execution:
+each native command runs under an isolated Linux child-subreaper supervisor.
+The supervisor inherits the singleton database lock, but the command does not.
+It retains that lock until all descendants have been reaped, including detached
+grandchildren that close their standard streams. Worker death closes a private
+control pipe; the supervisor cancels only its owned execution and drains it
+before releasing custody. A replacement worker cannot enter startup cleanup
+while that lock remains held. Closing the worker's descriptor never explicitly
+unlocks a surviving supervisor's shared lock.
+
+Each checkout command also has a durable `OPEN` execution record committed
+before launch. Only the supervisor's positive kernel drain proof changes it to
+`DRAINED`, before reporting completion. An interrupted launch, helper failure,
+or missing durable acknowledgment cannot authorize owner, startup, live, or quarantine
+recovery cleanup. Such ambiguous records remain blocked rather than guessing
+from PID disappearance, lease age, or an empty process-local active set.
+Existing pre-protocol custody records have no retroactive execution proof and
+remain unreclaimable automatically, including existing `REAPING` grants. New
+attempts continue to reclaim normally after verified drain; this does not
+authorize deleting old artifacts or modifying running services during rollout.
 
 Unknown/unowned or legacy unmarked children, `QUARANTINED`/`PRESERVED` artifacts,
 shared `.gjc` and credentials, external/session worktrees, independently owned

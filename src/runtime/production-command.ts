@@ -1,7 +1,9 @@
 import type { RepositoryConfig } from "../config/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
-import type { CommandRequest, CommandResult } from "../github-user/types.js";
-import { spawnNativeCommand } from "./native-child-process.js";
+import type { CommandRequest, CommandResult, CommandRunner } from "../github-user/types.js";
+import { type NativeCommandProcess, spawnNativeCommand, spawnSupervisedCommand } from "./native-child-process.js";
+
+export { UndrainedCommandError } from "./native-child-process.js";
 export const MAX_COMMAND_STDIN_BYTES = 1_048_576;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
@@ -22,7 +24,11 @@ function positive(value: number | undefined, fallback: number, name: string): nu
   if (!Number.isSafeInteger(result) || result < 1) throw new TypeError(`${name} must be a positive safe integer`);
   return result;
 }
-export async function bunCommandRunner(request: CommandRequest): Promise<CommandResult> {
+async function runCommand(
+  request: CommandRequest,
+  spawn: (stdin: Uint8Array | undefined) => NativeCommandProcess,
+  signalProcessGroup: boolean,
+): Promise<CommandResult> {
   request.signal?.throwIfAborted();
   const stdin =
     request.stdin === undefined
@@ -45,13 +51,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     request.deadlineMs === undefined ? Infinity : Math.max(0, request.deadlineMs - Date.now()),
   );
   if (timeout < 1) throw new CommandExecutionError("timeout");
-  const child = spawnNativeCommand({
-    argv: [request.command, ...request.args],
-    env: request.env,
-    ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-    ...(stdin === undefined ? {} : { stdin }),
-    detached: process.platform !== "win32",
-  });
+  const child = spawn(stdin);
   const childPid = child.pid;
   const stdout = child.stdout.getReader();
   const stderr = child.stderr.getReader();
@@ -62,7 +62,7 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
   let termination: Promise<void> | undefined;
   const signal = (value: "SIGTERM" | "SIGKILL"): void => {
     try {
-      if (process.platform !== "win32") process.kill(-childPid, value);
+      if (signalProcessGroup && process.platform !== "win32") process.kill(-childPid, value);
       else child.kill(value);
     } catch {
       try {
@@ -98,7 +98,8 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
       }, COMMAND_TERMINATION_GRACE_MS);
     });
   };
-  request.signal?.addEventListener("abort", abort, { once: true });
+  if (request.signal?.aborted) abort();
+  else request.signal?.addEventListener("abort", abort, { once: true });
   const collect = async (
     reader: ReadableStreamDefaultReader<Uint8Array>,
     limit: number,
@@ -183,6 +184,40 @@ export async function bunCommandRunner(request: CommandRequest): Promise<Command
     if (killTimer !== undefined) clearTimeout(killTimer);
   }
 }
+
+export function bunCommandRunner(request: CommandRequest): Promise<CommandResult> {
+  return runCommand(
+    request,
+    (stdin) =>
+      spawnNativeCommand({
+        argv: [request.command, ...request.args],
+        env: request.env,
+        ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+        ...(stdin === undefined ? {} : { stdin }),
+        detached: process.platform !== "win32",
+      }),
+    true,
+  );
+}
+
+export function createSupervisedCommandRunner(lockFd: number): CommandRunner {
+  if (!Number.isSafeInteger(lockFd) || lockFd < 0) throw new TypeError("lockFd must be a non-negative safe integer");
+  return (request) =>
+    runCommand(
+      request,
+      (stdin) =>
+        spawnSupervisedCommand({
+          argv: [request.command, ...request.args],
+          env: request.env,
+          lockFd,
+          ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+          ...(stdin === undefined ? {} : { stdin }),
+          ...(request.executionCustody === undefined ? {} : { executionCustody: request.executionCustody }),
+        }),
+      false,
+    );
+}
+
 export function passed(checks: readonly { readonly bucket: string }[]): boolean {
   return checks.length > 0 && checks.every(isPassed);
 }

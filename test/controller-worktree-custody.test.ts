@@ -221,6 +221,86 @@ function liveFixture(
   return { f, identity };
 }
 
+test("undrained execution survives terminalization and blocks every cleanup claim", () => {
+  const f = runningFixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    custody.reserve(f.identity);
+    expect(custody.beginMaterialization(f.identity)).toBe(true);
+    expect(custody.markMaterialized(f.identity)).toBe(true);
+    const executionId = custody.beginExecution(f.identity);
+    expect(custody.hasExecutionDrainProof(f.identity.workspaceRoot, f.identity.checkoutName)).toBe(false);
+    expect(custody.claimOwnerCleanup(f.identity)).toBeUndefined();
+    terminalizeJob(f);
+    expect(custody.claimTerminalCleanup(f.identity.workspaceRoot, f.identity.checkoutName)).toBeUndefined();
+    expect(
+      custody.claimLiveCleanup(f.identity.workspaceRoot, { checkoutName: f.identity.checkoutName }),
+    ).toBeUndefined();
+    // Only a supervisor's kernel-backed drain acknowledgment can make this transition.
+    f.database.sqlite
+      .query("UPDATE controller_worktree_executions_v1 SET state = 'DRAINED' WHERE id = ?")
+      .run(executionId);
+    const reclaim = custody.claimTerminalCleanup(f.identity.workspaceRoot, f.identity.checkoutName);
+    expect(reclaim).toBeDefined();
+    expect(() => custody.beginExecution(f.identity)).toThrow("exact live custody owner");
+  } finally {
+    f.database.close();
+  }
+});
+
+test("pre-protocol and interrupted supervisor evidence cannot authorize REAPING recovery", () => {
+  for (const barrier of ["legacy", "undrained"] as const) {
+    const f = runningFixture();
+    try {
+      const custody = f.repositories.controllerWorktrees;
+      custody.reserve(f.identity);
+      const reclaim = custody.claimOwnerCleanup(f.identity)!;
+      expect(reclaim).toBeDefined();
+      if (barrier === "legacy") {
+        f.database.sqlite.query("UPDATE controller_worktree_custody_v1 SET execution_protocol = 0").run();
+      } else {
+        f.database.sqlite
+          .query("INSERT INTO controller_worktree_executions_v1 VALUES ('interrupted', ?, ?, ?, 'OPEN')")
+          .run(f.identity.workspaceRoot, f.identity.checkoutName, f.identity.claimToken);
+      }
+      terminalizeJob(f);
+      expect(custody.listReapingCleanup(f.identity.workspaceRoot)).toEqual([]);
+      expect(custody.claimReapingCleanup(f.identity.workspaceRoot, reclaim.checkoutName)).toBeUndefined();
+      expect(custody.claimReapingCleanup(f.identity.workspaceRoot, reclaim.quarantineName)).toBeUndefined();
+      expect(
+        custody.claimLiveCleanup(f.identity.workspaceRoot, { checkoutName: reclaim.checkoutName }),
+      ).toBeUndefined();
+      expect(() => custody.beginExecution(f.identity)).toThrow("exact live custody owner");
+    } finally {
+      f.database.close();
+    }
+  }
+});
+
+test("execution registration rejects stale and mismatched custody ownership", () => {
+  const f = runningFixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    custody.reserve(f.identity);
+    for (const field of [
+      "claimToken",
+      "jobId",
+      "headSha",
+      "baseSha",
+      "markerDigest",
+      "repositoryId",
+      "evidenceEpoch",
+    ] as const) {
+      expect(() => custody.beginExecution({ ...f.identity, [field]: "wrong" })).toThrow("exact live custody owner");
+    }
+    f.database.sqlite.query("UPDATE review_jobs SET claim_token = 'successor' WHERE id = ?").run(f.identity.jobId);
+    expect(() => custody.beginExecution(f.identity)).toThrow("exact live custody owner");
+    expect(f.database.sqlite.query("SELECT id FROM controller_worktree_executions_v1").all()).toEqual([]);
+  } finally {
+    f.database.close();
+  }
+});
+
 test("custody authorizes only its exact running owner and records a single reclaim", () => {
   const f = runningFixture();
   try {
