@@ -109,9 +109,8 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       };
       for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
         try {
-          // A crash can leave MATERIALIZING with a complete exact marker. Let the
-          // fenced terminal reaper distinguish it from an unowned partial tree.
-          if (incomplete.state === "MATERIALIZING") continue;
+          // Startup has no positive live execution-drain proof. An exact marker
+          // identifies the tree but cannot prove its detached materializer exited.
           const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
           if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
             repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);

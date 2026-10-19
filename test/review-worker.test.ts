@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -677,9 +678,10 @@ await running;
   }
 }, 15_000);
 
-test("worker recovers committed materialization on restart and recent cancellation on its live timer", async () => {
+test("worker preserves interrupted materialization on restart and reclaims live cancellation only after drain", async () => {
   const f = fixture();
   let child: ReturnType<typeof Bun.spawn> | undefined;
+  let survivingMaterializer: ReturnType<typeof Bun.spawn> | undefined;
   try {
     const workspaceRoot = join(f.directory, "workspaces");
     mkdirSync(workspaceRoot);
@@ -717,6 +719,25 @@ test("worker recovers committed materialization on restart and recent cancellati
     }
     const restarted = identities[0]!;
     const live = identities[1]!;
+    const materializerReadyPath = join(f.directory, "materializer-ready");
+    const materializerFixturePath = join(f.directory, "surviving-materializer.ts");
+    await writeFile(
+      materializerFixturePath,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.READY!, process.cwd());
+setInterval(() => {}, 1_000);
+`,
+    );
+    survivingMaterializer = Bun.spawn([process.execPath, materializerFixturePath], {
+      cwd: join(workspaceRoot, restarted.checkoutName),
+      env: { ...process.env, READY: materializerReadyPath },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await until(() => existsSync(materializerReadyPath));
+    expect(readFileSync(materializerReadyPath, "utf8")).toBe(join(workspaceRoot, restarted.checkoutName));
+    expect(survivingMaterializer.exitCode).toBeNull();
     const configPath = join(f.directory, "config.toml");
     const readyPath = join(f.directory, "ready");
     const drainedPath = join(f.directory, "drained");
@@ -766,7 +787,15 @@ await running;
       stderr: "pipe",
     });
     await until(() => existsSync(readyPath));
-    expect(existsSync(join(workspaceRoot, restarted.checkoutName))).toBeFalse();
+    expect(existsSync(join(workspaceRoot, restarted.checkoutName))).toBeTrue();
+    expect(
+      f.controlDb.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(workspaceRoot, restarted.checkoutName),
+    ).toEqual({ state: "PRESERVED" });
+    expect(survivingMaterializer.exitCode).toBeNull();
     expect(f.control.cancelReviewJobById(live.jobId, "live_fixture")).toBe("cancelled");
     expect(f.control.controllerWorktrees.claimOwnerCleanup(live)).toBeUndefined();
     // Both the prompt cycle and the age-zero generic route must refuse active execution.
@@ -791,6 +820,8 @@ await running;
   } finally {
     if (child?.exitCode === null) child.kill("SIGKILL");
     await child?.exited;
+    if (survivingMaterializer?.exitCode === null) survivingMaterializer.kill("SIGTERM");
+    await survivingMaterializer?.exited;
     f.controlDb.close();
     f.workerDb.close();
     rmSync(f.directory, { recursive: true, force: true });

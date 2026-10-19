@@ -143,8 +143,11 @@ and the recorded quarantine. Deferred records retry on later passes; filesystem
 failures remain `REAPING` for retry/restart, while marker/path refusals become
 `PRESERVED`, never successful reclaims. Already-gone paths settle idempotently.
 The generic filesystem janitor still scans hourly with the configured age delay
-(seven days by default), using the same live fences. Startup recovery also
-retains exact-marker interrupted materializations for terminal authorization.
+(seven days by default), using the same live fences. Startup preserves interrupted
+`MATERIALIZING` trees when there is no durable execution-drain proof; an exact
+marker identifies the tree but is not proof that a detached materializer exited.
+Live cancellations remain eligible for reclamation after the worker provides
+positive execution-drain proof.
 
 Unknown/unowned or legacy unmarked children, `QUARANTINED`/`PRESERVED` artifacts,
 shared `.gjc` and credentials, external/session worktrees, independently owned
