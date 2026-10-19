@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
-import { lstat, mkdir, open, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseFrontmatter } from "@gajae-code/utils/frontmatter";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import type { CommandRunner } from "../github-user/types.js";
@@ -149,6 +150,15 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     }
     if (!(await lstat(directory)).isDirectory())
       throw new Error("GJC review agent directory must be a real directory, not a symlink");
+  }
+  // GJC identifies roles by frontmatter name, not filename. Another Markdown
+  // file must not silently shadow the runtime-owned critic during discovery.
+  for (const entry of await readdir(agentsDir, { withFileTypes: true })) {
+    if (!entry.name.endsWith(".md")) continue;
+    if (entry.isSymbolicLink()) throw new Error("GJC review agent files must not be symlinks");
+    if (!entry.isFile()) continue;
+    const { frontmatter } = parseFrontmatter(await readFile(join(agentsDir, entry.name), "utf8"));
+    if (frontmatter.name === "critic") throw new Error("GJC review checkout already defines a critic agent");
   }
   const criticPath = join(agentsDir, "critic.md");
   const criticFile = await open(criticPath, "wx", 0o600);

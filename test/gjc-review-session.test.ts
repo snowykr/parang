@@ -264,7 +264,7 @@ function sessionInput(cwd: string, runner: GjcReviewSessionInput["runner"]): Gjc
   };
 }
 
-test("GJC 0.18.11 discovers the code-review critic system role instead of the bundled plan critic", async () => {
+test("GJC 0.18.12 discovers the code-review critic system role instead of the bundled plan critic", async () => {
   await withCheckout(async (cwd) => {
     const initialized = Bun.spawnSync(["git", "init", "--quiet", cwd]);
     expect(initialized.exitCode).toBe(0);
@@ -284,6 +284,8 @@ test("GJC 0.18.11 discovers the code-review critic system role instead of the bu
         expect(critic.tools).toContain("yield");
         expect(critic.tools).not.toContain("edit");
         expect(critic.tools).not.toContain("write");
+        expect(critic.tools).not.toContain("lsp");
+        expect(critic.thinkingLevel).toBe("high");
         expect(critic.bashAllowedPrefixes).toContain("git diff");
         expect(critic.bashAllowedPrefixes).not.toContain("git push");
         expect(await readFile(join(cwd, ".gjc/agents/critic.md"), "utf8")).toBe(GJC_REVIEW_CRITIC);
@@ -312,6 +314,62 @@ test("does not overwrite or remove an existing project critic", async () => {
     ).rejects.toThrow();
     expect(launched).toBeFalse();
     expect(await readFile(criticPath, "utf8")).toBe("existing critic");
+  });
+});
+
+test("rejects a critic declared in another Markdown file without launching or changing it", async () => {
+  await withCheckout(async (cwd) => {
+    const agentsDir = join(cwd, ".gjc/agents");
+    await mkdir(agentsDir, { recursive: true });
+    const competingPath = join(agentsDir, "00-review.md");
+    const competingRole = "---\nname: critic\ndescription: Existing plan critic\n---\nReturn only OKAY.\n";
+    await writeFile(competingPath, competingRole);
+    let launched = false;
+    await expect(
+      runGjcReviewSession(
+        sessionInput(cwd, async () => {
+          launched = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }),
+      ),
+    ).rejects.toThrow("already defines a critic agent");
+    expect(launched).toBeFalse();
+    expect(await readFile(competingPath, "utf8")).toBe(competingRole);
+    expect(await Bun.file(join(agentsDir, "critic.md")).exists()).toBeFalse();
+  });
+});
+
+test("preserves unrelated project roles while installing the critic", async () => {
+  await withCheckout(async (cwd) => {
+    const agentsDir = join(cwd, ".gjc/agents");
+    await mkdir(agentsDir, { recursive: true });
+    const rolePath = join(agentsDir, "00-helper.md");
+    const role = "---\nname: helper\ndescription: Unrelated role\n---\nInspect metadata.\n";
+    await writeFile(rolePath, role);
+    await runGjcReviewSession(sessionInput(cwd, async () => ({ exitCode: 0, stdout: "done", stderr: "" })));
+    expect(await readFile(rolePath, "utf8")).toBe(role);
+    expect(await Bun.file(join(agentsDir, "critic.md")).exists()).toBeFalse();
+  });
+});
+
+test("rejects symlinked agent files without reading or changing their targets", async () => {
+  await withCheckout(async (cwd) => {
+    await withCheckout(async (outside) => {
+      const agentsDir = join(cwd, ".gjc/agents");
+      await mkdir(agentsDir, { recursive: true });
+      const target = join(outside, "role.md");
+      await writeFile(target, "outside role");
+      await symlink(target, join(agentsDir, "00-review.md"));
+      await expect(
+        runGjcReviewSession(
+          sessionInput(cwd, async () => {
+            throw new Error("must not launch");
+          }),
+        ),
+      ).rejects.toThrow("files must not be symlinks");
+      expect(await readFile(target, "utf8")).toBe("outside role");
+      expect(await Bun.file(join(agentsDir, "critic.md")).exists()).toBeFalse();
+    });
   });
 });
 

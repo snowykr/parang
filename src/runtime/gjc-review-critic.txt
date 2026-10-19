@@ -1,8 +1,8 @@
 ---
 name: critic
 description: Read-only PR code critic that reports only evidence-backed actionable defects
-tools: read, search, find, lsp, ast_grep, web_search, bash, irc
-thinking-level: high
+tools: read, search, find, ast_grep, web_search, bash, irc
+thinkingLevel: high
 bashAllowedPrefixes:
   - git status
   - git log
