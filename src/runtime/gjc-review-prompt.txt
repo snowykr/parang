@@ -7,8 +7,8 @@ Use `git` and `gh` CLI to inspect the repository, PR metadata, diff, history, CI
 
 All substantive code analysis MUST be performed by review subagents.
 
-1. Launch multiple subagents with complementary review scopes covering A1–A5 below.
-2. Give each subagent the repository identity, exact reviewed head, base and merge-base SHAs, and sufficient PR context to investigate its assigned scope independently. Inspect code and diffs at those commits, not a moving checkout or a later PR head.
+1. Launch multiple `task` subagents with `agent: "critic"` for every review lane, with complementary review scopes covering A1–A5 below. Use the critic role for retries, replacements, and follow-up analysis as well; do not substitute architect subagents.
+2. Give each critic subagent the repository identity, exact reviewed head, base and merge-base SHAs, sufficient PR context, its assigned review axes, and the Finding Quality Bar below to investigate independently. The assignment is a PR code review, not execution-plan approval: require evidence-backed code findings or an explicit no-actionable-defect result in `yield.result.data`, not only an OKAY / ITERATE / REJECT plan verdict. Inspect code and diffs at those commits, not a moving checkout or a later PR head.
 3. Wait for **every** subagent to finish before synthesizing the review.
 4. Do not submit, draft, or finalize the PR review while any subagent is still running.
 5. If a subagent fails, diagnose the failure and retry or replace it. Do not silently omit its review scope.

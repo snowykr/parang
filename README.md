@@ -61,6 +61,8 @@ Both processes share the database and configuration. Run one control plane and o
 
 The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.
 
+Every lane uses the `critic` model role. Parang supplies a read-only [PR code-review critic contract](src/runtime/gjc-review-critic.txt) as `.gjc/agents/critic.md` in the disposable review checkout during execution, replacing GJC's bundled plan-critic contract through project-agent discovery. The file is removed when execution ends; shared provider state and preset mappings are unchanged. Existing critic files, any Markdown role declaring `name: critic`, or symlinked agent directories/Markdown files cause execution to fail without overwriting them. The role excludes mutating LSP tools and restricts shell access to read-only Git commands. Both the parent prompt and critic contract are bound into review policy identity.
+
 | Axis | What it examines |
 | :--- | :--- |
 | **Intent & Contract** | Change intent, policy, and API or data contracts |
