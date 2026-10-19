@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 82;
+export const SCHEMA_VERSION = 83;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2753,6 +2753,12 @@ WHEN OLD.state = 'RECLAIMED' AND NEW.state <> 'RECLAIMED'
 BEGIN
   SELECT RAISE(ABORT, 'reclaimed controller worktree custody is immutable');
 END;`,
+  },
+  {
+    version: 83,
+    sql: `
+ALTER TABLE ci_snapshots ADD COLUMN review_config_id TEXT;
+ALTER TABLE ci_snapshots ADD COLUMN policy_digest TEXT;`,
   },
 ];
 /*

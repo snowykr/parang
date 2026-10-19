@@ -2201,7 +2201,10 @@ export class Repositories extends RepositoryWork {
       const updated = this.database.sqlite
         .query(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
         WHERE id = ? AND publication_intent_id = ? AND publication_target IS NULL AND state IN ('PENDING','DEFERRED')
-          AND EXISTS (SELECT 1 FROM review_publication_intents AS intents WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED'))
+          AND EXISTS (SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
+            WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED')
+              AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
+              AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest))
           AND (? IS NULL OR EXISTS (
             SELECT 1 FROM review_jobs AS jobs JOIN review_publication_intents AS intents ON intents.id = ?
             WHERE jobs.id = ? AND jobs.evidence_epoch = ? AND jobs.claim_token = ? AND jobs.evidence_epoch = intents.evidence_epoch
@@ -2272,6 +2275,8 @@ export class Repositories extends RepositoryWork {
           SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
           WHERE intents.id = ? AND intents.identity_digest = ? AND intents.action_key = ? AND intents.body_digest = ?
             AND intents.state = 'ACTIVE' AND repositories.enabled = 1
+            AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
+            AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
             AND EXISTS (
               SELECT 1 FROM review_description_snapshots AS descriptions
               WHERE descriptions.repository_id = intents.repository_id AND descriptions.pull_request_number = intents.pull_request_number
@@ -2304,7 +2309,12 @@ export class Repositories extends RepositoryWork {
                   WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
                     AND ci.head_sha = intents.head_sha AND ci.running = 0 AND ci.status = 'FAILED'
                     AND ci.authorization_fingerprint = intents.ci_fingerprint
-                    AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid)
+                    AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
+                    AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
+                    AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
+                      WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid
+                        AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+                        AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
                 ))
               OR EXISTS (
                 SELECT 1 FROM review_jobs AS jobs
@@ -2325,7 +2335,12 @@ export class Repositories extends RepositoryWork {
                         AND ci.head_sha = intents.head_sha AND ci.running = 0
                         AND (repositories.require_passed_ci = 0 OR ci.status = 'PASSED')
                         AND (intents.ci_fingerprint IS NULL OR ci.authorization_fingerprint = intents.ci_fingerprint)
-                        AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid)
+                        AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
+                        AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
+                        AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
+                          WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid
+                            AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+                            AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
                     )
                     AND EXISTS (
                       SELECT 1 FROM review_requests AS requests

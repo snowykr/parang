@@ -30,6 +30,8 @@ export interface RepositoryConfig {
 
   /** Stable identifier for the complete review policy/configuration generation. */
   readonly reviewConfigId?: string;
+  /** Current controller policy identity, computed by the application (not TOML). */
+  readonly policyDigest?: string;
 }
 
 /** CI admission is fail-closed for legacy durable records and omitted policy. */

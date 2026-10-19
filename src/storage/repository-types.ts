@@ -445,6 +445,7 @@ export interface RepositoryInput {
   readonly commentOnSelfReview?: boolean;
 
   readonly reviewConfigId?: string;
+  /** Current controller policy identity; omitted only by legacy fixtures. */
   readonly policyDigest?: string;
   readonly githubHost?: string;
   readonly webhookUrl?: string;
@@ -596,6 +597,8 @@ export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
   readonly lane: "Queued";
   readonly tag: "REVIEW REQUESTED";
   readonly copy: "Review requested · awaiting CI observation.";
+  /** Whether current-head CI is pending or running; stale request metadata is not evidence. */
+  readonly ciRunning: boolean;
   readonly ciStatus?: CiStatus;
 }
 
@@ -604,6 +607,8 @@ export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBa
   readonly lane: "Queued";
   readonly tag: "CI OBSERVED";
   readonly copy: "CI observed · awaiting admission.";
+  /** Whether current-head CI is still running, independent of its terminal status. */
+  readonly ciRunning: boolean;
   readonly ciStatus: CiStatus;
 }
 
@@ -651,6 +656,17 @@ export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
   readonly lane: "Queued";
   readonly gate: DashboardQueuedGate;
+  /** Explicit admission bypass for a known manual queue, never inferred from missing CI evidence. */
+  readonly ciBypass?: true;
+  /** Latest exact-head CI evidence; eligibility is never inferred from job history. */
+  readonly ciObservation?: {
+    readonly status: CiStatus;
+    readonly running: boolean;
+    /** Effective requirement for this request authority, including manual admission bypass. */
+    readonly requirePassedCi: boolean;
+    /** Current-policy evidence or an explicit manual CI-policy bypass. */
+    readonly policyCurrent: boolean;
+  };
   readonly tag: DashboardQueuedGate["tag"];
   readonly copy: DashboardQueuedGate["copy"];
   readonly retryNotBefore?: string;

@@ -31,7 +31,7 @@ import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../../runtime/production.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import type { CiObservation } from "../../workers/ci-gate.js";
+import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
   configuredGitHubHost,
@@ -353,8 +353,22 @@ export function createProductionPassedReviewDispatcher(
 ): (observation: CiObservation) => Promise<void> {
   return async (observation) => {
     const repository = repositories.getEnabledRepository(observation.repositoryId);
-    if (!repository || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId)
+    if (!repository) return;
+    if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
+      if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
+        repositories.recordCiSnapshot(
+          observation.repositoryId,
+          observation.pullRequestNumber,
+          observation.headSha,
+          observation.status,
+          observation.sourceUrl,
+          observation.running === true,
+          observation.ciFingerprint,
+          observation,
+        );
+      else processCiObservation(repositories, observation);
       return;
+    }
     const presetId = repository.reviewConfigId;
     if (
       presetId === undefined ||
@@ -362,13 +376,14 @@ export function createProductionPassedReviewDispatcher(
       observation.projectionDigest === undefined
     )
       return;
-    repositories.recordCiAndEnqueue(
-      observation.repositoryId,
-      observation.pullRequestNumber,
-      observation.headSha,
-      "PASSED",
-      observation.sourceUrl,
-      {
+    repositories.recordCiObservationWithAuthority({
+      repositoryId: observation.repositoryId,
+      pullRequestNumber: observation.pullRequestNumber,
+      headSha: observation.headSha,
+      status: "PASSED",
+      running: observation.running === true,
+      ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+      identity: {
         baseSha: observation.baseSha,
         reviewConfigId: presetId,
         policyDigest,
@@ -377,11 +392,10 @@ export function createProductionPassedReviewDispatcher(
         observedDescriptionDigest: observation.observedDescriptionDigest,
         projectionDigest: observation.projectionDigest,
       },
-      false,
-      true,
-      0,
-      observation.ciFingerprint,
-    );
+      force: true,
+      ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+      observationPolicy: observation,
+    });
   };
 }
 
@@ -471,6 +485,7 @@ export function createReviewIngress(
         observation.sourceUrl,
         observation.running,
         observation.ciFingerprint,
+        observation,
       );
       return {
         repositoryId: repository.id,
@@ -619,15 +634,27 @@ function jsonInteractionType(body: string): number | undefined {
 
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
+  const policyDigest = gjcReviewPolicyDigest();
+  const configuredRepositoryIds = new Set(config.repositories.map((repository) => repository.id));
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
+      policyDigest,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
     repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
-    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview);
+    repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, repository.commentOnSelfReview, policyDigest);
+  }
+  for (const repository of repositories.listRepositories()) {
+    if (configuredRepositoryIds.has(repository.id)) continue;
+    repositories.reconcileRepositoryPolicy(
+      repository.id,
+      policyReviewConfigId(repository, config.providers),
+      repository.commentOnSelfReview,
+      policyDigest,
+    );
   }
 }
 

@@ -1195,12 +1195,12 @@ test("production keeps queued admission identity stable across a preset-only edi
       ...observation!,
       reviewRequestAt: requestedAt,
       policyDigest: gjcReviewPolicyDigest(),
-    });
+    }).job;
     expect(queued).toMatchObject({ state: "QUEUED", policyDigest: gjcReviewPolicyDigest() });
     await writeFile(configPath, executionConfigText("prxy-cdx-eco"));
     expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
     expect(repositories.dashboardStatus().cards).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
-    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt });
+    processCiObservation(repositories, { ...observation!, reviewRequestAt: requestedAt }).job;
     expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
     expect(launches).toBe(1);
   } finally {
@@ -1338,7 +1338,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
         seams: { gateway },
       });
       const observation = (await control.refreshCi(repository, 7, headSha))!;
-      const queued = processCiObservation(repositories, observation)!;
+      const queued = processCiObservation(repositories, observation).job!;
       expect(queued.state).toBe("QUEUED");
       expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
       expect(
@@ -1557,7 +1557,7 @@ for (const running of [false, true]) {
         if (scenario !== "manual") {
           const admission = await control.refreshCi(configured, 7, headSha);
           expect(admission).toMatchObject({ status: "PASSED", running: false });
-          expect(processCiObservation(repositories, admission!)).toMatchObject({
+          expect(processCiObservation(repositories, admission!).job).toMatchObject({
             state: "QUEUED",
             requestAuthority: "assignment",
           });
@@ -1679,7 +1679,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
 
       // Reproduce an already rejected job carrying the substituted repository
       // hash, then recover it via the same fresh observation as the daemon.
-      const poisoned = processCiObservation(repositories, { ...observation, policyDigest: reviewConfigId });
+      const poisoned = processCiObservation(repositories, { ...observation, policyDigest: reviewConfigId }).job;
       expect(poisoned?.state).toBe("QUEUED");
       expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
       expect(
@@ -1690,7 +1690,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
       });
       expect(launched).toBe(0);
 
-      const recovered = processCiObservation(repositories, observation);
+      const recovered = processCiObservation(repositories, observation).job;
       expect(recovered).toMatchObject({
         id: poisoned!.id,
         state: "QUEUED",
@@ -1704,7 +1704,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         state: "COMPLETED",
         completion_code: "gjc_formal_review_submitted",
       });
-      processCiObservation(repositories, observation);
+      processCiObservation(repositories, observation).job;
       expect(await runOneReview(repositories, runtime.executeReview)).toBeFalse();
       expect(launched).toBe(1);
       expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
@@ -1721,7 +1721,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         requestedAt,
       });
       for (const status of ["PENDING", "FAILED", "PASSED"] as const) {
-        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) });
+        processCiObservation(repositories, { ...observation, status, ciFingerprint: "f".repeat(64) }).job;
         expect(repositories.claimNextReviewJob()).toBeNull();
       }
       // Simulate the already-corrupted rows seen in production, including a
@@ -1746,7 +1746,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         source: "poll",
         requestedAt: nextRequest,
       });
-      expect(processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest })?.state).toBe(
+      expect(processCiObservation(repositories, { ...observation, reviewRequestAt: nextRequest }).job?.state).toBe(
         "QUEUED",
       );
       // Late discovery of the older review cannot consume a fresh request.
