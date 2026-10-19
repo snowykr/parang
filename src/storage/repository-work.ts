@@ -3124,6 +3124,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       reviewConfigId !== null &&
       ci.review_config_id === reviewConfigId &&
       ci.policy_digest === policyDigest;
+    const manualPolicyIsCurrent = (job: DashboardCardJobRow | undefined): boolean => {
+      if (
+        job === undefined ||
+        job.request_authority !== "manual" ||
+        job.current_review_config_id === null ||
+        job.review_config_id !== job.current_review_config_id ||
+        job.policy_digest === null
+      )
+        return false;
+      // Manual admission defaults an unset policy digest to reviewConfigId.
+      return job.policy_digest === (job.current_policy_digest ?? job.current_review_config_id);
+    };
     const currentDescriptionFor = (job: DashboardCardJobRow): DashboardDescriptionSnapshotRow | undefined =>
       descriptionByKey.get(
         `${job.repository_id}:${job.pull_request_number}:${job.head_sha.toLowerCase()}:${job.base_sha.toLowerCase()}`,
@@ -3147,7 +3159,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (fallback !== undefined && job !== undefined && !sameHead(job.head_sha, fallback.headSha)) return undefined;
       const headSha = job?.head_sha ?? fallback?.headSha;
       if (headSha === undefined || ci === undefined || !sameHead(ci.head_sha, headSha)) return undefined;
-      const manualBypass = job?.request_authority === "manual";
+      const manualBypass = manualPolicyIsCurrent(job);
       const reviewConfigId = job === undefined ? (fallback?.reviewConfigId ?? null) : job.current_review_config_id;
       const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
       return {
@@ -3158,7 +3170,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           : job === undefined
             ? fallback?.requirePassedCi === true
             : job.require_passed_ci === 1,
-        policyCurrent: manualBypass || ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
+        policyCurrent:
+          job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
       };
     };
     const actionFields = (
@@ -3239,7 +3252,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         kind: "QUEUED",
         lane: "Queued",
         gate,
-        ...(job.request_authority === "manual" ? { ciBypass: true } : {}),
+        ...(manualPolicyIsCurrent(job) ? { ciBypass: true } : {}),
         ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: gate.tag,
         copy: gate.copy,
@@ -3450,7 +3463,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         kind: "QUEUED",
         lane: "Queued",
         gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
-        ...(job?.request_authority === "manual" ? { ciBypass: true } : {}),
+        ...(manualPolicyIsCurrent(job) ? { ciBypass: true } : {}),
         ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: "QUEUED",
         copy: "Queued for review.",

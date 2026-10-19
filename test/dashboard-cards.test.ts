@@ -679,7 +679,112 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
   }
 });
 
-test("deferred publication CI cards use the current observation for the associated exact-head job", () => {
+test("manual queued readiness requires current policy identity and re-admission", () => {
+  for (const [index, hasFreshSnapshot] of [false, true].entries()) {
+    const { database, repositories } = fixture();
+    try {
+      const pullRequestNumber = 614 + index;
+      const sha = head(index === 0 ? "6" : "7");
+      const originalDigest = "f".repeat(64);
+      const currentDigest = "1".repeat(64);
+      repositories.upsertRepository({ ...repository, policyDigest: originalDigest });
+      repositories.setDashboardConcurrencyTarget(0);
+      const originalSnapshot = repositories.recordCiSnapshot(
+        repository.id,
+        pullRequestNumber,
+        sha,
+        "PASSED",
+        undefined,
+        false,
+        undefined,
+        { reviewConfigId, policyDigest: originalDigest },
+      );
+      const queued = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        pullRequestNumber,
+        sha,
+        { ...identity, policyDigest: originalDigest },
+        originalSnapshot,
+        true,
+        0,
+        "manual",
+      );
+      if (!queued) throw new Error("expected an initially current manual queue");
+      expect(
+        database.sqlite
+          .query<{ count: number }, [string, number]>(
+            "SELECT COUNT(*) AS count FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+          )
+          .get(repository.id, pullRequestNumber)?.count,
+      ).toBe(0);
+      expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+        kind: "QUEUED",
+        jobId: queued.id,
+        ciBypass: true,
+      });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+
+      repositories.upsertRepository({ ...repository, policyDigest: currentDigest });
+      repositories.setDashboardConcurrencyTarget(1);
+      let currentSnapshot: string | undefined;
+      if (hasFreshSnapshot)
+        currentSnapshot = repositories.recordCiSnapshot(
+          repository.id,
+          pullRequestNumber,
+          sha,
+          "PASSED",
+          undefined,
+          false,
+          undefined,
+          { reviewConfigId, policyDigest: currentDigest },
+        );
+
+      const expectStaleAuthority = () => {
+        const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber);
+        expect(card).toMatchObject({ kind: "QUEUED", jobId: queued.id, gate: { kind: "NONE" } });
+        expect(card).not.toHaveProperty("ciBypass");
+        expect(card).not.toHaveProperty("ciObservation");
+        expect(repositories.claimNextReviewJob()).toBeNull();
+      };
+      expectStaleAuthority();
+
+      currentSnapshot ??= repositories.recordCiSnapshot(
+        repository.id,
+        pullRequestNumber,
+        sha,
+        "PASSED",
+        undefined,
+        false,
+        undefined,
+        { reviewConfigId, policyDigest: currentDigest },
+      );
+      // A current-policy pass alone does not refresh the queued job's authority.
+      expectStaleAuthority();
+
+      const readmitted = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        pullRequestNumber,
+        sha,
+        { ...identity, policyDigest: currentDigest },
+        currentSnapshot,
+        true,
+        0,
+        "manual",
+      );
+      expect(readmitted?.id).toBe(queued.id);
+      expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+        kind: "QUEUED",
+        jobId: queued.id,
+        ciBypass: true,
+      });
+      expect(repositories.claimNextReviewJob()?.id).toBe(queued.id);
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("deferred automatic publication CI cards use the current observation for the associated exact-head job", () => {
   const { database, repositories } = fixture();
   try {
     const pullRequestNumber = 613;
@@ -1032,6 +1137,24 @@ test("manual deferred publication follows settled exact-head CI recency without 
         ciObservation: { status, running: false, requirePassedCi: false },
       });
     }
+
+    const currentDigest = "1".repeat(64);
+    expect(repositories.reconcileRepositoryPolicy(repository.id, reviewConfigId, true, currentDigest)).toBeTrue();
+    for (const running of [true, false]) {
+      repositories.recordCiSnapshot(repository.id, pullRequestNumber, sha, "PASSED", undefined, running, undefined, {
+        reviewConfigId,
+        policyDigest: currentDigest,
+      });
+      expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)).toMatchObject({
+        kind: "QUEUED",
+        publicationState: "DEFERRED",
+        ciObservation: { status: "PASSED", running, requirePassedCi: true, policyCurrent: false },
+      });
+    }
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", queued.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();
   }

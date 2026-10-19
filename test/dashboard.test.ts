@@ -661,6 +661,18 @@ test("dashboard PR cards render four static queued status badges", async () => {
       className: "queued-ready",
     },
     {
+      name: "manual queue awaiting current-policy re-admission",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
       name: "historical CI-running gate without a current observation",
       item: {
         kind: "QUEUED",
