@@ -52,6 +52,15 @@ export class UndrainedCommandError extends Error {
   }
 }
 
+export class CommandNotStartedError extends Error {
+  readonly code = "COMMAND_NOT_STARTED";
+
+  constructor(cause: unknown) {
+    super("Supervised command did not start", { cause });
+    this.name = "CommandNotStartedError";
+  }
+}
+
 const delay = (milliseconds: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export type NativeFileLockRelease = (() => void) & { readonly fd: number };
@@ -464,6 +473,32 @@ export function spawnSupervisedCommand(input: {
   readonly stdin?: Uint8Array;
   readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
 }): NativeCommandProcess {
+  let helperMayExist = false;
+  try {
+    return spawnSupervisedCommandInternal(input, (value) => {
+      helperMayExist = value;
+    });
+  } catch (error) {
+    if (helperMayExist) {
+      if (error instanceof UndrainedCommandError) throw error;
+      throw new UndrainedCommandError();
+    }
+    if (error instanceof CommandNotStartedError) throw error;
+    throw new CommandNotStartedError(error);
+  }
+}
+
+function spawnSupervisedCommandInternal(
+  input: {
+    readonly argv: readonly string[];
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly lockFd: number;
+    readonly cwd?: string;
+    readonly stdin?: Uint8Array;
+    readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+  },
+  setHelperMayExist: (value: boolean) => void,
+): NativeCommandProcess {
   if (process.platform !== "linux") throw new Error("supervised commands require Linux");
   if (input.argv.length === 0) throw new Error("native command argv is empty");
   const controlPipe = new Int32Array(2);
@@ -544,6 +579,7 @@ export function spawnSupervisedCommand(input: {
         .map(([key, value]) => `${key}=${value}`),
     );
     const helperPid = new Int32Array(1);
+    setHelperMayExist(true);
     const spawnResult = libc.posix_spawn(
       ptr(helperPid),
       ptr(argv.storage[0]!),
@@ -552,7 +588,10 @@ export function spawnSupervisedCommand(input: {
       ptr(argv.vector),
       ptr(environment.vector),
     );
-    if (spawnResult !== 0) throw new Error(`native supervisor spawn failed with errno ${spawnResult}`);
+    if (spawnResult !== 0) {
+      setHelperMayExist(false);
+      throw new Error(`native supervisor spawn failed with errno ${spawnResult}`);
+    }
     helperSpawned = true;
     const helperExited = waitForChildProcess(
       helperPid[0]!,

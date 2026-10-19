@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 84;
+export const SCHEMA_VERSION = 85;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2772,6 +2772,22 @@ CREATE TABLE controller_worktree_executions_v1 (
   state TEXT NOT NULL CHECK (state IN ('OPEN', 'DRAINED')),
   FOREIGN KEY (workspace_root, checkout_name) REFERENCES controller_worktree_custody_v1(workspace_root, checkout_name) ON DELETE RESTRICT
 );
+CREATE INDEX controller_worktree_executions_v1_open ON controller_worktree_executions_v1(workspace_root, checkout_name, state);`,
+  },
+  {
+    version: 85,
+    sql: `
+CREATE TABLE controller_worktree_executions_v85 (
+  id TEXT PRIMARY KEY,
+  workspace_root TEXT NOT NULL,
+  checkout_name TEXT NOT NULL,
+  claim_token TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('OPEN', 'DRAINED', 'NOT_STARTED')),
+  FOREIGN KEY (workspace_root, checkout_name) REFERENCES controller_worktree_custody_v1(workspace_root, checkout_name) ON DELETE RESTRICT
+);
+INSERT INTO controller_worktree_executions_v85 SELECT id, workspace_root, checkout_name, claim_token, state FROM controller_worktree_executions_v1;
+DROP TABLE controller_worktree_executions_v1;
+ALTER TABLE controller_worktree_executions_v85 RENAME TO controller_worktree_executions_v1;
 CREATE INDEX controller_worktree_executions_v1_open ON controller_worktree_executions_v1(workspace_root, checkout_name, state);`,
   },
 ];

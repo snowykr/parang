@@ -108,10 +108,18 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           }
         }
       };
+      const attestedMaterializations = new Set<string>();
       for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
         try {
-          // Startup has no positive live execution-drain proof. An exact marker
-          // identifies the tree but cannot prove its detached materializer exited.
+          // An exact marker or a fresh empty active set does not prove materializer drain.
+          // A persisted, settled execution receipt permits retry through the normal terminal/live fences.
+          if (
+            incomplete.state === "MATERIALIZING" &&
+            repositories.controllerWorktrees.hasRecordedExecutionDrainProof(workspaceRoot, incomplete.checkoutName)
+          ) {
+            attestedMaterializations.add(incomplete.checkoutName);
+            continue;
+          }
           const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
           if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
             repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
@@ -124,8 +132,12 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           diagnoseStartupCleanupFailure(error, "incomplete", incomplete.checkoutName);
         }
       }
-      for (const candidate of repositories.controllerWorktrees.listTerminalCleanup(workspaceRoot))
-        repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
+      for (const candidate of repositories.controllerWorktrees.listTerminalCleanup(workspaceRoot)) {
+        // This newly recoverable startup path retains the same PR-wide live/action/publication barriers as the live sweep.
+        if (attestedMaterializations.has(candidate.checkoutName))
+          repositories.controllerWorktrees.claimLiveCleanup(workspaceRoot, { checkoutName: candidate.checkoutName });
+        else repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
+      }
       // Newly claimed terminal records are already included in the REAPING query.
       for (const reclaim of repositories.controllerWorktrees.listReapingCleanup(workspaceRoot)) {
         try {

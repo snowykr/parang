@@ -465,6 +465,22 @@ export class ControllerWorktreeCustody {
     });
   }
 
+  /** Only a launcher's positive no-helper proof may settle this exact execution without a subreaper. */
+  recordExecutionNotStarted(
+    identity: Pick<ControllerWorktreeCustodyIdentity, "workspaceRoot" | "checkoutName" | "claimToken">,
+    executionId: string,
+  ): boolean {
+    return (
+      this.database.sqlite
+        .query(
+          `UPDATE controller_worktree_executions_v1 SET state = 'NOT_STARTED'
+         WHERE id = ? AND workspace_root = ? AND checkout_name = ? AND claim_token = ?
+           AND state IN ('OPEN', 'NOT_STARTED')`,
+        )
+        .run(executionId, identity.workspaceRoot, identity.checkoutName, identity.claimToken).changes === 1
+    );
+  }
+
   /** No process-local absence, elapsed lease, or missing helper is a drain certificate. */
   hasExecutionDrainProof(workspaceRoot: string, checkoutName: string): boolean {
     return (
@@ -474,7 +490,19 @@ export class ControllerWorktreeCustody {
          WHERE custody.workspace_root = ? AND custody.checkout_name = ? AND custody.execution_protocol = 1
            AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 execution
              WHERE execution.workspace_root = custody.workspace_root AND execution.checkout_name = custody.checkout_name
-               AND execution.state <> 'DRAINED')`,
+               AND execution.state NOT IN ('DRAINED', 'NOT_STARTED'))`,
+        )
+        .get(workspaceRoot, checkoutName)?.found === 1
+    );
+  }
+
+  /** Startup cannot infer materializer drain from protocol registration alone; require a persisted receipt. */
+  hasRecordedExecutionDrainProof(workspaceRoot: string, checkoutName: string): boolean {
+    return (
+      this.hasExecutionDrainProof(workspaceRoot, checkoutName) &&
+      this.database.sqlite
+        .query<{ found: number }, [string, string]>(
+          "SELECT 1 AS found FROM controller_worktree_executions_v1 WHERE workspace_root = ? AND checkout_name = ? LIMIT 1",
         )
         .get(workspaceRoot, checkoutName)?.found === 1
     );

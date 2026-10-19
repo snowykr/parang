@@ -162,8 +162,16 @@ unlocks a surviving supervisor's shared lock.
 Each checkout command also has a durable `OPEN` execution record committed
 before launch. Only the supervisor's positive kernel drain proof changes it to
 `DRAINED`, before reporting completion. An interrupted launch, helper failure,
-or missing durable acknowledgment cannot authorize owner, startup, live, or quarantine
-recovery cleanup. Such ambiguous records remain blocked rather than guessing
+or missing durable acknowledgment cannot authorize owner, startup, live, or
+quarantine recovery cleanup. A positively certified failure before helper creation
+instead records the exact execution as `NOT_STARTED`; no execution tree exists
+to drain, so normal fenced cleanup can recover from transient descriptor or spawn
+failures. An exception after helper creation may have begun is never such proof.
+Startup can retry interrupted materialization only when at least one persisted
+execution receipt exists and every execution is settled; an empty registration
+alone still preserves the checkout. Terminal/job/action/publication fences remain required.
+The concrete runtime rejects generic or omitted command runners rather than
+accepting a runner that cannot produce these receipts. Ambiguous records remain blocked rather than guessing
 from PID disappearance, lease age, or an empty process-local active set.
 Existing pre-protocol custody records have no retroactive execution proof and
 remain unreclaimable automatically, including existing `REAPING` grants. New

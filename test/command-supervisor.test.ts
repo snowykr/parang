@@ -6,8 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
-import { acquireNativeFileLock, spawnSupervisedCommand } from "../src/runtime/native-child-process.js";
-import { createSupervisedCommandRunner } from "../src/runtime/production-command.js";
+import {
+  acquireNativeFileLock,
+  CommandNotStartedError,
+  spawnSupervisedCommand,
+} from "../src/runtime/native-child-process.js";
+import { createSupervisedCommandRunner, isSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { cleanupLiveControllerWorktrees } from "../src/workers/cleanup.js";
@@ -245,6 +249,68 @@ for (const stage of ["materialized", "reaping-source", "reaping-quarantine"] as 
   }, 20_000);
 }
 
+test.each([
+  "certified",
+  "unknown",
+  "blocked",
+] as const)("startup materialization (%s) honors durable proof and active-job fences", async (mode) => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  try {
+    f.database.sqlite.query("UPDATE controller_worktree_custody_v1 SET state = 'MATERIALIZING'").run();
+    if (mode !== "unknown") {
+      const originalOpen = fs.openSync;
+      const open = spyOn(fs, "openSync").mockImplementation((path, flags, permissions) => {
+        if (path === "/dev/null") throw new Error("fixture pre-helper failure");
+        return originalOpen(path, flags, permissions);
+      });
+      try {
+        const error = await createSupervisedCommandRunner(release.fd)({
+          command: "/bin/true",
+          args: [],
+          env: process.env,
+          executionCustody: { databasePath: f.databasePath, executionId: f.executionId },
+        }).then(
+          () => undefined,
+          (cause: unknown) => cause,
+        );
+        expect(error).toBeInstanceOf(CommandNotStartedError);
+        if (!(error instanceof CommandNotStartedError)) throw new Error("missing positive no-helper proof");
+        expect(f.custody.recordExecutionNotStarted(f.identity, f.executionId)).toBe(true);
+      } finally {
+        open.mockRestore();
+      }
+    }
+    f.database.sqlite.query("UPDATE review_jobs SET state = 'FAILED', claim_token = NULL").run();
+    if (mode === "blocked") {
+      f.database.sqlite
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('newer-job', ?, 7, ?, ?, ?, 'QUEUED', ?)",
+        )
+        .run(f.identity.repositoryId, "f".repeat(40), f.identity.baseSha, "c".repeat(64), new Date().toISOString());
+    }
+    release();
+    const restarted = await replacement(f);
+    expect(restarted).toMatchObject({ code: 0, stderr: "" });
+    expect(f.database.sqlite.query("SELECT state FROM controller_worktree_custody_v1").get()).toEqual({
+      state: mode === "certified" ? "RECLAIMED" : mode === "unknown" ? "PRESERVED" : "MATERIALIZING",
+    });
+    expect(existsSync(join(f.checkout, "owned-content"))).toBe(mode !== "certified");
+    if (mode === "blocked") {
+      f.database.sqlite.query("UPDATE review_jobs SET state = 'CANCELLED' WHERE id = 'newer-job'").run();
+      expect(await replacement(f)).toMatchObject({ code: 0, stderr: "" });
+      expect(f.database.sqlite.query("SELECT state FROM controller_worktree_custody_v1").get()).toEqual({
+        state: "RECLAIMED",
+      });
+      expect(existsSync(f.checkout)).toBe(false);
+    }
+  } finally {
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test("supervisor SIGKILL leaves durable OPEN evidence that protects a still-live orphan after restart", async () => {
   const f = await fixture();
   let owned: Awaited<ReturnType<typeof worker>> | undefined;
@@ -375,6 +441,85 @@ test("worker close-only lock release cannot unlock a surviving supervisor; abort
   }
 }, 15_000);
 
+test("pre-aborted supervised requests retain their exact cause and certify no helper launch", async () => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  try {
+    const aborter = new AbortController();
+    const reason = new DOMException("fixture already cancelled", "AbortError");
+    aborter.abort(reason);
+    const error = await createSupervisedCommandRunner(release.fd)({
+      command: "/bin/true",
+      args: [],
+      env: process.env,
+      signal: aborter.signal,
+      executionCustody: { databasePath: f.databasePath, executionId: f.executionId },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    );
+    expect(error).toBeInstanceOf(CommandNotStartedError);
+    if (!(error instanceof CommandNotStartedError)) throw new Error("missing pre-launch classification");
+    expect(error.cause).toBe(reason);
+    expect(f.custody.recordExecutionNotStarted(f.identity, f.executionId)).toBe(true);
+    expect(f.custody.claimOwnerCleanup(f.identity)).toBeDefined();
+  } finally {
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each(["copied", "bound"] as const)("%s runner functions cannot inherit supervised capability", async (mode) => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  try {
+    const original = createSupervisedCommandRunner(release.fd);
+    const adapted =
+      mode === "bound"
+        ? original.bind(null)
+        : Object.assign((...args: Parameters<typeof original>) => original(...args), original);
+    expect(isSupervisedCommandRunner(original)).toBe(true);
+    expect(isSupervisedCommandRunner(adapted)).toBe(false);
+  } finally {
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "drop",
+  "redirect",
+] as const)("supervised preparation cannot %s the caller's execution receipt", async (mode) => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  try {
+    const runner = createSupervisedCommandRunner(release.fd, (request) => ({
+      command: request.command,
+      args: request.args,
+      env: request.env,
+      ...(mode === "redirect"
+        ? { executionCustody: { databasePath: join(f.root, "wrong.sqlite"), executionId: "wrong" } }
+        : {}),
+    }));
+    const result = await runner({
+      command: "/bin/true",
+      args: [],
+      env: process.env,
+      timeoutMs: 2_000,
+      executionCustody: { databasePath: f.databasePath, executionId: f.executionId },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(f.custody.hasExecutionDrainProof(f.identity.workspaceRoot, f.identity.checkoutName)).toBe(true);
+    expect(fs.existsSync(join(f.root, "wrong.sqlite"))).toBe(false);
+  } finally {
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("native spawn attribute initialization stays inside its allocated storage", async () => {
   const f = await fixture();
   const release = await acquireNativeFileLock(f.databasePath, 0);
@@ -445,7 +590,7 @@ test("stdin acquisition failure releases pipes allocated before openSync", async
   try {
     for (let attempt = 0; attempt < 10; attempt++) {
       expect(() => spawnSupervisedCommand({ argv: ["/bin/true"], env: process.env, lockFd: release.fd })).toThrow(
-        "fixture stdin open failed",
+        CommandNotStartedError,
       );
     }
     expect(fs.readdirSync("/proc/self/fd").length).toBe(before);

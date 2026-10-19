@@ -221,6 +221,34 @@ function liveFixture(
   return { f, identity };
 }
 
+test("certified NOT_STARTED settles only its exact execution without restoring a stale owner's authority", () => {
+  const f = runningFixture();
+  try {
+    const custody = f.repositories.controllerWorktrees;
+    custody.reserve(f.identity);
+    expect(custody.beginMaterialization(f.identity)).toBe(true);
+    const first = custody.beginExecution(f.identity);
+    const second = custody.beginExecution(f.identity);
+    expect(custody.recordExecutionNotStarted({ ...f.identity, claimToken: "wrong" }, first)).toBe(false);
+    expect(custody.recordExecutionNotStarted({ ...f.identity, checkoutName: "wrong" }, first)).toBe(false);
+    expect(custody.recordExecutionNotStarted(f.identity, "unrelated")).toBe(false);
+    expect(custody.recordExecutionNotStarted(f.identity, first)).toBe(true);
+    expect(custody.recordExecutionNotStarted(f.identity, first)).toBe(true);
+    expect(custody.hasExecutionDrainProof(f.identity.workspaceRoot, f.identity.checkoutName)).toBe(false);
+    f.database.sqlite.query("UPDATE review_jobs SET claim_token = 'successor' WHERE id = ?").run(f.identity.jobId);
+    expect(custody.recordExecutionNotStarted(f.identity, second)).toBe(true);
+    expect(custody.claimOwnerCleanup(f.identity)).toBeUndefined();
+    terminalizeJob(f);
+    expect(custody.claimTerminalCleanup(f.identity.workspaceRoot, f.identity.checkoutName)).toBeDefined();
+    expect(f.database.sqlite.query("SELECT state FROM controller_worktree_executions_v1").all()).toEqual([
+      { state: "NOT_STARTED" },
+      { state: "NOT_STARTED" },
+    ]);
+  } finally {
+    f.database.close();
+  }
+});
+
 test("undrained execution survives terminalization and blocks every cleanup claim", () => {
   const f = runningFixture();
   try {

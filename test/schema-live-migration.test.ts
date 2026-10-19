@@ -13,6 +13,74 @@ const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
 
+test("v85 preserves OPEN and DRAINED receipts while adding exact NOT_STARTED proof", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v85-execution-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((candidate) => candidate.version < 85)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, created_at, updated_at) VALUES (?, 'github', 'acme/v85', 'acme', 'v85', 'main', ?, ?)",
+        )
+        .run(repositoryId, timestamp, timestamp);
+      legacy
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('old-job', ?, 7, ?, ?, ?, 'FAILED', ?)",
+        )
+        .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp);
+      legacy
+        .query(
+          "INSERT INTO controller_worktree_custody_v1 (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, state, created_at, updated_at, marker_digest, claim_token, execution_protocol) VALUES ('/workspaces', 'checkout', 'old-job', ?, 7, ?, ?, 'MATERIALIZED', ?, ?, ?, 'old-claim', 1)",
+        )
+        .run(repositoryId, headSha, baseSha, timestamp, timestamp, "d".repeat(64));
+      legacy.exec(
+        "INSERT INTO controller_worktree_executions_v1 VALUES ('open', '/workspaces', 'checkout', 'old-claim', 'OPEN'), ('drained', '/workspaces', 'checkout', 'old-claim', 'DRAINED'); COMMIT",
+      );
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const custody = new Repositories(migrated).controllerWorktrees;
+      expect(
+        migrated.sqlite.query("SELECT id, state FROM controller_worktree_executions_v1 ORDER BY id").all(),
+      ).toEqual([
+        { id: "drained", state: "DRAINED" },
+        { id: "open", state: "OPEN" },
+      ]);
+      expect(custody.hasExecutionDrainProof("/workspaces", "checkout")).toBe(false);
+      expect(
+        custody.recordExecutionNotStarted(
+          { workspaceRoot: "/workspaces", checkoutName: "checkout", claimToken: "wrong" },
+          "open",
+        ),
+      ).toBe(false);
+      expect(
+        custody.recordExecutionNotStarted(
+          { workspaceRoot: "/workspaces", checkoutName: "checkout", claimToken: "old-claim" },
+          "open",
+        ),
+      ).toBe(true);
+      expect(custody.hasExecutionDrainProof("/workspaces", "checkout")).toBe(true);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("v84 preserves old checkout custody without inventing execution drain proof", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v84-execution-migration-"));
   const path = join(root, "parang.sqlite");
@@ -342,7 +410,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: 84,
+          version: 85,
         });
         migrated.sqlite
           .query(

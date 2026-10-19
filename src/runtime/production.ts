@@ -32,6 +32,7 @@ import {
   reclaimAuthorizedControllerWorktree,
 } from "./gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest, isCommentReviewCompletion, runGjcReviewSession } from "./gjc-review-session.js";
+import { CommandNotStartedError } from "./native-child-process.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -40,6 +41,7 @@ import {
   githubHost,
   isNeedsHuman,
   isReviewGeneratedCheck,
+  isSupervisedCommandRunner,
   required,
   storedReviewConfigId,
 } from "./production-command.js";
@@ -974,17 +976,30 @@ async function createProductionRoleRuntime(
       };
       if (options.seams?.createWorktree === undefined && options.executionDatabasePath === undefined)
         throw new Error("controller worktree execution requires the supervised worker database");
+      if (options.seams?.createWorktree === undefined && !isSupervisedCommandRunner(runner))
+        throw new Error("controller worktree execution requires a supervisor-capable command runner");
       if (options.seams?.createWorktree === undefined) options.repositories.controllerWorktrees.reserve(custody);
       const worktreeRunner: CommandRunner =
         options.seams?.createWorktree !== undefined
           ? runner
-          : (request) => {
+          : async (request) => {
               request.signal?.throwIfAborted();
               const executionId = options.repositories.controllerWorktrees.beginExecution(custody);
-              return runner({
-                ...request,
-                executionCustody: { databasePath: options.executionDatabasePath!, executionId },
-              });
+              try {
+                return await runner({
+                  ...request,
+                  executionCustody: { databasePath: options.executionDatabasePath!, executionId },
+                });
+              } catch (error) {
+                if (error instanceof CommandNotStartedError) {
+                  if (!options.repositories.controllerWorktrees.recordExecutionNotStarted(custody, executionId))
+                    throw new Error("controller worktree pre-launch proof lost its exact execution fence", {
+                      cause: error,
+                    });
+                  throw error.cause;
+                }
+                throw error;
+              }
             };
       activeWorktreeNames.add(worktreeName);
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
