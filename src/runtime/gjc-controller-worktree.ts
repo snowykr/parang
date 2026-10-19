@@ -50,7 +50,7 @@ export interface ParsedControllerWorktreeName {
 }
 
 const controllerWorktreeQuarantinePattern =
-  /^\.reaping-.+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  /^\.reaping-(.+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const controllerWorktreeMarkerName = ".parang-custody-v1";
 
 export function controllerWorktreeMarker(input: {
@@ -242,7 +242,8 @@ export async function hasExpectedControllerWorktreeMarker(input: {
 }
 
 export function isControllerWorktreeQuarantineName(name: string): boolean {
-  return controllerWorktreeQuarantinePattern.test(name);
+  const match = controllerWorktreeQuarantinePattern.exec(name);
+  return match !== null && parseControllerWorktreeName(match[1]!) !== undefined;
 }
 
 function validControllerWorktreeAttemptId(attemptId: string): boolean {
@@ -400,16 +401,13 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   const root = normalizedRoot(input.workspaceRoot);
   if (
     parseControllerWorktreeName(input.name) === undefined ||
-    !isControllerWorktreeQuarantineName(input.quarantineName)
+    !isControllerWorktreeQuarantineName(input.quarantineName) ||
+    controllerWorktreeQuarantinePattern.exec(input.quarantineName)?.[1] !== input.name
   )
     return "refused";
-  let rootStat: Stats;
-  try {
-    rootStat = await lstat(root);
-  } catch (error) {
-    if (isAbsentFilesystemError(error)) return "gone";
-    throw error;
-  }
+  // An unavailable workspace (for example an unmounted volume) is not proof
+  // that this owned checkout is gone. Keep the durable grant retryable.
+  const rootStat = await lstat(root);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "refused";
   const rootHandle = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {

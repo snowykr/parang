@@ -118,13 +118,42 @@ without preventing other recovery records or worker startup. Competing reapers
 must reconcile the recorded quarantine after a lost rename and cannot report
 `gone` while either recorded path still exists.
 
-The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
-It can remove a checkout only when its durable custody record, terminal job
-state, and publication-recovery state authorize the recorded quarantine path.
-Closed PR status, mtime, and process-local activity never authorize removal.
-Unknown or legacy unmarked workspace children remain preserved. Historical
-SQLite backups and `PARANG_GJC_AGENT_DIR` state are operator-owned and are not
-Parang cleanup targets.
+Normal execution-finally cleanup remains the fast path, including for open PRs.
+Cancellation revokes that owner's authority; it does not authorize a stale
+owner to delete its checkout. After worker readiness, a serialized live sweep
+considers at most 50 durable custody records every 30 seconds, independently of
+mtime and `PARANG_CLEANUP_MAX_AGE_MS`. A rotating name cursor prevents blocked
+records from starving later generations. This is a per-cycle work bound, not a
+wall-clock deletion deadline: large trees and filesystem failures can delay a
+pass. Shutdown drains the in-flight pass before releasing worker custody.
+
+The latest durable authenticated PR observation supplies the close/merge
+trigger only for `STALE` with reason `closed`, `merged`, or `merged_with_fix`.
+All owned generations for that repository/PR are considered. Newer observations,
+requests, CI evidence, queued/running jobs, active execution, and unresolved
+action/publication recovery defer the applicable cleanup claim. The worker
+rechecks the lifecycle observation identity when claiming, not from dashboard
+visibility or a dashboard GET. `MERGED` (the MERGED WITHOUT FIX card) is excluded
+from this **new lifecycle trigger**; this does not promise checkout retention
+against normal finally, independent terminal recovery, or existing cleanup.
+
+Every live removal still requires terminal job authority, positive execution
+drain proof from the singleton worker, exact durable root/name/marker identity,
+and the recorded quarantine. Deferred records retry on later passes; filesystem
+failures remain `REAPING` for retry/restart, while marker/path refusals become
+`PRESERVED`, never successful reclaims. Already-gone paths settle idempotently.
+The generic filesystem janitor still scans hourly with the configured age delay
+(seven days by default), using the same live fences. Startup recovery also
+retains exact-marker interrupted materializations for terminal authorization.
+
+Unknown/unowned or legacy unmarked children, `QUARANTINED`/`PRESERVED` artifacts,
+shared `.gjc` and credentials, external/session worktrees, independently owned
+native-facts siblings, releases, verification fixtures, backups, and review/audit
+history are not targets of this new policy. Links inside a reclaimed controller
+checkout are removed without following their external targets. This change does
+not establish that old-server residuals have one cause or that existing storage
+has been cleaned: per-attempt history, age, marker and reaper outcomes still need
+separate read-only correlation; no production storage deletion is implied.
 
 ## Credentials
 
