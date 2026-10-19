@@ -426,16 +426,61 @@ sudo systemctl is-active parang.service
 sudo systemctl show parang.service -p MainPID -p ExecMainStatus -p NRestarts
 ```
 
-On any stop condition, stop the daemon, deploy the previous tested runtime, keep
-the database and private GJC state intact, restart one daemon, and verify that
-no stale job or publication intent became current during the failed interval:
+### Schema-aware stop and rollback
+
+On any stop condition, drain execution or obtain explicit interruption authority,
+then stop both roles. Keep the shared database, execution receipts and private GJC
+state intact:
 
 ```sh
-sudo systemctl stop parang.service
-# deploy the previous tested runtime
-sudo systemctl start parang.service
-sudo systemctl is-active parang.service
+sudo systemctl stop parang-review-worker.service &&
+  sudo systemctl stop parang.service
 ```
 
-After rollback, compare GitHub heads and direct assignments with durable request,
-job, and publication-intent rows before permitting another review execution.
+**Do not blindly deploy the pre-upgrade runtime against this retained database.**
+PR #44 upgrades schema 83 to 85. A v83 runtime, or the intermediate v84 runtime,
+rejects the retained v85 database before startup. There is no supported schema
+downgrade; never delete migration rows or execution receipts to force acceptance.
+
+For a retained **schema 85** database, the tested schema-85 source baseline is
+`5dbf954c5e4839c0761cc170bab87dcc26da1434` (`SCHEMA_VERSION = 85`, including the
+subreaper and `NOT_STARTED` protocol). Its exact-head push/PR CI runs
+`39247949747` and `39248103111` passed Check/Test. This identifies a compatible
+source candidate, not an assertion that a corresponding installed release exists.
+Build/stage from that exact revision with its pinned lockfile and verify the
+artifact revision and schema support before selecting it for either role.
+This baseline is not a promise that reverting to it fixes an incident already
+present in that same runtime.
+
+Inspect the retained schema **read-only**, without constructing `ParangDatabase`
+or starting a candidate (either would run migrations). This system-service
+example is intentionally limited to schema 85; use the configured database path
+and service account for other installations:
+
+```sh
+sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database(Bun.argv.at(-1), { readonly: true, strict: true }); try { const row = db.query("SELECT COUNT(*) AS count, MIN(version) AS first, MAX(version) AS version FROM schema_migrations").get(); if (row?.count !== 85 || row.first !== 1 || row.version !== 85) throw new Error("Retained schema is not the qualified schema-85 baseline; keep both roles stopped"); console.log(JSON.stringify({ schemaVersion: row.version, fallbackRevision: "5dbf954c5e4839c0761cc170bab87dcc26da1434" })); } finally { db.close(); }' /var/lib/parang/parang.sqlite
+```
+
+If no qualified schema-compatible artifact is available, or that baseline is
+itself failing, leave both roles stopped and roll forward with a tested
+schema-85-compatible correction. Do not substitute an older binary or restore
+a pre-upgrade snapshot as an automatic fallback: that can discard newer request,
+publication and custody/drain evidence. Database restoration requires a separate,
+explicitly authorized offline recovery plan with all execution quiesced; this
+runbook does not authorize it.
+
+Before permitting another review execution, compare GitHub heads and direct
+assignments with durable request, job, publication-intent and execution-receipt
+rows while both roles remain stopped. No old-epoch intent may become current.
+Only after these comparisons and compatible-artifact qualification through the
+normal release procedure, restart both roles and verify their health:
+
+```sh
+sudo systemctl start parang.service &&
+  sudo systemctl is-active parang.service &&
+  sudo systemctl start parang-review-worker.service &&
+  sudo systemctl is-active parang-review-worker.service
+```
+
+After rollback or roll-forward, verify that new claims and publications remain
+bound to those current heads and epochs; stop again on any mismatch.
