@@ -961,6 +961,9 @@ test("failed and generic claim cancellations remain terminal across worker resta
 
 test("worker shutdown replays the same active request automatically as attempt two", async () => {
   const f = fixture();
+  const policyA = { reviewConfigId: repository.reviewConfigId, policyDigest: "d".repeat(64) };
+  const policyB = { reviewConfigId: repository.reviewConfigId, policyDigest: "e".repeat(64) };
+  f.control.upsertRepository({ ...repository, ...policyB });
   f.control.upsertReviewRequest({
     repositoryId: repository.id,
     pullRequestNumber: 5338,
@@ -968,7 +971,20 @@ test("worker shutdown replays the same active request automatically as attempt t
     requestedAt: "2026-09-01T00:00:00.000Z",
     source: "poll",
   });
-  const queued = enqueue(f.control, 5338);
+  const queued = f.control.recordCiAndEnqueue(
+    repository.id,
+    5338,
+    "a".repeat(40),
+    "PASSED",
+    undefined,
+    { ...identity, ...policyB },
+    false,
+    false,
+    0,
+    undefined,
+    policyB,
+  );
+  if (!queued) throw new Error("expected queued current-policy job");
   const started = Promise.withResolvers<ReviewJob>();
   const execution = Promise.withResolvers<ReviewExecution>();
   let stop = startReviewWorkerLifecycle(f.worker, {
@@ -988,6 +1004,12 @@ test("worker shutdown replays the same active request automatically as attempt t
       outcome_kind: "claim_cancelled",
       outcome_code: "claim_cancelled",
     });
+    expect(
+      f.controlDb.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM ci_snapshots WHERE policy_digest = ?")
+        .get(policyB.policyDigest)?.count,
+    ).toBe(1);
+    f.control.recordCiSnapshot(repository.id, 5338, first.headSha, "PENDING", undefined, true, undefined, policyA);
     f.control.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
     const finishedAt = f.controlDb.sqlite
       .query<{ finished_at: string }, [string]>("SELECT finished_at FROM review_jobs WHERE id = ?")
@@ -999,6 +1021,12 @@ test("worker shutdown replays the same active request automatically as attempt t
     discoveryTime.run(finishedAt, repository.id);
     expect(f.control.requeueWorkerShutdownReviews()).toBe(0);
     discoveryTime.run(new Date(Date.parse(finishedAt) + 1).toISOString(), repository.id);
+    expect(f.control.requeueWorkerShutdownReviews()).toBe(1);
+    expect(
+      f.controlDb.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM ci_snapshots WHERE policy_digest = ?")
+        .get(policyB.policyDigest)?.count,
+    ).toBe(1);
     const restarted = Promise.withResolvers<ReviewJob>();
     stop = startReviewWorkerLifecycle(f.worker, {
       executeReview: async (job) => {

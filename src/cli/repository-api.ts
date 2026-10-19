@@ -53,6 +53,7 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
     ciSource: repository.ciSource ?? "rest_check_runs",
 
     ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
+    ...(repository.policyDigest === undefined ? {} : { policyDigest: repository.policyDigest }),
   };
 }
 
@@ -70,6 +71,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
     reviewConfigId: policyReviewConfigId(repository, options.config.providers),
+    policyDigest: gjcReviewPolicyDigest(),
   });
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
     if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {
@@ -150,6 +152,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             headSha: pullRequest.headRefOid,
             baseSha: pullRequest.baseRefOid,
             reviewConfigId: repository.reviewConfigId,
+            policyDigest,
             status,
             observedDescriptionDigest: coherent.description.observedDescriptionDigest,
             projectionDigest: coherent.description.projection.projectionDigest,
@@ -176,8 +179,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             observation.headSha,
             observation.status,
             undefined,
-            false,
+            checks.some((check) => check.running === true),
             resolvedCiFingerprint,
+            observation,
           );
           return {
             repositoryId: repository.id,
