@@ -2,10 +2,13 @@ import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import {
+  controllerWorktreeMarker,
   isControllerWorktreeQuarantineName,
   parseControllerWorktreeName,
   readControllerWorktreeMarker,
+  reclaimAuthorizedControllerWorktree,
 } from "../runtime/gjc-controller-worktree.js";
+import type { ControllerWorktreeCustody } from "../storage/controller-worktree-custody.js";
 
 export interface StaleArtifactCleanupOptions {
   readonly workspaceRoot: string;
@@ -104,4 +107,75 @@ export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions
   const cutoff = (options.now ?? (() => new Date()))().getTime() - options.maxAgeMs;
   if (typeof options.reclaim !== "function") throw new TypeError("reclaim is required");
   return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options) };
+}
+
+export interface LiveControllerWorktreeCleanupResult {
+  readonly afterCheckoutName: string;
+  readonly attempts: readonly {
+    readonly checkoutName: string;
+    readonly trigger: "lifecycle" | "terminal";
+    readonly outcome: "deferred" | "refused" | "failed" | "reclaimed" | "gone";
+    readonly error?: unknown;
+  }[];
+}
+
+/** Age-independent catch-up, not filesystem discovery or permission to bypass a live owner. */
+export async function cleanupLiveControllerWorktrees(options: {
+  readonly workspaceRoot: string;
+  readonly custody: ControllerWorktreeCustody;
+  /** Current-worker barrier; custody additionally requires durable descendant-drain proof. */
+  readonly isWorktreeReclaimable: (name: string) => boolean;
+  readonly afterCheckoutName?: string;
+  readonly limit?: number;
+}): Promise<LiveControllerWorktreeCleanupResult> {
+  const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
+  const limit = options.limit ?? 50;
+  const candidates = options.custody.listLiveCleanup(workspaceRoot, options.afterCheckoutName ?? "", limit);
+  const attempts: LiveControllerWorktreeCleanupResult["attempts"][number][] = [];
+  for (const candidate of candidates) {
+    const identity = {
+      checkoutName: candidate.checkoutName,
+      trigger: candidate.lifecycleObservationId === undefined ? ("terminal" as const) : ("lifecycle" as const),
+    };
+    try {
+      // No await separates the current-worker barrier and the durable, transactionally fenced claim.
+      if (!options.isWorktreeReclaimable(candidate.checkoutName)) {
+        attempts.push({ ...identity, outcome: "deferred" });
+        continue;
+      }
+      const reclaim = options.custody.claimLiveCleanup(workspaceRoot, candidate);
+      if (reclaim === undefined) {
+        attempts.push({ ...identity, outcome: "deferred" });
+        continue;
+      }
+      const marker = controllerWorktreeMarker({
+        workspaceRoot,
+        checkoutName: reclaim.checkoutName,
+        headSha: reclaim.headSha,
+        baseSha: reclaim.baseSha,
+      });
+      const outcome =
+        marker.digest !== reclaim.markerDigest
+          ? "refused"
+          : await reclaimAuthorizedControllerWorktree({
+              workspaceRoot,
+              name: reclaim.checkoutName,
+              quarantineName: reclaim.quarantineName,
+              marker,
+            });
+      const recorded =
+        outcome === "refused"
+          ? options.custody.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName)
+          : options.custody.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+      if (!recorded) throw new Error("controller worktree cleanup outcome lost its custody fence");
+      attempts.push({ ...identity, outcome: outcome === "removed" ? "reclaimed" : outcome });
+    } catch (error) {
+      // Operational failures keep REAPING authority recoverable, including after rename.
+      attempts.push({ ...identity, outcome: "failed", error });
+    }
+  }
+  return {
+    afterCheckoutName: candidates.length === limit ? candidates[candidates.length - 1]!.checkoutName : "",
+    attempts,
+  };
 }

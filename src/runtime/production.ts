@@ -32,6 +32,7 @@ import {
   reclaimAuthorizedControllerWorktree,
 } from "./gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest, isCommentReviewCompletion, runGjcReviewSession } from "./gjc-review-session.js";
+import { CommandNotStartedError } from "./native-child-process.js";
 import {
   bunCommandRunner,
   ciAuthorizationFingerprint,
@@ -40,6 +41,7 @@ import {
   githubHost,
   isNeedsHuman,
   isReviewGeneratedCheck,
+  isSupervisedCommandRunner,
   required,
   storedReviewConfigId,
 } from "./production-command.js";
@@ -95,6 +97,8 @@ export interface ProductionRuntimeOptions {
   readonly configPath?: string;
   readonly repositories: Repositories;
   readonly runner?: CommandRunner;
+  /** Canonical singleton-locked database; worker commands use the supervised runner. */
+  readonly executionDatabasePath?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly metrics?: ControlPlaneMetrics;
   /** Hermetic integration seams; production uses the concrete defaults. */
@@ -970,7 +974,33 @@ async function createProductionRoleRuntime(
         claimToken: attemptId,
         ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
       };
+      if (options.seams?.createWorktree === undefined && options.executionDatabasePath === undefined)
+        throw new Error("controller worktree execution requires the supervised worker database");
+      if (options.seams?.createWorktree === undefined && !isSupervisedCommandRunner(runner))
+        throw new Error("controller worktree execution requires a supervisor-capable command runner");
       if (options.seams?.createWorktree === undefined) options.repositories.controllerWorktrees.reserve(custody);
+      const worktreeRunner: CommandRunner =
+        options.seams?.createWorktree !== undefined
+          ? runner
+          : async (request) => {
+              request.signal?.throwIfAborted();
+              const executionId = options.repositories.controllerWorktrees.beginExecution(custody);
+              try {
+                return await runner({
+                  ...request,
+                  executionCustody: { databasePath: options.executionDatabasePath!, executionId },
+                });
+              } catch (error) {
+                if (error instanceof CommandNotStartedError) {
+                  if (!options.repositories.controllerWorktrees.recordExecutionNotStarted(custody, executionId))
+                    throw new Error("controller worktree pre-launch proof lost its exact execution fence", {
+                      cause: error,
+                    });
+                  throw error.cause;
+                }
+                throw error;
+              }
+            };
       activeWorktreeNames.add(worktreeName);
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
       try {
@@ -1001,7 +1031,7 @@ async function createProductionRoleRuntime(
             attemptId,
             headSha: job.headSha,
             baseSha: job.baseSha,
-            runner,
+            runner: worktreeRunner,
             credential,
           });
         } catch (error) {
@@ -1102,7 +1132,7 @@ async function createProductionRoleRuntime(
         const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
         options.metrics?.preset(preset);
         const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
-          runner,
+          runner: worktreeRunner,
           cwd: worktree.path,
           agentDir,
           preset,

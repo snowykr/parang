@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { readFileSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -13,7 +15,9 @@ import {
   readControllerWorktreeMarker,
 } from "../src/runtime/gjc-controller-worktree.js";
 import { commentReviewMarker, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import { createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
@@ -372,9 +376,49 @@ test.each([
   }
 });
 
+test.each([
+  "default",
+  "generic",
+] as const)("concrete production execution rejects %s non-supervised runner before custody", async (mode) => {
+  const root = await mkdtemp(join(tmpdir(), "parang-unsupervised-factory-"));
+  const workspaceRoot = join(root, "workspaces");
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = {
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestReviews: async () => [],
+    } as unknown as GhGateway;
+    const generic: CommandRunner = async () => {
+      throw new Error("generic runner must not execute");
+    };
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      executionDatabasePath: join(root, "database.sqlite"),
+      ...(mode === "generic" ? { runner: generic } : {}),
+      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: workspaceRoot },
+      seams: { gateway },
+    });
+    await expect(runtime.executeReview(reviewJob(description))).rejects.toThrow("supervisor-capable command runner");
+    expect(database.sqlite.query("SELECT id FROM controller_worktree_executions_v1").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT checkout_name FROM controller_worktree_custody_v1").all()).toEqual([]);
+    await expect(access(workspaceRoot)).rejects.toThrow();
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" | "symlink"): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "parang-attempt-checkout-retry-"));
-  const database = new ParangDatabase(":memory:");
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
@@ -417,17 +461,26 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
         throw new Error("Parang must not publish the GJC-owned review");
       },
     } as unknown as GhGateway;
-    const runner: CommandRunner = async (request) => {
+    const executionIds: string[] = [];
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      expect(request.executionCustody).toMatchObject({ databasePath });
+      const executionId = request.executionCustody!.executionId;
+      expect(executionIds).not.toContain(executionId);
+      expect(
+        database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE id = ?").get(executionId),
+      ).toEqual({ state: "OPEN" });
+      executionIds.push(executionId);
       const args =
         request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
           ? [...request.args.slice(0, 3), remote]
           : request.args;
-      return runLocalCommand(request.command, args, request.cwd, request.env);
-    };
+      return { ...request, args };
+    });
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository], gjc: { preset: "review-luna" } },
       repositories,
       runner,
+      executionDatabasePath: databasePath,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
         PARANG_WORKSPACE_ROOT: workspaceRoot,
@@ -577,7 +630,12 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queued!.id)).toEqual({
       state: "COMPLETED",
     });
+    expect(executionIds.length).toBeGreaterThan(0);
+    expect(
+      database.sqlite.query("SELECT id, state FROM controller_worktree_executions_v1 ORDER BY rowid").all(),
+    ).toEqual(executionIds.map((id) => ({ id, state: "DRAINED" })));
   } finally {
+    release();
     database.close();
     await rm(root, { recursive: true, force: true });
   }
@@ -586,11 +644,21 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
 test.each(["regular", "symlink"] as const)(
   "production retries reclaim checkout with PR-controlled %s marker",
   productionRetriesWithTrackedMarker,
+  20_000,
 );
 
-test("failed exact-checkout fetch with intact host evidence is reclaimed through custody", async () => {
+test.each([
+  "command-exit",
+  "pre-helper-failure",
+  "pre-helper-spawn",
+] as const)("failed exact-checkout fetch (%s) is reclaimed through custody", async (failureMode) => {
   const root = await mkdtemp(join(tmpdir(), "parang-failed-checkout-custody-"));
-  const database = new ParangDatabase(":memory:");
+  const databasePath = join(root, "parang.sqlite");
+  const database = new ParangDatabase(databasePath);
+  const release = await acquireNativeFileLock(databasePath, 0);
+  let openFailure: ReturnType<typeof spyOn<typeof fs, "openSync">> | undefined;
+  const notStartedExecutionIds = new Set<string>();
+  const executable = process.execPath;
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
@@ -627,21 +695,50 @@ test("failed exact-checkout fetch with intact host evidence is reclaimed through
     } as unknown as GhGateway;
     let expectedMarker: ReturnType<typeof controllerWorktreeMarker> | undefined;
     const observedMarkers: string[] = [];
-    const runner: CommandRunner = async (request) => {
+    const executionIds: string[] = [];
+    const runner = createSupervisedCommandRunner(release.fd, (request) => {
+      expect(request.executionCustody).toMatchObject({ databasePath });
+      const executionId = request.executionCustody!.executionId;
+      expect(executionIds).not.toContain(executionId);
+      expect(
+        database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE id = ?").get(executionId),
+      ).toEqual({ state: "OPEN" });
+      executionIds.push(executionId);
       if (request.command === "git" && request.args[0] === "fetch") {
-        observedMarkers.push(await Bun.file(join(request.cwd!, ".git", controllerWorktreeMarkerName)).text());
-        return { exitCode: 1, stdout: "", stderr: "injected fetch failure" };
+        observedMarkers.push(readFileSync(join(request.cwd!, ".git", controllerWorktreeMarkerName), "utf8"));
+        if (failureMode === "pre-helper-spawn") {
+          notStartedExecutionIds.add(executionId);
+          process.execPath = join(root, "nonexistent-supervisor-executable");
+          return request;
+        }
+        if (failureMode === "pre-helper-failure") {
+          notStartedExecutionIds.add(executionId);
+          if (openFailure === undefined) {
+            const originalOpen = fs.openSync;
+            openFailure = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+              if (path === "/dev/null") throw new Error("fixture pre-helper descriptor failure");
+              return originalOpen(path, flags, mode);
+            });
+          }
+          return request;
+        }
+        return {
+          ...request,
+          command: "/bin/sh",
+          args: ["-c", "echo 'injected fetch failure' >&2; exit 1"],
+        };
       }
       const args =
         request.command === "git" && request.args[0] === "remote" && request.args[1] === "add"
           ? [...request.args.slice(0, 3), remote]
           : request.args;
-      return runLocalCommand(request.command, args, request.cwd, request.env);
-    };
+      return { ...request, args };
+    });
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
       runner,
+      executionDatabasePath: databasePath,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
         PARANG_WORKSPACE_ROOT: workspaceRoot,
@@ -684,7 +781,15 @@ test("failed exact-checkout fetch with intact host evidence is reclaimed through
         });
         return runtime.executeReview(job);
       }),
-    ).rejects.toThrow("git fetch failed");
+    ).rejects.toThrow(
+      failureMode === "pre-helper-failure"
+        ? "fixture pre-helper descriptor failure"
+        : failureMode === "pre-helper-spawn"
+          ? "native supervisor spawn failed with errno"
+          : "git fetch failed",
+    );
+    process.execPath = executable;
+    openFailure?.mockRestore();
 
     expect(observedMarkers.length).toBeGreaterThan(0);
     expect(observedMarkers.every((text) => text === expectedMarker?.text)).toBeTrue();
@@ -704,11 +809,18 @@ test("failed exact-checkout fetch with intact host evidence is reclaimed through
     expect(custodyRow?.reclaimed_at).not.toBeNull();
     await expect(access(join(workspaceRoot, checkoutName!))).rejects.toThrow();
     await expect(access(join(workspaceRoot, custodyRow!.quarantine_name!))).rejects.toThrow();
+    expect(executionIds.length).toBeGreaterThan(0);
+    expect(
+      database.sqlite.query("SELECT id, state FROM controller_worktree_executions_v1 ORDER BY rowid").all(),
+    ).toEqual(executionIds.map((id) => ({ id, state: notStartedExecutionIds.has(id) ? "NOT_STARTED" : "DRAINED" })));
   } finally {
+    process.execPath = executable;
+    openFailure?.mockRestore();
+    release();
     database.close();
     await rm(root, { recursive: true, force: true });
   }
-});
+}, 20_000);
 
 test("worker protects preparation and pending cleanup from the workspace janitor", async () => {
   const database = new ParangDatabase(":memory:");

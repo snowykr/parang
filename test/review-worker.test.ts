@@ -1,5 +1,16 @@
 import { expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+} from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -666,6 +677,357 @@ await running;
     rmSync(f.directory, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("worker preserves interrupted materialization on restart and reclaims live cancellation only after drain", async () => {
+  const f = fixture();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let survivingMaterializer: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const workspaceRoot = join(f.directory, "workspaces");
+    mkdirSync(workspaceRoot);
+    const identities = [];
+    for (const number of [7, 8]) {
+      enqueue(f.control, number);
+      const job = f.control.claimNextReviewJob();
+      if (!job?.claimToken) throw new Error("expected custody owner");
+      const checkoutName = `acme-widget-pr${number}-g1`;
+      const marker = controllerWorktreeMarker({
+        workspaceRoot,
+        checkoutName,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+      });
+      const custody = {
+        workspaceRoot,
+        checkoutName,
+        jobId: job.id,
+        repositoryId: job.repositoryId,
+        pullRequestNumber: number,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        markerDigest: marker.digest,
+        claimToken: job.claimToken,
+        ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
+      };
+      f.control.controllerWorktrees.reserve(custody);
+      expect(f.control.controllerWorktrees.beginMaterialization(custody)).toBeTrue();
+      mkdirSync(join(workspaceRoot, checkoutName));
+      await writeFile(join(workspaceRoot, checkoutName, controllerWorktreeMarkerName), marker.text);
+      if (number === 7) f.control.cancelReviewJobById(job.id, "restart_fixture");
+      else expect(f.control.controllerWorktrees.markMaterialized(custody)).toBeTrue();
+      identities.push(custody);
+    }
+    const restarted = identities[0]!;
+    const live = identities[1]!;
+    const materializerReadyPath = join(f.directory, "materializer-ready");
+    const materializerFixturePath = join(f.directory, "surviving-materializer.ts");
+    await writeFile(
+      materializerFixturePath,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.READY!, process.cwd());
+setInterval(() => {}, 1_000);
+`,
+    );
+    survivingMaterializer = Bun.spawn([process.execPath, materializerFixturePath], {
+      cwd: join(workspaceRoot, restarted.checkoutName),
+      env: { ...process.env, READY: materializerReadyPath },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await until(() => existsSync(materializerReadyPath));
+    expect(readFileSync(materializerReadyPath, "utf8")).toBe(join(workspaceRoot, restarted.checkoutName));
+    expect(survivingMaterializer.exitCode).toBeNull();
+    const configPath = join(f.directory, "config.toml");
+    const readyPath = join(f.directory, "ready");
+    const drainedPath = join(f.directory, "drained");
+    await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+    const fixturePath = join(f.directory, "live-cleanup-worker.ts");
+    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    await writeFile(
+      fixturePath,
+      `
+import { existsSync, writeFileSync } from "node:fs";
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const interval = globalThis.setInterval;
+// Accelerate only the existing 30-second worker cadence in this subprocess.
+globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
+const running = runReviewWorker(process.env.CONFIG, {
+  maxConcurrentReviews: 0,
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  isWorktreeReclaimable: () => existsSync(process.env.DRAINED),
+});
+for (let attempt = 0; attempt < 200; attempt += 1) {
+  try {
+    if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) {
+      writeFileSync(process.env.READY, "ready");
+      break;
+    }
+  } catch {}
+  await Bun.sleep(5);
+}
+await running;
+`,
+    );
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    child = Bun.spawn([process.execPath, fixturePath], {
+      env: {
+        ...process.env,
+        CONFIG: configPath,
+        READY: readyPath,
+        DRAINED: drainedPath,
+        PARANG_DATABASE_PATH: f.path,
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+        PARANG_WORKER_METRICS_PORT: String(port),
+        PARANG_CLEANUP_MAX_AGE_MS: "0",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await until(() => existsSync(readyPath));
+    expect(existsSync(join(workspaceRoot, restarted.checkoutName))).toBeTrue();
+    expect(
+      f.controlDb.sqlite
+        .query<{ state: string }, [string, string]>(
+          "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+        )
+        .get(workspaceRoot, restarted.checkoutName),
+    ).toEqual({ state: "PRESERVED" });
+    expect(survivingMaterializer.exitCode).toBeNull();
+    expect(f.control.cancelReviewJobById(live.jobId, "live_fixture")).toBe("cancelled");
+    expect(f.control.controllerWorktrees.claimOwnerCleanup(live)).toBeUndefined();
+    // Both the prompt cycle and the age-zero generic route must refuse active execution.
+    await Bun.sleep(100);
+    expect(existsSync(join(workspaceRoot, live.checkoutName))).toBeTrue();
+    expect(f.control.controllerWorktrees.listReapingCleanup(workspaceRoot)).toEqual([]);
+    await writeFile(drainedPath, "drained");
+    await until(() => !existsSync(join(workspaceRoot, live.checkoutName)));
+    await until(() => f.control.controllerWorktrees.listLiveCleanup(workspaceRoot, "", 50).length === 0);
+    child.kill("SIGTERM");
+    expect(await barrier(child.exited, 10_000)).toBe(0);
+    if (typeof child.stderr === "number" || typeof child.stdout === "number") throw new Error("expected worker pipes");
+    const diagnostics = (await new Response(child.stderr).text()).split("\n").filter((line) => line.trim());
+    expect(diagnostics.length).toBeGreaterThan(0);
+    for (const diagnostic of diagnostics)
+      expect(JSON.parse(diagnostic)).toMatchObject({
+        message: "controller worktree cleanup deferred",
+        fields: { component: "cleanup", name: "Error", message: "preserving active or unresolved workspace child" },
+      });
+    const output = await new Response(child.stdout).text();
+    expect(output).not.toContain("cleanup failed");
+  } finally {
+    if (child?.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    if (survivingMaterializer?.exitCode === null) survivingMaterializer.kill("SIGTERM");
+    await survivingMaterializer?.exited;
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test.skipIf(process.getuid?.() === 0)(
+  "live cleanup logs per-record EACCES details when the runtime diagnostic sink throws",
+  async () => {
+    const f = fixture();
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const workspaceRoot = join(f.directory, "github_pat_SyntheticCleanupSecret123456", "workspaces");
+      mkdirSync(workspaceRoot, { recursive: true });
+      const identities: { jobId: string; checkoutName: string; markerPath: string }[] = [];
+      for (const number of [7, 8]) {
+        const job = enqueue(f.control, number);
+        const claimed = f.control.claimNextReviewJob();
+        if (!claimed?.claimToken || claimed.id !== job.id) throw new Error("expected running job custody owner");
+        const checkoutName = `acme-widget-pr${number}-g1`;
+        const marker = controllerWorktreeMarker({
+          workspaceRoot,
+          checkoutName,
+          headSha: claimed.headSha,
+          baseSha: claimed.baseSha,
+        });
+        const custody = {
+          workspaceRoot,
+          checkoutName,
+          jobId: claimed.id,
+          repositoryId: claimed.repositoryId,
+          pullRequestNumber: number,
+          headSha: claimed.headSha,
+          baseSha: claimed.baseSha,
+          markerDigest: marker.digest,
+          claimToken: claimed.claimToken,
+          ...(claimed.evidenceEpoch === undefined ? {} : { evidenceEpoch: claimed.evidenceEpoch }),
+        };
+        f.control.controllerWorktrees.reserve(custody);
+        expect(f.control.controllerWorktrees.beginMaterialization(custody)).toBeTrue();
+        const checkoutPath = join(workspaceRoot, checkoutName);
+        mkdirSync(checkoutPath);
+        const markerPath = join(checkoutPath, controllerWorktreeMarkerName);
+        await writeFile(markerPath, marker.text);
+        expect(f.control.controllerWorktrees.markMaterialized(custody)).toBeTrue();
+        // Keep the generic max-age scan out of the live-custody fixture; live cleanup is age independent.
+        const future = new Date(Date.now() + 60_000);
+        utimesSync(checkoutPath, future, future);
+        identities.push({ jobId: claimed.id, checkoutName, markerPath });
+      }
+      const failed = identities[0]!;
+      const eligible = identities[1]!;
+      const configPath = join(f.directory, "config.toml");
+      const readyPath = join(f.directory, "ready");
+      const drainedPath = join(f.directory, "drained");
+      await writeFile(configPath, "maxConcurrentReviews = 0\nrepositories = []\n[providers.github]\n");
+      const fixturePath = join(f.directory, "live-cleanup-diagnostic-worker.ts");
+      const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+      await writeFile(
+        fixturePath,
+        `
+import { existsSync, writeFileSync } from "node:fs";
+import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+const interval = globalThis.setInterval;
+// Accelerate only the existing 30-second worker cadence in this subprocess.
+globalThis.setInterval = ((callback, milliseconds, ...args) => interval(callback, milliseconds === 30_000 ? 25 : milliseconds, ...args));
+const running = runReviewWorker(process.env.CONFIG, {
+  maxConcurrentReviews: 0,
+  executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
+  isWorktreeReclaimable: () => existsSync(process.env.DRAINED),
+  diagnose: () => { throw new Error("runtime cleanup diagnostic sink failed"); },
+});
+for (let attempt = 0; attempt < 200; attempt += 1) {
+  try {
+    if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) {
+      // Let startup reconciliation finish while both materialized jobs are still RUNNING.
+      await Bun.sleep(100);
+      writeFileSync(process.env.READY, "ready");
+      break;
+    }
+  } catch {}
+  await Bun.sleep(5);
+}
+await running;
+`,
+      );
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = probe.port!;
+      probe.stop(true);
+      child = Bun.spawn([process.execPath, fixturePath], {
+        env: {
+          ...process.env,
+          CONFIG: configPath,
+          READY: readyPath,
+          DRAINED: drainedPath,
+          PARANG_DATABASE_PATH: f.path,
+          PARANG_WORKSPACE_ROOT: workspaceRoot,
+          PARANG_WORKER_METRICS_PORT: String(port),
+          PARANG_CLEANUP_MAX_AGE_MS: "0",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (!child.stdout || !child.stderr || typeof child.stdout === "number" || typeof child.stderr === "number")
+        throw new Error("expected worker output streams");
+      let stdout = "";
+      let stderr = "";
+      const collect = async (stream: ReadableStream<Uint8Array>, append: (text: string) => void): Promise<void> => {
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        while (true) {
+          const next = await reader.read();
+          if (next.done) break;
+          append(decoder.decode(next.value, { stream: true }));
+        }
+        append(decoder.decode());
+      };
+      const stdoutDone = collect(child.stdout, (text) => (stdout += text));
+      const stderrDone = collect(child.stderr, (text) => (stderr += text));
+      await until(() => existsSync(readyPath));
+
+      chmodSync(failed.markerPath, 0);
+      expect(f.control.cancelReviewJobById(failed.jobId, "live_eacces_fixture")).toBe("cancelled");
+      expect(f.control.cancelReviewJobById(eligible.jobId, "live_eacces_fixture")).toBe("cancelled");
+      // Keep both candidates terminal until the parent has prepared the failing marker.
+      await writeFile(drainedPath, "reclaimable");
+
+      const readLiveDiagnostics = (): Record<string, unknown>[] =>
+        stderr
+          .split("\n")
+          .flatMap((line) => {
+            try {
+              return [JSON.parse(line) as Record<string, unknown>];
+            } catch {
+              return [];
+            }
+          })
+          .filter((entry) => {
+            const fields = entry.fields as Record<string, unknown> | undefined;
+            return entry.message === "controller worktree cleanup deferred" && fields?.name === "LiveCleanupError";
+          });
+      await until(() => readLiveDiagnostics().length > 0);
+      await until(() => {
+        const state = (checkoutName: string): string | undefined =>
+          f.controlDb.sqlite
+            .query<{ state: string }, [string, string]>(
+              "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+            )
+            .get(workspaceRoot, checkoutName)?.state;
+        return (
+          state(failed.checkoutName) === "REAPING" &&
+          state(eligible.checkoutName) === "RECLAIMED" &&
+          existsSync(join(workspaceRoot, failed.checkoutName)) &&
+          !existsSync(join(workspaceRoot, eligible.checkoutName))
+        );
+      });
+      child.kill("SIGTERM");
+      expect(await barrier(child.exited, 10_000)).toBe(0);
+      await Promise.all([stdoutDone, stderrDone]);
+
+      const reports = readLiveDiagnostics();
+      expect(reports.length).toBeGreaterThan(0);
+      for (const report of reports) {
+        const fields = report.fields as Record<string, unknown>;
+        expect(fields).toMatchObject({
+          component: "cleanup",
+          name: "LiveCleanupError",
+          message: "controller worktree live cleanup deferred",
+          checkoutName: failed.checkoutName,
+          trigger: "terminal",
+          cause: { name: "Error", code: "EACCES", syscall: "open" },
+        });
+        const cause = fields.cause as { name: string; message: string; code: string; syscall: string };
+        expect(cause.message.startsWith("EACCES: permission denied, open '")).toBeTrue();
+        expect(cause.message).toContain("EACCES");
+        expect(cause.message).toContain("/proc/self/fd/");
+        expect(cause.message).not.toContain("github_pat_SyntheticCleanupSecret123456");
+        expect(cause.message.endsWith("'")).toBeTrue();
+        expect(cause.message.length).toBeLessThanOrEqual(1024);
+      }
+      expect(stderr).not.toContain("runtime cleanup diagnostic sink failed");
+      expect(stdout).not.toContain("cleanup failed");
+      expect(
+        f.controlDb.sqlite
+          .query<{ state: string }, [string, string]>(
+            "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+          )
+          .get(workspaceRoot, failed.checkoutName),
+      ).toEqual({ state: "REAPING" });
+      expect(
+        f.controlDb.sqlite
+          .query<{ state: string }, [string, string]>(
+            "SELECT state FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?",
+          )
+          .get(workspaceRoot, eligible.checkoutName),
+      ).toEqual({ state: "RECLAIMED" });
+    } finally {
+      if (child?.exitCode === null) child.kill("SIGKILL");
+      await child?.exited;
+      f.controlDb.close();
+      f.workerDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
 
 test.each(["empty", "deferred"] as const)("seven-slot %s worker pump performs only one claim lookup", async (state) => {
   const f = fixture();

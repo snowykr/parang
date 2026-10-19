@@ -7,9 +7,10 @@ import { ControlPlaneMetrics, PrometheusMetrics } from "../observability/metrics
 import { controllerWorktreeMarker, reclaimAuthorizedControllerWorktree } from "../runtime/gjc-controller-worktree.js";
 import { acquireNativeFileLock } from "../runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../runtime/production.js";
+import { createSupervisedCommandRunner } from "../runtime/production-command.js";
 import { ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
-import { cleanupStaleArtifacts } from "../workers/cleanup.js";
+import { cleanupLiveControllerWorktrees, cleanupStaleArtifacts } from "../workers/cleanup.js";
 import {
   nonNegativeIntegerFromEnvironment,
   portFromEnvironment,
@@ -27,10 +28,24 @@ async function lstatOrAbsent(path: string) {
   }
 }
 
+function cleanupErrorDetails(cause: unknown) {
+  return cause instanceof Error
+    ? {
+        name: cause.name.slice(0, 128),
+        message: cause.message.slice(0, 1024),
+        ...("code" in cause && typeof cause.code === "string" ? { code: cause.code.slice(0, 64) } : {}),
+        ...("syscall" in cause && typeof cause.syscall === "string" ? { syscall: cause.syscall.slice(0, 64) } : {}),
+      }
+    : {
+        name: "ThrownValue",
+        message: typeof cause === "string" ? cause.slice(0, 1024) : `non-Error cleanup failure (${typeof cause})`,
+      };
+}
+
 /** Execution owns a kernel lock on the existing database, never the control listener. */
 export async function runReviewWorker(configPath: string, runtime?: ReviewWorkerRuntime): Promise<void> {
   const shutdown = registerProcessShutdown();
-  let releaseLock: (() => void) | undefined;
+  let releaseLock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
   let database: ParangDatabase | undefined;
   let createdRuntime: ReviewWorkerRuntime | undefined;
   let stopLifecycle: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
@@ -69,28 +84,13 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         quarantineName?: string,
       ): void => {
         metrics.worktreeReclaim("failed");
-        const original =
-          cause instanceof Error
-            ? {
-                name: cause.name.slice(0, 128),
-                message: cause.message.slice(0, 1024),
-                ...("code" in cause && typeof cause.code === "string" ? { code: cause.code.slice(0, 64) } : {}),
-                ...("syscall" in cause && typeof cause.syscall === "string"
-                  ? { syscall: cause.syscall.slice(0, 64) }
-                  : {}),
-              }
-            : {
-                name: "ThrownValue",
-                message:
-                  typeof cause === "string" ? cause.slice(0, 1024) : `non-Error cleanup failure (${typeof cause})`,
-              };
         const diagnostic = redactLogFields({
           name: "StartupCleanupError",
           message: "controller worktree startup cleanup deferred",
           phase,
           checkoutName: checkoutName.slice(0, 200),
           ...(quarantineName === undefined ? {} : { quarantineName: quarantineName.slice(0, 256) }),
-          cause: original,
+          cause: cleanupErrorDetails(cause),
         });
         const log = (): void =>
           new StructuredLogger().error("controller worktree startup cleanup deferred", {
@@ -108,8 +108,18 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           }
         }
       };
+      const attestedMaterializations = new Set<string>();
       for (const incomplete of repositories.controllerWorktrees.listIncomplete(workspaceRoot)) {
         try {
+          // An exact marker or a fresh empty active set does not prove materializer drain.
+          // A persisted, settled execution receipt permits retry through the normal terminal/live fences.
+          if (
+            incomplete.state === "MATERIALIZING" &&
+            repositories.controllerWorktrees.hasRecordedExecutionDrainProof(workspaceRoot, incomplete.checkoutName)
+          ) {
+            attestedMaterializations.add(incomplete.checkoutName);
+            continue;
+          }
           const source = await lstatOrAbsent(join(workspaceRoot, incomplete.checkoutName));
           if (incomplete.state === "NEVER_MATERIALIZED" && source === undefined) {
             repositories.controllerWorktrees.reclaimNeverMaterialized(workspaceRoot, incomplete.checkoutName);
@@ -122,16 +132,14 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           diagnoseStartupCleanupFailure(error, "incomplete", incomplete.checkoutName);
         }
       }
-      const terminalReclaims = repositories.controllerWorktrees
-        .listTerminalCleanup(workspaceRoot)
-        .flatMap((candidate) => {
-          const reclaim = repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
-          return reclaim === undefined ? [] : [reclaim];
-        });
-      for (const reclaim of [
-        ...terminalReclaims,
-        ...repositories.controllerWorktrees.listReapingCleanup(workspaceRoot),
-      ]) {
+      for (const candidate of repositories.controllerWorktrees.listTerminalCleanup(workspaceRoot)) {
+        // This newly recoverable startup path retains the same PR-wide live/action/publication barriers as the live sweep.
+        if (attestedMaterializations.has(candidate.checkoutName))
+          repositories.controllerWorktrees.claimLiveCleanup(workspaceRoot, { checkoutName: candidate.checkoutName });
+        else repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, candidate.checkoutName);
+      }
+      // Newly claimed terminal records are already included in the REAPING query.
+      for (const reclaim of repositories.controllerWorktrees.listReapingCleanup(workspaceRoot)) {
         try {
           const marker = controllerWorktreeMarker({
             workspaceRoot,
@@ -160,7 +168,15 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       }
     }
     createdRuntime =
-      runtime ?? (await createProductionReviewWorkerRuntime({ config, configPath, repositories, metrics }));
+      runtime ??
+      (await createProductionReviewWorkerRuntime({
+        config,
+        configPath,
+        repositories,
+        metrics,
+        runner: createSupervisedCommandRunner(releaseLock.fd),
+        executionDatabasePath: databasePath,
+      }));
     if (shutdown.signal.aborted) return;
     const workerRuntime = {
       ...createdRuntime,
@@ -169,16 +185,40 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     };
     server = startWebhookServer({ hostname: "127.0.0.1", port, metrics: prometheus });
     stopLifecycle = startReviewWorkerLifecycle(repositories, workerRuntime);
-    const diagnose = (component: "cleanup", error: unknown): void => workerRuntime.diagnose?.({ component, error });
+    const diagnose = (component: "cleanup", error: unknown): void => {
+      const diagnostic = redactLogFields(
+        error instanceof Error
+          ? cleanupErrorDetails(error)
+          : typeof error === "object" && error !== null
+            ? { ...error }
+            : cleanupErrorDetails(error),
+      );
+      const log = (): void =>
+        new StructuredLogger().error("controller worktree cleanup deferred", { component, ...diagnostic });
+      try {
+        if (workerRuntime.diagnose) workerRuntime.diagnose({ component, error: diagnostic });
+        else log();
+      } catch {
+        try {
+          log();
+        } catch {
+          // Reporting must not reject a timer-owned cleanup pass or suppress later outcomes.
+        }
+      }
+    };
     stopCleanup = startCleanupWorker(
       {
         workspaceRoot,
         maxAgeMs,
         reclaim: async (name) => {
           try {
-            const reclaim =
-              repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name) ??
-              repositories.controllerWorktrees.claimTerminalCleanup(workspaceRoot, name);
+            const checkoutName =
+              repositories.controllerWorktrees.claimReapingCleanup(workspaceRoot, name)?.checkoutName ?? name;
+            if (workerRuntime.isWorktreeReclaimable?.(checkoutName) !== true) {
+              workerRuntime.metrics?.worktreeReclaim("active");
+              return "refused";
+            }
+            const reclaim = repositories.controllerWorktrees.claimLiveCleanup(workspaceRoot, { checkoutName });
             if (!reclaim) {
               workerRuntime.metrics?.worktreeReclaim("active");
               return "refused";
@@ -220,11 +260,44 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
             return outcome;
           } catch (error) {
             workerRuntime.metrics?.worktreeReclaim("failed");
-            throw new Error("authorized worktree cleanup failed");
+            throw error;
           }
         },
         diagnose: (message) => diagnose("cleanup", new Error(message)),
       },
+      (() => {
+        let afterCheckoutName = "";
+        return async (): Promise<void> => {
+          const result = await cleanupLiveControllerWorktrees({
+            workspaceRoot,
+            custody: repositories.controllerWorktrees,
+            isWorktreeReclaimable: (name) => workerRuntime.isWorktreeReclaimable?.(name) === true,
+            afterCheckoutName,
+          });
+          afterCheckoutName = result.afterCheckoutName;
+          const failures: unknown[] = [];
+          for (const attempt of result.attempts) {
+            metrics.worktreeReclaim(
+              attempt.outcome === "reclaimed" || attempt.outcome === "gone"
+                ? "removed"
+                : attempt.outcome === "deferred"
+                  ? "active"
+                  : attempt.outcome,
+            );
+            if (attempt.outcome === "failed") {
+              failures.push(attempt.error);
+              diagnose("cleanup", {
+                name: "LiveCleanupError",
+                message: "controller worktree live cleanup deferred",
+                checkoutName: attempt.checkoutName.slice(0, 200),
+                trigger: attempt.trigger,
+                cause: cleanupErrorDetails(attempt.error),
+              });
+            }
+          }
+          if (failures.length > 0) throw new AggregateError(failures, "live controller worktree cleanup failed");
+        };
+      })(),
       diagnose,
       stopLifecycle.startupReady,
       metrics,
@@ -254,19 +327,25 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
 
 function startCleanupWorker(
   options: Parameters<typeof cleanupStaleArtifacts>[0],
+  cleanupLive: () => Promise<void>,
   diagnose: (component: "cleanup", error: unknown) => void,
   ready: Promise<void>,
   metrics: ControlPlaneMetrics,
 ): () => Promise<void> {
   let stopped = false;
   let inFlight: Promise<void> | undefined;
+  let lastStaleScanAt = Number.NEGATIVE_INFINITY;
   const schedule = (): void => {
     if (stopped || inFlight !== undefined) return;
     inFlight = (async () => {
       try {
         await ready;
         if (!stopped) {
-          await cleanupStaleArtifacts(options);
+          await cleanupLive();
+          if (Date.now() - lastStaleScanAt >= 60 * 60 * 1_000) {
+            await cleanupStaleArtifacts(options);
+            lastStaleScanAt = Date.now();
+          }
           metrics.cleanup("success");
         }
       } catch (error) {
@@ -278,7 +357,7 @@ function startCleanupWorker(
     })();
   };
   schedule();
-  const timer = setInterval(schedule, 60 * 60 * 1_000);
+  const timer = setInterval(schedule, 30_000);
   return async () => {
     stopped = true;
     clearInterval(timer);

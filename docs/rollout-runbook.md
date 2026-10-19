@@ -118,13 +118,74 @@ without preventing other recovery records or worker startup. Competing reapers
 must reconcile the recorded quarantine after a lost rename and cannot report
 `gone` while either recorded path still exists.
 
-The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
-It can remove a checkout only when its durable custody record, terminal job
-state, and publication-recovery state authorize the recorded quarantine path.
-Closed PR status, mtime, and process-local activity never authorize removal.
-Unknown or legacy unmarked workspace children remain preserved. Historical
-SQLite backups and `PARANG_GJC_AGENT_DIR` state are operator-owned and are not
-Parang cleanup targets.
+Normal execution-finally cleanup remains the fast path, including for open PRs.
+Cancellation revokes that owner's authority; it does not authorize a stale
+owner to delete its checkout. After worker readiness, a serialized live sweep
+considers at most 50 durable custody records every 30 seconds, independently of
+mtime and `PARANG_CLEANUP_MAX_AGE_MS`. A rotating name cursor prevents blocked
+records from starving later generations. This is a per-cycle work bound, not a
+wall-clock deletion deadline: large trees and filesystem failures can delay a
+pass. Shutdown drains the in-flight pass before releasing worker custody.
+
+The latest durable authenticated PR observation supplies the close/merge
+trigger only for `STALE` with reason `closed`, `merged`, or `merged_with_fix`.
+All owned generations for that repository/PR are considered. Newer observations,
+requests, CI evidence, queued/running jobs, active execution, and unresolved
+action/publication recovery defer the applicable cleanup claim. The worker
+rechecks the lifecycle observation identity when claiming, not from dashboard
+visibility or a dashboard GET. `MERGED` (the MERGED WITHOUT FIX card) is excluded
+from this **new lifecycle trigger**; this does not promise checkout retention
+against normal finally, independent terminal recovery, or existing cleanup.
+
+Every live removal still requires terminal job authority, positive execution
+drain proof, exact durable root/name/marker identity,
+and the recorded quarantine. Deferred records retry on later passes; filesystem
+failures remain `REAPING` for retry/restart, while marker/path refusals become
+`PRESERVED`, never successful reclaims. Already-gone paths settle idempotently.
+The generic filesystem janitor still scans hourly with the configured age delay
+(seven days by default), using the same live fences. Startup preserves interrupted
+`MATERIALIZING` trees when there is no durable execution-drain proof; an exact
+marker identifies the tree but is not proof that a detached materializer exited.
+Live cancellations remain eligible for reclamation after the worker provides
+positive execution-drain proof.
+
+The directly invoked worker uses the same crash fence as managed execution:
+each native command runs under an isolated Linux child-subreaper supervisor.
+The supervisor inherits the singleton database lock, but the command does not.
+It retains that lock until all descendants have been reaped, including detached
+grandchildren that close their standard streams. Worker death closes a private
+control pipe; the supervisor cancels only its owned execution and drains it
+before releasing custody. A replacement worker cannot enter startup cleanup
+while that lock remains held. Closing the worker's descriptor never explicitly
+unlocks a surviving supervisor's shared lock.
+
+Each checkout command also has a durable `OPEN` execution record committed
+before launch. Only the supervisor's positive kernel drain proof changes it to
+`DRAINED`, before reporting completion. An interrupted launch, helper failure,
+or missing durable acknowledgment cannot authorize owner, startup, live, or
+quarantine recovery cleanup. A positively certified failure before helper creation
+instead records the exact execution as `NOT_STARTED`; no execution tree exists
+to drain, so normal fenced cleanup can recover from transient descriptor or spawn
+failures. An exception after helper creation may have begun is never such proof.
+Startup can retry interrupted materialization only when at least one persisted
+execution receipt exists and every execution is settled; an empty registration
+alone still preserves the checkout. Terminal/job/action/publication fences remain required.
+The concrete runtime rejects generic or omitted command runners rather than
+accepting a runner that cannot produce these receipts. Ambiguous records remain blocked rather than guessing
+from PID disappearance, lease age, or an empty process-local active set.
+Existing pre-protocol custody records have no retroactive execution proof and
+remain unreclaimable automatically, including existing `REAPING` grants. New
+attempts continue to reclaim normally after verified drain; this does not
+authorize deleting old artifacts or modifying running services during rollout.
+
+Unknown/unowned or legacy unmarked children, `QUARANTINED`/`PRESERVED` artifacts,
+shared `.gjc` and credentials, external/session worktrees, independently owned
+native-facts siblings, releases, verification fixtures, backups, and review/audit
+history are not targets of this new policy. Links inside a reclaimed controller
+checkout are removed without following their external targets. This change does
+not establish that old-server residuals have one cause or that existing storage
+has been cleaned: per-attempt history, age, marker and reaper outcomes still need
+separate read-only correlation; no production storage deletion is implied.
 
 ## Credentials
 
@@ -365,16 +426,61 @@ sudo systemctl is-active parang.service
 sudo systemctl show parang.service -p MainPID -p ExecMainStatus -p NRestarts
 ```
 
-On any stop condition, stop the daemon, deploy the previous tested runtime, keep
-the database and private GJC state intact, restart one daemon, and verify that
-no stale job or publication intent became current during the failed interval:
+### Schema-aware stop and rollback
+
+On any stop condition, drain execution or obtain explicit interruption authority,
+then stop both roles. Keep the shared database, execution receipts and private GJC
+state intact:
 
 ```sh
-sudo systemctl stop parang.service
-# deploy the previous tested runtime
-sudo systemctl start parang.service
-sudo systemctl is-active parang.service
+sudo systemctl stop parang-review-worker.service &&
+  sudo systemctl stop parang.service
 ```
 
-After rollback, compare GitHub heads and direct assignments with durable request,
-job, and publication-intent rows before permitting another review execution.
+**Do not blindly deploy the pre-upgrade runtime against this retained database.**
+PR #44 upgrades schema 83 to 85. A v83 runtime, or the intermediate v84 runtime,
+rejects the retained v85 database before startup. There is no supported schema
+downgrade; never delete migration rows or execution receipts to force acceptance.
+
+For a retained **schema 85** database, the tested schema-85 source baseline is
+`5dbf954c5e4839c0761cc170bab87dcc26da1434` (`SCHEMA_VERSION = 85`, including the
+subreaper and `NOT_STARTED` protocol). Its exact-head push/PR CI runs
+`39247949747` and `39248103111` passed Check/Test. This identifies a compatible
+source candidate, not an assertion that a corresponding installed release exists.
+Build/stage from that exact revision with its pinned lockfile and verify the
+artifact revision and schema support before selecting it for either role.
+This baseline is not a promise that reverting to it fixes an incident already
+present in that same runtime.
+
+Inspect the retained schema **read-only**, without constructing `ParangDatabase`
+or starting a candidate (either would run migrations). This system-service
+example is intentionally limited to schema 85; use the configured database path
+and service account for other installations:
+
+```sh
+sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database(Bun.argv.at(-1), { readonly: true, strict: true }); try { const row = db.query("SELECT COUNT(*) AS count, MIN(version) AS first, MAX(version) AS version FROM schema_migrations").get(); if (row?.count !== 85 || row.first !== 1 || row.version !== 85) throw new Error("Retained schema is not the qualified schema-85 baseline; keep both roles stopped"); console.log(JSON.stringify({ schemaVersion: row.version, fallbackRevision: "5dbf954c5e4839c0761cc170bab87dcc26da1434" })); } finally { db.close(); }' /var/lib/parang/parang.sqlite
+```
+
+If no qualified schema-compatible artifact is available, or that baseline is
+itself failing, leave both roles stopped and roll forward with a tested
+schema-85-compatible correction. Do not substitute an older binary or restore
+a pre-upgrade snapshot as an automatic fallback: that can discard newer request,
+publication and custody/drain evidence. Database restoration requires a separate,
+explicitly authorized offline recovery plan with all execution quiesced; this
+runbook does not authorize it.
+
+Before permitting another review execution, compare GitHub heads and direct
+assignments with durable request, job, publication-intent and execution-receipt
+rows while both roles remain stopped. No old-epoch intent may become current.
+Only after these comparisons and compatible-artifact qualification through the
+normal release procedure, restart both roles and verify their health:
+
+```sh
+sudo systemctl start parang.service &&
+  sudo systemctl is-active parang.service &&
+  sudo systemctl start parang-review-worker.service &&
+  sudo systemctl is-active parang-review-worker.service
+```
+
+After rollback or roll-forward, verify that new claims and publications remain
+bound to those current heads and epochs; stop again on any mismatch.
