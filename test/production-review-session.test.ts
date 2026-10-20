@@ -1783,11 +1783,13 @@ test("supervised immutable range transport accepts late citations in large blobs
     const runner = createSupervisedCommandRunner(release.fd);
     const helper = fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url));
     const unicode = "界".repeat(30_000);
+    const tabPath = `tab${String.fromCharCode(9)}name.ts`;
     await runGit(["init", "--quiet"], root);
     await writeFile(join(root, "large.ts"), `${"x".repeat(1_048_577)}\nprefix\n${unicode}\nexpected later 界\ntail`);
     await writeFile(join(root, "empty.ts"), "");
     await writeFile(join(root, "newline.ts"), "one\n\n");
     await writeFile(join(root, "bom.ts"), `prefix\n${String.fromCodePoint(0xfeff)}expected code\n`);
+    await writeFile(join(root, tabPath), "expected tab path\n");
     await writeFile(join(root, "budget.ts"), `${"x".repeat(1_048_576)}\ny`);
     await runGit(["add", "."], root);
     await runGit(
@@ -1856,6 +1858,19 @@ test("supervised immutable range transport accepts late citations in large blobs
     expect(await readRange(revision, "large.ts", 5, 5)).toBe("tail");
     expect(await readRange(revision, "newline.ts", 2, 2)).toBe("");
     expect(await readRange(revision, "bom.ts", 2, 2)).toBe(`${String.fromCodePoint(0xfeff)}expected code`);
+    const tabAnalysis = parseNativeReviewAnalysis(
+      JSON.stringify({
+        ...analysis,
+        findings: analysis.findings.map((finding) => ({
+          ...finding,
+          evidence: { ...finding.evidence, path: tabPath, startLine: 1, endLine: 1, quote: "expected tab path" },
+        })),
+      }),
+      revision,
+      revision,
+    );
+    await validateNativeReviewEvidence(tabAnalysis, readRange);
+    expect(await readRange(revision, tabPath, 1, 1)).toBe("expected tab path");
     expect((await readRange(revision, "budget.ts", 1, 1)).length).toBe(1_048_576);
     for (const args of [
       [revision, "large.ts", "1", "1"], // Selected line itself exceeds the budget.
@@ -1867,6 +1882,8 @@ test("supervised immutable range transport accepts late citations in large blobs
       [revision, "missing.ts", "1", "1"],
       ["HEAD", "large.ts", "1", "1"],
       [revision, "../large.ts", "1", "1"],
+      [revision, "tab\nname.ts", "1", "1"],
+      [revision, "tab\rname.ts", "1", "1"],
       [revision, "large.ts", "0", "1"],
       [revision, "large.ts", "2", "1"],
       [revision, "large.ts", "1", "102"],

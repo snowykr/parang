@@ -11,7 +11,7 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision) ||
     !path ||
     path.length > 512 ||
-    /[\u0000-\u001F\u007F\\:]/.test(path) ||
+    /[\u0000-\u0008\u000A-\u001F\u007F\\:]/.test(path) ||
     path.startsWith("/") ||
     path.split("/").some((part) => !part || part === "." || part === "..") ||
     !/^[1-9][0-9]*$/.test(startText ?? "") ||
