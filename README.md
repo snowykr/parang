@@ -28,7 +28,7 @@ Parang keeps that operational state in SQLite. It checks GitHub publication evid
 | Capability | What it does |
 | :--- | :--- |
 | **Request to publication** | Observes review requests, PR heads, and CI, then queues eligible work. |
-| **Multi-perspective GJC review** | Subagents cover five review axes; GJC synthesizes and publishes one consolidated review. |
+| **Multi-perspective GJC review** | Critics cover five axes; GJC returns structured analysis, and Parang renders and publishes one consolidated review. |
 | **Commit-bound decisions** | Validates requests, policy, CI, and publication against the relevant head. Stale observations do not authorize new work. |
 | **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Restarting one does not require restarting the other. |
 | **Operator controls** | Stop, explicit Retry, priorities, concurrency adjustments, and hiding completed or stopped cards. |
@@ -80,7 +80,9 @@ Every lane uses the `critic` model role. Parang supplies a read-only [PR code-re
 | Another author's PR without a current review request to the viewer | A `COMMENT` review with a textual verdict |
 | The viewer's own PR with `commentOnSelfReview = false` | Self-review publication is not allowed |
 
-Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary issue comment. GJC is the sole publisher; Parang does not post a separate fallback comment. If request metadata cannot be verified, the runtime does not guess a publication mode.
+Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary issue comment or a formal approval. GJC and its critics only analyze. Parang validates their exact-head structured result and source citations, uses the same canonical renderer in both modes, adds exactly one host-owned v2 marker, and executes the deterministic `gh api` review POST behind a durable fence. Malformed output, changed authorization or missing evidence fails closed; an uncertain POST enters reconciliation, never an automatic second POST. If request metadata cannot be verified, the runtime does not guess a publication mode.
+
+The SDK restricts the coordinator to read/search, approved git inspection and critic delegation; critics have bounded read-only shell prefixes. GitHub context is supplied by the host, not a credential-bearing model shell. Generic shell commands, external publication tools, extensions and MCP autoload are not exposed to the coordinator. This is an application tool boundary, not an OS sandbox: trusted same-user binaries, provider state and SDK internals remain part of the trust boundary. Isolate the service account accordingly. The review runtime never runs PR code or tests.
 
 ## Getting started
 
@@ -237,7 +239,7 @@ Stop is durable PR-scoped state that blocks automatic execution. Restarts, new c
 The worker rereads `gjc.preset` when an execution starts. Queued jobs use the new value; running jobs keep the value captured at launch. Replace the configuration file atomically. This behavior is limited to the preset, not a hot reload of the entire configuration.
 
 **3. A heartbeat is not a progress report.**\
-Sessions have a default 30-minute execution limit. While a session runs, PR state and review publication are checked every minute by default. Closed or merged PRs are not retried. Timeouts and verified worker shutdowns have narrowly qualified retry paths; generic failures and uncertain publication are not blindly replayed. Actual termination time depends on cancellation handling and remote API responses.
+Sessions have a default 30-minute execution limit. While analysis runs, PR closure is checked every minute by default; remote reviews do not substitute for a valid result or the host's publication fence. Closed or merged PRs are not retried. Timeouts and verified worker shutdowns have narrowly qualified retry paths; generic failures and uncertain publication are not blindly replayed. Actual termination time depends on cancellation handling and remote API responses.
 
 **4. The dashboard is an administrative interface.**\
 Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=true` removes Basic authentication. In this mode, **restrict listener binding and network access yourself**. Review execution handles untrusted code and model inputs, so isolate the host and account accordingly.

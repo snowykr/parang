@@ -371,8 +371,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
-  expect(environment).toContain("PARANG_GJC_CLI=");
-  expect(environment).toContain("one `gjc");
+  expect(environment).not.toContain("PARANG_GJC_CLI=");
+  expect(environment).toContain("constrained SDK");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(service).not.toContain("GJC_CODING_AGENT_DIR");
   expect(worker).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
@@ -388,7 +388,6 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_WORKSPACE_ROOT",
     "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_GJC_AGENT_DIR",
-    "PARANG_GJC_CLI",
     "PARANG_WORKER_METRICS_PORT",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",

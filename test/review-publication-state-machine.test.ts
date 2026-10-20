@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -11,6 +12,7 @@ import {
   publicationIdentityDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { migrations } from "../src/storage/schema.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -31,6 +33,568 @@ const repository = {
 };
 const description = createDescriptionObservationV1({ title: "Publication state", body: "Exact publication authority" });
 const ciFingerprint = sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PASSED", running: false }));
+
+function nativePublication(repositories: Repositories) {
+  const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
+  const identity = {
+    channel: "review" as const,
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    baseSha,
+    verdict: "APPROVED" as const,
+    evidenceEpoch: job.evidenceEpoch!,
+    requestEpoch: job.requestEpoch!,
+    ciFingerprint: job.ciFingerprint!,
+    reviewConfigId,
+    policyDigest,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    descriptionSnapshotKey,
+  };
+  const body = `native review\n${publicationMarkerV2(identity)}`;
+  const nativeAuthority = {
+    jobId: job.id,
+    jobClaimToken: job.claimToken!,
+    sourceSnapshotDigest: "1".repeat(64),
+    acceptedSynthesisDigest: "2".repeat(64),
+    bodyDigest: publicationBodyDigestV2(body),
+  };
+  return {
+    input: { ...identity, body, nativeAuthority },
+    owner: { jobId: job.id, jobEpoch: job.evidenceEpoch!, jobClaimToken: job.claimToken! },
+  };
+}
+
+for (const reconcile of [false, true]) {
+  test(`native session publication completes exact owner through ${reconcile ? "reconciliation" : "confirmation"}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      expect(
+        database.sqlite
+          .query(
+            "SELECT source_tree_id, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents WHERE id = ?",
+          )
+          .get(action.intentId),
+      ).toEqual({
+        source_tree_id: null,
+        source_snapshot_digest: input.nativeAuthority.sourceSnapshotDigest,
+        accepted_synthesis_digest: input.nativeAuthority.acceptedSynthesisDigest,
+      });
+      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId)).toBeNull();
+      expect(
+        repositories.reservePublicationIntentV2(action.intentId, action.actionId, { ...owner, jobClaimToken: "stale" }),
+      ).toBeNull();
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+      if (!reservation) throw new Error("expected native reservation");
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(repositories.materializePublicationIntentV2(input).actionId).toBe(action.actionId);
+      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+      if (reconcile) {
+        expect(
+          repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
+        ).toBeTrue();
+        expect(repositories.materializePublicationIntentV2(input).actionId).toBe(action.actionId);
+        expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+        const work = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!work) throw new Error("expected native reconciliation work");
+        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "MATCH" })).toBe(
+          "confirmed",
+        );
+      } else {
+        expect(repositories.confirmPublicationPostV2({ ...action, publicationTarget: "formal_review" })).toBeTrue();
+      }
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
+        { state: "COMPLETED", claim_token: null },
+      );
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
+        state: "COMPLETED",
+      });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("native publication rejects incomplete or stale authority and immutable source or body drift", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const { nativeAuthority, ...withoutAuthority } = input;
+    expect(() => repositories.materializePublicationIntentV2(withoutAuthority)).toThrow();
+    const { sourceSnapshotDigest: _missingDigest, ...partialAuthority } = nativeAuthority;
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...input,
+        nativeAuthority: partialAuthority as typeof nativeAuthority,
+      }),
+    ).toThrow();
+    const { jobClaimToken: _missingClaim, ...claimlessAuthority } = nativeAuthority;
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...input,
+        nativeAuthority: claimlessAuthority as typeof nativeAuthority,
+      }),
+    ).toThrow();
+    for (const invalid of [
+      { ...nativeAuthority, jobClaimToken: "" },
+      { ...nativeAuthority, jobClaimToken: "stale" },
+      { ...nativeAuthority, sourceSnapshotDigest: "" },
+      { ...nativeAuthority, sourceSnapshotDigest: "A".repeat(64) },
+      { ...nativeAuthority, acceptedSynthesisDigest: "" },
+      { ...nativeAuthority, bodyDigest: "3".repeat(64) },
+    ])
+      expect(() => repositories.materializePublicationIntentV2({ ...input, nativeAuthority: invalid })).toThrow();
+    expect(() => repositories.materializePublicationIntentV2({ ...input, channel: "ci_failure" })).toThrow();
+    for (const drift of [
+      { requestEpoch: "different-request" },
+      { ciFingerprint: "3".repeat(64) },
+      { reviewConfigId: "different-config" },
+      { policyDigest: "3".repeat(64) },
+      { projectionDigest: "3".repeat(64) },
+      { descriptionSnapshotKey: "different-description" },
+    ])
+      expect(() => repositories.materializePublicationIntentV2({ ...input, ...drift })).toThrow();
+    const action = repositories.materializePublicationIntentV2(input);
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...input,
+        nativeAuthority: { ...nativeAuthority, sourceSnapshotDigest: "3".repeat(64) },
+      }),
+    ).toThrow("publication identity conflicts");
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...input,
+        nativeAuthority: { ...nativeAuthority, acceptedSynthesisDigest: "3".repeat(64) },
+      }),
+    ).toThrow("publication identity conflicts");
+    const changedBody = `changed\n${publicationMarkerV2(input)}`;
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...input,
+        body: changedBody,
+        nativeAuthority: { ...nativeAuthority, bodyDigest: publicationBodyDigestV2(changedBody) },
+      }),
+    ).toThrow("publication identity conflicts");
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", owner.jobId);
+    expect(() => repositories.materializePublicationIntentV2(input)).toThrow("exact live job authority");
+    expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("durable native provenance rejects malformed digests, foreign authority, and CI source metadata", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const row = database.sqlite
+      .query<Record<string, string | number | null>, [string]>("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId)!;
+    const insert = (overrides: Record<string, string | number | null>) => {
+      const probe = {
+        ...row,
+        id: "probe",
+        identity_digest: "f".repeat(64),
+        action_key: `pub.v2:review:APPROVED:${"f".repeat(64)}`,
+        marker: `<!-- parang:pub.v2:${"f".repeat(64)} -->`,
+        ...overrides,
+      };
+      database.sqlite
+        .query(
+          `INSERT INTO review_publication_intents (${Object.keys(probe).join(", ")}) VALUES (${Object.keys(probe)
+            .map(() => "?")
+            .join(", ")})`,
+        )
+        .run(...Object.values(probe));
+    };
+    for (const field of ["source_snapshot_digest", "accepted_synthesis_digest"])
+      for (const value of [null, "", "A".repeat(64), "1".repeat(63), "g".repeat(64)])
+        expect(() => insert({ [field]: value })).toThrow("publication channel provenance is invalid");
+    expect(() => insert({ channel: "ci_failure" })).toThrow("publication channel provenance is invalid");
+    const foreignAuthority: Record<string, string | number | null>[] = [
+      { head_sha: "e".repeat(40) },
+      { base_sha: "e".repeat(40) },
+      { evidence_epoch: "e".repeat(64) },
+      { request_epoch: "foreign-request" },
+      { ci_fingerprint: "e".repeat(64) },
+      { review_config_id: "foreign-config" },
+      { policy_digest: "e".repeat(64) },
+      { observed_description_digest: "e".repeat(64) },
+      { projection_digest: "e".repeat(64) },
+      { description_snapshot_key: "foreign-description" },
+      { state: "CONFIRMED" },
+    ];
+    for (const overrides of foreignAuthority)
+      expect(() => insert(overrides)).toThrow("native publication requires exact live job authority");
+    for (const field of ["source_tree_id", "source_snapshot_digest", "accepted_synthesis_digest"])
+      expect(() =>
+        database.sqlite
+          .query(`UPDATE review_publication_intents SET ${field} = ? WHERE id = ?`)
+          .run("changed", action.intentId),
+      ).toThrow("publication v2 identity is immutable");
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 1,
+    });
+    database.sqlite
+      .query(`INSERT INTO review_agent_trees_v2
+      (id, authority_digest, repository_id, pull_request_number, head_sha, base_sha, preset_id, review_config_id, policy_digest, snapshot_digest, state, created_at, updated_at)
+      VALUES ('tree-probe', ?, ?, 7, ?, ?, 'test', ?, ?, ?, 'ADMITTED', ?, ?)`)
+      .run(
+        "4".repeat(64),
+        repository.id,
+        headSha,
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        input.nativeAuthority.sourceSnapshotDigest,
+        requestEpoch,
+        requestEpoch,
+      );
+    insert({ source_tree_id: "tree-probe" });
+    database.sqlite
+      .query(`INSERT INTO action_reservations
+      (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key, state, created_at, updated_at)
+      VALUES ('tree-action', 'probe', ?, ?, 7, ?, ?, 'PENDING', ?, ?)`)
+      .run(
+        "f".repeat(64),
+        repository.id,
+        headSha,
+        `pub.v2:review:APPROVED:${"f".repeat(64)}`,
+        requestEpoch,
+        requestEpoch,
+      );
+    expect(() =>
+      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = 'tree-action'").run(),
+    ).toThrow("native publication requires immutable source provenance");
+  } finally {
+    database.close();
+  }
+});
+
+test("native action ownership cannot be omitted, replaced, or used after lease expiry", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    for (const [field, value] of [
+      ["owner_job_id", null],
+      ["owner_job_epoch", "f".repeat(64)],
+      ["owner_claim_token", "foreign-claim"],
+    ] as const)
+      expect(() =>
+        database.sqlite.query(`UPDATE action_reservations SET ${field} = ? WHERE id = ?`).run(value, action.actionId),
+      ).toThrow("native publication requires exact durable owner");
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", owner.jobId);
+    expect(() =>
+      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId),
+    ).toThrow("native publication requires exact durable owner");
+    expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+    expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+      state: "PENDING",
+    });
+    const row = database.sqlite
+      .query<Record<string, string | number | null>, [string]>("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId)!;
+    // A separate pending native intent may not activate without binding its owner.
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+      .run("2999-01-01T00:00:00.000Z", owner.jobId);
+    const probe = {
+      ...row,
+      id: "unowned",
+      identity_digest: "f".repeat(64),
+      action_key: `pub.v2:review:APPROVED:${"f".repeat(64)}`,
+      marker: `<!-- parang:pub.v2:${"f".repeat(64)} -->`,
+    };
+    database.sqlite
+      .query(
+        `INSERT INTO review_publication_intents (${Object.keys(probe).join(", ")}) VALUES (${Object.keys(probe)
+          .map(() => "?")
+          .join(", ")})`,
+      )
+      .run(...Object.values(probe));
+    const insertAction = (state: string) =>
+      database.sqlite
+        .query(`INSERT INTO action_reservations
+      (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key, state, created_at, updated_at)
+      VALUES ('unowned-action', 'unowned', ?, ?, 7, ?, ?, ?, ?, ?)`)
+        .run("f".repeat(64), repository.id, headSha, probe.action_key, state, requestEpoch, requestEpoch);
+    expect(() => insertAction("RESERVED")).toThrow("native publication action must begin unreserved");
+    insertAction("PENDING");
+    expect(() =>
+      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = 'unowned-action'").run(),
+    ).toThrow("native publication requires exact durable owner");
+  } finally {
+    database.close();
+  }
+});
+
+for (const recovery of ["startup", "expired lease"] as const) {
+  test(`native unfenced reservation survives ${recovery} recovery with its durable owner intact`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+      if (!reservation) throw new Error("expected native reservation");
+      if (recovery === "expired lease") {
+        repositories.reconcileExpiredLeases();
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+        ).toEqual({ state: "RESERVED" });
+        const expiredAt = "2000-01-01T00:00:00.000Z";
+        // Expire the action first, while the native owner is still live.
+        database.sqlite
+          .query("UPDATE action_reservations SET lease_expires_at = ? WHERE id = ?")
+          .run(expiredAt, action.actionId);
+        database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?").run(expiredAt, owner.jobId);
+        expect(() =>
+          database.sqlite.query("UPDATE action_reservations SET state = 'DEFERRED' WHERE id = ?").run(action.actionId),
+        ).toThrow("native publication requires exact durable owner");
+        expect(() =>
+          database.sqlite
+            .query(`UPDATE action_reservations SET state = 'DEFERRED',
+          claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, owner_claim_token = 'foreign-claim'
+          WHERE id = ?`)
+            .run(action.actionId),
+        ).toThrow("native publication requires exact durable owner");
+        repositories.reconcileExpiredLeases();
+      } else {
+        repositories.reconcileStartup();
+      }
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
+        { state: "FAILED", claim_token: null },
+      );
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
+        state: "FAILED",
+      });
+      expect(
+        database.sqlite
+          .query(`SELECT state, owner_job_id, owner_job_epoch, owner_claim_token,
+        claim_token, heartbeat_at, lease_expires_at, publication_target, post_fenced_at
+        FROM action_reservations WHERE id = ?`)
+          .get(action.actionId),
+      ).toEqual({
+        state: "DEFERRED",
+        owner_job_id: owner.jobId,
+        owner_job_epoch: owner.jobEpoch,
+        owner_claim_token: owner.jobClaimToken,
+        claim_token: null,
+        heartbeat_at: null,
+        lease_expires_at: null,
+        publication_target: null,
+        post_fenced_at: null,
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state, last_error FROM review_publication_intents WHERE id = ?")
+          .get(action.intentId),
+      ).toEqual({ state: "DEFERRED", last_error: "reservation_recovered" });
+      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+      expect(() =>
+        database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId),
+      ).toThrow("native publication requires exact durable owner");
+      expect(() =>
+        database.sqlite.query("UPDATE action_reservations SET state = 'POST_FENCED' WHERE id = ?").run(action.actionId),
+      ).toThrow();
+      expect(() => repositories.materializePublicationIntentV2(input)).toThrow("exact live job authority");
+      // Re-running recovery is harmless and cannot lose the historical run tuple.
+      if (recovery === "startup") repositories.reconcileStartup();
+      else repositories.reconcileExpiredLeases();
+      expect(
+        database.sqlite
+          .query("SELECT owner_claim_token, state FROM action_reservations WHERE id = ?")
+          .get(action.actionId),
+      ).toEqual({ owner_claim_token: owner.jobClaimToken, state: "DEFERRED" });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const state of ["PENDING", "DEFERRED", "RELEASED"] as const) {
+  test(`native ${state} publication transfers only to the real successor claim before fencing`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const retryAt = "2000-01-01T00:00:00.000Z";
+      if (state !== "PENDING") {
+        const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
+        if (!reservation) throw new Error("expected native reservation");
+        expect(
+          state === "DEFERRED"
+            ? repositories.deferPublicationReservationV2(
+                action.intentId,
+                action.actionId,
+                reservation.claimToken,
+                retryAt,
+                "second preflight failed",
+              )
+            : repositories.releasePublicationReservationV2(action.intentId, action.actionId, reservation.claimToken),
+        ).toBeTrue();
+      }
+      // A competing token cannot displace a claim that is still live.
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...input,
+          nativeAuthority: { ...input.nativeAuthority, jobClaimToken: "competing" },
+        }),
+      ).toThrow("exact live job authority");
+      expect(
+        repositories.deferReviewJob(
+          owner.jobId,
+          owner.jobClaimToken,
+          {
+            kind: "retryable_lane_runtime_failure",
+            code: "publication_prepost_transient",
+            detail: { phase: "publication" },
+            retry: "defer",
+            phase: "publication",
+          },
+          retryAt,
+        ),
+      ).toBeTrue();
+      const successor = repositories.claimNextReviewJob();
+      if (!successor?.claimToken) throw new Error("expected successor job claim");
+      expect(successor.id).toBe(owner.jobId);
+      expect(successor.evidenceEpoch).toBe(owner.jobEpoch);
+      expect(successor.claimToken).not.toBe(owner.jobClaimToken);
+      const nextInput = {
+        ...input,
+        nativeAuthority: { ...input.nativeAuthority, jobClaimToken: successor.claimToken },
+      };
+      const changedBody = `${input.body}\nchanged`;
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...nextInput,
+          body: changedBody,
+          nativeAuthority: { ...nextInput.nativeAuthority, bodyDigest: publicationBodyDigestV2(changedBody) },
+        }),
+      ).toThrow();
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...nextInput,
+          nativeAuthority: { ...nextInput.nativeAuthority, sourceSnapshotDigest: "3".repeat(64) },
+        }),
+      ).toThrow();
+      expect(
+        database.sqlite.query("SELECT owner_claim_token FROM action_reservations WHERE id = ?").get(action.actionId),
+      ).toEqual({ owner_claim_token: owner.jobClaimToken });
+      expect(repositories.materializePublicationIntentV2(nextInput).actionId).toBe(action.actionId);
+      expect(() => repositories.materializePublicationIntentV2(input)).toThrow("exact live job authority");
+      expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+      const nextOwner = { ...owner, jobClaimToken: successor.claimToken };
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, nextOwner);
+      if (!reservation) throw new Error("expected successor publication reservation");
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      // Even a later live run cannot take ownership once the POST fence exists.
+      expect(
+        repositories.deferReviewJob(
+          successor.id,
+          successor.claimToken,
+          {
+            kind: "retryable_lane_runtime_failure",
+            code: "publication_prepost_transient",
+            detail: {},
+            retry: "defer",
+            phase: "publication",
+          },
+          retryAt,
+        ),
+      ).toBeTrue();
+      const fencedSuccessor = repositories.claimNextReviewJob();
+      if (!fencedSuccessor?.claimToken) throw new Error("expected later live claim");
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...input,
+          nativeAuthority: { ...input.nativeAuthority, jobClaimToken: fencedSuccessor.claimToken! },
+        }),
+      ).toThrow();
+      expect(() =>
+        database.sqlite
+          .query("UPDATE action_reservations SET owner_claim_token = ? WHERE id = ?")
+          .run(fencedSuccessor.claimToken!, action.actionId),
+      ).toThrow();
+      expect(
+        database.sqlite
+          .query("SELECT owner_claim_token, state FROM action_reservations WHERE id = ?")
+          .get(action.actionId),
+      ).toEqual({ owner_claim_token: successor.claimToken, state: "POST_FENCED" });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("v86 upgrades existing provenance triggers and retains both tree ledgers", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    for (const migration of migrations.filter((entry) => entry.version <= 85)) {
+      if (migration.version === 72) sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
+      sqlite.exec(migration.sql);
+      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON");
+    }
+    const upgrade = migrations.find((entry) => entry.version === 86)!;
+    expect(
+      sqlite
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'review_publication_intents_v51_channel_provenance'",
+        )
+        .get(),
+    ).not.toBeNull();
+    sqlite.exec(upgrade.sql);
+    expect(
+      sqlite
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'review_publication_intents_v51_channel_provenance'",
+        )
+        .get(),
+    ).toBeNull();
+    const treeGuard = sqlite
+      .query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_master WHERE name = 'action_reservations_v51_require_native_provenance'",
+      )
+      .get()!.sql;
+    expect(treeGuard).toContain("i.source_tree_id IS NOT NULL");
+    expect(treeGuard).toContain("review_publication_source_provenance_v1");
+    expect(treeGuard).toContain("review_independent_publication_provenance_v1");
+    expect(sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    sqlite.close();
+  }
+});
 
 function setupPublicationAuthority(repositories: Repositories) {
   repositories.upsertRepository(repository);

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 85;
+export const SCHEMA_VERSION = 86;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2789,6 +2789,114 @@ INSERT INTO controller_worktree_executions_v85 SELECT id, workspace_root, checko
 DROP TABLE controller_worktree_executions_v1;
 ALTER TABLE controller_worktree_executions_v85 RENAME TO controller_worktree_executions_v1;
 CREATE INDEX controller_worktree_executions_v1_open ON controller_worktree_executions_v1(workspace_root, checkout_name, state);`,
+  },
+  {
+    version: 86,
+    sql: `
+-- Session-native reviews seal their source digests on the intent instead of
+-- borrowing a tree. Tree-backed reviews still require their immutable ledger.
+DROP TRIGGER review_publication_intents_v51_channel_provenance;
+CREATE TRIGGER review_publication_intents_v86_channel_provenance BEFORE INSERT ON review_publication_intents
+WHEN (NEW.channel = 'review' AND (
+    NEW.source_snapshot_digest IS NULL OR length(NEW.source_snapshot_digest) <> 64 OR NEW.source_snapshot_digest GLOB '*[^0-9a-f]*'
+    OR NEW.accepted_synthesis_digest IS NULL OR length(NEW.accepted_synthesis_digest) <> 64 OR NEW.accepted_synthesis_digest GLOB '*[^0-9a-f]*'))
+  OR (NEW.channel = 'ci_failure' AND (NEW.source_tree_id IS NOT NULL OR NEW.source_snapshot_digest IS NOT NULL OR NEW.accepted_synthesis_digest IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'publication channel provenance is invalid'); END;
+
+-- Intent and action are materialized in one transaction, with the owner bound
+-- after action insertion. A tree-less intent must already match live authority.
+CREATE TRIGGER review_publication_intents_v86_native_authority BEFORE INSERT ON review_publication_intents
+WHEN NEW.channel = 'review' AND NEW.source_tree_id IS NULL AND (
+  NEW.state <> 'PENDING' OR NOT EXISTS (
+    SELECT 1 FROM review_jobs job JOIN repositories repo ON repo.id = job.repository_id
+    JOIN review_runs run ON run.id = job.claim_token AND run.job_id = job.id AND run.evidence_epoch = job.evidence_epoch
+    WHERE job.state = 'RUNNING' AND job.claim_token IS NOT NULL AND julianday(job.lease_expires_at) > julianday('now')
+      AND job.repository_id = NEW.repository_id AND job.pull_request_number = NEW.pull_request_number
+      AND job.head_sha = NEW.head_sha AND job.base_sha = NEW.base_sha AND job.evidence_epoch = NEW.evidence_epoch
+      AND job.request_epoch IS NEW.request_epoch AND job.ci_fingerprint IS NEW.ci_fingerprint
+      AND job.review_config_id = NEW.review_config_id AND job.policy_digest = NEW.policy_digest
+      AND job.observed_description_digest = NEW.observed_description_digest AND job.projection_digest = NEW.projection_digest
+      AND NEW.description_snapshot_key = NEW.repository_id || ':' || NEW.pull_request_number || ':' || NEW.head_sha || ':' || NEW.base_sha || ':' || NEW.observed_description_digest
+      AND repo.enabled = 1 AND (repo.review_config_id IS NULL OR repo.review_config_id = NEW.review_config_id)
+      AND (repo.policy_digest IS NULL OR repo.policy_digest = NEW.policy_digest)
+  ))
+BEGIN SELECT RAISE(ABORT, 'native publication requires exact live job authority'); END;
+
+DROP TRIGGER action_reservations_v51_require_native_provenance;
+CREATE TRIGGER action_reservations_v51_require_native_provenance BEFORE UPDATE OF state ON action_reservations
+WHEN NEW.state IN ('RESERVED','POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
+  AND EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.publication_intent_id AND i.channel = 'review' AND i.source_tree_id IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM review_publication_source_provenance_v1 p WHERE p.publication_intent_id = NEW.publication_intent_id AND p.publication_identity_digest = NEW.identity_digest)
+  AND NOT EXISTS (SELECT 1 FROM review_independent_publication_provenance_v1 p WHERE p.publication_intent_id = NEW.publication_intent_id AND p.publication_identity_digest = NEW.identity_digest)
+BEGIN SELECT RAISE(ABORT, 'native publication requires immutable source provenance'); END;
+
+CREATE TRIGGER action_reservations_v86_native_insert BEFORE INSERT ON action_reservations
+WHEN EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.publication_intent_id AND i.channel = 'review' AND i.source_tree_id IS NULL)
+  AND (NEW.state <> 'PENDING' OR NEW.owner_job_id IS NOT NULL OR NEW.owner_job_epoch IS NOT NULL OR NEW.owner_claim_token IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'native publication action must begin unreserved'); END;
+
+-- Bind exactly once, including while pending. After a post fence, expired or
+-- completed jobs may reconcile, but only the original durable run may own it.
+-- Released native actions may rearm with their exact live successor claim.
+DROP TRIGGER action_reservations_v49_monotonic;
+CREATE TRIGGER action_reservations_v49_monotonic BEFORE UPDATE ON action_reservations
+WHEN NEW.publication_intent_id <> OLD.publication_intent_id OR NEW.identity_digest <> OLD.identity_digest OR NEW.repository_id <> OLD.repository_id OR NEW.pull_request_number <> OLD.pull_request_number OR NEW.head_sha <> OLD.head_sha OR NEW.action_key <> OLD.action_key
+ OR (OLD.state NOT IN ('PENDING','DEFERRED','RELEASED') AND OLD.owner_job_id IS NOT NULL AND (NEW.owner_job_id IS NOT OLD.owner_job_id OR NEW.owner_job_epoch IS NOT OLD.owner_job_epoch OR NEW.owner_claim_token IS NOT OLD.owner_claim_token))
+ OR (OLD.state = 'RELEASED' AND OLD.owner_job_id IS NOT NULL AND (NEW.owner_job_id IS NOT OLD.owner_job_id OR NEW.owner_job_epoch IS NOT OLD.owner_job_epoch OR NEW.owner_claim_token IS NOT OLD.owner_claim_token)
+   AND NOT EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = OLD.publication_intent_id AND i.channel = 'review' AND i.source_tree_id IS NULL))
+ OR (OLD.publication_target IS NOT NULL AND NEW.publication_target IS NOT OLD.publication_target)
+ OR (OLD.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT') AND NEW.state IN ('PENDING','DEFERRED','RESERVED'))
+ OR (OLD.state IN ('CONFIRMED','ABSENT') AND NEW.state <> OLD.state)
+ OR (OLD.state = 'RELEASED' AND NOT (NEW.state = 'PENDING' AND OLD.publication_target IS NULL AND OLD.post_fenced_at IS NULL AND OLD.confirmed_at IS NULL AND OLD.absent_at IS NULL AND NEW.released_at IS NULL
+   AND EXISTS (SELECT 1 FROM review_publication_intents publication WHERE publication.id = OLD.publication_intent_id AND publication.channel = 'review')))
+BEGIN SELECT RAISE(ABORT, 'publication action is monotonic'); END;
+
+-- Only unfenced, retryable actions may move to a live successor run of the
+-- same job and epoch. Fenced ownership stays immutable through reconciliation.
+CREATE TRIGGER action_reservations_v86_native_owner BEFORE UPDATE ON action_reservations
+WHEN EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.publication_intent_id AND i.channel = 'review' AND i.source_tree_id IS NULL)
+  AND (
+    (OLD.owner_job_id IS NOT NULL AND (NEW.owner_job_id IS NOT OLD.owner_job_id OR NEW.owner_job_epoch IS NOT OLD.owner_job_epoch OR NEW.owner_claim_token IS NOT OLD.owner_claim_token)
+      AND NOT (
+        NEW.owner_job_id IS OLD.owner_job_id AND NEW.owner_job_epoch IS OLD.owner_job_epoch
+        AND OLD.owner_claim_token IS NOT NULL AND NEW.owner_claim_token IS NOT NULL
+        AND OLD.state IN ('PENDING','DEFERRED','RELEASED') AND NEW.state IN ('PENDING','DEFERRED')
+        AND OLD.publication_target IS NULL AND NEW.publication_target IS NULL
+        AND OLD.post_fenced_at IS NULL AND NEW.post_fenced_at IS NULL
+        AND OLD.confirmed_at IS NULL AND NEW.confirmed_at IS NULL AND OLD.absent_at IS NULL AND NEW.absent_at IS NULL
+        AND EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = OLD.publication_intent_id AND i.state IN ('PENDING','DEFERRED','RELEASED'))
+        AND NOT EXISTS (SELECT 1 FROM review_jobs prior_job WHERE prior_job.id = OLD.owner_job_id AND prior_job.claim_token = OLD.owner_claim_token
+          AND prior_job.state = 'RUNNING' AND julianday(prior_job.lease_expires_at) > julianday('now'))
+      ))
+    OR NOT EXISTS (
+      SELECT 1 FROM review_publication_intents i
+      JOIN review_jobs job ON job.id = NEW.owner_job_id
+      JOIN review_runs run ON run.id = NEW.owner_claim_token AND run.job_id = job.id AND run.evidence_epoch = NEW.owner_job_epoch
+      WHERE i.id = NEW.publication_intent_id AND NEW.owner_job_epoch = i.evidence_epoch
+        AND job.repository_id = i.repository_id AND job.pull_request_number = i.pull_request_number
+        AND job.head_sha = i.head_sha AND job.base_sha = i.base_sha
+        AND (NEW.state NOT IN ('PENDING','DEFERRED','RESERVED','POST_FENCED') OR (
+          -- Recovery retires the job/run before releasing its reservation.
+          -- This exception only clears the same unfenced owner's action lease;
+          -- binding, transfer, reservation and fencing still need live authority.
+          OLD.state = 'RESERVED' AND NEW.state = 'DEFERRED'
+          AND NEW.owner_job_id IS OLD.owner_job_id AND NEW.owner_job_epoch IS OLD.owner_job_epoch
+          AND NEW.owner_claim_token IS OLD.owner_claim_token
+          AND OLD.publication_target IS NULL AND NEW.publication_target IS NULL
+          AND OLD.post_fenced_at IS NULL AND NEW.post_fenced_at IS NULL
+          AND OLD.confirmed_at IS NULL AND NEW.confirmed_at IS NULL AND OLD.absent_at IS NULL AND NEW.absent_at IS NULL
+          AND NEW.claim_token IS NULL AND NEW.heartbeat_at IS NULL AND NEW.lease_expires_at IS NULL
+        ) OR (
+          job.state = 'RUNNING' AND run.state = 'RUNNING' AND job.claim_token = NEW.owner_claim_token AND job.evidence_epoch = i.evidence_epoch
+          AND julianday(job.lease_expires_at) > julianday('now')
+          AND job.request_epoch IS i.request_epoch AND job.ci_fingerprint IS i.ci_fingerprint
+          AND job.review_config_id = i.review_config_id AND job.policy_digest = i.policy_digest
+          AND job.observed_description_digest = i.observed_description_digest AND job.projection_digest = i.projection_digest
+        ))
+    )
+  )
+BEGIN SELECT RAISE(ABORT, 'native publication requires exact durable owner'); END;
+`,
   },
 ];
 /*

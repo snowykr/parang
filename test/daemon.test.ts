@@ -97,6 +97,48 @@ const reviewObservationIdentity = (
   ciFingerprint: "f".repeat(64),
 });
 
+test("control lifecycle reconciles fenced publications at startup and periodically after a read failure", async () => {
+  const database = new ParangDatabase(":memory:");
+  let stop: DaemonLifecycleStop | undefined;
+  let calls = 0;
+  let active = 0;
+  let maximumActive = 0;
+  const diagnostics: string[] = [];
+  try {
+    stop = startControlPlaneLifecycle(new Repositories(database), {
+      reconciliationIntervalMs: 5,
+      refreshCi: async () => undefined,
+      diagnose: ({ component }) => diagnostics.push(component),
+      reconcilePublications: async () => {
+        calls += 1;
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          if (calls === 1) throw new Error("inconclusive remote publication read");
+        } finally {
+          active -= 1;
+        }
+      },
+    });
+    await stop.startupReady;
+    expect(calls).toBe(1);
+    expect(diagnostics).toEqual(["reconciliation"]);
+    const deadline = Date.now() + 1_000;
+    while (calls < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(calls).toBeGreaterThanOrEqual(2);
+    await stop();
+    expect(active).toBe(0);
+    expect(maximumActive).toBe(1);
+    const stoppedCalls = calls;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(stoppedCalls);
+  } finally {
+    await stop?.();
+    database.close();
+  }
+});
+
 test("control observations survive a separate SQLite writer and converge after release", async () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-control-lock-"));
   const database = new ParangDatabase(join(directory, "shared.sqlite"));

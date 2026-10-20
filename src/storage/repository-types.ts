@@ -187,6 +187,13 @@ export interface PublicationStoreV2 {
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
       readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
+      readonly nativeAuthority?: {
+        readonly jobId: string;
+        readonly jobClaimToken: string;
+        readonly sourceSnapshotDigest: string;
+        readonly acceptedSynthesisDigest: string;
+        readonly bodyDigest: string;
+      };
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
   reservePublicationIntentV2(

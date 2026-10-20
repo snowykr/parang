@@ -307,19 +307,45 @@ retried. Do not delete stop records, claims or publication evidence to force a r
 For a code rollback or shared database/schema change, first stop the worker,
 then stop the control plane, retain the database and GJC state, and deploy a
 compatible build of both roles. Start the control plane first, then the worker.
-GJC remains the sole formal-review publisher; neither role merges pull requests.
+Parang's code-owned publisher is the sole external review writer; neither role merges pull requests.
 
-Before starting GJC, fresh PR metadata selects the publication instructions.
+Before starting analysis, fresh authenticated PR metadata selects the publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
 review request to the authenticated viewer uses a GitHub `COMMENT` review.
 A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. Missing request data
 fails closed; historical request events and the manual admission flag do not
-determine publication mode. Both modes share one review prompt with only the
-selected submission rules inserted, never conflicting appended instructions.
-GJC posts COMMENT reviews with a native `commit_id` and a Parang comment-review marker. Parang
-accepts only that authenticated, head-bound review as `COMMENTED` completion;
-ordinary discussion comments do not complete a job. Disabling the setting
-disables self-review publication, not review requests for other authors.
+determine publication mode. Both modes share the same strict analysis result contract
+and canonical host renderer. Model output never supplies publication commands, IDs,
+markers or a final body. The host validates exact source citations, binds the accepted
+analysis digest to the active job claim, persists the immutable body/digest and one
+v2 marker, revalidates authorization, then fences the deterministic native review POST.
+The historical durable target token `pr_comment` now denotes native review event
+`COMMENT`, never an issue-comment endpoint. Its textual verdict remains independent
+of GitHub approval state. A post-fence failure is publication-only reconciliation;
+neither missing observations nor model output authorizes a second POST.
+The control plane claims bounded reconciliation work at startup and on its regular
+reconciliation interval, reads the sealed review target, and applies observations
+using the durable reconciliation token. An unreadable response is not absence;
+confirmed absence retains the existing repeated-observation safety requirements.
+Only unfenced actions may transfer to a live successor claim for the same job and
+immutable publication payload after the prior claim has ended.
+
+The supervised analysis subprocess uses the supported GJC embedding API with an
+in-memory session and a critic-only spawn allowlist. Its parent shell accepts only
+approved git inspection prefixes, with no shell chaining/substitution or arbitrary
+gh/curl commands; host-observed GitHub metadata supplies read-only context. No GitHub
+credential is injected into the model process. The host installs the bounded critic
+role before launch and removes only its own file after drain. Coordinator extension
+discovery, MCP autoload, LSP and PR test/build execution are disabled. This is an
+application tool boundary: checkout-owned `.gjc` customization outside role files
+is rejected before launch because critic children perform their own discovery.
+Such files are not executed or silently deleted. This is an
+application tool policy, not an OS/network sandbox: same-user binaries, provider
+state and SDK internals remain trusted. Control and worker must use identical source
+artifacts; their policy identity includes the renderer, validation, execution policy
+and publication implementation. Ordinary
+discussion comments do not complete jobs, and disabling self-review comments does
+not disable requests for other authors.
 
 ## Exact-head review-request authority rollout
 
@@ -441,6 +467,12 @@ sudo systemctl stop parang-review-worker.service &&
 PR #44 upgrades schema 83 to 85. A v83 runtime, or the intermediate v84 runtime,
 rejects the retained v85 database before startup. There is no supported schema
 downgrade; never delete migration rows or execution receipts to force acceptance.
+
+Issue #47's unified native publication implementation advances the database to
+schema **86** with exact-claim native provenance guards. A schema-85 runtime cannot
+open that retained database. The schema-85 fallback qualification below applies
+only before this upgrade; after upgrading, retain the database and use a verified
+schema-86-compatible correction rather than selecting that older baseline.
 
 For a retained **schema 85** database, the tested schema-85 source baseline is
 `5dbf954c5e4839c0761cc170bab87dcc26da1434` (`SCHEMA_VERSION = 85`, including the

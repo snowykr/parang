@@ -629,3 +629,29 @@ test("proven no-child launch failure records drain but missing proof never grant
     await rm(f.root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("supervised analysis environments replace rather than overlay the credential-bearing parent environment", async () => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  const key = "PARANG_TEST_PARENT_ONLY_AUTHORITY";
+  const previous = process.env[key];
+  process.env[key] = "test-parent-only-sentinel";
+  try {
+    const result = await createSupervisedCommandRunner(release.fd)({
+      command: process.execPath,
+      args: ["-e", `process.stdout.write(process.env.${key} === undefined ? 'absent' : 'inherited')`],
+      env: { PATH: process.env.PATH },
+      cwd: f.checkout,
+      timeoutMs: 5_000,
+      executionCustody: { databasePath: f.databasePath, executionId: f.executionId },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("absent");
+  } finally {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+}, 15_000);

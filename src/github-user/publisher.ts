@@ -28,18 +28,15 @@ function publicationMarker(body: string): PublicationMarker {
   return matches[0] as PublicationMarker;
 }
 
-function matchingFormalReview(
-  value: unknown,
+function matchingReview(
+  record: Record<string, unknown>,
+  target: PublicationTarget,
   marker: PublicationMarker,
   body: string,
   login: string,
   verdict: Verdict,
   headSha: string,
 ): boolean {
-  if (Array.isArray(value))
-    return value.some((item) => matchingFormalReview(item, marker, body, login, verdict, headSha));
-  if (value === null || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
   const user = record.user;
   if (
     record.body !== body ||
@@ -51,27 +48,12 @@ function matchingFormalReview(
   )
     return false;
   if (String((user as Record<string, unknown>).login).toLowerCase() !== login.toLowerCase()) return false;
-  const event = verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED";
+  const event =
+    target === "pr_comment" ? "COMMENTED" : verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED";
   return (
-    (record.state === event || record.state === "DISMISSED") &&
+    (record.state === event || (target === "formal_review" && record.state === "DISMISSED")) &&
     typeof record.commit_id === "string" &&
     record.commit_id.toLowerCase() === headSha.toLowerCase()
-  );
-}
-
-function matchingPullRequestComment(value: unknown, marker: PublicationMarker, body: string, login: string): boolean {
-  if (Array.isArray(value)) return value.some((item) => matchingPullRequestComment(item, marker, body, login));
-  if (value === null || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  const user = record.user;
-  return (
-    record.body === body &&
-    publicationMarkers(record.body).length === 1 &&
-    publicationMarkers(record.body)[0] === marker &&
-    user !== null &&
-    typeof user === "object" &&
-    !Array.isArray(user) &&
-    String((user as Record<string, unknown>).login).toLowerCase() === login.toLowerCase()
   );
 }
 
@@ -81,6 +63,7 @@ function publicationMarkers(body: string): string[] {
 
 /** Host-owned final mutation target selected from one coherent PR observation. */
 export type MutationTarget = PublishedVerdict["publication"];
+/** Historical durable token `pr_comment` means a native PR review with event COMMENT, never an issue comment. */
 export type PublicationTarget = MutationTarget;
 
 export type MutationTargetVerifier = () => Promise<MutationTarget>;
@@ -98,7 +81,7 @@ export type PublicationReconciliation =
   | { readonly kind: "NOT_OBSERVED" }
   | { readonly kind: "INCONCLUSIVE"; readonly error: unknown };
 
-async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<unknown> {
+async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<Record<string, unknown>[]> {
   let result: Awaited<ReturnType<GhGateway["run"]>>;
   try {
     result = await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"]);
@@ -107,11 +90,40 @@ async function publicationRecords(gateway: GhGateway, endpoint: string): Promise
     if (error instanceof PublicationFailure) throw error;
     throw new PublicationFailure("preflight", error instanceof Error ? error.message : String(error), { cause: error });
   }
+  let pages: unknown;
   try {
-    return JSON.parse(result.stdout) as unknown;
+    pages = JSON.parse(result.stdout) as unknown;
   } catch {
     throw new PublicationFailure("preflight", "GitHub publication reconciliation returned invalid JSON");
   }
+  if (!Array.isArray(pages) || pages.length === 0 || pages.some((page) => !Array.isArray(page)))
+    throw new PublicationFailure("preflight", "GitHub publication reconciliation returned incomplete review pages");
+  const records: Record<string, unknown>[] = [];
+  for (const page of pages) {
+    for (const value of page) {
+      if (value === null || typeof value !== "object" || Array.isArray(value))
+        throw new PublicationFailure("preflight", "GitHub publication reconciliation returned an unreadable review");
+      const record = value as Record<string, unknown>;
+      const user = record.user;
+      const pending = record.state === "PENDING";
+      if (
+        (record.body !== null && typeof record.body !== "string") ||
+        (user !== null &&
+          (typeof user !== "object" ||
+            Array.isArray(user) ||
+            typeof (user as Record<string, unknown>).login !== "string" ||
+            !(user as Record<string, unknown>).login)) ||
+        !["PENDING", "COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(String(record.state)) ||
+        (!(pending && record.commit_id === null) &&
+          (typeof record.commit_id !== "string" || !/^[a-f0-9]{40}$/i.test(record.commit_id))) ||
+        (!(pending && (record.submitted_at === null || record.submitted_at === undefined)) &&
+          (typeof record.submitted_at !== "string" || !Number.isFinite(Date.parse(record.submitted_at))))
+      )
+        throw new PublicationFailure("preflight", "GitHub publication reconciliation returned an incomplete review");
+      records.push(record);
+    }
+  }
+  return records;
 }
 
 /**
@@ -136,15 +148,11 @@ export async function reconcilePublishedVerdict(
   const marker = publicationMarker(body);
   try {
     const identity = await gateway.verifyUser();
-    const endpoint =
-      target === "formal_review"
-        ? `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`
-        : `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`;
+    const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
     const records = await publicationRecords(gateway, endpoint);
-    const matches =
-      target === "formal_review"
-        ? matchingFormalReview(records, marker, body, identity.login, verdict, pr.headSha)
-        : matchingPullRequestComment(records, marker, body, identity.login);
+    const matches = records.some((record) =>
+      matchingReview(record, target, marker, body, identity.login, verdict, pr.headSha),
+    );
     return matches ? { kind: "MATCH", publication: { verdict, body, publication: target } } : { kind: "NOT_OBSERVED" };
   } catch (error) {
     return { kind: "INCONCLUSIVE", error };
@@ -174,28 +182,8 @@ export async function publishVerdict(
   if (target !== "formal_review" && target !== "pr_comment") {
     throw new PublicationFailure("preflight", "Mutation target verifier returned an invalid target");
   }
-  if (target === "pr_comment") {
-    if (!allowCommentTarget) throw new PublicationFailure("preflight", "Pull request comment target is not authorized");
-    try {
-      beforePost(target);
-    } catch (error) {
-      throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
-    }
-    try {
-      await gateway.run([
-        "api",
-        `repos/${repositorySlug(pr)}/issues/${pr.number}/comments`,
-        "--method",
-        "POST",
-        "--raw-field",
-        `body=${body}`,
-      ]);
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") throw error;
-      throw new PublicationFailure("post", error instanceof Error ? error.message : String(error), { cause: error });
-    }
-    return { verdict, body, publication: "pr_comment" };
-  }
+  if (target === "pr_comment" && !allowCommentTarget)
+    throw new PublicationFailure("preflight", "Pull request comment target is not authorized");
   try {
     beforePost(target);
   } catch (error) {
@@ -208,7 +196,7 @@ export async function publishVerdict(
       "--method",
       "POST",
       "--raw-field",
-      `event=${verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
+      `event=${target === "pr_comment" ? "COMMENT" : verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
       "--raw-field",
       `body=${body}`,
       "--raw-field",
@@ -218,5 +206,5 @@ export async function publishVerdict(
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new PublicationFailure("post", error instanceof Error ? error.message : String(error), { cause: error });
   }
-  return { verdict, body, publication: "formal_review" };
+  return { verdict, body, publication: target };
 }
