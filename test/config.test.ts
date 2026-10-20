@@ -252,23 +252,31 @@ test("production command runner cancels locked continuous streams without hangin
 test("production command runner completes SIGKILL escalation after its leader exits", async () => {
   const directory = await mkdtemp(join(tmpdir(), "parang-command-"));
   const pidFile = join(directory, "descendant.pid");
+  const controller = new AbortController();
   let descendantPid: number | undefined;
+  let drained: Promise<unknown> | undefined;
   try {
-    await expect(
-      bunCommandRunner({
-        command: "bun",
-        args: [
-          "-e",
-          "const child = Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1_000)\"]); await Bun.write(process.env.PID_FILE!, String(child.pid)); setInterval(() => {}, 1_000)",
-        ],
-        env: { ...process.env, PID_FILE: pidFile },
-        timeoutMs: 100,
-      }),
-    ).rejects.toMatchObject({ kind: "timeout" });
+    const running = bunCommandRunner({
+      command: "bun",
+      args: [
+        "-e",
+        "Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); await Bun.write(process.env.PID_FILE!, String(process.pid)); setInterval(() => {}, 1_000)\"]); setInterval(() => {}, 1_000)",
+      ],
+      env: { ...process.env, PID_FILE: pidFile },
+      signal: controller.signal,
+      timeoutMs: 5_000,
+    });
+    drained = running.catch(() => undefined);
+    const readyDeadline = Date.now() + 3_000;
+    while (!(await Bun.file(pidFile).exists()) && Date.now() < readyDeadline) await Bun.sleep(10);
     descendantPid = Number(await readFile(pidFile, "utf8"));
+    controller.abort(new DOMException("ready descendant escalation", "AbortError"));
+    await expect(running).rejects.toMatchObject({ name: "AbortError", message: "ready descendant escalation" });
     const status = await readFile(`/proc/${descendantPid}/stat`, "utf8").catch(() => "");
     expect(["", "Z"]).toContain(status === "" ? "" : (status.split(" ")[2] ?? ""));
   } finally {
+    controller.abort();
+    await drained;
     if (descendantPid !== undefined) {
       try {
         process.kill(descendantPid, "SIGKILL");
