@@ -241,6 +241,134 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
   }
 });
 
+test("scheduler retires superseded prefence native work without bypassing custody drain", async () => {
+  const database = new ParangDatabase(":memory:");
+  let custodyStatus: ReturnType<typeof spyOn> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, repository, "2026-09-03T00:00:00.000Z", false);
+    let blocked = true;
+    let active: ReviewJob;
+    let oldCustody: Parameters<typeof repositories.controllerWorktrees.reserve>[0] | undefined;
+    let executionId: string | undefined;
+    let launches = 0;
+    let publicationObservations = 0;
+    const bodies: string[] = [];
+    const initial = repositories.nativeTreeCustodyStatusV2();
+    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => ({
+      ...initial,
+      stranded: blocked ? 1 : 0,
+    }));
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => {
+            if (blocked && launches > 0 && ++publicationObservations > 1)
+              throw new Error("temporary reviewer observation failure");
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (args: readonly string[]) => {
+            const body = args.find((arg) => arg.startsWith("body="));
+            if (!body) throw new Error("expected review POST body");
+            bodies.push(body.slice(5));
+            return { exitCode: 0, stdout: "{}", stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => {
+          if (!oldCustody) {
+            if (!active.evidenceEpoch) throw new Error("expected admitted custody epoch");
+            oldCustody = {
+              workspaceRoot: "/reviews",
+              checkoutName: "old-prefence-checkout",
+              jobId: active.id,
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha,
+              baseSha,
+              markerDigest: "1".repeat(64),
+              claimToken: active.claimToken!,
+              evidenceEpoch: active.evidenceEpoch,
+            };
+            repositories.controllerWorktrees.reserve(oldCustody);
+            executionId = repositories.controllerWorktrees.beginExecution(oldCustody);
+          }
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => ({
+          stdout: analysisOutput({ summary: `Synthesis ${++launches}` }),
+          stderr: "",
+        }),
+      },
+    });
+    const execute = (claimed: ReviewJob) => {
+      active = claimed;
+      return runtime.executeReview(claimed);
+    };
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    const oldIntent = database.sqlite.query("SELECT * FROM review_publication_intents").get() as Record<
+      string,
+      unknown
+    >;
+    const oldAction = database.sqlite.query("SELECT * FROM action_reservations").get() as Record<string, unknown>;
+    expect(oldAction.state).toBe("DEFERRED");
+    expect(bodies).toHaveLength(0);
+    expect(repositories.controllerWorktrees.claimTerminalCleanup("/reviews", oldCustody!.checkoutName)).toBeUndefined();
+    const next = admitNativeJob(repositories, repository, "2026-09-04T00:00:00.000Z", false);
+    expect(next.id).toBe(job.id);
+    expect(next.evidenceEpoch).not.toBe(oldIntent.evidence_epoch);
+    blocked = false;
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    expect(launches).toBe(2);
+    expect(bodies).toHaveLength(1);
+    const retiredIntent = database.sqlite
+      .query("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(oldIntent.id as string) as Record<string, unknown>;
+    const retiredAction = database.sqlite
+      .query("SELECT * FROM action_reservations WHERE id = ?")
+      .get(oldAction.id as string) as Record<string, unknown>;
+    expect(retiredIntent).toMatchObject({
+      ...oldIntent,
+      state: "RELEASED",
+      released_at: expect.any(String),
+      updated_at: expect.any(String),
+      retry_not_before: null,
+      last_error: "superseded_evidence_epoch",
+    });
+    expect(retiredAction).toMatchObject({
+      ...oldAction,
+      state: "RELEASED",
+      released_at: expect.any(String),
+      updated_at: expect.any(String),
+      last_error: "superseded_evidence_epoch",
+    });
+    expect(bodies[0]).not.toBe(oldIntent.body);
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+    });
+    // Retirement only removes the publication barrier. An unsettled launcher
+    // still prevents reclamation until its ordinary no-launch receipt arrives.
+    expect(repositories.controllerWorktrees.claimTerminalCleanup("/reviews", oldCustody!.checkoutName)).toBeUndefined();
+    expect(repositories.controllerWorktrees.recordExecutionNotStarted(oldCustody!, executionId!)).toBeTrue();
+    expect(repositories.controllerWorktrees.claimTerminalCleanup("/reviews", oldCustody!.checkoutName)).toBeDefined();
+  } finally {
+    custodyStatus?.mockRestore();
+    database.close();
+  }
+});
+
 function executionConfigText(preset: string): string {
   const { reviewConfigId: _reviewConfigId, policyDigest: _policyDigest, ...savedRepository } = repository;
   return JSON.stringify({ providers: { github: {} }, repositories: [savedRepository], gjc: { preset } });
@@ -1799,8 +1927,8 @@ test("supervised immutable range transport accepts late citations in large blobs
     const revision = await runGit(["rev-parse", "HEAD"], root);
     // A dirty checkout must have no effect on the immutable evidence reader.
     await writeFile(join(root, "large.ts"), "invented checkout content");
-    const read = (args: readonly string[]) =>
-      runner({
+    const read = (args: readonly string[]) => {
+      return runner({
         command: process.execPath,
         args: [helper, ...args],
         cwd: root,
@@ -1816,6 +1944,7 @@ test("supervised immutable range transport accepts late citations in large blobs
         truncateOutput: false,
         timeoutMs: 30_000,
       });
+    };
     const readRange = async (sha: string, path: string, start: number, end: number) => {
       const result = await read([sha, path, String(start), String(end)]);
       if (result.exitCode !== 0 || result.stdoutBytes === undefined) throw new Error("Immutable range unavailable");

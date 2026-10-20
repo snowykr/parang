@@ -22,3 +22,5 @@ setInterval(() => {
     self.postMessage({ pid, result, status: status[0] });
   }
 }, 10);
+
+self.postMessage({ ready: true });

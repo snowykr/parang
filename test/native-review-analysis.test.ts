@@ -6,6 +6,7 @@ import {
   renderNativeReview,
   validateNativeReviewEvidence,
 } from "../src/review/analysis.js";
+import { renderFormalReview } from "../src/review/renderer.js";
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -207,4 +208,118 @@ test("renderer independently bounds the complete body even for oversized host ar
     limitations: Array.from({ length: 25 }, (_, index) => `${index}${"界".repeat(500)}`),
   };
   expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, [])).toThrow("byte budget");
+});
+
+test("retains a late-sorting blocker before truncating same-severity nonblocking findings", () => {
+  const value = fixture();
+  const path = `src/${"z".repeat(500)}.ts`;
+  const action = `${"a".repeat(470)} Restore ownership before updating.`;
+  value.findings = [
+    ...Array.from({ length: 24 }, (_, index) => ({
+      ...finding(),
+      blocking: false,
+      title: `Nonblocking ${index.toString().padStart(2, "0")}`,
+      explanation: "<".repeat(1_500),
+      evidence: { ...finding().evidence, path: `src/a${index.toString().padStart(2, "0")}.ts` },
+    })),
+    {
+      ...finding(),
+      title: "Z blocking correction",
+      explanation: `${"x".repeat(2_000 - marker.length)}${marker}`,
+      action,
+      evidence: { ...finding().evidence, path },
+    },
+  ];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const analysis = parse(value);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, []);
+  expect(body).toContain("**CHANGES_REQUESTED**");
+  expect(body).toContain("1. **[P2] Z blocking correction.**");
+  expect(body).toContain(`head:${path}:2-2`);
+  expect(body).toContain(`Action: ${action}`);
+  expect(body).toContain("&lt;!-- parang:pub.v2:");
+  expect(body.match(/<!-- parang:/g)).toHaveLength(1);
+  expect(body).toEndWith(marker);
+  const renderedCount = body.match(/\*\*\[P2\]/g)!.length;
+  expect(renderedCount).toBeLessThan(analysis.findings.length);
+  expect(body).toContain(
+    `_${analysis.findings.length - renderedCount} additional lower-priority findings were omitted`,
+  );
+  expect(body.indexOf("Nonblocking 00")).toBeLessThan(body.indexOf("Nonblocking 01"));
+  expect(body).toBe(
+    renderNativeReview({ ...analysis, findings: [...analysis.findings].reverse() }, sha256Hex("evidence"), marker, []),
+  );
+});
+
+test("fails closed when schema-valid blockers exceed the findings budget after neutralization", () => {
+  const value = fixture();
+  value.findings = Array.from({ length: 10 }, (_, index) => ({
+    ...finding(),
+    title: `Blocking correction ${index}`,
+    explanation: "&".repeat(2_000),
+  }));
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const analysis = parse(value);
+  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, [])).toThrow(
+    "Blocking findings exceed the review findings byte budget",
+  );
+});
+
+test("orders findings by disposition then canonical severity, target, title, and identity", () => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false, severity: "P0", title: "Nonblocking P0" },
+    { ...finding(), severity: "P3", title: "Blocking P3" },
+    { ...finding(), severity: "P2", title: "Blocking Z" },
+    { ...finding(), severity: "P2", title: "Blocking A" },
+    { ...finding(), severity: "P2", title: "Blocking earlier path", evidence: { ...finding().evidence, path: "a.ts" } },
+    { ...finding(), blocking: false, severity: "P1", title: "Nonblocking P1" },
+  ];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const analysis = parse(value);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, []);
+  const expected = [
+    ["P2", "Blocking earlier path"],
+    ["P2", "Blocking A"],
+    ["P2", "Blocking Z"],
+    ["P3", "Blocking P3"],
+    ["P0", "Nonblocking P0"],
+    ["P1", "Nonblocking P1"],
+  ];
+  for (const [index, [severity, title]] of expected.entries()) {
+    expect(body).toContain(`${index + 1}. **[${severity}] ${title}.**`);
+  }
+  expect(body).toBe(
+    renderNativeReview({ ...analysis, findings: [...analysis.findings].reverse() }, sha256Hex("evidence"), marker, []),
+  );
+});
+
+test("shared renderer fails closed for oversized findings without disposition metadata", () => {
+  expect(() =>
+    renderFormalReview({
+      verdict: "CHANGES_REQUESTED",
+      summary: "A correction is required.",
+      findings: [
+        {
+          findingId: "accepted-finding",
+          severity: "P2",
+          targetId: "src/handler.ts:2",
+          title: "Missing guard",
+          explanation: "x".repeat(48_000),
+          action: "Validate ownership before changing state.",
+        },
+      ],
+      verification: [],
+      limitations: [],
+      axisCoverage: { A1: "Reviewed", A2: "Reviewed", A3: "Reviewed", A4: "Reviewed", A5: "Reviewed" },
+      axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+      reviewedHeadSha: head,
+      baseSha: base,
+      evidenceDigest: sha256Hex("evidence"),
+      marker,
+    }),
+  ).toThrow("Blocking findings exceed the review findings byte budget");
 });

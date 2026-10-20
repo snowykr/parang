@@ -11,7 +11,10 @@ export interface FormalReviewHostSnapshot {
 export type ReviewDisplayFinding = Pick<
   FinalFindingV1,
   "findingId" | "severity" | "targetId" | "title" | "explanation" | "action"
->;
+> & {
+  /** Findings without disposition metadata are conservatively treated as blocking. */
+  readonly blocking?: boolean;
+};
 
 export interface CiFailureRenderInput {
   readonly reviewedHeadSha: string;
@@ -88,8 +91,10 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };
   const severityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
+  const isBlocking = (finding: ReviewDisplayFinding) => finding.blocking !== false;
   const orderedFindings = [...input.findings].sort(
     (left, right) =>
+      Number(isBlocking(right)) - Number(isBlocking(left)) ||
       severityOrder[left.severity] - severityOrder[right.severity] ||
       left.targetId.localeCompare(right.targetId) ||
       left.title.localeCompare(right.title) ||
@@ -99,8 +104,11 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
   let findingsBytes = 0;
   for (const finding of orderedFindings) {
     const rendered = renderFinding(finding, findings.length + 1, clean);
-    const bytes = Buffer.byteLength(rendered, "utf8");
-    if (findingsBytes + bytes > 48_000) break;
+    const bytes = Buffer.byteLength(rendered, "utf8") + (findings.length ? 1 : 0);
+    if (findingsBytes + bytes > 48_000) {
+      if (isBlocking(finding)) throw new TypeError("Blocking findings exceed the review findings byte budget");
+      break;
+    }
     findings.push(rendered);
     findingsBytes += bytes;
   }
@@ -187,11 +195,12 @@ function renderFinding(
   index: number,
   clean: (value: string, limit?: number) => string,
 ): string {
-  const title = clean(finding.title, 256).replace(/[.\s]+$/, "") || "Finding";
-  const detail = clean(`${finding.explanation} Action: ${finding.action}`, 2_500)
+  const blocking = finding.blocking !== false;
+  const title = clean(finding.title, blocking ? Number.POSITIVE_INFINITY : 256).replace(/[.\s]+$/, "") || "Finding";
+  const detail = clean(`${finding.explanation} Action: ${finding.action}`, blocking ? Number.POSITIVE_INFINITY : 2_500)
     .replace(/\\`/g, "`")
     .replace(/```/g, "\\`\\`\\`");
-  return `${index}. **[${finding.severity}] ${title}.**  \n   **Reference:** \`${clean(finding.targetId, 512)}\`  \n   ${detail}`;
+  return `${index}. **[${finding.severity}] ${title}.**  \n   **Reference:** \`${clean(finding.targetId, blocking ? Number.POSITIVE_INFINITY : 512)}\`  \n   ${detail}`;
 }
 
 function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
@@ -217,6 +226,7 @@ export function renderCiFailureReview(input: CiFailureRenderInput): string {
       originRawFindingIds: [],
       targetId: check.name,
       action: "Restore required CI to passing.",
+      blocking: true,
       severity: "P1" as const,
       title: `Required check ${check.name} reported ${check.state} (${check.bucket})`,
       explanation: check.link === undefined ? "Required CI did not pass." : check.link,

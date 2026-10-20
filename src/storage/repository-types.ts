@@ -180,6 +180,11 @@ export class PublicationIdentityConflictError extends Error {
 
 /** Minimal durable storage boundary required by the v2 publication worker. */
 export interface PublicationStoreV2 {
+  retireSupersededNativePublicationsV2(input: {
+    readonly jobId: string;
+    readonly jobEpoch: string;
+    readonly jobClaimToken: string;
+  }): number;
   readSealedNativePublicationV2(
     input: Omit<PublicationIntentV2Identity, "verdict"> & {
       readonly jobId: string;

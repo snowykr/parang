@@ -992,6 +992,11 @@ async function createProductionRoleRuntime(
         projectionDigest: descriptionIdentity.projectionDigest,
         descriptionSnapshotKey: descriptionIdentity.snapshotKey,
       };
+      options.repositories.retireSupersededNativePublicationsV2({
+        jobId: job.id,
+        jobEpoch: job.evidenceEpoch,
+        jobClaimToken: job.claimToken,
+      });
       const sealed = options.repositories.readSealedNativePublicationV2({
         ...identityBase,
         jobId: job.id,

@@ -1646,6 +1646,63 @@ export class Repositories extends RepositoryWork {
     });
   }
 
+  retireSupersededNativePublicationsV2(input: {
+    readonly jobId: string;
+    readonly jobEpoch: string;
+    readonly jobClaimToken: string;
+  }): number {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      // Epoch admission invalidates the old run before this boundary. Never infer
+      // supersession from age, or from a different job's otherwise similar payload.
+      const superseded = this.database.sqlite
+        .query<
+          { intent_id: string; action_id: string },
+          [string, string, string, string]
+        >(`SELECT i.id AS intent_id, a.id AS action_id
+        FROM review_jobs j JOIN repositories r ON r.id = j.repository_id
+        JOIN review_runs current ON current.id = j.claim_token AND current.job_id = j.id
+          AND current.evidence_epoch = j.evidence_epoch AND current.state = 'RUNNING'
+        JOIN action_reservations a ON a.owner_job_id = j.id
+        JOIN review_publication_intents i ON i.id = a.publication_intent_id
+        JOIN review_runs old ON old.id = a.owner_claim_token AND old.job_id = j.id
+          AND old.evidence_epoch = a.owner_job_epoch
+        WHERE j.id = ? AND j.evidence_epoch = ? AND j.claim_token = ?
+          AND j.state = 'RUNNING' AND j.lease_expires_at > ? AND r.enabled = 1
+          AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
+          AND (r.policy_digest IS NULL OR r.policy_digest = j.policy_digest)
+          AND old.state IN ('FAILED','CANCELLED','COMPLETED') AND old.id <> j.claim_token
+          AND a.owner_job_epoch <> j.evidence_epoch AND a.owner_job_epoch = i.evidence_epoch
+          AND i.repository_id = j.repository_id AND i.pull_request_number = j.pull_request_number
+          AND i.head_sha = j.head_sha AND i.base_sha = j.base_sha
+          AND a.repository_id = i.repository_id AND a.pull_request_number = i.pull_request_number
+          AND a.head_sha = i.head_sha AND a.identity_digest = i.identity_digest AND a.action_key = i.action_key
+          AND i.identity_version = 2 AND i.channel = 'review' AND i.source_tree_id IS NULL
+          AND length(i.source_snapshot_digest) = 64 AND i.source_snapshot_digest NOT GLOB '*[^0-9a-f]*'
+          AND length(i.accepted_synthesis_digest) = 64 AND i.accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*'
+          AND NOT EXISTS (SELECT 1 FROM review_publication_source_provenance_v1 p WHERE p.publication_intent_id = i.id)
+          AND NOT EXISTS (SELECT 1 FROM review_independent_publication_provenance_v1 p WHERE p.publication_intent_id = i.id)
+          AND i.state IN ('PENDING','DEFERRED','ACTIVE') AND a.state IN ('PENDING','DEFERRED','RESERVED')
+          AND a.publication_protocol IS NULL AND a.publication_target IS NULL
+          AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL`)
+        .all(input.jobId, input.jobEpoch, input.jobClaimToken, timestamp);
+      for (const row of superseded) {
+        const reason = "superseded_evidence_epoch";
+        const action = this.database.sqlite
+          .query(`UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ?,
+            claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ?`)
+          .run(timestamp, timestamp, reason, row.action_id);
+        const intent = this.database.sqlite
+          .query(`UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ?,
+            retry_not_before = NULL, last_error = ? WHERE id = ?`)
+          .run(timestamp, timestamp, reason, row.intent_id);
+        if (action.changes !== 1 || intent.changes !== 1)
+          throw new Error("superseded native publication retirement conflict");
+      }
+      return superseded.length;
+    });
+  }
+
   readSealedNativePublicationV2(
     input: Omit<PublicationIntentV2Identity, "verdict"> & {
       readonly jobId: string;

@@ -319,6 +319,9 @@ and canonical host renderer. Model output never supplies publication commands, I
 markers or a final body. The host validates exact source citations, binds the accepted
 analysis digest to the active job claim, persists the immutable body/digest and one
 v2 marker, revalidates authorization, then fences the deterministic native review POST.
+Blocking corrections take precedence within the shared renderer budget and are
+never silently omitted. Rendering fails closed if all blocking findings cannot
+fit; any truncation notice accounts only for omitted non-blocking findings.
 Citation validation streams the admitted immutable Git blob and returns only the
 cited line range, rather than imposing a 1 MiB limit on the entire source file.
 The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
@@ -348,10 +351,20 @@ instead of rerunning GJC or rendering refreshed non-gating context into the old
 identity. Fresh authenticated head, request, policy, description and CI authority
 checks still precede the transfer and POST fence. New semantic epochs cannot reuse
 the earlier payload, and fenced actions remain reconciliation-only.
+Current epoch authority transactionally retires exact superseded, unfenced native
+intents/actions so stale deferrals cannot pin workspaces indefinitely. This never
+retires a possibly posted action or bypasses ordinary process-drain and worktree
+ownership checks.
+Transient target-observation failures keep unfenced publication retryable; a
+transport error is not evidence that head or authorization changed. Any failure
+after the POST fence remains ambiguous and reconciliation-only.
 
 The supervised analysis subprocess uses the supported GJC embedding API with an
 in-memory session and a critic-only spawn allowlist. Its parent shell accepts only
-approved git inspection prefixes, with no shell chaining/substitution or arbitrary
+approved git inspection prefixes. Supervised exit observation waits for an explicit
+native wait-worker readiness acknowledgment; a failed worker generation rejects
+its queued observations and cannot certify process drainage. The parent permits
+no shell chaining/substitution or arbitrary
 gh/curl commands; host-observed GitHub metadata supplies read-only context. No GitHub
 credential is injected into the model process. The host installs the bounded critic
 role before launch and removes only its own file after drain. Coordinator extension

@@ -185,6 +185,7 @@ export function renderNativeReview(
     findings: analysis.findings.map((finding) => ({
       findingId: sha256Hex(canonicalizeJson(finding as unknown as JsonValue)),
       severity: finding.severity,
+      blocking: finding.blocking,
       title: finding.title,
       targetId: `${finding.evidence.revision}:${finding.evidence.path}:${finding.evidence.startLine}-${finding.evidence.endLine}`,
       explanation: `${finding.explanation}${finding.blocking ? "" : " (Non-blocking.)"}`,

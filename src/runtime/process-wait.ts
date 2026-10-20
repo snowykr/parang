@@ -10,28 +10,62 @@ type PendingWait = {
   readonly observedExitCode: () => number | null;
 };
 
-let waiter: Worker | undefined;
-const pending = new Map<number, PendingWait>();
+type Waiter = {
+  readonly worker: Worker;
+  readonly pending: Map<number, PendingWait>;
+  ready: boolean;
+};
 
-function processWaiter(): Worker {
+let waiter: Waiter | undefined;
+
+function failWaiter(created: Waiter, error: unknown): void {
+  if (waiter !== created) return;
+  waiter = undefined;
+  for (const waiting of created.pending.values()) waiting.reject(error);
+  created.pending.clear();
+  created.worker.terminate();
+}
+
+function postWait(created: Waiter, pid: number): void {
+  try {
+    created.worker.postMessage(pid);
+  } catch (error) {
+    failWaiter(created, error);
+  }
+}
+
+function processWaiter(): Waiter {
   if (waiter !== undefined) return waiter;
-  const created = new Worker(new URL("./process-wait-worker.ts", import.meta.url).href);
-  created.onmessage = (event: MessageEvent<WaitResult>) => {
-    const waiting = pending.get(event.data.pid);
+  const created: Waiter = {
+    worker: new Worker(new URL("./process-wait-worker.ts", import.meta.url).href),
+    pending: new Map(),
+    ready: false,
+  };
+  waiter = created;
+  created.worker.onmessage = (event: MessageEvent<WaitResult | { readonly ready: true }>) => {
+    if (waiter !== created) return;
+    if ("ready" in event.data) {
+      if (created.ready) return;
+      created.ready = true;
+      for (const pid of created.pending.keys()) {
+        postWait(created, pid);
+        if (waiter !== created) break;
+      }
+      return;
+    }
+    const waiting = created.pending.get(event.data.pid);
     if (waiting === undefined) return;
-    pending.delete(event.data.pid);
+    created.pending.delete(event.data.pid);
     waiting.resolve(
       event.data.result === event.data.pid ? exitCode(event.data.status) : (waiting.observedExitCode() ?? -1),
     );
   };
-  created.onerror = (event) => {
-    const error = event.error ?? new Error(event.message);
-    for (const waiting of pending.values()) waiting.reject(error);
-    pending.clear();
-    waiter = undefined;
-    created.terminate();
+  created.worker.onerror = (event) => {
+    failWaiter(created, event.error ?? new Error(event.message));
   };
-  waiter = created;
+  created.worker.onmessageerror = () => {
+    failWaiter(created, new Error("child process waiter message could not be deserialized"));
+  };
   return created;
 }
 
@@ -43,11 +77,12 @@ export async function waitForChildProcess(
 ): Promise<number> {
   if (process.platform !== "linux") return fallback();
   return await new Promise<number>((resolve, reject) => {
-    if (pending.has(pid)) {
+    const created = processWaiter();
+    if (created.pending.has(pid)) {
       reject(new Error(`child process ${pid} is already being waited`));
       return;
     }
-    pending.set(pid, { resolve, reject, observedExitCode });
-    processWaiter().postMessage(pid);
+    created.pending.set(pid, { resolve, reject, observedExitCode });
+    if (created.ready) postWait(created, pid);
   }).catch((error) => observedExitCode() ?? Promise.reject(error));
 }

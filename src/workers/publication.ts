@@ -168,7 +168,8 @@ async function staleCode(
 function preflightStaleCode(
   error: unknown,
 ): Extract<PublicationOutcome, { readonly kind: "stale" }>["code"] | undefined {
-  if (!(error instanceof PublicationFailure) || error.phase !== "preflight") return undefined;
+  if (!(error instanceof PublicationFailure) || error.phase !== "preflight" || transientFailure(error))
+    return undefined;
   const message = error.message;
   if (/self-review issue comments cannot be bound/i.test(message)) return "self_review_unpublishable";
   if (/description changed/i.test(message)) return "description_changed";
