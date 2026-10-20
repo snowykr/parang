@@ -611,7 +611,7 @@ test("v86 upgrades existing provenance triggers and retains both tree ledgers", 
   }
 });
 
-test("v86 retains historical pr_comment fences as unprovable and never relabels or confirms them", () => {
+test("v86 preserves proved formal fences while unknown endpoints and unproved fences remain fail-closed", () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-publication-protocol-"));
   const path = join(directory, "retained.sqlite");
   const sqlite = new Database(path);
@@ -620,10 +620,13 @@ test("v86 retains historical pr_comment fences as unprovable and never relabels 
     sqlite.exec(
       "PRAGMA foreign_keys = ON; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
     );
+    sqlite.exec("BEGIN");
     for (const migration of migrations.filter((entry) => entry.version <= 85)) {
-      if (migration.version === 72) sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
+      if (migration.version === 72)
+        sqlite.exec("COMMIT; PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; BEGIN");
       sqlite.exec(migration.sql);
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON");
+      if (migration.version === 72)
+        sqlite.exec("COMMIT; PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON; BEGIN");
       sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, requestEpoch);
     }
     sqlite
@@ -632,8 +635,11 @@ test("v86 retains historical pr_comment fences as unprovable and never relabels 
       VALUES (?, 'github', ?, ?, ?, 'main', ?, ?)`)
       .run(repository.id, repository.externalId, repository.owner, repository.name, requestEpoch, requestEpoch);
     const states = ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const;
-    for (const [index, state] of states.entries()) {
-      const digest = sha256Hex(state);
+    const rows = (["comment", "formal", "unproved-formal"] as const).flatMap((kind) =>
+      states.map((state) => ({ id: `${kind}-${state}`, kind, state })),
+    );
+    for (const [index, { id, kind, state }] of rows.entries()) {
+      const digest = sha256Hex(id);
       const actionKey = `pub.v2:ci_failure:APPROVED:${digest}`;
       sqlite
         .query(`INSERT INTO review_publication_intents
@@ -642,7 +648,7 @@ test("v86 retains historical pr_comment fences as unprovable and never relabels 
          description_snapshot_key, action_key, marker, body, body_digest, state, created_at, updated_at)
         VALUES (?, 2, ?, 'ci_failure', ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
-          state,
+          id,
           digest,
           repository.id,
           index + 1,
@@ -656,7 +662,7 @@ test("v86 retains historical pr_comment fences as unprovable and never relabels 
           "retained",
           actionKey,
           `<!-- parang:pub.v2:${digest} -->`,
-          "retained issue comment",
+          "retained publication",
           digest,
           state === "CONFIRMED" || state === "ABSENT" ? state : "ACTIVE",
           requestEpoch,
@@ -666,56 +672,126 @@ test("v86 retains historical pr_comment fences as unprovable and never relabels 
         .query(`INSERT INTO action_reservations
         (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key,
          state, publication_target, post_fenced_at, reconciliation_lease_expires_at, detail_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pr_comment', ?, ?, ?, ?, ?)`)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
-          state,
-          state,
+          id,
+          id,
           digest,
           repository.id,
           index + 1,
           headSha,
           actionKey,
           state,
+          kind === "comment" ? "pr_comment" : "formal_review",
+          kind === "unproved-formal" ? null : requestEpoch,
           requestEpoch,
-          requestEpoch,
-          canonicalizeJson(state === "POST_FENCED" ? {} : { absenceObservedAt: requestEpoch }),
+          canonicalizeJson({ postFencedAt: requestEpoch }),
           requestEpoch,
           requestEpoch,
         );
     }
+    sqlite.exec("COMMIT");
     sqlite.close();
     database = new ParangDatabase(path);
     const repositories = new Repositories(database);
-    for (const state of states) {
+    for (const { id, kind, state } of rows) {
       expect(
-        database.sqlite.query("SELECT publication_protocol FROM action_reservations WHERE id = ?").get(state),
-      ).toEqual({ publication_protocol: null });
+        database.sqlite
+          .query(
+            "SELECT publication_protocol, state, publication_target, post_fenced_at FROM action_reservations WHERE id = ?",
+          )
+          .get(id),
+      ).toEqual({
+        publication_protocol: kind === "formal" ? "github_review_v1" : null,
+        state,
+        publication_target: kind === "comment" ? "pr_comment" : "formal_review",
+        post_fenced_at: kind === "unproved-formal" ? null : requestEpoch,
+      });
       expect(() =>
         database!.sqlite
-          .query("UPDATE action_reservations SET publication_protocol = 'github_review_v1' WHERE id = ?")
-          .run(state),
+          .query("UPDATE action_reservations SET publication_protocol = ? WHERE id = ?")
+          .run(kind === "formal" ? null : "github_review_v1", id),
       ).toThrow("publication protocol");
-      if (state !== "CONFIRMED" && state !== "ABSENT") {
+      if (kind === "comment") {
         expect(() =>
-          database!.sqlite.query("UPDATE action_reservations SET state = 'CONFIRMED' WHERE id = ?").run(state),
+          database!.sqlite
+            .query("UPDATE action_reservations SET publication_target = 'formal_review' WHERE id = ?")
+            .run(id),
+        ).toThrow("publication action is monotonic");
+      }
+      if (kind !== "formal" && state !== "CONFIRMED" && state !== "ABSENT") {
+        expect(() =>
+          database!.sqlite.query("UPDATE action_reservations SET state = 'CONFIRMED' WHERE id = ?").run(id),
         ).toThrow("publication protocol");
         expect(() =>
-          database!.sqlite.query("UPDATE action_reservations SET state = 'ABSENT' WHERE id = ?").run(state),
+          database!.sqlite.query("UPDATE action_reservations SET state = 'ABSENT' WHERE id = ?").run(id),
         ).toThrow("publication protocol");
       }
+      expect(repositories.reservePublicationIntentV2(id, id)).toBeNull();
     }
     expect(
       repositories.confirmPublicationPostV2({
-        actionId: "POST_FENCED",
-        intentId: "POST_FENCED",
-        identityDigest: sha256Hex("POST_FENCED"),
+        actionId: "comment-POST_FENCED",
+        intentId: "comment-POST_FENCED",
+        identityDigest: sha256Hex("comment-POST_FENCED"),
         publicationTarget: "pr_comment",
       }),
     ).toBeFalse();
-    expect(repositories.markPublicationPostAmbiguousV2("POST_FENCED", "POST_FENCED", "pr_comment")).toBeTrue();
-    const work = repositories.claimPublicationReconciliationWork(10);
-    expect(work).toHaveLength(3);
+    for (const { id, kind } of rows.filter((row) => row.state === "POST_FENCED")) {
+      expect(
+        repositories.markPublicationPostAmbiguousV2(id, id, kind === "comment" ? "pr_comment" : "formal_review"),
+      ).toBeTrue();
+    }
+    const work = repositories.claimPublicationReconciliationWork(20);
+    expect(work).toHaveLength(9);
     for (const item of work) {
+      if (item.actionId.startsWith("formal-")) {
+        expect(item.publicationProtocol).toBe("github_review_v1");
+        expect(
+          repositories.applyPublicationReconciliationObservation({
+            ...item,
+            reconciliationToken: "stale-token",
+            observation: "MATCH",
+          }),
+        ).toBe("conflict");
+        if (item.actionId === "formal-AMBIGUOUS") {
+          expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "NOT_OBSERVED" })).toBe(
+            "inconclusive",
+          );
+          database.sqlite
+            .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+            .run(requestEpoch, item.actionId);
+          const second = repositories
+            .claimPublicationReconciliationWork(1)
+            .find((row) => row.actionId === item.actionId);
+          if (!second) throw new Error("expected second formal absence observation");
+          expect(second.reconciliationToken).not.toBe(item.reconciliationToken);
+          expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "NOT_OBSERVED" })).toBe(
+            "conflict",
+          );
+          expect(
+            repositories.applyPublicationReconciliationObservation({ ...second, observation: "NOT_OBSERVED" }),
+          ).toBe("absent");
+        } else {
+          expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "MATCH" })).toBe(
+            "confirmed",
+          );
+        }
+        expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "MATCH" })).toBe(
+          "conflict",
+        );
+        const terminalState = item.actionId === "formal-AMBIGUOUS" ? "ABSENT" : "CONFIRMED";
+        expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(item.actionId)).toEqual({
+          state: terminalState,
+        });
+        expect(
+          database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(item.intentId),
+        ).toEqual({
+          state: terminalState,
+        });
+        expect(repositories.reservePublicationIntentV2(item.intentId, item.actionId)).toBeNull();
+        continue;
+      }
       expect(item.publicationProtocol).toBeUndefined();
       for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
         expect(repositories.applyPublicationReconciliationObservation({ ...item, observation })).toBe("conflict");

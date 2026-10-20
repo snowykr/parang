@@ -1,5 +1,3 @@
-import { spawn } from "node:child_process";
-
 const MAX_RANGE_BYTES = 1_048_576;
 
 /** Host-only transport. Git inherits the supervisor's process group, never a detached group. */
@@ -25,17 +23,16 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
   )
     throw new TypeError("Invalid immutable evidence range arguments");
 
-  const child = spawn("git", ["show", `${revision}:${path}`], { stdio: ["ignore", "pipe", "ignore"] });
-  let spawnError: Error | undefined;
-  child.on("error", (error) => {
-    spawnError = error;
+  const child = Bun.spawn(["git", "show", `${revision}:${path}`], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
   });
-  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  const reader = child.stdout.getReader();
   let aborted = false;
   const abort = () => {
     aborted = true;
     child.kill("SIGKILL");
-    child.stdout.destroy();
   };
   process.once("SIGTERM", abort);
   process.once("SIGINT", abort);
@@ -48,6 +45,8 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
   let stoppedEarly = false;
   let reachedEof = false;
   let code: number | null = null;
+  let stoppedByHost = false;
+  let cleanupError: unknown;
   const retain = (bytes: Buffer) => {
     size += bytes.byteLength;
     if (size > MAX_RANGE_BYTES) throw new RangeError("Immutable evidence selected range exceeds byte budget");
@@ -56,8 +55,13 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
   try {
     // Scan raw bytes: skipped lines (even enormous ones) are never accumulated.
     // Decode only the assembled selection so UTF-8 split across chunks stays intact.
-    for await (const value of child.stdout) {
-      const chunk = value as Buffer;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reachedEof = true;
+        break;
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       let offset = 0;
       while (offset < chunk.length) {
         const newline = chunk.indexOf(10, offset);
@@ -79,22 +83,29 @@ async function readEvidenceRange(args: readonly string[]): Promise<string> {
         break;
       }
     }
-    reachedEof = !stoppedEarly;
     // A terminal newline does not invent an additional empty source line.
     if (!complete) complete = line === end && hasBytes;
   } finally {
-    // Breaking the iterator closes its pipe. Kill and await git as well, rather
-    // than leaving a blocked writer behind; the outer subreaper still owns and
-    // drains all descendants on cancellation/crash before releasing custody.
-    if (!reachedEof && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    code = await closed;
+    // Await native exit directly, independently of Node-compatible pipe-close
+    // events. The outer supervisor retains descendant custody on helper crash.
+    if (!reachedEof && child.exitCode === null) {
+      stoppedByHost = true;
+      child.kill("SIGKILL");
+    }
+    try {
+      await reader.cancel();
+    } catch (error) {
+      cleanupError = error;
+    }
+    reader.releaseLock();
+    code = await child.exited;
     process.removeListener("SIGTERM", abort);
     process.removeListener("SIGINT", abort);
     process.removeListener("SIGHUP", abort);
   }
   if (aborted) throw new Error("Immutable evidence read aborted");
-  const expectedStop = stoppedEarly && (child.signalCode === "SIGKILL" || child.signalCode === "SIGPIPE");
-  if (spawnError || (code !== 0 && !expectedStop)) throw new Error("Unable to read immutable finding evidence");
+  if (cleanupError !== undefined) throw cleanupError;
+  if (code !== 0 && !(stoppedEarly && stoppedByHost)) throw new Error("Unable to read immutable finding evidence");
   if (!complete) throw new RangeError("Immutable evidence range is outside source");
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, size));
 }

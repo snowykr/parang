@@ -328,10 +328,15 @@ The historical durable target token `pr_comment` now denotes native review event
 of GitHub approval state. A post-fence failure is publication-only reconciliation;
 neither missing observations nor model output authorizes a second POST.
 Each new fence also seals `publication_protocol = github_review_v1`; the target
-token alone is not endpoint evidence. Retained pre-upgrade fences without this
-protocol remain unprovable and require explicit operator recovery. They are never
-queried through the new review endpoint, relabeled, or declared absent by this
-runtime. There is no legacy issue-comment reader or publication fallback.
+token alone is not fence evidence. During the schema-85 to schema-86 upgrade,
+retained `formal_review` actions with persisted `post_fenced_at` evidence are
+normalized to that same protocol: their review endpoint is unchanged, so existing
+GET-only reconciliation authority is preserved. Old `pr_comment` actions used the
+issue-comment endpoint; they and formal targets without persisted fence evidence
+keep a NULL protocol and require explicit operator recovery. Those unprovable
+actions are never queried through the review endpoint, relabeled, or declared
+absent by this runtime. There is no legacy issue-comment reader or publication
+fallback.
 The control plane claims bounded reconciliation work at startup and on its regular
 reconciliation interval, reads the sealed review target, and applies observations
 using the durable reconciliation token. An unreadable response is not absence;

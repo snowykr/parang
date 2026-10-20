@@ -2793,9 +2793,13 @@ CREATE INDEX controller_worktree_executions_v1_open ON controller_worktree_execu
   {
     version: 86,
     sql: `
--- Retained fences have no provable endpoint protocol. Never backfill them.
+-- Normalize only retained fences with proof of the unchanged review endpoint.
 ALTER TABLE action_reservations ADD COLUMN publication_protocol TEXT
   CHECK (publication_protocol IS NULL OR publication_protocol = 'github_review_v1');
+-- The persisted formal-review fence already used this unchanged endpoint.
+-- Old pr_comment fences used issue comments and cannot prove this protocol.
+UPDATE action_reservations SET publication_protocol = 'github_review_v1'
+WHERE publication_target = 'formal_review' AND post_fenced_at IS NOT NULL;
 CREATE TRIGGER action_reservations_v86_protocol_insert BEFORE INSERT ON action_reservations
 WHEN NEW.publication_protocol IS NOT NULL
 BEGIN SELECT RAISE(ABORT, 'publication protocol must be sealed with a new fence'); END;
