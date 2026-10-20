@@ -2420,7 +2420,7 @@ export class Repositories extends RepositoryWork {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       return (
         this.database.sqlite
-          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
+          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
       WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND action_key = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? AND lease_expires_at > ?
         AND EXISTS (
           SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
@@ -2597,7 +2597,7 @@ export class Repositories extends RepositoryWork {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       const changed = this.database.sqlite
         .query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ?
-        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ?`)
+        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ? AND publication_protocol = 'github_review_v1'`)
         .run(
           timestamp,
           timestamp,
@@ -2689,7 +2689,7 @@ export class Repositories extends RepositoryWork {
         .query<
           any,
           [string, string, number]
-        >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.owner_job_id, a.owner_job_epoch,
+        >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.publication_protocol, a.owner_job_id, a.owner_job_epoch,
       i.channel, i.repository_id, i.pull_request_number, i.head_sha, i.base_sha, i.verdict, i.action_key, i.marker, i.body, i.body_digest, i.evidence_epoch, i.request_epoch, i.ci_fingerprint, i.review_config_id, i.policy_digest, i.description_snapshot_key, i.observed_description_digest, i.projection_digest, i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
       FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id AND i.identity_digest = a.identity_digest AND i.action_key = a.action_key
       WHERE ((a.state = 'AMBIGUOUS' AND (json_extract(a.detail_json, '$.absenceObservedAt') IS NULL OR a.updated_at <= ?)) OR (a.state = 'RECONCILING' AND a.reconciliation_lease_expires_at <= ?))
@@ -2721,6 +2721,9 @@ export class Repositories extends RepositoryWork {
               intentId: row.intent_id,
               actionState: "RECONCILING",
               publicationTarget: row.publication_target,
+              ...(row.publication_protocol === "github_review_v1"
+                ? { publicationProtocol: "github_review_v1" as const }
+                : {}),
               identityDigest: row.identity_digest,
               channel: row.channel,
               repositoryId: row.repository_id,
@@ -2760,6 +2763,20 @@ export class Repositories extends RepositoryWork {
     > & { readonly observation: PublicationReconciliationObservation },
   ): "confirmed" | "absent" | "inconclusive" | "conflict" {
     return this.database.transaction(() => {
+      if (input.observation !== "INCONCLUSIVE") {
+        const protocol = this.database.sqlite
+          .query<{ publication_protocol: string | null }, [string, string, string, string, string]>(
+            "SELECT publication_protocol FROM action_reservations WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?",
+          )
+          .get(
+            input.actionId,
+            input.intentId,
+            input.identityDigest,
+            input.publicationTarget,
+            input.reconciliationToken,
+          );
+        if (protocol?.publication_protocol !== "github_review_v1") return "conflict";
+      }
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return "conflict";
       const timestamp = now();
       if (input.observation === "NOT_OBSERVED") {

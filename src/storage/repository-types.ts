@@ -308,6 +308,7 @@ export interface PublicationReconciliationWorkItem {
   readonly intentId: string;
   readonly actionState: "RECONCILING";
   readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol?: "github_review_v1";
   readonly identityDigest: string;
   readonly channel: "review" | "ci_failure";
   readonly repositoryId: string;

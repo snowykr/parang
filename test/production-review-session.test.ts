@@ -320,7 +320,14 @@ for (const scenario of [
   });
 }
 
-for (const scenario of ["match", "absent", "inconclusive", "rate_limited", "disabled"] as const) {
+for (const scenario of [
+  "match",
+  "absent",
+  "inconclusive",
+  "rate_limited",
+  "disabled",
+  "historical_protocol",
+] as const) {
   test(`control plane reconciles ambiguous native publication without POST replay: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -410,7 +417,16 @@ for (const scenario of ["match", "absent", "inconclusive", "rate_limited", "disa
       recovering = true;
       const control = await createProductionControlRuntime(options);
       if (scenario === "disabled") repositories.upsertRepository({ ...repository, enabled: false });
-      if (scenario === "inconclusive" || scenario === "rate_limited")
+      if (scenario === "historical_protocol") {
+        const claim = repositories.claimPublicationReconciliationWork.bind(repositories);
+        repositories.claimPublicationReconciliationWork = (limit) =>
+          claim(limit).map((work) => {
+            const historical = { ...work };
+            delete historical.publicationProtocol;
+            return historical;
+          });
+      }
+      if (scenario === "inconclusive" || scenario === "rate_limited" || scenario === "historical_protocol")
         await expect(control.reconcilePublications!()).rejects.toThrow();
       else await control.reconcilePublications!();
       const action = () =>
@@ -453,7 +469,9 @@ for (const scenario of ["match", "absent", "inconclusive", "rate_limited", "disa
         await control.reconcilePublications!();
         expect(reads).toBe(1);
       }
-      expect(reads).toBe(scenario === "disabled" ? 0 : scenario === "absent" ? 2 : 1);
+      expect(reads).toBe(
+        scenario === "disabled" || scenario === "historical_protocol" ? 0 : scenario === "absent" ? 2 : 1,
+      );
       expect(posts).toBe(1);
     } finally {
       database.close();

@@ -335,6 +335,14 @@ function setPublicationState(
       publication.identityDigest,
     );
   database.sqlite
+    .query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ? AND publication_target IS NULL")
+    .run(publication.actionId);
+  database.sqlite
+    .query(
+      "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ? AND publication_target IS NULL",
+    )
+    .run(target, timestamp, publication.actionId);
+  database.sqlite
     .query(
       "UPDATE action_reservations SET state = ?, publication_target = ?, post_fenced_at = ?, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE NULL END, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
     )

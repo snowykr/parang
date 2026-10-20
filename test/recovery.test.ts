@@ -306,11 +306,13 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     database.sqlite
       .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
       .run(action.intentId, action.identityDigest);
+    database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId);
     database.sqlite
       .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'pr_comment', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+        "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'pr_comment', publication_protocol = 'github_review_v1', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
       )
       .run(at, at, action.actionId, action.intentId, action.identityDigest);
+    expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "pr_comment")).toBeTrue();
     const work = repositories.claimPublicationReconciliationWork(1)[0];
     if (!work) throw new Error("expected reconciliation work");
 

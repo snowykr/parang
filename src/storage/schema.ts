@@ -2793,6 +2793,22 @@ CREATE INDEX controller_worktree_executions_v1_open ON controller_worktree_execu
   {
     version: 86,
     sql: `
+-- Retained fences have no provable endpoint protocol. Never backfill them.
+ALTER TABLE action_reservations ADD COLUMN publication_protocol TEXT
+  CHECK (publication_protocol IS NULL OR publication_protocol = 'github_review_v1');
+CREATE TRIGGER action_reservations_v86_protocol_insert BEFORE INSERT ON action_reservations
+WHEN NEW.publication_protocol IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'publication protocol must be sealed with a new fence'); END;
+CREATE TRIGGER action_reservations_v86_protocol_update BEFORE UPDATE ON action_reservations
+WHEN (OLD.publication_protocol IS NOT NULL AND NEW.publication_protocol IS NOT OLD.publication_protocol)
+  OR (OLD.publication_protocol IS NULL AND NEW.publication_protocol IS NOT NULL AND NOT (
+    OLD.state = 'RESERVED' AND OLD.publication_target IS NULL
+    AND OLD.post_fenced_at IS NULL AND OLD.confirmed_at IS NULL AND OLD.absent_at IS NULL
+    AND NEW.state = 'POST_FENCED' AND NEW.publication_target IS NOT NULL AND NEW.post_fenced_at IS NOT NULL))
+  OR (OLD.publication_target IS NULL AND NEW.publication_target IS NOT NULL AND NEW.publication_protocol IS NULL)
+  OR (OLD.publication_protocol IS NULL AND NEW.state IN ('CONFIRMED','ABSENT') AND NEW.state <> OLD.state)
+BEGIN SELECT RAISE(ABORT, 'publication protocol is immutable and requires a new fence'); END;
+
 -- Session-native reviews seal their source digests on the intent instead of
 -- borrowing a tree. Tree-backed reviews still require their immutable ledger.
 DROP TRIGGER review_publication_intents_v51_channel_provenance;

@@ -1629,6 +1629,11 @@ async function createProductionRoleRuntime(
       if (startupGate.isBlocked()) return;
       let failure: unknown;
       for (const work of options.repositories.claimPublicationReconciliationWork(20)) {
+        if (work.publicationProtocol !== "github_review_v1") {
+          options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
+          failure ??= new Error("Retained publication endpoint protocol cannot be proven; operator recovery required");
+          continue;
+        }
         const repository = options.repositories.getEnabledRepository(work.repositoryId);
         const configured = options.config.repositories.find((candidate) => candidate.id === work.repositoryId);
         // Disabled or removed authority cannot authorize even a recovery read.

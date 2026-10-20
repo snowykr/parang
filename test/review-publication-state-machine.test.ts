@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -66,8 +69,13 @@ function nativePublication(repositories: Repositories) {
   };
 }
 
-for (const reconcile of [false, true]) {
-  test(`native session publication completes exact owner through ${reconcile ? "reconciliation" : "confirmation"}`, () => {
+for (const [reconcile, target] of [
+  [false, "formal_review"],
+  [true, "formal_review"],
+  [false, "pr_comment"],
+  [true, "pr_comment"],
+] as const) {
+  test(`native ${target} publication completes exact owner through ${reconcile ? "reconciliation" : "confirmation"}`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -90,30 +98,37 @@ for (const reconcile of [false, true]) {
       ).toBeNull();
       const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner);
       if (!reservation) throw new Error("expected native reservation");
+      expect(() =>
+        database.sqlite
+          .query("UPDATE action_reservations SET publication_protocol = 'github_review_v1' WHERE id = ?")
+          .run(action.actionId),
+      ).toThrow("publication protocol");
       expect(
         repositories.fencePublicationV2({
           ...action,
           actionKey: publicationActionKeyV2(input),
           bodyDigest: input.nativeAuthority.bodyDigest,
           claimToken: reservation.claimToken,
-          target: "formal_review",
+          target,
         }),
       ).toBeTrue();
+      expect(
+        database.sqlite.query("SELECT publication_protocol FROM action_reservations WHERE id = ?").get(action.actionId),
+      ).toEqual({ publication_protocol: "github_review_v1" });
       expect(repositories.materializePublicationIntentV2(input).actionId).toBe(action.actionId);
       expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
       if (reconcile) {
-        expect(
-          repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
-        ).toBeTrue();
+        expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, target)).toBeTrue();
         expect(repositories.materializePublicationIntentV2(input).actionId).toBe(action.actionId);
         expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
         const work = repositories.claimPublicationReconciliationWork(1)[0];
         if (!work) throw new Error("expected native reconciliation work");
+        expect(work.publicationProtocol).toBe("github_review_v1");
         expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "MATCH" })).toBe(
           "confirmed",
         );
       } else {
-        expect(repositories.confirmPublicationPostV2({ ...action, publicationTarget: "formal_review" })).toBeTrue();
+        expect(repositories.confirmPublicationPostV2({ ...action, publicationTarget: target })).toBeTrue();
       }
       expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
         { state: "COMPLETED", claim_token: null },
@@ -596,6 +611,132 @@ test("v86 upgrades existing provenance triggers and retains both tree ledgers", 
   }
 });
 
+test("v86 retains historical pr_comment fences as unprovable and never relabels or confirms them", () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-publication-protocol-"));
+  const path = join(directory, "retained.sqlite");
+  const sqlite = new Database(path);
+  let database: ParangDatabase | undefined;
+  try {
+    sqlite.exec(
+      "PRAGMA foreign_keys = ON; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    );
+    for (const migration of migrations.filter((entry) => entry.version <= 85)) {
+      if (migration.version === 72) sqlite.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON");
+      sqlite.exec(migration.sql);
+      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON");
+      sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, requestEpoch);
+    }
+    sqlite
+      .query(`INSERT INTO repositories
+      (id, provider, external_id, owner, name, default_branch, created_at, updated_at)
+      VALUES (?, 'github', ?, ?, ?, 'main', ?, ?)`)
+      .run(repository.id, repository.externalId, repository.owner, repository.name, requestEpoch, requestEpoch);
+    const states = ["POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const;
+    for (const [index, state] of states.entries()) {
+      const digest = sha256Hex(state);
+      const actionKey = `pub.v2:ci_failure:APPROVED:${digest}`;
+      sqlite
+        .query(`INSERT INTO review_publication_intents
+        (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
+         verdict, evidence_epoch, review_config_id, policy_digest, observed_description_digest, projection_digest,
+         description_snapshot_key, action_key, marker, body, body_digest, state, created_at, updated_at)
+        VALUES (?, 2, ?, 'ci_failure', ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          state,
+          digest,
+          repository.id,
+          index + 1,
+          headSha,
+          baseSha,
+          digest,
+          reviewConfigId,
+          policyDigest,
+          description.observedDescriptionDigest,
+          description.projection.projectionDigest,
+          "retained",
+          actionKey,
+          `<!-- parang:pub.v2:${digest} -->`,
+          "retained issue comment",
+          digest,
+          state === "CONFIRMED" || state === "ABSENT" ? state : "ACTIVE",
+          requestEpoch,
+          requestEpoch,
+        );
+      sqlite
+        .query(`INSERT INTO action_reservations
+        (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key,
+         state, publication_target, post_fenced_at, reconciliation_lease_expires_at, detail_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pr_comment', ?, ?, ?, ?, ?)`)
+        .run(
+          state,
+          state,
+          digest,
+          repository.id,
+          index + 1,
+          headSha,
+          actionKey,
+          state,
+          requestEpoch,
+          requestEpoch,
+          canonicalizeJson(state === "POST_FENCED" ? {} : { absenceObservedAt: requestEpoch }),
+          requestEpoch,
+          requestEpoch,
+        );
+    }
+    sqlite.close();
+    database = new ParangDatabase(path);
+    const repositories = new Repositories(database);
+    for (const state of states) {
+      expect(
+        database.sqlite.query("SELECT publication_protocol FROM action_reservations WHERE id = ?").get(state),
+      ).toEqual({ publication_protocol: null });
+      expect(() =>
+        database!.sqlite
+          .query("UPDATE action_reservations SET publication_protocol = 'github_review_v1' WHERE id = ?")
+          .run(state),
+      ).toThrow("publication protocol");
+      if (state !== "CONFIRMED" && state !== "ABSENT") {
+        expect(() =>
+          database!.sqlite.query("UPDATE action_reservations SET state = 'CONFIRMED' WHERE id = ?").run(state),
+        ).toThrow("publication protocol");
+        expect(() =>
+          database!.sqlite.query("UPDATE action_reservations SET state = 'ABSENT' WHERE id = ?").run(state),
+        ).toThrow("publication protocol");
+      }
+    }
+    expect(
+      repositories.confirmPublicationPostV2({
+        actionId: "POST_FENCED",
+        intentId: "POST_FENCED",
+        identityDigest: sha256Hex("POST_FENCED"),
+        publicationTarget: "pr_comment",
+      }),
+    ).toBeFalse();
+    expect(repositories.markPublicationPostAmbiguousV2("POST_FENCED", "POST_FENCED", "pr_comment")).toBeTrue();
+    const work = repositories.claimPublicationReconciliationWork(10);
+    expect(work).toHaveLength(3);
+    for (const item of work) {
+      expect(item.publicationProtocol).toBeUndefined();
+      for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
+        expect(repositories.applyPublicationReconciliationObservation({ ...item, observation })).toBe("conflict");
+      }
+      expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "INCONCLUSIVE" })).toBe(
+        "inconclusive",
+      );
+      expect(
+        database.sqlite
+          .query("SELECT state, publication_protocol, confirmed_at, absent_at FROM action_reservations WHERE id = ?")
+          .get(item.actionId),
+      ).toEqual({ state: "AMBIGUOUS", publication_protocol: null, confirmed_at: null, absent_at: null });
+    }
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    if (database) database.close();
+    else sqlite.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 function setupPublicationAuthority(repositories: Repositories) {
   repositories.upsertRepository(repository);
   repositories.upsertReviewRequest({
@@ -774,6 +915,14 @@ test("v2 fence seals one endpoint and rejects all same-identity rearm or target 
       policyDigest: "e".repeat(64),
     });
     expect(repositories.fencePublicationV2({ ...fence, target: "formal_review" })).toBeTrue();
+    expect(
+      database.sqlite.query("SELECT publication_protocol FROM action_reservations WHERE id = ?").get(action.actionId),
+    ).toEqual({ publication_protocol: "github_review_v1" });
+    expect(() =>
+      database.sqlite
+        .query("UPDATE action_reservations SET publication_protocol = NULL WHERE id = ?")
+        .run(action.actionId),
+    ).toThrow("publication protocol");
     expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
     expect(repositories.fencePublicationV2({ ...fence, target: "formal_review" })).toBeFalse();
     expect(repositories.fencePublicationV2({ ...fence, target: "pr_comment" })).toBeFalse();

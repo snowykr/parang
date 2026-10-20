@@ -2032,11 +2032,13 @@ test("publication intents and action reservations retain description snapshot id
         "UPDATE review_publication_intents SET state = 'ACTIVE', updated_at = ? WHERE id = ? AND identity_digest = ?",
       )
       .run(timestamp, intent.intentId, intent.identityDigest);
+    database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(intent.actionId);
     database.sqlite
       .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'formal_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+        "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
       )
       .run(timestamp, timestamp, intent.actionId, intent.intentId, intent.identityDigest);
+    expect(repositories.markPublicationPostAmbiguousV2(intent.intentId, intent.actionId, "formal_review")).toBeTrue();
     expect(repositories.claimPublicationReconciliationWork(1)).toMatchObject([
       {
         observedDescriptionDigest: observation.observedDescriptionDigest,
@@ -2518,10 +2520,20 @@ test("description edits do not release CI publication state and preserve ambiguo
       )
       .run(timestamp, ambiguous.action.intentId, ambiguous.action.identityDigest);
     database.sqlite
+      .query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?")
+      .run(ambiguous.action.actionId);
+    database.sqlite
       .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'formal_review', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+        "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
       )
       .run(timestamp, timestamp, ambiguous.action.actionId, ambiguous.action.intentId, ambiguous.action.identityDigest);
+    expect(
+      repositories.markPublicationPostAmbiguousV2(
+        ambiguous.action.intentId,
+        ambiguous.action.actionId,
+        "formal_review",
+      ),
+    ).toBeTrue();
 
     const outcome = repositories.reconcileAutomaticDescriptionEdit({
       repositoryId: configured.id,
@@ -4137,6 +4149,12 @@ test("dashboard exact execution and queue targets cannot bypass any committed pu
           cancellation: displayed,
         });
         const timestamp = new Date().toISOString();
+        database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId);
+        database.sqlite
+          .query(
+            "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?",
+          )
+          .run(timestamp, action.actionId);
         database.sqlite
           .query(
             "UPDATE action_reservations SET state = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, publication_target = 'formal_review', post_fenced_at = ?, confirmed_at = CASE WHEN ? = 'CONFIRMED' THEN ? ELSE NULL END, updated_at = ? WHERE id = ?",
