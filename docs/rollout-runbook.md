@@ -319,6 +319,10 @@ and canonical host renderer. Model output never supplies publication commands, I
 markers or a final body. The host validates exact source citations, binds the accepted
 analysis digest to the active job claim, persists the immutable body/digest and one
 v2 marker, revalidates authorization, then fences the deterministic native review POST.
+Citation validation streams the admitted immutable Git blob and returns only the
+cited line range, rather than imposing a 1 MiB limit on the entire source file.
+The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
+quotes, range overflow, and reader failures fail closed before publication.
 The historical durable target token `pr_comment` now denotes native review event
 `COMMENT`, never an issue-comment endpoint. Its textual verdict remains independent
 of GitHub approval state. A post-fence failure is publication-only reconciliation;

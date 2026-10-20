@@ -58,6 +58,7 @@ const hostSourceDigest = sha256Hex(
       [
         "./gjc-review-session.ts",
         "./gjc-review-process.ts",
+        "./git-evidence-process.ts",
         "./production.ts",
         "../review/analysis.ts",
         "../review/renderer.ts",

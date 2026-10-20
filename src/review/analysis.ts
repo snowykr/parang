@@ -151,24 +151,23 @@ export function nativeAnalysisDigest(analysis: NativeReviewAnalysis): string {
   return sha256Hex(canonicalizeJson(analysis as unknown as JsonValue));
 }
 
-/** Reads immutable blobs through host-owned git argv; never executes checkout code. */
+/** Reads exact inclusive immutable ranges through host-owned git argv, never checkout code. */
 export async function validateNativeReviewEvidence(
   analysis: NativeReviewAnalysis,
-  readBlob: (revision: string, path: string) => Promise<string>,
+  readRange: (revision: string, path: string, startLine: number, endLine: number) => Promise<string>,
 ): Promise<void> {
-  const blobs = new Map<string, string>();
+  const ranges = new Map<string, string>();
   for (const finding of analysis.findings) {
     const evidence = finding.evidence;
     const revision = evidence.revision === "head" ? analysis.headSha : analysis.baseSha;
-    const key = `${revision}:${evidence.path}`;
-    if (!blobs.has(key)) blobs.set(key, await readBlob(revision, evidence.path));
-    const lines = blobs.get(key)!.split("\n");
+    const key = `${revision}:${evidence.path}:${evidence.startLine}-${evidence.endLine}`;
+    if (!ranges.has(key))
+      ranges.set(key, await readRange(revision, evidence.path, evidence.startLine, evidence.endLine));
+    const source = ranges.get(key)!;
     if (
-      evidence.endLine > lines.length ||
-      !lines
-        .slice(evidence.startLine - 1, evidence.endLine)
-        .join("\n")
-        .includes(evidence.quote)
+      Buffer.byteLength(source, "utf8") > 1_048_576 ||
+      source.split("\n").length !== evidence.endLine - evidence.startLine + 1 ||
+      !source.includes(evidence.quote)
     )
       throw new TypeError("Finding evidence does not match the admitted immutable source");
   }

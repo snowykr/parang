@@ -126,11 +126,11 @@ test("verifies source quotes at the admitted revision and rejects invented range
   value.axes.A2!.verdict = "CHANGES_REQUESTED";
   const result = parse(value);
   const reads: string[] = [];
-  await validateNativeReviewEvidence(result, async (revision, path) => {
-    reads.push(`${revision}:${path}`);
-    return "function handler() {\nupdate();\n}";
+  await validateNativeReviewEvidence(result, async (revision, path, startLine, endLine) => {
+    reads.push(`${revision}:${path}:${startLine}-${endLine}`);
+    return "update();";
   });
-  expect(reads).toEqual([`${head}:src/handler.ts`]);
+  expect(reads).toEqual([`${head}:src/handler.ts:2-2`]);
   await expect(validateNativeReviewEvidence(result, async () => "no matching source")).rejects.toThrow(
     "immutable source",
   );
@@ -139,6 +139,27 @@ test("verifies source quotes at the admitted revision and rejects invented range
       throw new Error("blob unavailable");
     }),
   ).rejects.toThrow("blob unavailable");
+  await expect(validateNativeReviewEvidence(result, async () => "update();\nextra line")).rejects.toThrow(
+    "immutable source",
+  );
+  await expect(validateNativeReviewEvidence(result, async () => `update();${"x".repeat(1_048_576)}`)).rejects.toThrow(
+    "immutable source",
+  );
+});
+
+test("caches only identical immutable ranges, not other ranges of the same file", async () => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false },
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, startLine: 3, endLine: 3 } },
+    { ...finding(), blocking: false },
+  ];
+  const reads: number[] = [];
+  await validateNativeReviewEvidence(parse(value), async (_revision, _path, startLine) => {
+    reads.push(startLine);
+    return "update();";
+  });
+  expect(reads).toEqual([2, 3]);
 });
 
 test("uses one deterministic renderer and neutralizes model-owned markers in either publication mode", () => {
@@ -172,11 +193,11 @@ test("binds deleted-source citations to the admitted base, never a moving checko
   const value = fixture();
   value.findings = [{ ...finding(), blocking: false, evidence: { ...finding().evidence, revision: "base" } }];
   const reads: string[] = [];
-  await validateNativeReviewEvidence(parse(value), async (revision, path) => {
-    reads.push(`${revision}:${path}`);
-    return "function oldHandler() {\nupdate();\n}";
+  await validateNativeReviewEvidence(parse(value), async (revision, path, startLine, endLine) => {
+    reads.push(`${revision}:${path}:${startLine}-${endLine}`);
+    return "update();";
   });
-  expect(reads).toEqual([`${base}:src/handler.ts`]);
+  expect(reads).toEqual([`${base}:src/handler.ts:2-2`]);
 });
 
 test("renderer independently bounds the complete body even for oversized host artifacts", () => {

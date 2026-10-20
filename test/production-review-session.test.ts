@@ -4,10 +4,12 @@ import { readFileSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import {
   controllerWorktreeMarker,
   controllerWorktreeMarkerName,
@@ -1664,7 +1666,113 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
   });
 }
 
-for (const scenario of ["verified", "quote_mismatch", "read_failure", "overflow"] as const) {
+test("supervised immutable range transport accepts late citations in large blobs and fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-evidence-range-"));
+  const release = await acquireNativeFileLock(join(root, "custody.sqlite"), 0);
+  try {
+    const runner = createSupervisedCommandRunner(release.fd);
+    const helper = fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url));
+    const unicode = "界".repeat(30_000);
+    await runGit(["init", "--quiet"], root);
+    await writeFile(join(root, "large.ts"), `${"x".repeat(1_048_577)}\nprefix\n${unicode}\nexpected later 界\ntail`);
+    await writeFile(join(root, "empty.ts"), "");
+    await writeFile(join(root, "newline.ts"), "one\n\n");
+    await writeFile(join(root, "bom.ts"), `prefix\n${String.fromCodePoint(0xfeff)}expected code\n`);
+    await writeFile(join(root, "budget.ts"), `${"x".repeat(1_048_576)}\ny`);
+    await runGit(["add", "."], root);
+    await runGit(
+      ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "evidence"],
+      root,
+    );
+    const revision = await runGit(["rev-parse", "HEAD"], root);
+    // A dirty checkout must have no effect on the immutable evidence reader.
+    await writeFile(join(root, "large.ts"), "invented checkout content");
+    const read = (args: readonly string[]) =>
+      runner({
+        command: process.execPath,
+        args: [helper, ...args],
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_SYSTEM: "/dev/null",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+        maxStdoutBytes: 1_048_576,
+        maxStderrBytes: 8_192,
+        truncateOutput: false,
+        timeoutMs: 30_000,
+      });
+    const readRange = async (sha: string, path: string, start: number, end: number) => {
+      const result = await read([sha, path, String(start), String(end)]);
+      if (result.exitCode !== 0 || result.stdoutBytes === undefined) throw new Error("Immutable range unavailable");
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
+    };
+    const analysis = parseNativeReviewAnalysis(
+      analysisOutput({
+        headSha: revision,
+        baseSha: revision,
+        findings: [
+          {
+            severity: "P2",
+            title: "Citation",
+            explanation: "Immutable later line.",
+            action: "Inspect cited line.",
+            blocking: false,
+            axes: ["A1"],
+            evidence: { revision: "head", path: "large.ts", startLine: 4, endLine: 4, quote: "expected later 界" },
+          },
+        ],
+      }),
+      revision,
+      revision,
+    );
+    await validateNativeReviewEvidence(analysis, readRange);
+    await expect(
+      validateNativeReviewEvidence(
+        {
+          ...analysis,
+          findings: analysis.findings.map((finding) => ({
+            ...finding,
+            evidence: { ...finding.evidence, quote: "invented checkout content" },
+          })),
+        },
+        readRange,
+      ),
+    ).rejects.toThrow("immutable source");
+    expect(await readRange(revision, "large.ts", 3, 3)).toBe(unicode);
+    expect(await readRange(revision, "large.ts", 4, 5)).toBe("expected later 界\ntail");
+    expect(await readRange(revision, "large.ts", 5, 5)).toBe("tail");
+    expect(await readRange(revision, "newline.ts", 2, 2)).toBe("");
+    expect(await readRange(revision, "bom.ts", 2, 2)).toBe(`${String.fromCodePoint(0xfeff)}expected code`);
+    expect((await readRange(revision, "budget.ts", 1, 1)).length).toBe(1_048_576);
+    for (const args of [
+      [revision, "large.ts", "1", "1"], // Selected line itself exceeds the budget.
+      [revision, "budget.ts", "1", "2"], // Newline and following line also count.
+      [revision, "large.ts", "6", "6"],
+      [revision, "large.ts", "5", "6"],
+      [revision, "empty.ts", "1", "1"],
+      [revision, "newline.ts", "3", "3"], // No phantom line after the terminal newline.
+      [revision, "missing.ts", "1", "1"],
+      ["HEAD", "large.ts", "1", "1"],
+      [revision, "../large.ts", "1", "1"],
+      [revision, "large.ts", "0", "1"],
+      [revision, "large.ts", "2", "1"],
+      [revision, "large.ts", "1", "102"],
+      [revision, "large.ts", "1", "9007199254740992"],
+    ]) {
+      const result = await read(args);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stdout).toBe("");
+    }
+  } finally {
+    release();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "read_failure", "overflow"] as const) {
   test(`host immutable evidence validation: ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -1682,15 +1790,34 @@ for (const scenario of ["verified", "quote_mismatch", "read_failure", "overflow"
         },
         runner: async (request) => {
           reads += 1;
-          expect(request.command).toBe("git");
-          expect(request.args).toEqual(["show", `${headSha}:src/index.ts`]);
+          expect(request.command).toBe(process.execPath);
+          expect(request.args).toEqual([
+            fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url)),
+            headSha,
+            "src/index.ts",
+            "1",
+            "1",
+          ]);
           expect(request.maxStdoutBytes).toBe(1_048_576);
+          expect(request.timeoutMs).toBe(30_000);
+          expect(request.env).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" });
           expect(request.truncateOutput).toBeFalse();
           expect(request.signal).toBeDefined();
           if (scenario === "overflow") throw new Error("stdout_overflow");
           return {
             exitCode: scenario === "read_failure" ? 1 : 0,
-            stdout: scenario === "verified" ? "expected code" : "different code",
+            stdout: scenario === "verified" || scenario === "bom" ? "expected code" : "different code",
+            ...(scenario === "missing_bytes"
+              ? {}
+              : {
+                  stdoutBytes: new TextEncoder().encode(
+                    scenario === "bom"
+                      ? `${String.fromCodePoint(0xfeff)}expected code`
+                      : scenario === "verified"
+                        ? "expected code"
+                        : "different code",
+                  ),
+                }),
             stderr: "",
           };
         },
@@ -1724,7 +1851,7 @@ for (const scenario of ["verified", "quote_mismatch", "read_failure", "overflow"
                     path: "src/index.ts",
                     startLine: 1,
                     endLine: 1,
-                    quote: "expected code",
+                    quote: `${scenario === "bom" ? String.fromCodePoint(0xfeff) : ""}expected code`,
                   },
                 },
               ],
@@ -1733,14 +1860,14 @@ for (const scenario of ["verified", "quote_mismatch", "read_failure", "overflow"
           }),
         },
       });
-      if (scenario === "verified")
+      if (scenario === "verified" || scenario === "bom")
         expect((await runtime.executeReview(job)).completion).toMatchObject({
           kind: "completed_publication",
           code: "publication_confirmed",
         });
       else await expect(runtime.executeReview(job)).rejects.toThrow();
       expect(reads).toBe(1);
-      expect(posts).toBe(scenario === "verified" ? 1 : 0);
+      expect(posts).toBe(scenario === "verified" || scenario === "bom" ? 1 : 0);
     } finally {
       database.close();
     }

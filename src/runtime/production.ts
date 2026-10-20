@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ControlPlaneRuntime } from "../cli/daemon/lifecycle.js";
 import type { ReviewWorkerRuntime } from "../cli/daemon/review-worker.js";
 import { policyReviewConfigId } from "../cli/policy-identity.js";
@@ -1200,11 +1201,17 @@ async function createProductionRoleRuntime(
           reviewAborter.signal.throwIfAborted();
           const analysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
           const reviewWorktreePath = worktree.path;
-          await validateNativeReviewEvidence(analysis, async (revision, path) => {
+          await validateNativeReviewEvidence(analysis, async (revision, path, startLine, endLine) => {
             reviewAborter.signal.throwIfAborted();
             const result = await worktreeRunner({
-              command: "git",
-              args: ["show", `${revision}:${path}`],
+              command: process.execPath,
+              args: [
+                fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
+                revision,
+                path,
+                String(startLine),
+                String(endLine),
+              ],
               cwd: reviewWorktreePath,
               env: {
                 PATH: environment.PATH ?? process.env.PATH,
@@ -1219,8 +1226,9 @@ async function createProductionRoleRuntime(
               truncateOutput: false,
               timeoutMs: 30_000,
             });
-            if (result.exitCode !== 0) throw new Error("Unable to read immutable finding evidence");
-            return result.stdout;
+            if (result.exitCode !== 0 || result.stdoutBytes === undefined)
+              throw new Error("Unable to read immutable finding evidence bytes");
+            return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
           });
           const sourceSnapshotDigest = sha256Hex(
             canonicalizeJson({
