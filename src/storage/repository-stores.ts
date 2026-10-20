@@ -1646,6 +1646,94 @@ export class Repositories extends RepositoryWork {
     });
   }
 
+  readSealedNativePublicationV2(
+    input: Omit<PublicationIntentV2Identity, "verdict"> & {
+      readonly jobId: string;
+      readonly jobClaimToken: string;
+    },
+  ): {
+    readonly verdict: PublicationIntentV2Identity["verdict"];
+    readonly body: string;
+    readonly sourceSnapshotDigest: string;
+    readonly acceptedSynthesisDigest: string;
+  } | null {
+    if (input.channel !== "review" || input.descriptionSnapshotKey !== makeDescriptionSnapshotKey(input)) return null;
+    const rows = this.database.sqlite
+      .query<
+        {
+          verdict: PublicationIntentV2Identity["verdict"];
+          body: string;
+          body_digest: string;
+          marker: string;
+          action_key: string;
+          identity_digest: string;
+          source_snapshot_digest: string;
+          accepted_synthesis_digest: string;
+        },
+        (string | number | null)[]
+      >(`SELECT i.verdict, i.body, i.body_digest, i.marker, i.action_key,
+        i.identity_digest, i.source_snapshot_digest, i.accepted_synthesis_digest
+      FROM review_jobs j JOIN repositories r ON r.id = j.repository_id
+      JOIN review_publication_intents i ON i.repository_id = j.repository_id
+        AND i.pull_request_number = j.pull_request_number AND i.head_sha = j.head_sha AND i.base_sha = j.base_sha
+        AND i.evidence_epoch = j.evidence_epoch AND i.request_epoch IS j.request_epoch
+        AND i.ci_fingerprint IS j.ci_fingerprint AND i.review_config_id = j.review_config_id
+        AND i.policy_digest = j.policy_digest AND i.observed_description_digest = j.observed_description_digest
+        AND i.projection_digest = j.projection_digest
+      JOIN action_reservations a ON a.publication_intent_id = i.id
+      WHERE j.id = ? AND j.claim_token = ? AND j.state = 'RUNNING' AND j.lease_expires_at > ?
+        AND j.repository_id = ? AND j.pull_request_number = ? AND j.head_sha = ? AND j.base_sha = ?
+        AND j.evidence_epoch = ? AND j.request_epoch IS ? AND j.ci_fingerprint IS ?
+        AND j.review_config_id = ? AND j.policy_digest = ?
+        AND j.observed_description_digest = ? AND j.projection_digest = ? AND i.description_snapshot_key = ?
+        AND r.enabled = 1 AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
+        AND (r.policy_digest IS NULL OR r.policy_digest = j.policy_digest)
+        AND i.identity_version = 2 AND i.channel = 'review' AND i.source_tree_id IS NULL
+        AND i.state IN ('PENDING','DEFERRED','RELEASED') AND a.state IN ('PENDING','DEFERRED','RELEASED')
+        AND a.identity_digest = i.identity_digest AND a.action_key = i.action_key
+        AND a.owner_job_id = j.id AND a.owner_job_epoch = j.evidence_epoch
+        AND a.owner_claim_token IS NOT NULL AND a.publication_protocol IS NULL
+        AND a.publication_target IS NULL AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
+        AND (a.owner_claim_token = j.claim_token OR NOT EXISTS (
+          SELECT 1 FROM review_jobs old WHERE old.id = a.owner_job_id AND old.claim_token = a.owner_claim_token
+            AND old.state = 'RUNNING' AND old.lease_expires_at > ?))`)
+      .all(
+        input.jobId,
+        input.jobClaimToken,
+        now(),
+        input.repositoryId,
+        input.pullRequestNumber,
+        input.headSha,
+        input.baseSha,
+        input.evidenceEpoch,
+        input.requestEpoch ?? null,
+        input.ciFingerprint ?? null,
+        input.reviewConfigId,
+        input.policyDigest,
+        input.observedDescriptionDigest,
+        input.projectionDigest,
+        input.descriptionSnapshotKey,
+        now(),
+      );
+    if (rows.length === 0) return null;
+    if (rows.length !== 1) throw new PublicationIdentityConflictError();
+    const row = rows[0]!;
+    const identity = { ...input, verdict: row.verdict };
+    assertPublicationPayloadV2(identity, row.action_key, row.marker, row.body, row.body_digest);
+    if (
+      row.identity_digest !== publicationIdentityDigestV2(identity) ||
+      !/^[0-9a-f]{64}$/.test(row.source_snapshot_digest) ||
+      !/^[0-9a-f]{64}$/.test(row.accepted_synthesis_digest)
+    )
+      throw new PublicationIdentityConflictError();
+    return {
+      verdict: row.verdict,
+      body: row.body,
+      sourceSnapshotDigest: row.source_snapshot_digest,
+      acceptedSynthesisDigest: row.accepted_synthesis_digest,
+    };
+  }
+
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;

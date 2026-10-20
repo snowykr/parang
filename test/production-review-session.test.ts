@@ -102,6 +102,7 @@ function admitNativeJob(
   repositories: Repositories,
   configured = repository,
   requestEpoch = new Date().toISOString(),
+  claim = true,
 ): ReviewJob {
   const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
   repositories.upsertRepository(configured);
@@ -126,10 +127,119 @@ function admitNativeJob(
     "manual",
   );
   expect(queued).not.toBeNull();
+  if (!claim) return queued!;
   const claimed = repositories.claimNextReviewJob();
   expect(claimed).not.toBeNull();
   return claimed!;
 }
+
+test("scheduler retries a safe-mode deferral with the original sealed native payload despite needs-human context drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  let custodyStatus: ReturnType<typeof spyOn> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const job = admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    let blocked = true;
+    let launches = 0;
+    let worktrees = 0;
+    let changedContext = false;
+    const postedBodies: string[] = [];
+    const claims: string[] = [];
+    const epochs: (string | undefined)[] = [];
+    const initialCustody = repositories.nativeTreeCustodyStatusV2();
+    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => ({
+      ...initialCustody,
+      stranded: blocked ? 1 : 0,
+    }));
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: changedContext
+              ? [{ name: "needs-human", state: "failure", bucket: "fail", link: null, running: false }]
+              : [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (args: readonly string[]) => {
+            const body = args.find((arg) => arg.startsWith("body="));
+            if (!body) throw new Error("expected review POST body");
+            postedBodies.push(body.slice(5));
+            return { exitCode: 0, stdout: "{}", stderr: "" };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => {
+          worktrees += 1;
+          return { path: "/reviews/pr7", cleanup: async () => {} };
+        },
+        runReviewSession: async () => {
+          launches += 1;
+          return {
+            stdout: analysisOutput({
+              summary: changedContext ? "Different would-be retry synthesis." : "Original sealed synthesis.",
+            }),
+            stderr: "",
+          };
+        },
+      },
+    });
+    const execute = async (claimed: ReviewJob) => {
+      claims.push(claimed.claimToken!);
+      epochs.push(claimed.evidenceEpoch);
+      return runtime.executeReview(claimed);
+    };
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    expect(postedBodies).toHaveLength(0);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "QUEUED",
+      completion_code: "publication_prepost_transient",
+    });
+    const readPayload = () =>
+      database.sqlite
+        .query<
+          {
+            body: string;
+            body_digest: string;
+            source_snapshot_digest: string;
+            accepted_synthesis_digest: string;
+          },
+          []
+        >("SELECT body, body_digest, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents")
+        .get();
+    const sealed = readPayload();
+    expect(sealed?.body).toContain("Original sealed synthesis.");
+    changedContext = true;
+    blocked = false;
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(await runOneReview(repositories, execute)).toBeTrue();
+    expect(launches).toBe(1);
+    expect(worktrees).toBe(1);
+    expect(claims).toHaveLength(2);
+    expect(claims[0]).not.toBe(claims[1]);
+    expect(epochs[0]).toBe(epochs[1]);
+    expect(postedBodies).toEqual([sealed!.body]);
+    expect(readPayload()).toEqual(sealed);
+    expect(await runOneReview(repositories, execute)).toBeFalse();
+    expect(postedBodies).toHaveLength(1);
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+    });
+  } finally {
+    custodyStatus?.mockRestore();
+    database.close();
+  }
+});
 
 function executionConfigText(preset: string): string {
   const { reviewConfigId: _reviewConfigId, policyDigest: _policyDigest, ...savedRepository } = repository;

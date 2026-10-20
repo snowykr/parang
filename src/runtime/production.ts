@@ -966,6 +966,37 @@ async function createProductionRoleRuntime(
           "Native review requires complete admitted publication authority.",
           "stale_request",
         );
+      const descriptionIdentity = {
+        observedDescriptionDigest: job.observedDescriptionDigest,
+        projectionDigest: job.projectionDigest,
+        snapshotKey: makeDescriptionSnapshotKey({
+          repositoryId: repository.id,
+          pullRequestNumber: job.pullRequestNumber,
+          headSha: job.headSha,
+          baseSha: job.baseSha,
+          observedDescriptionDigest: job.observedDescriptionDigest,
+        }),
+      };
+      const identityBase: Omit<PublicationIntentV2Identity, "verdict"> = {
+        channel: "review",
+        repositoryId: repository.id,
+        pullRequestNumber: job.pullRequestNumber,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        evidenceEpoch: job.evidenceEpoch,
+        requestEpoch: job.requestEpoch,
+        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+        reviewConfigId: job.reviewConfigId,
+        policyDigest: job.policyDigest,
+        observedDescriptionDigest: descriptionIdentity.observedDescriptionDigest,
+        projectionDigest: descriptionIdentity.projectionDigest,
+        descriptionSnapshotKey: descriptionIdentity.snapshotKey,
+      };
+      const sealed = options.repositories.readSealedNativePublicationV2({
+        ...identityBase,
+        jobId: job.id,
+        jobClaimToken: job.claimToken,
+      });
       const attemptId = job.claimToken;
       const worktreeName = controllerWorktreeName({
         repository: { owner: repository.owner, name: repository.name },
@@ -990,11 +1021,12 @@ async function createProductionRoleRuntime(
         claimToken: attemptId,
         ...(job.evidenceEpoch === undefined ? {} : { evidenceEpoch: job.evidenceEpoch }),
       };
-      if (options.seams?.createWorktree === undefined && options.executionDatabasePath === undefined)
+      if (sealed === null && options.seams?.createWorktree === undefined && options.executionDatabasePath === undefined)
         throw new Error("controller worktree execution requires the supervised worker database");
-      if (options.seams?.createWorktree === undefined && !isSupervisedCommandRunner(runner))
+      if (sealed === null && options.seams?.createWorktree === undefined && !isSupervisedCommandRunner(runner))
         throw new Error("controller worktree execution requires a supervisor-capable command runner");
-      if (options.seams?.createWorktree === undefined) options.repositories.controllerWorktrees.reserve(custody);
+      if (sealed === null && options.seams?.createWorktree === undefined)
+        options.repositories.controllerWorktrees.reserve(custody);
       const worktreeRunner: CommandRunner =
         options.seams?.createWorktree !== undefined
           ? runner
@@ -1020,63 +1052,68 @@ async function createProductionRoleRuntime(
       activeWorktreeNames.add(worktreeName);
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
       try {
-        const durableWorktreePath = resolve(workspaceRoot, worktreeName);
-        if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
-          const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
-          if (!reclaim) throw new Error("existing review worktree has no durable cleanup authority");
-          const reclaimed = await reclaimAuthorizedControllerWorktree({
-            workspaceRoot,
-            name: worktreeName,
-            quarantineName: reclaim.quarantineName,
-            marker,
-          });
-          if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
-          options.repositories.controllerWorktrees.markReclaimed(workspaceRoot, worktreeName, reclaim.quarantineName);
-          throw new Error("reclaimed review worktree is retained as a custody tombstone");
-        }
-        if (
-          options.seams?.createWorktree === undefined &&
-          !options.repositories.controllerWorktrees.beginMaterialization(custody)
-        )
-          throw new Error("controller worktree custody materialization was lost");
-        try {
-          worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
-            workspaceRoot,
-            repository: { owner: repository.owner, name: repository.name },
-            pullRequestNumber: job.pullRequestNumber,
-            attemptId,
-            headSha: job.headSha,
-            baseSha: job.baseSha,
-            runner: worktreeRunner,
-            credential,
-          });
-        } catch (error) {
-          if (options.seams?.createWorktree === undefined) {
-            const preserved = existsSync(durableWorktreePath);
-            const exactMarker =
-              preserved &&
-              (await hasExpectedControllerWorktreeMarker({
-                path: durableWorktreePath,
-                checkoutName: worktreeName,
-                markerText: marker.text,
-                markerDigest: marker.digest,
-              }));
-            if (!exactMarker && !options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved))
-              throw new Error("controller worktree custody failure transition was lost", { cause: error });
+        if (sealed === null) {
+          const durableWorktreePath = resolve(workspaceRoot, worktreeName);
+          if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
+            const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
+            if (!reclaim) throw new Error("existing review worktree has no durable cleanup authority");
+            const reclaimed = await reclaimAuthorizedControllerWorktree({
+              workspaceRoot,
+              name: worktreeName,
+              quarantineName: reclaim.quarantineName,
+              marker,
+            });
+            if (reclaimed === "refused") throw new Error("existing review worktree could not be safely reclaimed");
+            options.repositories.controllerWorktrees.markReclaimed(workspaceRoot, worktreeName, reclaim.quarantineName);
+            throw new Error("reclaimed review worktree is retained as a custody tombstone");
           }
-          throw error;
-        }
-        if (options.seams?.createWorktree === undefined) {
-          const exactMarker = await hasExpectedControllerWorktreeMarker({
-            path: worktree.path,
-            checkoutName: worktreeName,
-            markerText: marker.text,
-            markerDigest: marker.digest,
-          });
-          const materialized = exactMarker && options.repositories.controllerWorktrees.markMaterialized(custody);
-          if (!materialized) {
-            if (!exactMarker) options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
+          if (
+            options.seams?.createWorktree === undefined &&
+            !options.repositories.controllerWorktrees.beginMaterialization(custody)
+          )
             throw new Error("controller worktree custody materialization was lost");
+          try {
+            worktree = await (options.seams?.createWorktree ?? createControllerWorktree)({
+              workspaceRoot,
+              repository: { owner: repository.owner, name: repository.name },
+              pullRequestNumber: job.pullRequestNumber,
+              attemptId,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+              runner: worktreeRunner,
+              credential,
+            });
+          } catch (error) {
+            if (options.seams?.createWorktree === undefined) {
+              const preserved = existsSync(durableWorktreePath);
+              const exactMarker =
+                preserved &&
+                (await hasExpectedControllerWorktreeMarker({
+                  path: durableWorktreePath,
+                  checkoutName: worktreeName,
+                  markerText: marker.text,
+                  markerDigest: marker.digest,
+                }));
+              if (
+                !exactMarker &&
+                !options.repositories.controllerWorktrees.markMaterializationFailed(custody, preserved)
+              )
+                throw new Error("controller worktree custody failure transition was lost", { cause: error });
+            }
+            throw error;
+          }
+          if (options.seams?.createWorktree === undefined) {
+            const exactMarker = await hasExpectedControllerWorktreeMarker({
+              path: worktree.path,
+              checkoutName: worktreeName,
+              markerText: marker.text,
+              markerDigest: marker.digest,
+            });
+            const materialized = exactMarker && options.repositories.controllerWorktrees.markMaterialized(custody);
+            if (!materialized) {
+              if (!exactMarker) options.repositories.controllerWorktrees.markMaterializationFailed(custody, true);
+              throw new Error("controller worktree custody materialization was lost");
+            }
           }
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
@@ -1108,34 +1145,6 @@ async function createProductionRoleRuntime(
           }
           return undefined;
         };
-        const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
-        options.metrics?.preset(preset);
-        const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
-          runner: worktreeRunner,
-          cwd: worktree.path,
-          agentDir,
-          preset,
-          pullRequestUrl,
-          headSha: job.headSha,
-          baseSha: job.baseSha,
-          readonlyContext: canonicalizeJson({
-            pullRequest: coherent.pullRequest as unknown as JsonValue,
-            description: coherent.description as unknown as JsonValue,
-            checks: coherent.checks as unknown as JsonValue,
-          }),
-          environment: Object.fromEntries(
-            Object.entries(environment).filter(
-              ([key]) =>
-                !/^(?:PARANG_GITHUB_USER_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/.test(
-                  key,
-                ),
-            ),
-          ),
-          signal: reviewAborter.signal,
-        }).then(
-          (result) => ({ kind: "ended" as const, result }),
-          (error: unknown) => ({ kind: "failed" as const, error }),
-        );
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         const timeout = new Promise<{ readonly kind: "timeout" }>((resolveTimeout) => {
@@ -1149,130 +1158,152 @@ async function createProductionRoleRuntime(
           );
         });
         try {
-          const first = await Promise.race([
-            session,
-            timeout,
-            waitForRemoteTerminalState().then((observation) =>
-              observation === undefined ? { kind: "monitor_stopped" as const } : observation,
-            ),
-          ]);
-          if (first.kind === "closed" || first.kind === "timeout") {
-            pollingAborter.abort();
-            reviewAborter.abort(
-              new DOMException(
-                first.kind === "closed" ? "pull request closed or merged" : "review session stale",
-                "AbortError",
-              ),
-            );
-            await session;
-            if (jobSignal?.aborted) throw jobSignal.reason;
-            if (first.kind === "closed")
-              return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
-            const detail = {
-              phase: "controller",
-              code: "review_session_stale",
-              reason: "Review session exceeded its 30 minute deadline.",
+          const preparePayload = async (): Promise<
+            | import("../workers/scheduler.js").ReviewExecution
+            | ({ readonly kind: "payload" } & NonNullable<typeof sealed>)
+          > => {
+            if (sealed !== null) return { kind: "payload" as const, ...sealed };
+            if (worktree === undefined) throw new Error("native analysis requires its controller worktree");
+            const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
+            options.metrics?.preset(preset);
+            const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
+              runner: worktreeRunner,
+              cwd: worktree.path,
+              agentDir,
               preset,
-            } as const;
-            return {
-              detail,
-              completion: executionCompletion(
-                job,
-                "runtime_failure",
-                detail.code,
-                detail,
-                "defer",
-                "controller",
-                new Date(Date.now() + 60_000).toISOString(),
+              pullRequestUrl,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+              readonlyContext: canonicalizeJson({
+                pullRequest: coherent.pullRequest as unknown as JsonValue,
+                description: coherent.description as unknown as JsonValue,
+                checks: coherent.checks as unknown as JsonValue,
+              }),
+              environment: Object.fromEntries(
+                Object.entries(environment).filter(
+                  ([key]) =>
+                    !/^(?:PARANG_GITHUB_USER_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/.test(
+                      key,
+                    ),
+                ),
               ),
-            };
-          }
-          pollingAborter.abort();
-          if (first.kind === "ended" || first.kind === "failed") {
-            const current = await gateway.getPullRequest(reviewRef);
-            if (current.state !== "OPEN")
-              return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
-          }
-          if (first.kind === "failed") {
-            if (jobSignal?.aborted) throw jobSignal.reason;
-            throw first.error;
-          }
-          if (first.kind !== "ended") throw new Error("review analysis monitor ended unexpectedly");
-          reviewAborter.signal.throwIfAborted();
-          const analysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
-          const reviewWorktreePath = worktree.path;
-          await validateNativeReviewEvidence(analysis, async (revision, path, startLine, endLine) => {
-            reviewAborter.signal.throwIfAborted();
-            const result = await worktreeRunner({
-              command: process.execPath,
-              args: [
-                fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
-                revision,
-                path,
-                String(startLine),
-                String(endLine),
-              ],
-              cwd: reviewWorktreePath,
-              env: {
-                PATH: environment.PATH ?? process.env.PATH,
-                GIT_CONFIG_NOSYSTEM: "1",
-                GIT_CONFIG_SYSTEM: "/dev/null",
-                GIT_CONFIG_GLOBAL: "/dev/null",
-                GIT_TERMINAL_PROMPT: "0",
-              },
               signal: reviewAborter.signal,
-              maxStdoutBytes: 1_048_576,
-              maxStderrBytes: 8_192,
-              truncateOutput: false,
-              timeoutMs: 30_000,
+            }).then(
+              (result) => ({ kind: "ended" as const, result }),
+              (error: unknown) => ({ kind: "failed" as const, error }),
+            );
+            const first = await Promise.race([
+              session,
+              timeout,
+              waitForRemoteTerminalState().then((observation) =>
+                observation === undefined ? { kind: "monitor_stopped" as const } : observation,
+              ),
+            ]);
+            if (first.kind === "closed" || first.kind === "timeout") {
+              pollingAborter.abort();
+              reviewAborter.abort(
+                new DOMException(
+                  first.kind === "closed" ? "pull request closed or merged" : "review session stale",
+                  "AbortError",
+                ),
+              );
+              await session;
+              if (jobSignal?.aborted) throw jobSignal.reason;
+              if (first.kind === "closed")
+                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+              const detail = {
+                phase: "controller",
+                code: "review_session_stale",
+                reason: "Review session exceeded its 30 minute deadline.",
+                preset,
+              } as const;
+              return {
+                detail,
+                completion: executionCompletion(
+                  job,
+                  "runtime_failure",
+                  detail.code,
+                  detail,
+                  "defer",
+                  "controller",
+                  new Date(Date.now() + 60_000).toISOString(),
+                ),
+              };
+            }
+            pollingAborter.abort();
+            if (first.kind === "ended" || first.kind === "failed") {
+              const current = await gateway.getPullRequest(reviewRef);
+              if (current.state !== "OPEN")
+                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+            }
+            if (first.kind === "failed") {
+              if (jobSignal?.aborted) throw jobSignal.reason;
+              throw first.error;
+            }
+            if (first.kind !== "ended") throw new Error("review analysis monitor ended unexpectedly");
+            reviewAborter.signal.throwIfAborted();
+            const analysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
+            const reviewWorktreePath = worktree.path;
+            await validateNativeReviewEvidence(analysis, async (revision, path, startLine, endLine) => {
+              reviewAborter.signal.throwIfAborted();
+              const result = await worktreeRunner({
+                command: process.execPath,
+                args: [
+                  fileURLToPath(new URL("./git-evidence-process.ts", import.meta.url)),
+                  revision,
+                  path,
+                  String(startLine),
+                  String(endLine),
+                ],
+                cwd: reviewWorktreePath,
+                env: {
+                  PATH: environment.PATH ?? process.env.PATH,
+                  GIT_CONFIG_NOSYSTEM: "1",
+                  GIT_CONFIG_SYSTEM: "/dev/null",
+                  GIT_CONFIG_GLOBAL: "/dev/null",
+                  GIT_TERMINAL_PROMPT: "0",
+                },
+                signal: reviewAborter.signal,
+                maxStdoutBytes: 1_048_576,
+                maxStderrBytes: 8_192,
+                truncateOutput: false,
+                timeoutMs: 30_000,
+              });
+              if (result.exitCode !== 0 || result.stdoutBytes === undefined)
+                throw new Error("Unable to read immutable finding evidence bytes");
+              return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
             });
-            if (result.exitCode !== 0 || result.stdoutBytes === undefined)
-              throw new Error("Unable to read immutable finding evidence bytes");
-            return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdoutBytes);
-          });
-          const sourceSnapshotDigest = sha256Hex(
-            canonicalizeJson({
-              headSha: job.headSha,
-              baseSha: job.baseSha,
-              description: coherent.description as unknown as JsonValue,
-              checks: coherent.checks as unknown as JsonValue,
-            }),
-          );
-          const acceptedSynthesisDigest = nativeAnalysisDigest(analysis);
-          const descriptionIdentity = {
-            observedDescriptionDigest: job.observedDescriptionDigest,
-            projectionDigest: job.projectionDigest,
-            snapshotKey: makeDescriptionSnapshotKey({
-              repositoryId: repository.id,
-              pullRequestNumber: job.pullRequestNumber,
-              headSha: job.headSha,
-              baseSha: job.baseSha,
-              observedDescriptionDigest: job.observedDescriptionDigest,
-            }),
+            const sourceSnapshotDigest = sha256Hex(
+              canonicalizeJson({
+                headSha: job.headSha,
+                baseSha: job.baseSha,
+                description: coherent.description as unknown as JsonValue,
+                checks: coherent.checks as unknown as JsonValue,
+              }),
+            );
+            const acceptedSynthesisDigest = nativeAnalysisDigest(analysis);
+            const identity = { ...identityBase, verdict: analysis.verdict };
+            const publicationMarker = publicationMarkerV2(identity);
+            const body = renderNativeReview(
+              analysis,
+              sourceSnapshotDigest,
+              publicationMarker,
+              coherent.checks.map(({ name, state, bucket, link }) => ({ name, state, bucket, link })),
+            );
+            return {
+              kind: "payload" as const,
+              verdict: analysis.verdict,
+              body,
+              sourceSnapshotDigest,
+              acceptedSynthesisDigest,
+            };
           };
-          const identity: PublicationIntentV2Identity = {
-            channel: "review",
-            repositoryId: repository.id,
-            pullRequestNumber: job.pullRequestNumber,
-            headSha: job.headSha,
-            baseSha: job.baseSha,
-            verdict: analysis.verdict,
-            evidenceEpoch: job.evidenceEpoch,
-            requestEpoch: job.requestEpoch,
-            ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
-            reviewConfigId: job.reviewConfigId,
-            policyDigest: job.policyDigest,
-            observedDescriptionDigest: descriptionIdentity.observedDescriptionDigest,
-            projectionDigest: descriptionIdentity.projectionDigest,
-            descriptionSnapshotKey: descriptionIdentity.snapshotKey,
-          };
+          const prepared = await preparePayload();
+          if (!("kind" in prepared)) return prepared;
+          reviewAborter.signal.throwIfAborted();
+          const { verdict, body, sourceSnapshotDigest, acceptedSynthesisDigest } = prepared;
+          const identity: PublicationIntentV2Identity = { ...identityBase, verdict };
           const publicationMarker = publicationMarkerV2(identity);
-          const body = renderNativeReview(
-            analysis,
-            sourceSnapshotDigest,
-            publicationMarker,
-            coherent.checks.map(({ name, state, bucket, link }) => ({ name, state, bucket, link })),
-          );
           let disposition: Extract<PublicationOutcome, { kind: "stale" }>["code"] | undefined;
           const preflight = async (): Promise<boolean> => {
             reviewAborter.signal.throwIfAborted();
@@ -1400,7 +1431,7 @@ async function createProductionRoleRuntime(
           const publicationGateway =
             options.seams?.gateway ??
             createGhGateway(credential, (request) => runner({ ...request, signal: reviewAborter.signal }), environment);
-          const outcome = await publishReview(analysis.verdict, {
+          const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway: publicationGateway,
             pr: { ...reviewRef, headSha: job.headSha },
@@ -1467,7 +1498,7 @@ async function createProductionRoleRuntime(
               headSha: job.headSha,
               answeredHeadSha: job.headSha,
               status: "RESOLVED",
-              reviewState: commentReason === undefined ? analysis.verdict : "COMMENTED",
+              reviewState: commentReason === undefined ? verdict : "COMMENTED",
               ...(commentReason === undefined ? {} : { verifiedCommentReview: true }),
               submittedAt: new Date().toISOString(),
             });
@@ -1570,7 +1601,7 @@ async function createProductionRoleRuntime(
           if (options.seams?.createWorktree !== undefined && worktree !== undefined) {
             const cleanup = (worktree as { readonly cleanup?: () => Promise<void> }).cleanup;
             if (cleanup) await cleanup();
-          } else {
+          } else if (sealed === null) {
             const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
             if (reclaim) {
               const reclaimed = await reclaimAuthorizedControllerWorktree({

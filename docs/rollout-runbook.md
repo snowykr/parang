@@ -343,6 +343,11 @@ using the durable reconciliation token. An unreadable response is not absence;
 confirmed absence retains the existing repeated-observation safety requirements.
 Only unfenced actions may transfer to a live successor claim for the same job and
 immutable publication payload after the prior claim has ended.
+A same-epoch unfenced retry reuses that persisted body and source/analysis digests
+instead of rerunning GJC or rendering refreshed non-gating context into the old
+identity. Fresh authenticated head, request, policy, description and CI authority
+checks still precede the transfer and POST fence. New semantic epochs cannot reuse
+the earlier payload, and fenced actions remain reconciliation-only.
 
 The supervised analysis subprocess uses the supported GJC embedding API with an
 in-memory session and a critic-only spawn allowlist. Its parent shell accepts only

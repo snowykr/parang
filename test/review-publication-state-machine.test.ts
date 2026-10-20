@@ -448,6 +448,25 @@ for (const recovery of ["startup", "expired lease"] as const) {
   });
 }
 
+test("sealed native payload reader rejects corrupted body bytes independently of immutable storage", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { input, owner } = nativePublication(repositories);
+    const action = repositories.materializePublicationIntentV2(input);
+    const readInput = { ...input, ...owner };
+    expect(repositories.readSealedNativePublicationV2(readInput)?.body).toBe(input.body);
+    // Simulate damaged historical storage only in this isolated in-memory database.
+    database.sqlite.exec("DROP TRIGGER review_publication_intents_v49_immutable");
+    database.sqlite
+      .query("UPDATE review_publication_intents SET body = ? WHERE id = ?")
+      .run(`${input.body}\ndrift`, action.intentId);
+    expect(() => repositories.readSealedNativePublicationV2(readInput)).toThrow();
+  } finally {
+    database.close();
+  }
+});
+
 for (const state of ["PENDING", "DEFERRED", "RELEASED"] as const) {
   test(`native ${state} publication transfers only to the real successor claim before fencing`, () => {
     const database = new ParangDatabase(":memory:");
@@ -501,6 +520,28 @@ for (const state of ["PENDING", "DEFERRED", "RELEASED"] as const) {
         ...input,
         nativeAuthority: { ...input.nativeAuthority, jobClaimToken: successor.claimToken },
       };
+      const readInput = { ...input, jobId: successor.id, jobClaimToken: successor.claimToken };
+      expect(repositories.readSealedNativePublicationV2(readInput)).toEqual({
+        verdict: input.verdict,
+        body: input.body,
+        sourceSnapshotDigest: input.nativeAuthority.sourceSnapshotDigest,
+        acceptedSynthesisDigest: input.nativeAuthority.acceptedSynthesisDigest,
+      });
+      for (const changed of [
+        { jobId: "foreign-owner" },
+        { jobClaimToken: owner.jobClaimToken },
+        { evidenceEpoch: "f".repeat(64) },
+        { headSha: "f".repeat(40) },
+        { baseSha: "f".repeat(40) },
+        { requestEpoch: "different-request" },
+        { ciFingerprint: "f".repeat(64) },
+        { reviewConfigId: "different-config" },
+        { policyDigest: "f".repeat(64) },
+        { observedDescriptionDigest: "f".repeat(64) },
+        { projectionDigest: "f".repeat(64) },
+        { descriptionSnapshotKey: "different-description" },
+      ])
+        expect(repositories.readSealedNativePublicationV2({ ...readInput, ...changed })).toBeNull();
       const changedBody = `${input.body}\nchanged`;
       expect(() =>
         repositories.materializePublicationIntentV2({
@@ -550,6 +591,12 @@ for (const state of ["PENDING", "DEFERRED", "RELEASED"] as const) {
       ).toBeTrue();
       const fencedSuccessor = repositories.claimNextReviewJob();
       if (!fencedSuccessor?.claimToken) throw new Error("expected later live claim");
+      expect(
+        repositories.readSealedNativePublicationV2({
+          ...readInput,
+          jobClaimToken: fencedSuccessor.claimToken,
+        }),
+      ).toBeNull();
       expect(() =>
         repositories.materializePublicationIntentV2({
           ...input,
