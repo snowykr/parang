@@ -2287,8 +2287,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return (
       job === null ||
       job === undefined ||
-      (job.request_authority === "manual" &&
-        (job.state === "FAILED" || job.state === "CANCELLED") &&
+      ((job.state === "FAILED" || (job.state === "CANCELLED" && job.request_authority === "manual")) &&
         job.publication_fenced === 0 &&
         job.completion_code !== "controller_summary_rejected")
     );

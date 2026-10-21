@@ -34,6 +34,7 @@ import {
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
+  type ReviewIdentity,
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 
@@ -871,13 +872,145 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
   }
 });
 
+function requestAssignmentAfterManualFailure(
+  repositories: Repositories,
+  identity: ReviewIdentity,
+  requestEpoch: string,
+) {
+  const manual = repositories.claimNextReviewJob();
+  if (!manual?.claimToken) throw new Error("expected original manual claim");
+  expect(manual.requestAuthority).toBe("manual");
+  repositories.failReviewJob(manual.id, manual.claimToken, "transient manual failure");
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    requestedAt: requestEpoch,
+    source: "poll",
+  });
+  expect(
+    repositories.enqueueReviewForPassedHead(repository.id, 7, headSha, { ...identity, requestEpoch }),
+  ).toMatchObject({ state: "QUEUED", requestAuthority: "assignment", requestEpoch });
+  return { ...manual, claimToken: manual.claimToken };
+}
+
 test.each([
-  "CANCELLED",
-  "FAILED",
-  "COMPLETED",
-  "controller_summary_rejected",
-  "operator_stopped",
-] as const)("terminal %s manual same-head rerequest respects eligibility with fresh payload", async (terminalState) => {
+  "same",
+  "changed",
+] as const)("dashboard retries FAILED assignment work behind a stable manual receipt across repeated cycles with %s payload", async (payload) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, externalId: "acme/widget", requirePassedCi: false });
+    let description = reviewDescription;
+    const identity = () => ({
+      headSha,
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    });
+    const runtime = {
+      resolvePullRequest: async () => identity(),
+      refreshCi: async () => ({ ...identity(), repositoryId: repository.id, pullRequestNumber: 7, status: "PASSED" }),
+    } as never;
+    const ingress = createReviewIngress(repositories, runtime);
+    const controls = createDashboardControls(
+      repositories,
+      runtime,
+      3,
+      { list: () => [], status: () => [], add: () => {}, remove: () => true },
+      ingress,
+    );
+    const url = "https://github.com/acme/widget/pull/7";
+    expect(await controls.submitReview!(url)).toBe("accepted");
+    const receipt = () =>
+      database.sqlite
+        .query<{ id: string; payload_hash: string }, []>("SELECT id, payload_hash FROM review_ingress")
+        .all();
+    const originalReceipt = receipt()[0]!;
+    const epochs = new Set<string>();
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const assignmentEpoch = new Date(Date.now() + (cycle + 1) * 60_000).toISOString();
+      const manual = requestAssignmentAfterManualFailure(repositories, identity(), assignmentEpoch);
+      const assignment = repositories.claimNextReviewJob();
+      if (!assignment?.claimToken) throw new Error("expected assignment claim");
+      expect(assignment.requestAuthority).toBe("assignment");
+      expect(assignment.evidenceEpoch).not.toBe(manual.evidenceEpoch);
+      // Exercise ordinary failure semantics as well as the production runtime_failure completion.
+      const completion =
+        cycle === 0
+          ? {
+              kind: "retryable_lane_runtime_failure" as const,
+              code: "runtime_failure",
+              retry: "none" as const,
+              phase: "controller" as const,
+              detail: {},
+            }
+          : undefined;
+      repositories.failReviewJob(assignment.id, assignment.claimToken, "transient failure", {}, completion);
+      const before = receipt()[0]!;
+      if (payload === "changed")
+        description = createDescriptionObservationV1({ title: `Retry ${cycle}`, body: `Updated body ${cycle}` });
+      const retryUrl = payload === "changed" && cycle % 2 === 0 ? `${url}/` : url;
+      expect(await Promise.all([controls.submitReview!(retryUrl), controls.submitReview!(retryUrl)])).toEqual([
+        "accepted",
+        "duplicate",
+      ]);
+      const receipts = receipt();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.id).toBe(originalReceipt.id);
+      if (payload === "same") expect(receipts[0]?.payload_hash).toBe(before.payload_hash);
+      else expect(receipts[0]?.payload_hash).not.toBe(before.payload_hash);
+      expect(database.sqlite.query("SELECT state, request_authority FROM review_jobs").all()).toEqual([
+        { state: "QUEUED", request_authority: "manual" },
+      ]);
+      const queued = database.sqlite
+        .query<{ request_epoch: string; evidence_epoch: string }, []>(
+          "SELECT request_epoch, evidence_epoch FROM review_jobs",
+        )
+        .get()!;
+      expect(queued.request_epoch).not.toBe(assignment.requestEpoch);
+      expect(queued.request_epoch).not.toBe(manual.requestEpoch);
+      expect(queued.evidence_epoch).not.toBe(assignment.evidenceEpoch);
+      expect(queued.evidence_epoch).not.toBe(manual.evidenceEpoch);
+      expect(epochs.has(queued.evidence_epoch)).toBeFalse();
+      epochs.add(queued.evidence_epoch);
+      const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+      for (const old of [manual, { ...assignment, claimToken: assignment.claimToken }]) {
+        expect(repositories.hasLiveReviewClaim(old.id, old.claimToken)).toBeFalse();
+        expect(repositories.heartbeatReviewJob(old.id, old.claimToken)).toBe("revoked");
+        expect(() => repositories.completeReviewJob(old.id, old.claimToken, "APPROVED", {})).toThrow();
+        expect(() => repositories.failReviewJob(old.id, old.claimToken, "stale worker")).toThrow();
+        expect(() => repositories.cancelReviewJob(old.id, old.claimToken, "stale worker")).toThrow();
+      }
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+    }
+    const next = repositories.claimNextReviewJob();
+    expect(next).toMatchObject({ state: "RUNNING", requestAuthority: "manual" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test.each(
+  (["manual", "assignment"] as const).flatMap((authority) =>
+    (
+      [
+        "CANCELLED",
+        "FAILED",
+        "COMPLETED",
+        "controller_summary_rejected",
+        "operator_stopped",
+        "FAILED_operator_stopped",
+      ] as const
+    ).map((terminalState) => [authority, terminalState] as const),
+  ),
+)("terminal %s %s same-head manual rerequest respects eligibility with fresh payload", async (authority, terminalState) => {
   for (const change of ["none", "actor", "url", "base", "description"] as const) {
     const database = new ParangDatabase(":memory:");
     try {
@@ -907,8 +1040,18 @@ test.each([
       const originalReceipt = database.sqlite
         .query<{ id: string; payload_hash: string }, []>("SELECT * FROM review_ingress")
         .get();
+      if (authority === "assignment")
+        requestAssignmentAfterManualFailure(
+          repositories,
+          {
+            ...identity(),
+            reviewConfigId: repository.reviewConfigId,
+          },
+          "2026-08-25T00:00:00.000Z",
+        );
       const claimed = repositories.claimNextReviewJob();
-      if (!claimed?.claimToken) throw new Error("expected manual claim");
+      if (!claimed?.claimToken) throw new Error("expected review claim");
+      expect(claimed.requestAuthority).toBe(authority);
       if (terminalState === "FAILED") repositories.failReviewJob(claimed.id, claimed.claimToken, "transient failure");
       else if (terminalState === "COMPLETED")
         repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
@@ -926,9 +1069,16 @@ test.each([
             detail: {},
           },
         );
-      else if (terminalState === "operator_stopped")
+      else if (terminalState === "operator_stopped" || terminalState === "FAILED_operator_stopped") {
         expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
-      else expect(repositories.cancelReviewJobById(claimed.id, "description_changed")).toBe("cancelled");
+        if (terminalState === "FAILED_operator_stopped") {
+          // Normal cancellation is atomic. Model a historical terminal-state overwrite
+          // while retaining the real durable stop and cancelled execution history.
+          database.sqlite
+            .query("UPDATE review_jobs SET state = 'FAILED', completion_code = 'runtime_failure' WHERE id = ?")
+            .run(claimed.id);
+        }
+      } else expect(repositories.cancelReviewJobById(claimed.id, "description_changed")).toBe("cancelled");
       if (change === "base") currentBase = "e".repeat(40);
       if (change === "description")
         description = createDescriptionObservationV1({ title: "Updated", body: "Updated body" });
@@ -937,7 +1087,7 @@ test.each([
         ...(change === "actor" ? { actor: "another-operator" } : {}),
         ...(change === "url" ? { pullRequestUrl: `${intent.pullRequestUrl}/` } : {}),
       };
-      if (terminalState !== "CANCELLED" && terminalState !== "FAILED") {
+      if (terminalState !== "FAILED" && !(terminalState === "CANCELLED" && authority === "manual")) {
         const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
         expect(await ingress.reviews.dispatch(rerequest)).toBe("duplicate");
         expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([originalReceipt]);
@@ -976,10 +1126,11 @@ test.each([
   }
 });
 
-test.each([
-  "QUEUED",
-  "RUNNING",
-] as const)("active %s manual same-head requests deduplicate changed payload without rewriting receipt or job", async (state) => {
+test.each(
+  (["manual", "assignment"] as const).flatMap((authority) =>
+    (["QUEUED", "RUNNING"] as const).map((state) => [authority, state] as const),
+  ),
+)("active %s %s same-head manual requests deduplicate changed payload without rewriting receipt or job", async (authority, state) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1004,6 +1155,15 @@ test.each([
     } as never);
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
     expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+    if (authority === "assignment")
+      requestAssignmentAfterManualFailure(
+        repositories,
+        {
+          ...identity(),
+          reviewConfigId: repository.reviewConfigId,
+        },
+        "2026-08-25T00:00:00.000Z",
+      );
     if (state === "RUNNING") expect(repositories.claimNextReviewJob()?.state).toBe("RUNNING");
     const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
     const job = database.sqlite.query("SELECT * FROM review_jobs").get();
@@ -1022,11 +1182,13 @@ test.each([
 
 test.each(
   (["RESERVED", "POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const).flatMap((boundary) =>
-    (["FAILED", "CANCELLED"] as const).flatMap((terminal) =>
-      [0, 1].map((winner) => [boundary, terminal, winner] as const),
+    (["manual", "assignment"] as const).flatMap((authority) =>
+      (["FAILED", "CANCELLED"] as const).flatMap((terminal) =>
+        [0, 1].map((winner) => [boundary, authority, terminal, winner] as const),
+      ),
     ),
   ),
-)("two connections serialize conflicting terminal manual payloads: %s %s winner %s", async (boundary, terminal, winner) => {
+)("two connections serialize conflicting terminal manual payloads: %s %s %s winner %s", async (boundary, authority, terminal, winner) => {
   const directory = mkdtempSync(join(tmpdir(), "parang-manual-publication-race-"));
   const path = join(directory, "shared.sqlite");
   const databases = [new ParangDatabase(path), new ParangDatabase(path)];
@@ -1065,8 +1227,18 @@ test.each(
     );
     const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "initial", ingresses[0]!.targets);
     expect(await ingresses[0]!.reviews.dispatch(intent)).toBe("accepted");
+    if (authority === "assignment")
+      requestAssignmentAfterManualFailure(
+        owner,
+        {
+          ...identity,
+          reviewConfigId: repository.reviewConfigId,
+        },
+        "2026-08-25T00:00:00.000Z",
+      );
     const old = owner.claimNextReviewJob();
-    if (!old?.claimToken || !old.evidenceEpoch) throw new Error("expected original manual owner");
+    if (!old?.claimToken || !old.evidenceEpoch) throw new Error("expected original review owner");
+    expect(old.requestAuthority).toBe(authority);
     const oldClaimToken = old.claimToken;
     const publication: PublicationIntentV2Identity = {
       channel: "ci_failure",
@@ -1134,12 +1306,13 @@ test.each(
     }
     await Promise.all(ready.map((gate) => gate.promise));
     release[winner]!.resolve();
-    expect(await pending[winner]).toBe(boundary === "RESERVED" ? "accepted" : "duplicate");
+    const retryable = boundary === "RESERVED" && (terminal === "FAILED" || authority === "manual");
+    expect(await pending[winner]).toBe(retryable ? "accepted" : "duplicate");
     const committed = snapshot();
     release[1 - winner]!.resolve();
     expect(await pending[1 - winner]).toBe("duplicate");
     expect(snapshot()).toEqual(committed);
-    if (boundary === "RESERVED") {
+    if (retryable) {
       const expectedHash = canonicalJsonSha256({
         ...requests[winner]!,
         headSha,
