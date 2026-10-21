@@ -20,6 +20,7 @@ import {
   publicationBodyDigestV2,
   publicationDescriptionIdentityIsCurrent,
   publicationMarkerV2,
+  ReviewIngressPayloadConflictError,
   type ReviewTreeExecutableLaunchMaterialV2,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
@@ -41,6 +42,184 @@ const reviewIdentity = {
 };
 const legacyReviewIdentity = { baseSha: reviewIdentity.baseSha, reviewConfigId: reviewIdentity.reviewConfigId };
 const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_field_v1";
+
+test.each(["github", "slack", "discord"])("%s ingress retains immutable delivery payload identity", (source) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    let admissions = 0;
+    let reopenChecks = 0;
+    const admit = () => ++admissions;
+    const reopen = () => {
+      reopenChecks++;
+      return true;
+    };
+    expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit, reopen)).toBe(1);
+    const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
+    expect(repositories.admitReviewIngress(source, "event-1", "payload-1", admit, reopen)).toBeUndefined();
+    expect(() => repositories.admitReviewIngress(source, "event-1", "payload-2", admit, reopen)).toThrow(
+      ReviewIngressPayloadConflictError,
+    );
+    expect(admissions).toBe(1);
+    expect(reopenChecks).toBe(0);
+    expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
+  } finally {
+    database.close();
+  }
+});
+
+test("manual receipt replacement requires eligibility and rolls back when readmission refuses", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    let admissions = 0;
+    expect(repositories.admitReviewIngress("manual", "target-head", "payload-1", () => ++admissions)).toBe(1);
+    const receipt = database.sqlite.query<{ id: string }, []>("SELECT * FROM review_ingress").get();
+    for (const eligible of [undefined, () => false]) {
+      expect(
+        repositories.admitReviewIngress("manual", "target-head", "payload-2", () => ++admissions, eligible),
+      ).toBeUndefined();
+      expect(admissions).toBe(1);
+      expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
+    }
+    const refusal = new Error("admission refused");
+    expect(() =>
+      repositories.admitReviewIngress(
+        "manual",
+        "target-head",
+        "payload-2",
+        () => true,
+        () => {
+          throw refusal;
+        },
+      ),
+    ).toThrow(refusal);
+    expect(() =>
+      repositories.admitReviewIngress(
+        "manual",
+        "target-head",
+        "payload-2",
+        () => {
+          throw refusal;
+        },
+        () => true,
+      ),
+    ).toThrow(refusal);
+    expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
+    expect(
+      repositories.admitReviewIngress(
+        "manual",
+        "target-head",
+        "payload-2",
+        () => ++admissions,
+        () => true,
+      ),
+    ).toBe(2);
+    expect(database.sqlite.query("SELECT payload_hash FROM review_ingress").get()).toEqual({
+      payload_hash: "payload-2",
+    });
+    expect(database.sqlite.query("SELECT id FROM review_ingress").get()).toEqual({ id: receipt?.id });
+  } finally {
+    database.close();
+  }
+});
+
+test("manual replacement holds the writer lock and rechecks competing eligibility after commit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-manual-ingress-contention-"));
+  const path = join(root, "shared.sqlite");
+  const database = new ParangDatabase(path);
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, enabled: true, reviewConfigId: reviewIdentity.reviewConfigId });
+    const headSha = "a".repeat(40);
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, undefined, reviewIdentity);
+    const queue = (requestEpoch: string) =>
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        headSha,
+        { ...reviewIdentity, requestEpoch },
+        undefined,
+        true,
+        0,
+        "manual",
+      );
+    expect(
+      repositories.admitReviewIngress("manual", "target-head", "original", () => queue("2026-08-01T00:00:00.000Z")),
+    ).toMatchObject({ state: "QUEUED", requestAuthority: "manual" });
+    const old = repositories.claimNextReviewJob();
+    if (!old?.claimToken) throw new Error("expected initial manual claim");
+    repositories.failReviewJob(old.id, old.claimToken, "transient failure");
+    const compete = () => {
+      const child = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+         import { Repositories } from ${JSON.stringify(new URL("../src/storage/repositories.ts", import.meta.url).href)};
+         const database = new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);
+         database.sqlite.exec("PRAGMA busy_timeout = 0");
+         const repositories = new Repositories(database);
+         const receipt = database.sqlite.query("SELECT payload_hash FROM review_ingress").get().payload_hash;
+         const eligible = () => repositories.manualReviewCanRetry("repo-1", 7, "a".repeat(40));
+         const preflight = eligible();
+         let admissions = 0;
+         let checks = 0;
+         let outcome;
+         try {
+           const result = repositories.admitReviewIngress("manual", "target-head", "competitor", () => ++admissions, () => {
+             checks++;
+             return eligible();
+           });
+           outcome = result === undefined ? "duplicate" : "accepted";
+         } catch (error) {
+           if (!/^SQLITE_(BUSY|LOCKED)/.test(error.code ?? "") && !/database is (locked|busy)/i.test(error.message)) throw error;
+           outcome = "busy";
+         }
+         console.log(JSON.stringify({ receipt, preflight, checks, admissions, outcome }));
+         database.close();`,
+        ],
+        {
+          env: { ...process.env, PARANG_TEST_DATABASE_PATH: path },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 8_000,
+          killSignal: "SIGKILL",
+        },
+      );
+      expect(child.stderr.toString()).toBe("");
+      expect(child.exitCode).toBe(0);
+      return JSON.parse(child.stdout.toString());
+    };
+    const retried = repositories.admitReviewIngress(
+      "manual",
+      "target-head",
+      "winner",
+      () => {
+        // The competing process sees the old terminal snapshot, but cannot enter
+        // the eligibility callback or replace the receipt while this transaction owns it.
+        expect(database.sqlite.inTransaction).toBeTrue();
+        expect(compete()).toEqual({ receipt: "original", preflight: true, checks: 0, admissions: 0, outcome: "busy" });
+        return queue("2026-08-02T00:00:00.000Z");
+      },
+      () => repositories.manualReviewCanRetry(repository.id, 7, headSha),
+    );
+    expect(retried).toMatchObject({ id: old.id, state: "QUEUED" });
+    const receipts = database.sqlite.query("SELECT * FROM review_ingress").all();
+    const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+    expect(compete()).toEqual({ receipt: "winner", preflight: false, checks: 1, admissions: 0, outcome: "duplicate" });
+    expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual(receipts);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+    const next = repositories.claimNextReviewJob();
+    expect(next).toMatchObject({ id: old.id, state: "RUNNING" });
+    expect(next?.evidenceEpoch).not.toBe(old.evidenceEpoch);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.hasLiveReviewClaim(old.id, old.claimToken)).toBeFalse();
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
 
 function executableMaterial(
   tree: { id: string; authorityDigest: string; snapshotDigest: string },

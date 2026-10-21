@@ -26,6 +26,7 @@ import {
   publicationIdentityDigestV2,
   publicationMarkerV2,
   type ReviewGeneration,
+  ReviewIngressPayloadConflictError,
   type ReviewLaneState,
   type StartupReconciliation,
 } from "./repository-types.js";
@@ -1288,8 +1289,7 @@ export class Repositories extends RepositoryWork {
         )
         .get(source, dedupeKey);
       if (existing) {
-        if (existing.payload_hash !== payloadHash)
-          throw new Error(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
+        if (existing.payload_hash !== payloadHash) throw new ReviewIngressPayloadConflictError(source, dedupeKey);
         return false;
       }
       this.database.sqlite
@@ -1310,14 +1310,23 @@ export class Repositories extends RepositoryWork {
     reopenTerminalDuplicate?: () => boolean,
   ): T | undefined {
     return this.database.transaction(() => {
-      if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) {
-        if (source !== "manual" || reopenTerminalDuplicate?.() !== true) return undefined;
+      // A manual key identifies a target/head, not an immutable delivery. Its
+      // authenticated payload can change between explicit requests. Decide
+      // retry eligibility before applying delivery-style payload validation;
+      // active/ineligible requests remain duplicates without rewriting history.
+      const manualReceipt =
+        source === "manual" &&
+        this.database.sqlite
+          .query<{ id: string }, [string, string]>("SELECT id FROM review_ingress WHERE source = ? AND dedupe_key = ?")
+          .get(source, dedupeKey);
+      if (manualReceipt) {
+        if (reopenTerminalDuplicate?.() !== true) return undefined;
         this.database.sqlite
           .query(
             "UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",
           )
           .run(payloadHash, now(), source, dedupeKey);
-      }
+      } else if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) return undefined;
       return admit();
     });
   }

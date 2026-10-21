@@ -2,7 +2,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { RepositoryConfig } from "../config/types.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
-import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
+import {
+  type DashboardCard,
+  type DashboardReviewExecution,
+  type RetryReviewOutcome,
+  ReviewIngressPayloadConflictError,
+} from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
 
 export type { DashboardCard } from "../storage/repository-types.js";
@@ -162,18 +167,21 @@ function reviewSubmissionFailure(error: unknown): Response {
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   const message = typeof candidate?.message === "string" ? candidate.message : "";
+  const ingressConflict = error instanceof ReviewIngressPayloadConflictError;
   const storageBusy =
     /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ||
     (typeof candidate?.errno === "number" && [5, 6].includes(candidate.errno & 0xff)) ||
     /\b(?:SQLITE_(?:BUSY|LOCKED)|database (?:is (?:locked|busy)|table is locked))\b/i.test(message);
-  const rateLimited = storageBusy ? undefined : classifyGhError(error);
-  const category = storageBusy
-    ? "local_storage_busy"
-    : rateLimited
-      ? "github_rate_limited"
-      : error instanceof TypeError
-        ? "invalid_review_request"
-        : "github_unavailable";
+  const rateLimited = storageBusy || ingressConflict ? undefined : classifyGhError(error);
+  const category = ingressConflict
+    ? "review_ingress_conflict"
+    : storageBusy
+      ? "local_storage_busy"
+      : rateLimited
+        ? "github_rate_limited"
+        : error instanceof TypeError
+          ? "invalid_review_request"
+          : "github_unavailable";
   // The logger redacts known token formats, not arbitrary upstream payloads.
   // Record only classified metadata and an exception fingerprint, never the
   // raw error/message/stdout/stderr (which may contain credentials or PR data).
@@ -183,6 +191,15 @@ function reviewSubmissionFailure(error: unknown): Response {
     ...(storageBusy && /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ? { code } : {}),
     ...(rateLimited === undefined ? {} : { rateLimitKind: rateLimited.kind }),
   });
+  if (ingressConflict)
+    return json(
+      {
+        error: "Review request conflicts with a stored ingress receipt.",
+        code: "review_ingress_conflict",
+        retryable: false,
+      },
+      409,
+    );
   if (storageBusy)
     return json(
       { error: "Local review storage is busy. Please retry shortly.", code: "local_storage_busy", retryable: true },

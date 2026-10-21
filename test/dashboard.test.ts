@@ -8,6 +8,7 @@ import {
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
+  ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
@@ -3089,6 +3090,39 @@ test("dashboard reports SQLite contention as retryable local storage failure wit
       code: "local_storage_busy",
       retryable: true,
     });
+  }
+});
+
+test("dashboard classifies stored ingress payload conflicts locally without leaking identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.acceptReviewIngress("manual", "private-request-identity", "old-payload");
+    const dashboard = handler({
+      submitReview: () => {
+        // Exercise the real storage exception rather than a message heuristic.
+        repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload");
+        return "accepted";
+      },
+    });
+    expect(() => repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload")).toThrow(
+      ReviewIngressPayloadConflictError,
+    );
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/reviews", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: "Review request conflicts with a stored ingress receipt.",
+      code: "review_ingress_conflict",
+      retryable: false,
+    });
+  } finally {
+    database.close();
   }
 });
 

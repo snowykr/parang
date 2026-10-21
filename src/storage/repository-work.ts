@@ -2268,10 +2268,20 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return false;
     const job = this.database.sqlite
       .query<
-        { state: JobState; request_authority: "assignment" | "manual"; completion_code: string | null },
+        {
+          state: JobState;
+          request_authority: "assignment" | "manual";
+          completion_code: string | null;
+          publication_fenced: number;
+        },
         [string, number, string]
       >(
-        "SELECT state, request_authority, completion_code FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC LIMIT 1",
+        `SELECT state, request_authority, completion_code,
+          EXISTS (SELECT 1 FROM action_reservations actions
+            WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+        FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+        ORDER BY requested_at DESC LIMIT 1`,
       )
       .get(repositoryId, pullRequestNumber, headSha);
     return (
@@ -2279,6 +2289,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       job === undefined ||
       (job.request_authority === "manual" &&
         (job.state === "FAILED" || job.state === "CANCELLED") &&
+        job.publication_fenced === 0 &&
         job.completion_code !== "controller_summary_rejected")
     );
   }

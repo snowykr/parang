@@ -2140,6 +2140,13 @@ export class DeliverySecurityError extends Error {
   }
 }
 
+export class ReviewIngressPayloadConflictError extends Error {
+  constructor(source: string, dedupeKey: string) {
+    super(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
+    this.name = "ReviewIngressPayloadConflictError";
+  }
+}
+
 /**
  * Independent-session storage contracts.  The `_v1` suffix is deliberately
  * limited to the persisted/wire shape; callers use the unversioned names
