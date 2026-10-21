@@ -55,6 +55,9 @@ async function capture(commits: { headSha?: string; baseSha?: string } = {}): Pr
         GH_TOKEN: "must-not-leak",
         GITHUB_TOKEN: "must-not-leak",
         GH_ENTERPRISE_TOKEN: "must-not-leak",
+        GJC_OPENAI_CODE_WEB_SEARCH_MODEL: "gpt-6-luna",
+        OPENAI_API_KEY: "must-not-leak",
+        GJC_UNRELATED_SETTING: "must-not-leak",
       },
     });
     return request!;
@@ -104,6 +107,7 @@ test("uses SDK subprocess transport with admitted commits, read-only context and
     GJC_CODING_AGENT_DIR: "/var/lib/parang/gjc-agent",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    GJC_OPENAI_CODE_WEB_SEARCH_MODEL: "gpt-6-luna",
   });
   expect(request.timeoutMs).toBeNull();
   expect(request.truncateOutput).toBeFalse();
@@ -132,7 +136,9 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       activateModelProfileForControl: async (preset) => preset === "review-low",
       prompt: async (prompt) => {
         session.state.messages.push({ role: "assistant", stopReason: "stop", content: [
-          { type: "text", text: JSON.stringify({ digest: createHash("sha256").update(prompt).digest("hex") }) },
+          { type: "text", text: JSON.stringify({ digest: createHash("sha256").update(prompt).digest("hex"),
+            searchModel: process.env.GJC_OPENAI_CODE_WEB_SEARCH_MODEL,
+            credentialsPresent: ["GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "PARANG_DASHBOARD_PASSWORD", "GJC_UNRELATED_SETTING"].some(key => process.env[key] !== undefined) }) },
         ] });
       },
       abort: async () => {},
@@ -165,9 +171,24 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       }),
       preset: "review-low",
       readonlyContext,
+      environment: {
+        GJC_OPENAI_CODE_WEB_SEARCH_MODEL: "gpt-6-luna",
+        GH_TOKEN: "must-not-leak",
+        GITHUB_TOKEN: "must-not-leak",
+        OPENAI_API_KEY: "must-not-leak",
+        PARANG_DASHBOARD_PASSWORD: "must-not-leak",
+        GJC_UNRELATED_SETTING: "must-not-leak",
+      },
       signal: controller.signal,
     });
-    expect(result).toEqual({ stdout: JSON.stringify({ digest: sha256Hex(transportedPrompt) }), stderr: "" });
+    expect(result).toEqual({
+      stdout: JSON.stringify({
+        digest: sha256Hex(transportedPrompt),
+        searchModel: "gpt-6-luna",
+        credentialsPresent: false,
+      }),
+      stderr: "",
+    });
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
   });
 });

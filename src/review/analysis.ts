@@ -157,19 +157,40 @@ export async function validateNativeReviewEvidence(
   readRange: (revision: string, path: string, startLine: number, endLine: number) => Promise<string>,
 ): Promise<void> {
   const ranges = new Map<string, string>();
-  for (const finding of analysis.findings) {
+  for (const [findingIndex, finding] of analysis.findings.entries()) {
     const evidence = finding.evidence;
     const revision = evidence.revision === "head" ? analysis.headSha : analysis.baseSha;
     const key = `${revision}:${evidence.path}:${evidence.startLine}-${evidence.endLine}`;
-    if (!ranges.has(key))
-      ranges.set(key, await readRange(revision, evidence.path, evidence.startLine, evidence.endLine));
+    // Only fixed categories, parsed numeric ranges and digests enter the existing
+    // durable worker-error channel. Never retain model prose, paths or source bytes.
+    const reject = (predicate: string, source?: string): never => {
+      throw new TypeError(
+        `Finding evidence does not match the admitted immutable source: ${JSON.stringify({
+          findingIndex,
+          predicate,
+          revision: evidence.revision,
+          startLine: evidence.startLine,
+          endLine: evidence.endLine,
+          pathDigest: sha256Hex(evidence.path),
+          quoteDigest: sha256Hex(evidence.quote),
+          quoteBytes: Buffer.byteLength(evidence.quote, "utf8"),
+          ...(source === undefined
+            ? {}
+            : { sourceDigest: sha256Hex(source), sourceBytes: Buffer.byteLength(source, "utf8") }),
+        })}`,
+      );
+    };
+    if (!ranges.has(key)) {
+      const source = await readRange(revision, evidence.path, evidence.startLine, evidence.endLine).catch(() => {
+        // Reader errors can contain untrusted paths or subprocess output.
+        return reject("source_unavailable");
+      });
+      ranges.set(key, source);
+    }
     const source = ranges.get(key)!;
-    if (
-      Buffer.byteLength(source, "utf8") > 1_048_576 ||
-      source.split("\n").length !== evidence.endLine - evidence.startLine + 1 ||
-      !source.includes(evidence.quote)
-    )
-      throw new TypeError("Finding evidence does not match the admitted immutable source");
+    if (Buffer.byteLength(source, "utf8") > 1_048_576) reject("source_byte_budget", source);
+    if (source.split("\n").length !== evidence.endLine - evidence.startLine + 1) reject("source_line_count", source);
+    if (!source.includes(evidence.quote)) reject("quote_mismatch", source);
   }
 }
 

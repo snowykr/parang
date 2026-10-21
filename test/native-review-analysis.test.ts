@@ -139,7 +139,7 @@ test("verifies source quotes at the admitted revision and rejects invented range
     validateNativeReviewEvidence(result, async () => {
       throw new Error("blob unavailable");
     }),
-  ).rejects.toThrow("blob unavailable");
+  ).rejects.toThrow('"predicate":"source_unavailable"');
   await expect(validateNativeReviewEvidence(result, async () => "update();\nextra line")).rejects.toThrow(
     "immutable source",
   );
@@ -161,6 +161,80 @@ test("caches only identical immutable ranges, not other ranges of the same file"
     return "update();";
   });
   expect(reads).toEqual([2, 3]);
+});
+
+test.each([
+  ["quote_mismatch", "UPDATE();"],
+  ["quote_mismatch", "update( );"],
+  ["source_line_count", "update();\nextra"],
+  ["source_byte_budget", `update();${"界".repeat(349_526)}`],
+] as const)("retains bounded safe rejection metadata for %s", async (predicate, source) => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false },
+    {
+      ...finding(),
+      blocking: false,
+      evidence: { ...finding().evidence, revision: "base", path: "ghp_private/secret.ts" },
+    },
+  ];
+  let reads = 0;
+  let message = "";
+  try {
+    await validateNativeReviewEvidence(parse(value), async () => (++reads === 1 ? "update();" : source));
+  } catch (error) {
+    expect(error).toBeInstanceOf(TypeError);
+    message = (error as Error).message;
+  }
+  expect(message).toContain("immutable source");
+  expect(Buffer.byteLength(message)).toBeLessThan(1_024);
+  expect(message).not.toContain("ghp_private");
+  expect(message).not.toContain("secret.ts");
+  expect(message).not.toContain("update();");
+  const metadata = JSON.parse(message.slice(message.indexOf("{")));
+  expect(metadata).toEqual({
+    findingIndex: 1,
+    predicate,
+    revision: "base",
+    startLine: 2,
+    endLine: 2,
+    pathDigest: sha256Hex("ghp_private/secret.ts"),
+    quoteDigest: sha256Hex("update();"),
+    quoteBytes: 9,
+    sourceDigest: sha256Hex(source),
+    sourceBytes: Buffer.byteLength(source),
+  });
+});
+
+test("accepts exact inclusive ranges and the source byte budget boundary", async () => {
+  const value = fixture();
+  value.findings = [{ ...finding(), blocking: false }];
+  await validateNativeReviewEvidence(parse(value), async () => `update();${"x".repeat(1_048_576 - 9)}`);
+  value.findings = [
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, endLine: 3, quote: "update();\nnext();" } },
+  ];
+  await validateNativeReviewEvidence(parse(value), async () => "update();\nnext();");
+});
+
+test("does not retain reader errors or credential-shaped evidence in rejection diagnostics", async () => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, quote: "github_pat_private" } },
+  ];
+  await expect(
+    validateNativeReviewEvidence(parse(value), async () => {
+      throw new Error("ghp_private credential and unrestricted subprocess output");
+    }),
+  ).rejects.toThrow('"predicate":"source_unavailable"');
+  try {
+    await validateNativeReviewEvidence(parse(value), async () => "sk-private-source");
+    throw new Error("expected rejection");
+  } catch (error) {
+    const message = (error as Error).message;
+    expect(message).toContain('"predicate":"quote_mismatch"');
+    expect(message).not.toContain("github_pat_private");
+    expect(message).not.toContain("sk-private-source");
+  }
 });
 
 test("uses one deterministic renderer and neutralizes model-owned markers in either publication mode", () => {

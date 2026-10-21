@@ -84,7 +84,7 @@ export function gjcReviewPolicyDigest(): string {
 }
 function processEnvironment(source: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
   return Object.fromEntries(
-    ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR"]
+    ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR", "GJC_OPENAI_CODE_WEB_SEARCH_MODEL"]
       .map((name) => [name, source[name]] as const)
       .filter((entry): entry is readonly [string, string] => entry[1] !== undefined),
   );

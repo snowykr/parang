@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { type DaemonLifecycleStop, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
@@ -54,6 +55,75 @@ function enqueue(repositories: Repositories, number = 7): ReviewJob {
   if (!job) throw new Error("expected queued job");
   return job;
 }
+
+test("persists safe evidence rejection in existing job and attempt failure details without publication", async () => {
+  const f = fixture();
+  try {
+    const job = enqueue(f.control);
+    const analysis = parseNativeReviewAnalysis(
+      JSON.stringify({
+        schemaVersion: 1,
+        headSha: job.headSha,
+        baseSha: job.baseSha,
+        verdict: "APPROVED",
+        summary: "Reviewed",
+        verification: [],
+        limitations: [],
+        axes: Object.fromEntries(
+          ["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Inspected" }]),
+        ),
+        findings: [
+          {
+            severity: "P3",
+            title: "ghp_private",
+            explanation: "private model payload",
+            action: "Check",
+            blocking: false,
+            axes: ["A1"],
+            evidence: {
+              revision: "head",
+              path: "ghp_private.ts",
+              startLine: 1,
+              endLine: 1,
+              quote: "github_pat_private",
+            },
+          },
+        ],
+      }),
+      job.headSha,
+      job.baseSha,
+    );
+    await expect(
+      runOneReview(f.worker, async () => {
+        await validateNativeReviewEvidence(analysis, async () => "sk-private-source");
+        throw new Error("must not reach publication");
+      }),
+    ).rejects.toThrow('"predicate":"quote_mismatch"');
+    const row = f.controlDb.sqlite.query("SELECT state, error FROM review_jobs WHERE id = ?").get(job.id) as {
+      state: string;
+      error: string;
+    };
+    expect(row.state).toBe("FAILED");
+    const run = f.controlDb.sqlite
+      .query("SELECT state, error, detail_json FROM review_runs WHERE job_id = ?")
+      .get(job.id) as { state: string; error: string; detail_json: string };
+    expect(run.state).toBe("FAILED");
+    expect(run.error).toBe(row.error);
+    expect(JSON.parse(run.detail_json).error).toBe(row.error);
+    expect(row.error).toContain('"findingIndex":0');
+    expect(Buffer.byteLength(row.error)).toBeLessThan(1_024);
+    for (const secret of ["ghp_private", "github_pat_private", "sk-private-source", "private model payload"])
+      expect(JSON.stringify({ row, run })).not.toContain(secret);
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM action_reservations").get()).toEqual({ count: 0 });
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
 function beginReapingCustody(
   repositories: Repositories,
   workspaceRoot: string,
