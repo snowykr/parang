@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import {
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
+import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 
@@ -28,6 +29,13 @@ import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
+import {
+  type PublicationIntentV2Identity,
+  publicationActionKeyV2,
+  publicationBodyDigestV2,
+  publicationMarkerV2,
+  type ReviewIdentity,
+} from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 
 // Legacy integrated scenarios explicitly compose the two independently owned lifecycles.
@@ -864,6 +872,490 @@ test("manual review resolves an open PR without requiring passed CI or a GitHub 
   }
 });
 
+function requestAssignmentAfterManualFailure(
+  repositories: Repositories,
+  identity: ReviewIdentity,
+  requestEpoch: string,
+) {
+  const manual = repositories.claimNextReviewJob();
+  if (!manual?.claimToken) throw new Error("expected original manual claim");
+  expect(manual.requestAuthority).toBe("manual");
+  repositories.failReviewJob(manual.id, manual.claimToken, "transient manual failure");
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    requestedAt: requestEpoch,
+    source: "poll",
+  });
+  expect(
+    repositories.enqueueReviewForPassedHead(repository.id, 7, headSha, { ...identity, requestEpoch }),
+  ).toMatchObject({ state: "QUEUED", requestAuthority: "assignment", requestEpoch });
+  return { ...manual, claimToken: manual.claimToken };
+}
+
+test.each([
+  "same",
+  "changed",
+] as const)("dashboard retries FAILED assignment work behind a stable manual receipt across repeated cycles with %s payload", async (payload) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, externalId: "acme/widget", requirePassedCi: false });
+    let description = reviewDescription;
+    const identity = () => ({
+      headSha,
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    });
+    const runtime = {
+      resolvePullRequest: async () => identity(),
+      refreshCi: async () => ({ ...identity(), repositoryId: repository.id, pullRequestNumber: 7, status: "PASSED" }),
+    } as never;
+    const ingress = createReviewIngress(repositories, runtime);
+    const controls = createDashboardControls(
+      repositories,
+      runtime,
+      3,
+      { list: () => [], status: () => [], add: () => {}, remove: () => true },
+      ingress,
+    );
+    const url = "https://github.com/acme/widget/pull/7";
+    expect(await controls.submitReview!(url)).toBe("accepted");
+    const receipt = () =>
+      database.sqlite
+        .query<{ id: string; payload_hash: string }, []>("SELECT id, payload_hash FROM review_ingress")
+        .all();
+    const originalReceipt = receipt()[0]!;
+    const epochs = new Set<string>();
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const assignmentEpoch = new Date(Date.now() + (cycle + 1) * 60_000).toISOString();
+      const manual = requestAssignmentAfterManualFailure(repositories, identity(), assignmentEpoch);
+      const assignment = repositories.claimNextReviewJob();
+      if (!assignment?.claimToken) throw new Error("expected assignment claim");
+      expect(assignment.requestAuthority).toBe("assignment");
+      expect(assignment.evidenceEpoch).not.toBe(manual.evidenceEpoch);
+      // Exercise ordinary failure semantics as well as the production runtime_failure completion.
+      const completion =
+        cycle === 0
+          ? {
+              kind: "retryable_lane_runtime_failure" as const,
+              code: "runtime_failure",
+              retry: "none" as const,
+              phase: "controller" as const,
+              detail: {},
+            }
+          : undefined;
+      repositories.failReviewJob(assignment.id, assignment.claimToken, "transient failure", {}, completion);
+      const before = receipt()[0]!;
+      if (payload === "changed")
+        description = createDescriptionObservationV1({ title: `Retry ${cycle}`, body: `Updated body ${cycle}` });
+      const retryUrl = payload === "changed" && cycle % 2 === 0 ? `${url}/` : url;
+      expect(await Promise.all([controls.submitReview!(retryUrl), controls.submitReview!(retryUrl)])).toEqual([
+        "accepted",
+        "duplicate",
+      ]);
+      const receipts = receipt();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.id).toBe(originalReceipt.id);
+      if (payload === "same") expect(receipts[0]?.payload_hash).toBe(before.payload_hash);
+      else expect(receipts[0]?.payload_hash).not.toBe(before.payload_hash);
+      expect(database.sqlite.query("SELECT state, request_authority FROM review_jobs").all()).toEqual([
+        { state: "QUEUED", request_authority: "manual" },
+      ]);
+      const queued = database.sqlite
+        .query<{ request_epoch: string; evidence_epoch: string }, []>(
+          "SELECT request_epoch, evidence_epoch FROM review_jobs",
+        )
+        .get()!;
+      expect(queued.request_epoch).not.toBe(assignment.requestEpoch);
+      expect(queued.request_epoch).not.toBe(manual.requestEpoch);
+      expect(queued.evidence_epoch).not.toBe(assignment.evidenceEpoch);
+      expect(queued.evidence_epoch).not.toBe(manual.evidenceEpoch);
+      expect(epochs.has(queued.evidence_epoch)).toBeFalse();
+      epochs.add(queued.evidence_epoch);
+      const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+      for (const old of [manual, { ...assignment, claimToken: assignment.claimToken }]) {
+        expect(repositories.hasLiveReviewClaim(old.id, old.claimToken)).toBeFalse();
+        expect(repositories.heartbeatReviewJob(old.id, old.claimToken)).toBe("revoked");
+        expect(() => repositories.completeReviewJob(old.id, old.claimToken, "APPROVED", {})).toThrow();
+        expect(() => repositories.failReviewJob(old.id, old.claimToken, "stale worker")).toThrow();
+        expect(() => repositories.cancelReviewJob(old.id, old.claimToken, "stale worker")).toThrow();
+      }
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+      expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+    }
+    const next = repositories.claimNextReviewJob();
+    expect(next).toMatchObject({ state: "RUNNING", requestAuthority: "manual" });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test.each(
+  (["manual", "assignment"] as const).flatMap((authority) =>
+    (
+      [
+        "CANCELLED",
+        "FAILED",
+        "COMPLETED",
+        "controller_summary_rejected",
+        "operator_stopped",
+        "FAILED_operator_stopped",
+      ] as const
+    ).map((terminalState) => [authority, terminalState] as const),
+  ),
+)("terminal %s %s same-head manual rerequest respects eligibility with fresh payload", async (authority, terminalState) => {
+  for (const change of ["none", "actor", "url", "base", "description"] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, externalId: "acme/widget", requirePassedCi: false });
+      let description = createDescriptionObservationV1({ title: "Initial", body: "Initial body" });
+      let currentBase = "b".repeat(40);
+      const identity = () => ({
+        headSha,
+        baseSha: currentBase,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        intentProjection: description.projection,
+      });
+      const ingress = createReviewIngress(repositories, {
+        resolvePullRequest: async () => identity(),
+        refreshCi: async () => ({
+          ...identity(),
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          reviewConfigId: repository.reviewConfigId,
+          status: "PASSED",
+        }),
+      } as never);
+      const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
+      expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+      const originalReceipt = database.sqlite
+        .query<{ id: string; payload_hash: string }, []>("SELECT * FROM review_ingress")
+        .get();
+      if (authority === "assignment")
+        requestAssignmentAfterManualFailure(
+          repositories,
+          {
+            ...identity(),
+            reviewConfigId: repository.reviewConfigId,
+          },
+          "2026-08-25T00:00:00.000Z",
+        );
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error("expected review claim");
+      expect(claimed.requestAuthority).toBe(authority);
+      if (terminalState === "FAILED") repositories.failReviewJob(claimed.id, claimed.claimToken, "transient failure");
+      else if (terminalState === "COMPLETED")
+        repositories.completeReviewJob(claimed.id, claimed.claimToken, "APPROVED", {});
+      else if (terminalState === "controller_summary_rejected")
+        repositories.failReviewJob(
+          claimed.id,
+          claimed.claimToken,
+          "controller_summary_rejected",
+          { phase: "controller", code: "controller_summary_rejected" },
+          {
+            kind: "retryable_lane_runtime_failure",
+            code: "controller_summary_rejected",
+            retry: "none",
+            phase: "controller",
+            detail: {},
+          },
+        );
+      else if (terminalState === "operator_stopped" || terminalState === "FAILED_operator_stopped") {
+        expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+        if (terminalState === "FAILED_operator_stopped") {
+          // Normal cancellation is atomic. Model a historical terminal-state overwrite
+          // while retaining the real durable stop and cancelled execution history.
+          database.sqlite
+            .query("UPDATE review_jobs SET state = 'FAILED', completion_code = 'runtime_failure' WHERE id = ?")
+            .run(claimed.id);
+        }
+      } else expect(repositories.cancelReviewJobById(claimed.id, "description_changed")).toBe("cancelled");
+      if (change === "base") currentBase = "e".repeat(40);
+      if (change === "description")
+        description = createDescriptionObservationV1({ title: "Updated", body: "Updated body" });
+      const rerequest = {
+        ...intent,
+        ...(change === "actor" ? { actor: "another-operator" } : {}),
+        ...(change === "url" ? { pullRequestUrl: `${intent.pullRequestUrl}/` } : {}),
+      };
+      if (terminalState !== "FAILED" && !(terminalState === "CANCELLED" && authority === "manual")) {
+        const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+        expect(await ingress.reviews.dispatch(rerequest)).toBe("duplicate");
+        expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([originalReceipt]);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        continue;
+      }
+      expect(await Promise.all([ingress.reviews.dispatch(rerequest), ingress.reviews.dispatch(rerequest)])).toEqual([
+        "accepted",
+        "duplicate",
+      ]);
+      const receipts = database.sqlite
+        .query<{ id: string; payload_hash: string }, []>("SELECT * FROM review_ingress")
+        .all();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.id).toBe(originalReceipt?.id);
+      if (change === "none") expect(receipts[0]?.payload_hash).toBe(originalReceipt?.payload_hash);
+      else expect(receipts[0]?.payload_hash).not.toBe(originalReceipt?.payload_hash);
+      const next = repositories.claimNextReviewJob();
+      expect(next).toMatchObject({
+        state: "RUNNING",
+        requestAuthority: "manual",
+        headSha,
+        baseSha: currentBase,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      });
+      expect(next?.requestEpoch).not.toBe(claimed.requestEpoch);
+      expect(next?.evidenceEpoch).not.toBe(claimed.evidenceEpoch);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      // The old worker cannot use its claim after readmission.
+      expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeFalse();
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test.each(
+  (["manual", "assignment"] as const).flatMap((authority) =>
+    (["QUEUED", "RUNNING"] as const).map((state) => [authority, state] as const),
+  ),
+)("active %s %s same-head manual requests deduplicate changed payload without rewriting receipt or job", async (authority, state) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, externalId: "acme/widget", requirePassedCi: false });
+    let description = createDescriptionObservationV1({ title: "Initial", body: "Initial body" });
+    const identity = () => ({
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    });
+    const ingress = createReviewIngress(repositories, {
+      resolvePullRequest: async () => identity(),
+      refreshCi: async () => ({
+        ...identity(),
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        reviewConfigId: repository.reviewConfigId,
+        status: "PASSED",
+      }),
+    } as never);
+    const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "dashboard", ingress.targets);
+    expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
+    if (authority === "assignment")
+      requestAssignmentAfterManualFailure(
+        repositories,
+        {
+          ...identity(),
+          reviewConfigId: repository.reviewConfigId,
+        },
+        "2026-08-25T00:00:00.000Z",
+      );
+    if (state === "RUNNING") expect(repositories.claimNextReviewJob()?.state).toBe("RUNNING");
+    const receipt = database.sqlite.query("SELECT * FROM review_ingress").get();
+    const job = database.sqlite.query("SELECT * FROM review_jobs").get();
+    description = createDescriptionObservationV1({ title: "Changed", body: "Changed body" });
+    const changed = { ...intent, actor: "another-operator", pullRequestUrl: `${intent.pullRequestUrl}/` };
+    expect(await Promise.all([ingress.reviews.dispatch(changed), ingress.reviews.dispatch(changed)])).toEqual([
+      "duplicate",
+      "duplicate",
+    ]);
+    expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receipt]);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual([job]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each(
+  (["RESERVED", "POST_FENCED", "AMBIGUOUS", "RECONCILING", "CONFIRMED", "ABSENT"] as const).flatMap((boundary) =>
+    (["manual", "assignment"] as const).flatMap((authority) =>
+      (["FAILED", "CANCELLED"] as const).flatMap((terminal) =>
+        [0, 1].map((winner) => [boundary, authority, terminal, winner] as const),
+      ),
+    ),
+  ),
+)("two connections serialize conflicting terminal manual payloads: %s %s %s winner %s", async (boundary, authority, terminal, winner) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-manual-publication-race-"));
+  const path = join(directory, "shared.sqlite");
+  const databases = [new ParangDatabase(path), new ParangDatabase(path)];
+  const ready = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let pending: Promise<"accepted" | "duplicate" | "stale">[] = [];
+  try {
+    const stores = databases.map((database) => new Repositories(database));
+    const owner = stores[0]!;
+    const observer = stores[1]!;
+    owner.upsertRepository({ ...repository, externalId: "acme/widget", requirePassedCi: false });
+    const identity = {
+      headSha,
+      baseSha: "b".repeat(40),
+      ...reviewDescriptionIdentity,
+      intentProjection: reviewDescription.projection,
+    };
+    let racing = false;
+    const ingresses = stores.map((store, index) =>
+      createReviewIngress(store, {
+        resolvePullRequest: async () => {
+          if (racing) {
+            ready[index]!.resolve();
+            await release[index]!.promise;
+          }
+          return identity;
+        },
+        refreshCi: async () => ({
+          ...identity,
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          reviewConfigId: repository.reviewConfigId,
+          status: "PASSED",
+        }),
+      } as never),
+    );
+    const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "initial", ingresses[0]!.targets);
+    expect(await ingresses[0]!.reviews.dispatch(intent)).toBe("accepted");
+    if (authority === "assignment")
+      requestAssignmentAfterManualFailure(
+        owner,
+        {
+          ...identity,
+          reviewConfigId: repository.reviewConfigId,
+        },
+        "2026-08-25T00:00:00.000Z",
+      );
+    const old = owner.claimNextReviewJob();
+    if (!old?.claimToken || !old.evidenceEpoch) throw new Error("expected original review owner");
+    expect(old.requestAuthority).toBe(authority);
+    const oldClaimToken = old.claimToken;
+    const publication: PublicationIntentV2Identity = {
+      channel: "ci_failure",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha: identity.baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch: old.evidenceEpoch,
+      requestEpoch: old.requestEpoch!,
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: old.policyDigest!,
+      ...reviewDescriptionIdentity,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        ...identity,
+      }),
+    };
+    const body = `original owner publication\n${publicationMarkerV2(publication)}`;
+    const action = owner.materializePublicationIntentV2({ ...publication, body });
+    const reservation = owner.reservePublicationIntentV2(action.intentId, action.actionId, {
+      jobId: old.id,
+      jobEpoch: old.evidenceEpoch,
+      jobClaimToken: old.claimToken,
+    });
+    if (!reservation) throw new Error("expected original publication reservation");
+    const fence = {
+      ...action,
+      actionKey: publicationActionKeyV2(publication),
+      bodyDigest: publicationBodyDigestV2(body),
+      claimToken: reservation.claimToken,
+      target: "formal_review" as const,
+    };
+    if (boundary !== "RESERVED") {
+      expect(owner.fencePublicationV2(fence)).toBeTrue();
+      // Seed each durable post boundary; transition mechanics have their own storage tests.
+      databases[0]!.sqlite
+        .query("UPDATE action_reservations SET state = ? WHERE id = ?")
+        .run(boundary, action.actionId);
+    }
+    if (terminal === "FAILED") owner.failReviewJob(old.id, old.claimToken, "publication_failure");
+    else owner.cancelReviewJob(old.id, old.claimToken, "description_changed");
+    const snapshot = () => ({
+      receipts: databases[1]!.sqlite.query("SELECT * FROM review_ingress").all(),
+      jobs: databases[1]!.sqlite.query("SELECT * FROM review_jobs").all(),
+      runs: databases[1]!.sqlite.query("SELECT * FROM review_runs").all(),
+      actions: databases[1]!.sqlite.query("SELECT * FROM action_reservations").all(),
+      publications: databases[1]!.sqlite.query("SELECT * FROM review_publication_intents").all(),
+    });
+    const before = snapshot();
+    racing = true;
+    const requests = ingresses.map((_, index) => ({
+      ...intent,
+      actor: `operator-${index}`,
+      pullRequestUrl: `${intent.pullRequestUrl}${index === 0 ? "/" : ""}`,
+    }));
+    // Both independent connections start resolving before either may admit.
+    // Explicitly exercise both commit orders without timers or scheduler assumptions.
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    try {
+      pending = ingresses.map((ingress, index) => ingress.reviews.dispatch(requests[index]!));
+    } finally {
+      clock.mockRestore();
+    }
+    await Promise.all(ready.map((gate) => gate.promise));
+    release[winner]!.resolve();
+    const retryable = boundary === "RESERVED" && (terminal === "FAILED" || authority === "manual");
+    expect(await pending[winner]).toBe(retryable ? "accepted" : "duplicate");
+    const committed = snapshot();
+    release[1 - winner]!.resolve();
+    expect(await pending[1 - winner]).toBe("duplicate");
+    expect(snapshot()).toEqual(committed);
+    if (retryable) {
+      const expectedHash = canonicalJsonSha256({
+        ...requests[winner]!,
+        headSha,
+        baseSha: identity.baseSha,
+        ...reviewDescriptionIdentity,
+      });
+      expect(databases[1]!.sqlite.query("SELECT id, payload_hash FROM review_ingress").get()).toEqual({
+        id: (before.receipts[0] as { id: string }).id,
+        payload_hash: expectedHash,
+      });
+      const next = observer.claimNextReviewJob();
+      if (!next?.claimToken) throw new Error("expected one replacement claim");
+      expect(next.requestEpoch).not.toBe(old.requestEpoch);
+      expect(next.evidenceEpoch).not.toBe(old.evidenceEpoch);
+      expect(next.claimToken).not.toBe(old.claimToken);
+      expect(owner.claimNextReviewJob()).toBeNull();
+    } else {
+      expect(snapshot()).toEqual(before);
+      expect(observer.claimNextReviewJob()).toBeNull();
+    }
+    const after = snapshot();
+    expect(owner.hasLiveReviewClaim(old.id, old.claimToken)).toBeFalse();
+    expect(owner.heartbeatReviewJob(old.id, old.claimToken)).toBe("revoked");
+    expect(() => owner.completeReviewJob(old.id, oldClaimToken, "APPROVED", {})).toThrow();
+    expect(() => owner.failReviewJob(old.id, oldClaimToken, "stale worker")).toThrow();
+    expect(() => owner.cancelReviewJob(old.id, oldClaimToken, "stale worker")).toThrow();
+    expect(owner.fencePublicationV2(fence)).toBeFalse();
+    expect(
+      owner.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: old.id,
+        jobEpoch: old.evidenceEpoch,
+        jobClaimToken: old.claimToken,
+      }),
+    ).toBeNull();
+    expect(snapshot()).toEqual(after);
+  } finally {
+    for (const gate of release) gate.resolve();
+    await Promise.allSettled(pending);
+    for (const database of databases) database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("manual admission rolls back dedupe when enqueue refuses or returns terminal work", async () => {
   for (const outcome of ["null", "CANCELLED", "FAILED", "COMPLETED"] as const) {
     const database = new ParangDatabase(":memory:");
@@ -911,6 +1403,23 @@ test("manual admission rolls back dedupe when enqueue refuses or returns termina
       repositories.enqueueReviewForPassedHead = enqueue;
       expect(await ingress.reviews.dispatch(intent)).toBe("accepted");
       expect(await ingress.reviews.dispatch(intent)).toBe("duplicate");
+      const job = repositories.claimNextReviewJob();
+      if (!job?.claimToken) throw new Error("expected retry fixture claim");
+      expect(repositories.cancelReviewJobById(job.id, "description_changed")).toBe("cancelled");
+      const receiptBeforeRetry = database.sqlite.query("SELECT * FROM review_ingress").get();
+      const jobsBeforeRetry = database.sqlite.query("SELECT * FROM review_jobs").all();
+      repositories.enqueueReviewForPassedHead = (...args) => {
+        const retried = enqueue(...args);
+        expect(retried?.state).toBe("QUEUED");
+        return outcome === "null" ? null : { ...retried!, state: outcome };
+      };
+      const changedPayload = { ...intent, actor: "another-operator" };
+      expect(await ingress.reviews.dispatch(changedPayload)).toBe("stale");
+      expect(database.sqlite.query("SELECT * FROM review_ingress").all()).toEqual([receiptBeforeRetry]);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBeforeRetry);
+      repositories.enqueueReviewForPassedHead = enqueue;
+      expect(await ingress.reviews.dispatch(changedPayload)).toBe("accepted");
+      expect(await ingress.reviews.dispatch(changedPayload)).toBe("duplicate");
     } finally {
       database.close();
     }
