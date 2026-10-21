@@ -1699,7 +1699,11 @@ async function createProductionRoleRuntime(
           { owner: repository.owner, repo: repository.name, number: work.pullRequestNumber, headSha: work.headSha },
           work.body,
         );
-        options.repositories.applyPublicationReconciliationObservation({ ...work, observation: observation.kind });
+        options.repositories.applyPublicationReconciliationObservation({
+          ...work,
+          observation: observation.kind,
+          ...(observation.kind === "MATCH" ? { review: observation.publication } : {}),
+        });
         if (observation.kind === "INCONCLUSIVE") {
           failure ??= observation.error;
           const classified = classifyGhError(observation.error);

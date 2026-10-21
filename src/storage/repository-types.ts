@@ -5,6 +5,13 @@ export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
 
+export interface PublicationReviewResult {
+  readonly reviewId: number;
+  readonly reviewHeadSha: string;
+  readonly reviewState: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+  readonly submittedAt: string;
+}
+
 /**
  * Stable evidence used to decide whether a requested exact-head review may
  * start the review. Observation timestamps and CI row ids are
@@ -240,6 +247,7 @@ export interface PublicationStoreV2 {
     readonly actionId: string;
     readonly identityDigest: string;
     readonly publicationTarget: PublicationTarget;
+    readonly review: PublicationReviewResult;
   }): boolean;
   markPublicationPostAmbiguousV2(
     intentId: string,

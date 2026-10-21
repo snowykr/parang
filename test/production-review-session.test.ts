@@ -95,11 +95,25 @@ function analysisOutput(overrides: Record<string, unknown> = {}): string {
 }
 
 function nativeGateway(gateway: GhGateway): GhGateway {
+  const run =
+    gateway.run ??
+    (async () => ({ exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" }));
   return {
     ...gateway,
-    run:
-      gateway.run ??
-      (async () => ({ exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" })),
+    run: async (args) => {
+      const response = await run(args);
+      if (!args.includes("POST")) return response;
+      const event = args.find((arg) => arg.startsWith("event="))?.slice(6);
+      return {
+        ...response,
+        stdout: JSON.stringify({
+          id: 123,
+          commit_id: args.find((arg) => arg.startsWith("commit_id="))?.slice(10),
+          state: event === "COMMENT" ? "COMMENTED" : event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "APPROVED",
+          ...JSON.parse(response.stdout),
+        }),
+      };
+    },
   };
 }
 
@@ -705,6 +719,7 @@ for (const scenario of [
                       ? []
                       : [
                           {
+                            id: 456,
                             body,
                             user: { login: "reviewer" },
                             state: "APPROVED",
@@ -756,6 +771,18 @@ for (const scenario of [
       if (scenario === "inconclusive" || scenario === "rate_limited" || scenario === "historical_protocol")
         await expect(control.reconcilePublications!()).rejects.toThrow();
       else await control.reconcilePublications!();
+      if (scenario === "match")
+        expect(repositories.dashboardReviewExecutions()).toMatchObject([
+          {
+            jobId: job.id,
+            result: {
+              reviewState: "APPROVED",
+              headSha,
+              submittedAt: "2026-09-05T09:00:00.000Z",
+              reviewUrl: "https://github.com/acme/widget/pull/7#pullrequestreview-456",
+            },
+          },
+        ]);
       const action = () =>
         database.sqlite
           .query("SELECT state, owner_job_id, owner_job_epoch, owner_claim_token FROM action_reservations")

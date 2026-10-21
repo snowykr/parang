@@ -163,7 +163,16 @@ test("both publisher targets synchronously fence immediately before exactly one 
         "--raw-field",
         `commit_id=${headSha}`,
       ]);
-      return { exitCode: 0, stdout: JSON.stringify({ submitted_at: requestEpoch }), stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          id: 555,
+          commit_id: headSha,
+          state: target === "pr_comment" ? "COMMENTED" : verdict,
+          submitted_at: requestEpoch,
+        }),
+        stderr: "",
+      };
     });
     const published = await publishVerdict(
       api,
@@ -180,7 +189,15 @@ test("both publisher targets synchronously fence immediately before exactly one 
       },
     );
     expect(events).toEqual(["select", `fence:${target}`, "post"]);
-    expect(published).toEqual({ verdict, body, publication: target, submittedAt: requestEpoch });
+    expect(published).toEqual({
+      verdict,
+      body,
+      publication: target,
+      submittedAt: requestEpoch,
+      reviewId: 555,
+      reviewHeadSha: headSha,
+      reviewState: target === "pr_comment" ? "COMMENTED" : verdict,
+    });
   }
 });
 
@@ -247,14 +264,31 @@ test("both sealed targets reconcile paginated native reviews without posting", a
         exitCode: 0,
         stdout: JSON.stringify([
           [],
-          [{ body, user: { login: "OWNER" }, state, commit_id: headSha.toUpperCase(), submitted_at: requestEpoch }],
+          [
+            {
+              id: 555,
+              body,
+              user: { login: "OWNER" },
+              state,
+              commit_id: headSha.toUpperCase(),
+              submitted_at: requestEpoch,
+            },
+          ],
         ]),
         stderr: "",
       };
     });
     await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toEqual({
       kind: "MATCH",
-      publication: { verdict: "APPROVED", body, publication: target, submittedAt: requestEpoch },
+      publication: {
+        verdict: "APPROVED",
+        body,
+        publication: target,
+        submittedAt: requestEpoch,
+        reviewId: 555,
+        reviewHeadSha: headSha,
+        reviewState: state,
+      },
     });
     expect(endpoints).toEqual(["repos/acme/widget/pulls/7/reviews"]);
   }
@@ -262,7 +296,14 @@ test("both sealed targets reconcile paginated native reviews without posting", a
 
 test("comment reconciliation requires the exact body, marker, user, head, and COMMENTED state", async () => {
   const body = "Changes requested\n<!-- parang:comment-review -->";
-  const review = { body, user: { login: "owner" }, state: "COMMENTED", commit_id: headSha, submitted_at: requestEpoch };
+  const review = {
+    id: 555,
+    body,
+    user: { login: "owner" },
+    state: "COMMENTED",
+    commit_id: headSha,
+    submitted_at: requestEpoch,
+  };
   for (const mismatch of [
     { body: `${body}\nedited` },
     { body: `${body}\n<!-- parang:second-marker -->` },
@@ -285,7 +326,15 @@ test("comment reconciliation requires the exact body, marker, user, head, and CO
   const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([[review]]), stderr: "" }));
   await expect(reconcilePublishedVerdict(api, "pr_comment", "CHANGES_REQUESTED", pr, body)).resolves.toEqual({
     kind: "MATCH",
-    publication: { verdict: "CHANGES_REQUESTED", body, publication: "pr_comment", submittedAt: requestEpoch },
+    publication: {
+      verdict: "CHANGES_REQUESTED",
+      body,
+      publication: "pr_comment",
+      submittedAt: requestEpoch,
+      reviewId: 555,
+      reviewHeadSha: headSha,
+      reviewState: "COMMENTED",
+    },
   });
 });
 
@@ -293,7 +342,7 @@ test("formal review reconciliation retains verdict and dismissal semantics", asy
   const body = "body\n<!-- parang:formal-review -->";
   for (const verdict of ["APPROVED", "CHANGES_REQUESTED"] as const) {
     for (const state of ["APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED"]) {
-      const review = { body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
+      const review = { id: 555, body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
       const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([[review]]), stderr: "" }));
       await expect(reconcilePublishedVerdict(api, "formal_review", verdict, pr, body)).resolves.toMatchObject({
         kind: state === verdict || state === "DISMISSED" ? "MATCH" : "NOT_OBSERVED",
@@ -308,7 +357,7 @@ test("anonymous and pending reviews are nonmatches without poisoning exact publi
     ["formal_review", "APPROVED"],
     ["pr_comment", "COMMENTED"],
   ] as const) {
-    const review = { body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
+    const review = { id: 555, body, user: { login: "owner" }, state, commit_id: headSha, submitted_at: requestEpoch };
     for (const nonmatch of [
       { ...review, user: null },
       { ...review, state: "PENDING", submitted_at: null },
@@ -327,7 +376,15 @@ test("anonymous and pending reviews are nonmatches without poisoning exact publi
           pages.some((page) => page.some((record) => record === review))
             ? {
                 kind: "MATCH",
-                publication: { verdict: "APPROVED", body, publication: target, submittedAt: requestEpoch },
+                publication: {
+                  verdict: "APPROVED",
+                  body,
+                  publication: target,
+                  submittedAt: requestEpoch,
+                  reviewId: 555,
+                  reviewHeadSha: headSha,
+                  reviewState: state,
+                },
               }
             : { kind: "NOT_OBSERVED" },
         );

@@ -28,7 +28,7 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | 기능 | 실제로 하는 일 |
 | :--- | :--- |
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
-| **다각도 GJC 리뷰** | Critics cover five axes; GJC returns structured analysis, and Parang renders and publishes the consolidated review. |
+| **다각도 GJC 리뷰** | Critic들이 다섯 축을 검토하고, GJC가 구조화된 분석을 반환하면 Parang이 통합 리뷰를 렌더링하고 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
 | **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 한쪽의 재시작이 다른 쪽의 재시작을 요구하지 않습니다. |
 | **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
@@ -82,9 +82,9 @@ Discovery also rejects any Markdown role declaring `name: critic` and symlinked 
 | 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과 |
 | 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
-`COMMENT` is a **commit-bound native GitHub review**, not an issue comment or formal approval. GJC and critics only analyze. Parang validates the structured exact-head result and source citations, renders both modes through the same canonical renderer, adds one host-owned v2 marker, and executes the deterministic review POST behind a durable fence. Invalid output or changed authorization fails closed; uncertain POSTs enter reconciliation without a blind retry.
+`COMMENT`는 이슈 댓글이나 정식 승인이 아니라 **특정 커밋에 묶인 GitHub 네이티브 리뷰**입니다. GJC와 critic은 분석만 수행합니다. Parang은 정확한 head에 대응하는 구조화된 결과와 소스 인용을 검증하고, 두 게시 방식에 동일한 표준 렌더러를 적용한 뒤 호스트가 소유하는 v2 마커 하나를 추가합니다. 결정론적 리뷰 POST는 영속적인 게시 펜스 뒤에서만 실행됩니다. 출력이 잘못되었거나 권한이 바뀌면 게시를 거부하며, POST 성공 여부가 불확실하면 무작정 재시도하지 않고 게시 증거를 대조합니다.
 
-The SDK coordinator exposes only read/search, approved git inspection and critic delegation, with host-supplied read-only GitHub context and no GitHub token in the model process. Critics use bounded shell prefixes. This application tool policy is not an OS sandbox; same-user binaries, provider state and SDK internals remain trusted. The review runtime never executes PR code or tests.
+SDK 코디네이터에는 읽기·검색, 허용된 Git 조회와 critic 위임만 노출됩니다. GitHub 문맥은 호스트가 읽기 전용으로 제공하며, 모델 프로세스에는 GitHub 토큰을 전달하지 않습니다. Critic의 셸 명령 접두사도 제한됩니다. 이 애플리케이션 도구 정책은 OS 샌드박스가 아니며, 같은 사용자 권한의 실행 파일·프로바이더 상태·SDK 내부 구현은 신뢰 대상입니다. 리뷰 런타임은 PR 코드나 테스트를 실행하지 않습니다.
 
 ## 시작하기
 
@@ -241,7 +241,7 @@ Stop은 해당 PR의 자동 실행을 막는 durable 상태입니다. 재시작�
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.
 
 **3. Heartbeat는 진행률이 아닙니다.**\
-Sessions have a default 30-minute limit. Analysis monitors PR closure every minute; remote reviews cannot replace validated output or the host publication fence. Closed/merged PRs are not retried. Timeouts and verified shutdowns have qualified retry paths; generic failures and uncertain publication are never blindly replayed. Termination depends on cancellation handling and API responses.
+세션의 기본 제한 시간은 30분입니다. 분석 중에는 매분 PR 종료 여부를 확인하며, 원격 리뷰가 검증된 출력이나 호스트의 게시 펜스를 대신할 수는 없습니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 시간 초과와 종료가 확인된 작업에는 조건부 재시도 경로가 있지만, 일반적인 실패나 게시 여부가 불확실한 작업을 무작정 다시 실행하지 않습니다. 실제 종료 시점은 취소 처리와 API 응답에 따라 달라집니다.
 
 **4. Dashboard는 관리 인터페이스입니다.**\
 공개 노출 시 HTTPS와 인증을 사용하세요. `PARANG_DASHBOARD_TRUST_TAILNET=true`는 Basic 인증을 제거합니다. 이 모드를 사용할 때는 **리스너 바인딩과 네트워크 접근 제어를 직접 제한**해야 합니다. 리뷰 대상 코드와 모델 실행은 신뢰할 수 없는 입력을 다루므로, 호스트와 계정도 그에 맞게 분리하세요.

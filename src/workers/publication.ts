@@ -418,6 +418,7 @@ export async function publishReview(
         actionId: action.actionId,
         identityDigest: action.identityDigest,
         publicationTarget: fencedTarget,
+        review: publication,
       })
     )
       throw new Error("Unable to confirm fenced publication");

@@ -21,6 +21,7 @@ import {
   type PublicationIntentV2Identity,
   type PublicationReconciliationObservation,
   type PublicationReconciliationWorkItem,
+  type PublicationReviewResult,
   type PublicationTarget,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -35,6 +36,31 @@ import { RepositoryWork } from "./repository-work.js";
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 const LANE_DIAGNOSTIC_BYTES = 8_192;
+
+function verifiedPublicationReview(
+  review: PublicationReviewResult | undefined,
+  headSha: string,
+  target: PublicationTarget,
+  verdict: string,
+): PublicationReviewResult {
+  if (
+    !review ||
+    !Number.isSafeInteger(review.reviewId) ||
+    review.reviewId <= 0 ||
+    typeof review.reviewHeadSha !== "string" ||
+    review.reviewHeadSha.toLowerCase() !== headSha.toLowerCase() ||
+    review.reviewState !== (target === "pr_comment" ? "COMMENTED" : verdict) ||
+    typeof review.submittedAt !== "string" ||
+    !Number.isFinite(Date.parse(review.submittedAt))
+  )
+    throw new TypeError("Publication result does not match its sealed native review");
+  return {
+    reviewId: review.reviewId,
+    reviewHeadSha: review.reviewHeadSha.toLowerCase(),
+    reviewState: review.reviewState,
+    submittedAt: review.submittedAt,
+  };
+}
 
 function boundedLaneError(value: string): string {
   return value.length > 1_000 ? value.slice(0, 1_000) : value;
@@ -2736,6 +2762,7 @@ export class Repositories extends RepositoryWork {
     readonly actionId: string;
     readonly identityDigest: string;
     readonly publicationTarget: PublicationTarget;
+    readonly review: PublicationReviewResult;
   }): boolean {
     const timestamp = now();
     return this.database.transaction(() => {
@@ -2766,16 +2793,27 @@ export class Repositories extends RepositoryWork {
             owner_claim_token: string | null;
             owner_job_epoch: string | null;
             verdict: "APPROVED" | "CHANGES_REQUESTED";
+            head_sha: string;
             source_tree_id: string | null;
             channel: string;
           },
           [string, string]
-        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.source_tree_id, publication.channel
+        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.source_tree_id, publication.channel
         FROM action_reservations action JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
         WHERE action.id = ? AND publication.id = ? AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
           AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`)
         .get(input.actionId, input.intentId);
       if (proof == null) throw new Error("confirmed publication lost its exact owner proof");
+      const review = verifiedPublicationReview(input.review, proof.head_sha, input.publicationTarget, proof.verdict);
+      this.database.sqlite.query("UPDATE action_reservations SET detail_json = ? WHERE id = ?").run(
+        canonicalizeJson({
+          event: "post-confirmed",
+          actionId: input.actionId,
+          target: input.publicationTarget,
+          ...review,
+        }),
+        input.actionId,
+      );
       if (proof.source_tree_id !== null) {
         const tree = this.readReviewAgentTreeV2(proof.source_tree_id);
         const independentBinding = this.database.sqlite
@@ -2803,6 +2841,7 @@ export class Repositories extends RepositoryWork {
         code: "publication_confirmed",
         actionId: input.actionId,
         intentId: input.intentId,
+        ...review,
       });
       const jobCompleted = this.database.sqlite
         .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
@@ -2905,7 +2944,7 @@ export class Repositories extends RepositoryWork {
     input: Pick<
       PublicationReconciliationWorkItem,
       "reconciliationToken" | "actionId" | "intentId" | "identityDigest" | "publicationTarget"
-    > & { readonly observation: PublicationReconciliationObservation },
+    > & { readonly observation: PublicationReconciliationObservation; readonly review?: PublicationReviewResult },
   ): "confirmed" | "absent" | "inconclusive" | "conflict" {
     return this.database.transaction(() => {
       if (input.observation !== "INCONCLUSIVE") {
@@ -2991,10 +3030,12 @@ export class Repositories extends RepositoryWork {
               tree_state: string | null;
               independent_state: string | null;
               channel: string;
+              head_sha: string;
+              verdict: string;
             },
             [string, string, string, string]
           >(
-            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, intents.channel, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
+            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, intents.channel, intents.head_sha, intents.verdict, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
             LEFT JOIN review_agent_trees_v2 AS trees ON trees.id = intents.source_tree_id
@@ -3013,6 +3054,14 @@ export class Repositories extends RepositoryWork {
           )
           .get(input.actionId, input.intentId, input.identityDigest, input.publicationTarget);
         if (!authority) throw new Error("publication reconciliation action authority disappeared");
+        const review =
+          state === "CONFIRMED"
+            ? verifiedPublicationReview(input.review, authority.head_sha, input.publicationTarget, authority.verdict)
+            : undefined;
+        if (review)
+          this.database.sqlite
+            .query("UPDATE action_reservations SET detail_json = ? WHERE id = ?")
+            .run(canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }), input.actionId);
         if (
           (authority.source_tree_id !== null || authority.channel === "review") &&
           (authority.owner_job_id === null ||
@@ -3092,9 +3141,16 @@ export class Repositories extends RepositoryWork {
               .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token).changes;
             const run = this.database.sqlite
               .query(
-                "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+                "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, detail_json = ?, verdict = ?, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
               )
-              .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
+              .run(
+                timestamp,
+                canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }),
+                authority.verdict,
+                authority.owner_claim_token,
+                authority.owner_job_id,
+                authority.owner_job_epoch,
+              ).changes;
             if (run !== 1) throw new Error("publication reconciliation did not complete its exact owner tuple");
           } else {
             this.database.sqlite

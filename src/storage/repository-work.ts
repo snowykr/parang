@@ -604,7 +604,10 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
     return {
       ...(row.outcome_kind === "review_submitted" && row.outcome_code === "gjc_formal_review_submitted"
         ? { outcomeCode: "gjc_formal_review_submitted" }
-        : {}),
+        : row.outcome_kind === "completed_publication" &&
+            (row.outcome_code === "publication_confirmed" || row.outcome_code === "publication_reconciled")
+          ? { outcomeCode: row.outcome_code }
+          : {}),
       summary: "Review execution completed; verified submission details are unavailable.",
     };
   }
@@ -666,8 +669,11 @@ function dashboardExecutionResult(
 ): DashboardReviewExecution["result"] {
   if (
     row.state !== "COMPLETED" ||
-    row.outcome_kind !== "review_submitted" ||
-    row.outcome_code !== "gjc_formal_review_submitted"
+    !(
+      (row.outcome_kind === "review_submitted" && row.outcome_code === "gjc_formal_review_submitted") ||
+      (row.outcome_kind === "completed_publication" &&
+        (row.outcome_code === "publication_confirmed" || row.outcome_code === "publication_reconciled"))
+    )
   )
     return undefined;
   if (

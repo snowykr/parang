@@ -22,6 +22,12 @@ const baseSha = "b".repeat(40);
 const policyDigest = "c".repeat(64);
 const reviewConfigId = "d".repeat(64);
 const requestEpoch = "2026-08-29T00:00:00.000Z";
+const publicationReview = (target: "formal_review" | "pr_comment" = "formal_review") => ({
+  reviewId: 555,
+  reviewHeadSha: headSha,
+  reviewState: target === "pr_comment" ? ("COMMENTED" as const) : ("APPROVED" as const),
+  submittedAt: requestEpoch,
+});
 const repository = {
   id: "outcomes-repo",
   provider: "github" as const,
@@ -253,6 +259,15 @@ for (const [reconcile, target] of [
       ).toEqual({ publication_protocol: "github_review_v1" });
       expect(repositories.materializePublicationIntentV2(input).actionId).toBe(action.actionId);
       expect(repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)).toBeNull();
+      const invalidReviews = [
+        { ...publicationReview(target), reviewId: 0 },
+        { ...publicationReview(target), reviewHeadSha: baseSha },
+        { ...publicationReview(target), submittedAt: "invalid" },
+        {
+          ...publicationReview(target),
+          reviewState: target === "pr_comment" ? ("APPROVED" as const) : ("COMMENTED" as const),
+        },
+      ];
       if (reconcile) {
         expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, target)).toBeTrue();
         expect(repositories.retireSupersededNativePublicationsV2(owner)).toBe(0);
@@ -262,11 +277,37 @@ for (const [reconcile, target] of [
         if (!work) throw new Error("expected native reconciliation work");
         expect(repositories.retireSupersededNativePublicationsV2(owner)).toBe(0);
         expect(work.publicationProtocol).toBe("github_review_v1");
-        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "MATCH" })).toBe(
-          "confirmed",
-        );
+        for (const review of invalidReviews) {
+          expect(() =>
+            repositories.applyPublicationReconciliationObservation({ ...work, observation: "MATCH", review }),
+          ).toThrow("sealed native review");
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+          ).toEqual({ state: "RECONCILING" });
+        }
+        expect(
+          repositories.applyPublicationReconciliationObservation({
+            ...work,
+            observation: "MATCH",
+            review: publicationReview(target),
+          }),
+        ).toBe("confirmed");
       } else {
-        expect(repositories.confirmPublicationPostV2({ ...action, publicationTarget: target })).toBeTrue();
+        for (const review of invalidReviews) {
+          expect(() => repositories.confirmPublicationPostV2({ ...action, publicationTarget: target, review })).toThrow(
+            "sealed native review",
+          );
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId),
+          ).toEqual({ state: "POST_FENCED" });
+        }
+        expect(
+          repositories.confirmPublicationPostV2({
+            ...action,
+            publicationTarget: target,
+            review: publicationReview(target),
+          }),
+        ).toBeTrue();
       }
       expect(repositories.retireSupersededNativePublicationsV2(owner)).toBe(0);
       expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(
@@ -275,6 +316,19 @@ for (const [reconcile, target] of [
       expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
         state: "COMPLETED",
       });
+      expect(repositories.dashboardReviewExecutions()).toMatchObject([
+        {
+          jobId: owner.jobId,
+          outcomeCode: reconcile ? "publication_reconciled" : "publication_confirmed",
+          summary: "Review submitted to GitHub.",
+          result: {
+            reviewState: publicationReview(target).reviewState,
+            headSha,
+            submittedAt: requestEpoch,
+            reviewUrl: "https://github.com/acme/outcomes/pull/7#pullrequestreview-555",
+          },
+        },
+      ]);
     } finally {
       database.close();
     }
@@ -323,9 +377,9 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
         expect(second.reconciliationToken).not.toBe(work.reconciliationToken);
         work = second;
       }
-      expect(repositories.applyPublicationReconciliationObservation({ ...work, observation })).toBe(
-        observation === "MATCH" ? "confirmed" : "absent",
-      );
+      expect(
+        repositories.applyPublicationReconciliationObservation({ ...work, observation, review: publicationReview() }),
+      ).toBe(observation === "MATCH" ? "confirmed" : "absent");
       const state = observation === "MATCH" ? "CONFIRMED" : "ABSENT";
       expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
         state,
@@ -1010,6 +1064,7 @@ test("v86 preserves proved formal fences while unknown endpoints and unproved fe
         intentId: "comment-POST_FENCED",
         identityDigest: sha256Hex("comment-POST_FENCED"),
         publicationTarget: "pr_comment",
+        review: publicationReview("pr_comment"),
       }),
     ).toBeFalse();
     for (const { id, kind } of rows.filter((row) => row.state === "POST_FENCED")) {
@@ -1048,9 +1103,13 @@ test("v86 preserves proved formal fences while unknown endpoints and unproved fe
             repositories.applyPublicationReconciliationObservation({ ...second, observation: "NOT_OBSERVED" }),
           ).toBe("absent");
         } else {
-          expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "MATCH" })).toBe(
-            "confirmed",
-          );
+          expect(
+            repositories.applyPublicationReconciliationObservation({
+              ...item,
+              observation: "MATCH",
+              review: publicationReview(),
+            }),
+          ).toBe("confirmed");
         }
         expect(repositories.applyPublicationReconciliationObservation({ ...item, observation: "MATCH" })).toBe(
           "conflict",

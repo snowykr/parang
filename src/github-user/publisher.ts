@@ -1,11 +1,37 @@
+import type { PublicationReviewResult } from "../storage/repository-types.js";
 import type { GhGateway } from "./gh-gateway.js";
 import { assertHeadSha, assertPullRequestRef, type HeadPullRequestRef, repositorySlug, type Verdict } from "./types.js";
 
-export interface PublishedVerdict {
+export interface PublishedVerdict extends PublicationReviewResult {
   readonly verdict: Verdict;
   readonly body: string;
   readonly publication: "formal_review" | "pr_comment";
-  readonly submittedAt: string;
+}
+
+function reviewResult(
+  record: Record<string, unknown>,
+  target: PublicationTarget,
+  verdict: Verdict,
+  headSha: string,
+): PublicationReviewResult {
+  const reviewState = target === "pr_comment" ? "COMMENTED" : verdict;
+  if (
+    typeof record.id !== "number" ||
+    !Number.isSafeInteger(record.id) ||
+    record.id <= 0 ||
+    typeof record.commit_id !== "string" ||
+    record.commit_id.toLowerCase() !== headSha.toLowerCase() ||
+    (record.state !== reviewState && !(target === "formal_review" && record.state === "DISMISSED")) ||
+    typeof record.submitted_at !== "string" ||
+    !Number.isFinite(Date.parse(record.submitted_at))
+  )
+    throw new TypeError("GitHub review returned an incomplete or mismatched publication result");
+  return {
+    reviewId: record.id,
+    reviewHeadSha: record.commit_id.toLowerCase(),
+    reviewState,
+    submittedAt: record.submitted_at,
+  };
 }
 
 export type PublicationMarker = `<!-- parang:${string} -->`;
@@ -157,7 +183,7 @@ export async function reconcilePublishedVerdict(
     return match
       ? {
           kind: "MATCH",
-          publication: { verdict, body, publication: target, submittedAt: match.submitted_at as string },
+          publication: { verdict, body, publication: target, ...reviewResult(match, target, verdict, pr.headSha) },
         }
       : { kind: "NOT_OBSERVED" };
   } catch (error) {
@@ -223,7 +249,12 @@ export async function publishVerdict(
       !Number.isFinite(Date.parse(response.submitted_at))
     )
       throw new TypeError("GitHub review POST returned no authenticated submission time");
-    return { verdict, body, publication: target, submittedAt: response.submitted_at };
+    return {
+      verdict,
+      body,
+      publication: target,
+      ...reviewResult(response as Record<string, unknown>, target, verdict, pr.headSha),
+    };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new PublicationFailure("post", error instanceof Error ? error.message : String(error), { cause: error });
