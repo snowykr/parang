@@ -60,7 +60,13 @@ function verdict(value: unknown): Verdict {
 /** The supported GJC print transport returns only the final assistant text. No prose/fence recovery is allowed. */
 export function parseNativeReviewAnalysis(stdout: string, headSha: string, baseSha: string): NativeReviewAnalysis {
   if (Buffer.byteLength(stdout, "utf8") > 65_536) throw new TypeError("Review result exceeds its byte budget");
-  const result = object(JSON.parse(stdout), [
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new TypeError("Review result is not valid JSON");
+  }
+  const result = object(parsed, [
     "schemaVersion",
     "headSha",
     "baseSha",

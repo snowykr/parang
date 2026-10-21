@@ -281,6 +281,74 @@ for (const [reconcile, target] of [
   });
 }
 
+for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
+  test(`historical native publication settles ${observation} without changing its successor`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)!;
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();
+      repositories.cancelReviewJob(owner.jobId, owner.jobClaimToken, "publication pending reconciliation");
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual({
+        state: "CANCELLED",
+      });
+      const successor = advanceNativeEpoch(repositories);
+      expect(successor.jobId).toBe(owner.jobId);
+      expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
+      const successorBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(successor.jobId);
+      const successorRunBefore = database.sqlite
+        .query("SELECT * FROM review_runs WHERE id = ?")
+        .get(successor.jobClaimToken);
+      expect(repositories.retireSupersededNativePublicationsV2(successor)).toBe(0);
+      let work = repositories.claimPublicationReconciliationWork(1)[0];
+      if (!work) throw new Error("expected historical publication reconciliation");
+      if (observation === "NOT_OBSERVED") {
+        expect(repositories.applyPublicationReconciliationObservation({ ...work, observation })).toBe("inconclusive");
+        database.sqlite
+          .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+          .run(requestEpoch, action.actionId);
+        const second = repositories.claimPublicationReconciliationWork(1)[0];
+        if (!second) throw new Error("expected repeated historical absence observation");
+        expect(second.reconciliationToken).not.toBe(work.reconciliationToken);
+        work = second;
+      }
+      expect(repositories.applyPublicationReconciliationObservation({ ...work, observation })).toBe(
+        observation === "MATCH" ? "confirmed" : "absent",
+      );
+      const state = observation === "MATCH" ? "CONFIRMED" : "ABSENT";
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state,
+      });
+      expect(
+        database.sqlite.query("SELECT state FROM review_publication_intents WHERE id = ?").get(action.intentId),
+      ).toEqual({ state });
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(owner.jobClaimToken)).toEqual({
+        state: observation === "MATCH" ? "COMPLETED" : "FAILED",
+      });
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(successor.jobId)).toEqual(
+        successorBefore,
+      );
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(successor.jobClaimToken)).toEqual(
+        successorRunBefore,
+      );
+      expect(repositories.claimPublicationReconciliationWork(1)).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("native publication rejects incomplete or stale authority and immutable source or body drift", () => {
   const database = new ParangDatabase(":memory:");
   try {

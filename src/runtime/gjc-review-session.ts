@@ -107,6 +107,15 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   }
   // Child SDK sessions discover project hooks/settings independently. Reject
   // checkout-owned customization rather than execute it or silently delete it.
+  for (const path of [".agent/SYSTEM.md", ".agents/SYSTEM.md", ".gemini/system.md"]) {
+    try {
+      await lstat(join(input.cwd, path));
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
+      throw error;
+    }
+    throw new Error("Review checkout contains untrusted GJC runtime customization");
+  }
   for (const entry of await readdir(configDir)) {
     if (entry !== "agents") throw new Error("Review checkout contains untrusted GJC runtime customization");
   }

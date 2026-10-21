@@ -3082,8 +3082,10 @@ export class Repositories extends RepositoryWork {
         ) {
           if (authority.owner_claim_token === null)
             throw new Error("native publication reconciliation owner run is absent");
+          // The sealed run remains authoritative after re-admission replaces the
+          // mutable job epoch. Settle that run without touching its successor.
           if (state === "CONFIRMED") {
-            const job = this.database.sqlite
+            this.database.sqlite
               .query(
                 "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
               )
@@ -3093,10 +3095,9 @@ export class Repositories extends RepositoryWork {
                 "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
               )
               .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (job !== 1 || run !== 1)
-              throw new Error("publication reconciliation did not complete its exact owner tuple");
+            if (run !== 1) throw new Error("publication reconciliation did not complete its exact owner tuple");
           } else {
-            const job = this.database.sqlite
+            this.database.sqlite
               .query(
                 "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
               )
@@ -3106,8 +3107,7 @@ export class Repositories extends RepositoryWork {
                 "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
               )
               .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (job !== 1 || run !== 1)
-              throw new Error("publication absence did not terminalize its exact owner tuple");
+            if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
           }
         }
       }

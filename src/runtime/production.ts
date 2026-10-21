@@ -1505,7 +1505,7 @@ async function createProductionRoleRuntime(
               status: "RESOLVED",
               reviewState: commentReason === undefined ? verdict : "COMMENTED",
               ...(commentReason === undefined ? {} : { verifiedCommentReview: true }),
-              submittedAt: new Date().toISOString(),
+              submittedAt: outcome.publication.submittedAt,
             });
             return {
               detail,

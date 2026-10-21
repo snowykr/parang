@@ -63,6 +63,22 @@ test.each([
 });
 
 test.each([
+  "ghp_private",
+  '{"summary": private_source_identifier}',
+  '{"summary":"private source"',
+])("rejects malformed model JSON without retaining parser input %j", (stdout) => {
+  try {
+    parseNativeReviewAnalysis(stdout, head, base);
+    throw new Error("expected rejection");
+  } catch (error) {
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as Error).message).toBe("Review result is not valid JSON");
+    expect((error as Error).cause).toBeUndefined();
+    expect(String((error as Error).stack)).not.toContain(stdout);
+  }
+});
+
+test.each([
   { schemaVersion: 2 },
   { headSha: "d".repeat(40) },
   { baseSha: "d".repeat(40) },

@@ -2494,12 +2494,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       ) {
         const local = this.database.sqlite
           .query<{ submitted_at: string | null }, [string, number, string]>(
-            "SELECT MAX(COALESCE(j.finished_at, j.requested_at)) AS submitted_at FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND j.completion_code IN ('publication_confirmed', 'publication_reconciled')",
+            "SELECT MAX(j.request_epoch) AS submitted_at FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND j.completion_code IN ('publication_confirmed', 'publication_reconciled')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
         const intent = this.database.sqlite
           .query<{ submitted_at: string | null }, [string, number, string]>(
-            `SELECT MAX(actions.confirmed_at) AS submitted_at
+            `SELECT MAX(intents.request_epoch) AS submitted_at
            FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
            WHERE intents.repository_id = ? AND intents.pull_request_number = ? AND lower(intents.head_sha) = lower(?)
              AND actions.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'`,
@@ -5815,9 +5815,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           existing.completion_code === "gjc_formal_review_submitted" ||
           existing.completion_code === "remote_review_verified") &&
         descriptionIdentityMatches &&
-        existing.finished_at !== null &&
-        existing.finished_at !== undefined &&
-        (requestEpoch === undefined || Date.parse(requestEpoch) <= Date.parse(existing.finished_at))
+        (requestEpoch === undefined ||
+          (existing.request_epoch !== null &&
+            existing.request_epoch !== undefined &&
+            Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)))
       )
         return mapJob(existing);
       if (

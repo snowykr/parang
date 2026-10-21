@@ -260,7 +260,7 @@ test("production command runner completes SIGKILL escalation after its leader ex
       command: "bun",
       args: [
         "-e",
-        "Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); await Bun.write(process.env.PID_FILE!, String(process.pid)); setInterval(() => {}, 1_000)\"]); setInterval(() => {}, 1_000)",
+        "Bun.spawn(['bun', '-e', \"process.on('SIGTERM', () => {}); await Bun.write(process.env.PID_FILE!, String(process.pid) + String.fromCharCode(10)); setInterval(() => {}, 1_000)\"]); setInterval(() => {}, 1_000)",
       ],
       env: { ...process.env, PID_FILE: pidFile },
       signal: controller.signal,
@@ -268,8 +268,16 @@ test("production command runner completes SIGKILL escalation after its leader ex
     });
     drained = running.catch(() => undefined);
     const readyDeadline = Date.now() + 3_000;
-    while (!(await Bun.file(pidFile).exists()) && Date.now() < readyDeadline) await Bun.sleep(10);
-    descendantPid = Number(await readFile(pidFile, "utf8"));
+    while (Date.now() < readyDeadline) {
+      const record = await readFile(pidFile, "utf8").catch(() => "");
+      const pid = /^\d+\n$/.test(record) ? Number(record.trim()) : Number.NaN;
+      if (Number.isSafeInteger(pid) && pid > 1) {
+        descendantPid = pid;
+        break;
+      }
+      await Bun.sleep(10);
+    }
+    expect(descendantPid).toBeDefined();
     controller.abort(new DOMException("ready descendant escalation", "AbortError"));
     await expect(running).rejects.toMatchObject({ name: "AbortError", message: "ready descendant escalation" });
     const status = await readFile(`/proc/${descendantPid}/stat`, "utf8").catch(() => "");
@@ -277,7 +285,7 @@ test("production command runner completes SIGKILL escalation after its leader ex
   } finally {
     controller.abort();
     await drained;
-    if (descendantPid !== undefined) {
+    if (descendantPid !== undefined && Number.isSafeInteger(descendantPid) && descendantPid > 1) {
       try {
         process.kill(descendantPid, "SIGKILL");
       } catch {}

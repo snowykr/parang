@@ -56,6 +56,35 @@ function enqueue(repositories: Repositories, number = 7): ReviewJob {
   return job;
 }
 
+test("malformed model JSON never enters durable job, run or audit failure diagnostics", async () => {
+  const f = fixture();
+  try {
+    const job = enqueue(f.control);
+    await expect(
+      runOneReview(f.worker, async () => {
+        parseNativeReviewAnalysis("ghp_private_source_payload", job.headSha, job.baseSha);
+        throw new Error("must not reach publication");
+      }),
+    ).rejects.toThrow("Review result is not valid JSON");
+    const row = f.controlDb.sqlite.query("SELECT state,error FROM review_jobs WHERE id = ?").get(job.id);
+    expect(row).toEqual({ state: "FAILED", error: "Review result is not valid JSON" });
+    const run = f.controlDb.sqlite
+      .query("SELECT state,error,detail_json FROM review_runs WHERE job_id = ?")
+      .get(job.id);
+    expect(run).toMatchObject({ state: "FAILED", error: "Review result is not valid JSON" });
+    const audit = f.controlDb.sqlite.query("SELECT detail_json FROM audit_log").all();
+    expect(JSON.stringify({ row, run, audit })).not.toContain("ghp_private_source_payload");
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+    expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM action_reservations").get()).toEqual({ count: 0 });
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("persists safe evidence rejection in existing job and attempt failure details without publication", async () => {
   const f = fixture();
   try {

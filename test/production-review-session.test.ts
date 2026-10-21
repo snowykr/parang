@@ -95,7 +95,12 @@ function analysisOutput(overrides: Record<string, unknown> = {}): string {
 }
 
 function nativeGateway(gateway: GhGateway): GhGateway {
-  return { ...gateway, run: gateway.run ?? (async () => ({ exitCode: 0, stdout: "{}", stderr: "" })) };
+  return {
+    ...gateway,
+    run:
+      gateway.run ??
+      (async () => ({ exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" })),
+  };
 }
 
 function admitNativeJob(
@@ -132,6 +137,88 @@ function admitNativeJob(
   expect(claimed).not.toBeNull();
   return claimed!;
 }
+
+test("a delayed POST response preserves a newer same-head request for discovery and CI admission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const clock = Date.now();
+    const requestedAt = new Date(clock - 120_000).toISOString();
+    const submittedAt = new Date(clock - 60_000).toISOString();
+    const newerRequest = new Date(clock - 30_000).toISOString();
+    const job = admitNativeJob(repositories, repository, requestedAt, false);
+    let requestAt = requestedAt;
+    const recordRequest = () =>
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt: requestAt,
+        requestEpoch: requestAt,
+      });
+    recordRequest();
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      listReviewRequestedPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestAt }],
+      getPullRequestReviews: async () => [],
+      run: async () => {
+        // GitHub has already accepted the review when a new assignment is
+        // observed, but its POST response has not arrived at the worker yet.
+        requestAt = newerRequest;
+        recordRequest();
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: submittedAt }), stderr: "" };
+      },
+    } as unknown as GhGateway);
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+    expect(repositories.listOpenCompletedReviewSnapshots()[0]?.submittedAt).toBe(submittedAt);
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
+    // Exercise cleared-request re-observation as well as completed-job admission:
+    // neither local confirmation nor finish time is remote request authority.
+    repositories.clearReviewRequest(repository.id, 7, "review_submitted");
+    recordRequest();
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    expect(await control.discoverOpenPullRequests!(repository)).toMatchObject([{ pullRequestNumber: 7 }]);
+    const observation = await control.refreshCi(repository, 7, headSha);
+    expect(observation).not.toBeNull();
+    expect(processCiObservation(repositories, observation!).job).toMatchObject({
+      id: job.id,
+      state: "QUEUED",
+      requestEpoch: newerRequest,
+    });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: job.id,
+      state: "RUNNING",
+      requestEpoch: newerRequest,
+    });
+  } finally {
+    database.close();
+  }
+});
 
 test("scheduler retries a safe-mode deferral with the original sealed native payload despite needs-human context drift", async () => {
   const database = new ParangDatabase(":memory:");
@@ -174,7 +261,7 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
             const body = args.find((arg) => arg.startsWith("body="));
             if (!body) throw new Error("expected review POST body");
             postedBodies.push(body.slice(5));
-            return { exitCode: 0, stdout: "{}", stderr: "" };
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
         createWorktree: async () => {
@@ -284,7 +371,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
             const body = args.find((arg) => arg.startsWith("body="));
             if (!body) throw new Error("expected review POST body");
             bodies.push(body.slice(5));
-            return { exitCode: 0, stdout: "{}", stderr: "" };
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
         createWorktree: async () => {
@@ -470,7 +557,7 @@ for (const scenario of [
           posts += 1;
           postedArgs = args;
           if (scenario === "uncertain") throw new Error("connection lost after POST");
-          return { exitCode: 0, stdout: "{}", stderr: "" };
+          return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
         },
       } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
@@ -754,7 +841,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
             getPullRequestReviews: async () => [submittedReview(91)],
             run: async () => {
               posts += 1;
-              return { exitCode: 0, stdout: "{}", stderr: "" };
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
           createWorktree: async () => ({
@@ -927,7 +1014,7 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
       }),
       getPullRequestReviews: async () => (reviewPublished ? [recordedReview] : []),
       run: async () => {
-        return { exitCode: 0, stdout: "{}", stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
       },
     } as unknown as GhGateway);
     const executionIds: string[] = [];
@@ -1165,7 +1252,7 @@ test.each([
       }),
       getPullRequestReviews: async () => [],
       run: async () => {
-        return { exitCode: 0, stdout: "{}", stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
       },
     } as unknown as GhGateway);
     let expectedMarker: ReturnType<typeof controllerWorktreeMarker> | undefined;
@@ -1440,7 +1527,7 @@ test.each([
           getPullRequestReviews: async () =>
             aborted && scenario === "submitted_at_timeout" ? [submittedReview(101)] : [],
           run: async () => {
-            return { exitCode: 0, stdout: "{}", stderr: "" };
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
         createWorktree: async () => ({
@@ -1511,7 +1598,7 @@ test("production rejects malformed analysis without reflecting model stdout into
           }),
           run: async () => {
             posts += 1;
-            return { exitCode: 0, stdout: "{}", stderr: "" };
+            return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
         createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
@@ -1881,7 +1968,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
             getPullRequestReviews: async () => [{ ...submittedReview(91), commitId: advancedHead, state: reviewState }],
             run: async () => {
               posts += 1;
-              return { exitCode: 0, stdout: "{}", stderr: "" };
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
           createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
@@ -2088,7 +2175,7 @@ for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "r
             }),
             run: async () => {
               posts += 1;
-              return { exitCode: 0, stdout: "{}", stderr: "" };
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
             },
           } as unknown as GhGateway),
           createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),

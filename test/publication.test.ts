@@ -163,7 +163,7 @@ test("both publisher targets synchronously fence immediately before exactly one 
         "--raw-field",
         `commit_id=${headSha}`,
       ]);
-      return { exitCode: 0, stdout: "{}", stderr: "" };
+      return { exitCode: 0, stdout: JSON.stringify({ submitted_at: requestEpoch }), stderr: "" };
     });
     const published = await publishVerdict(
       api,
@@ -180,7 +180,34 @@ test("both publisher targets synchronously fence immediately before exactly one 
       },
     );
     expect(events).toEqual(["select", `fence:${target}`, "post"]);
-    expect(published).toEqual({ verdict, body, publication: target });
+    expect(published).toEqual({ verdict, body, publication: target, submittedAt: requestEpoch });
+  }
+});
+
+test("missing or malformed POST submission time remains ambiguous after exactly one mutation", async () => {
+  for (const stdout of [
+    "{}",
+    "not json",
+    JSON.stringify({ submitted_at: null }),
+    JSON.stringify({ submitted_at: "invalid" }),
+  ]) {
+    let posts = 0;
+    const api = gateway(async () => {
+      posts += 1;
+      return { exitCode: 0, stdout, stderr: "" };
+    });
+    await expect(
+      publishVerdict(
+        api,
+        "APPROVED",
+        pr,
+        "body\n<!-- parang:missing-time -->",
+        false,
+        async () => "formal_review",
+        () => {},
+      ),
+    ).rejects.toMatchObject({ phase: "post" });
+    expect(posts).toBe(1);
   }
 });
 
@@ -227,7 +254,7 @@ test("both sealed targets reconcile paginated native reviews without posting", a
     });
     await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toEqual({
       kind: "MATCH",
-      publication: { verdict: "APPROVED", body, publication: target },
+      publication: { verdict: "APPROVED", body, publication: target, submittedAt: requestEpoch },
     });
     expect(endpoints).toEqual(["repos/acme/widget/pulls/7/reviews"]);
   }
@@ -258,7 +285,7 @@ test("comment reconciliation requires the exact body, marker, user, head, and CO
   const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify([[review]]), stderr: "" }));
   await expect(reconcilePublishedVerdict(api, "pr_comment", "CHANGES_REQUESTED", pr, body)).resolves.toEqual({
     kind: "MATCH",
-    publication: { verdict: "CHANGES_REQUESTED", body, publication: "pr_comment" },
+    publication: { verdict: "CHANGES_REQUESTED", body, publication: "pr_comment", submittedAt: requestEpoch },
   });
 });
 
@@ -298,7 +325,10 @@ test("anonymous and pending reviews are nonmatches without poisoning exact publi
         const api = gateway(async () => ({ exitCode: 0, stdout: JSON.stringify(pages), stderr: "" }));
         await expect(reconcilePublishedVerdict(api, target, "APPROVED", pr, body)).resolves.toEqual(
           pages.some((page) => page.some((record) => record === review))
-            ? { kind: "MATCH", publication: { verdict: "APPROVED", body, publication: target } }
+            ? {
+                kind: "MATCH",
+                publication: { verdict: "APPROVED", body, publication: target, submittedAt: requestEpoch },
+              }
             : { kind: "NOT_OBSERVED" },
         );
       }

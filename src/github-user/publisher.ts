@@ -5,6 +5,7 @@ export interface PublishedVerdict {
   readonly verdict: Verdict;
   readonly body: string;
   readonly publication: "formal_review" | "pr_comment";
+  readonly submittedAt: string;
 }
 
 export type PublicationMarker = `<!-- parang:${string} -->`;
@@ -150,10 +151,15 @@ export async function reconcilePublishedVerdict(
     const identity = await gateway.verifyUser();
     const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
     const records = await publicationRecords(gateway, endpoint);
-    const matches = records.some((record) =>
+    const match = records.find((record) =>
       matchingReview(record, target, marker, body, identity.login, verdict, pr.headSha),
     );
-    return matches ? { kind: "MATCH", publication: { verdict, body, publication: target } } : { kind: "NOT_OBSERVED" };
+    return match
+      ? {
+          kind: "MATCH",
+          publication: { verdict, body, publication: target, submittedAt: match.submitted_at as string },
+        }
+      : { kind: "NOT_OBSERVED" };
   } catch (error) {
     return { kind: "INCONCLUSIVE", error };
   }
@@ -190,7 +196,7 @@ export async function publishVerdict(
     throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
   }
   try {
-    await gateway.run([
+    const result = await gateway.run([
       "api",
       `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`,
       "--method",
@@ -202,9 +208,24 @@ export async function publishVerdict(
       "--raw-field",
       `commit_id=${pr.headSha}`,
     ]);
+    let response: unknown;
+    try {
+      response = JSON.parse(result.stdout);
+    } catch {
+      throw new TypeError("GitHub review POST returned invalid JSON");
+    }
+    if (
+      response === null ||
+      typeof response !== "object" ||
+      Array.isArray(response) ||
+      !("submitted_at" in response) ||
+      typeof response.submitted_at !== "string" ||
+      !Number.isFinite(Date.parse(response.submitted_at))
+    )
+      throw new TypeError("GitHub review POST returned no authenticated submission time");
+    return { verdict, body, publication: target, submittedAt: response.submitted_at };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new PublicationFailure("post", error instanceof Error ? error.message : String(error), { cause: error });
   }
-  return { verdict, body, publication: target };
 }
