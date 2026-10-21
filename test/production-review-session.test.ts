@@ -16,10 +16,10 @@ import {
   controllerWorktreeName,
   readControllerWorktreeMarker,
 } from "../src/runtime/gjc-controller-worktree.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { gjcReviewPolicyDigest, runGjcReviewSession } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
-import { createSupervisedCommandRunner } from "../src/runtime/production-command.js";
+import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
@@ -122,8 +122,8 @@ function admitNativeJob(
   configured = repository,
   requestEpoch = new Date().toISOString(),
   claim = true,
+  description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
 ): ReviewJob {
-  const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
   repositories.upsertRepository(configured);
   repositories.insertOrGetReviewDescriptionSnapshot({
     repositoryId: configured.id,
@@ -150,6 +150,73 @@ function admitNativeJob(
   const claimed = repositories.claimNextReviewJob();
   expect(claimed).not.toBeNull();
   return claimed!;
+}
+
+for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
+  test(`accepted ${body.length}-byte PR prose reaches analysis through bounded projected stdin`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const root = await mkdtemp(join(tmpdir(), "parang-context-budget-"));
+    try {
+      const repositories = new Repositories(database);
+      const metadata = { ...pullRequest, title: "t".repeat(4_096), body };
+      const description = createDescriptionObservationV1(metadata);
+      const requestedAt = new Date().toISOString();
+      const job = admitNativeJob(repositories, repository, requestedAt, false, description);
+      let analyzed = false;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        getPullRequest: async () => metadata,
+        getCoherentPullRequestObservation: async () => ({ pullRequest: metadata, checks: [], description }),
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () => [],
+      } as unknown as GhGateway);
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} }, repositories: [repository] },
+        repositories,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "github-token",
+          PARANG_WORKSPACE_ROOT: root,
+          PARANG_GJC_AGENT_DIR: join(root, "provider-state"),
+        },
+        seams: {
+          gateway,
+          createWorktree: async () => ({ path: root, cleanup: async () => {} }),
+          runReviewSession: async (input) => {
+            const context = JSON.parse(input.readonlyContext);
+            expect(context.pullRequest).not.toHaveProperty("body");
+            expect(context.pullRequest).not.toHaveProperty("title");
+            expect(context.description).not.toHaveProperty("body");
+            expect(context.description).not.toHaveProperty("title");
+            expect(context.description.observedDescriptionDigest).toBe(description.observedDescriptionDigest);
+            expect(context.description.projection).toEqual(description.projection);
+            expect(context.description.projection.body.omittedUtf8Bytes).toBeGreaterThan(0);
+            return runGjcReviewSession({
+              ...input,
+              runner: async (request) => {
+                expect(Buffer.byteLength(request.stdin as string)).toBeLessThan(131_072);
+                analyzed = true;
+                // Exercise the real stdin budget and child transport, substituting
+                // only the SDK provider with deterministic terminal fixture output.
+                return bunCommandRunner({
+                  ...request,
+                  command: process.execPath,
+                  args: ["-e", `await Bun.stdin.text(); process.stdout.write(${JSON.stringify(analysisOutput())});`],
+                });
+              },
+            });
+          },
+        },
+      });
+      expect(await runOneReview(repositories, runtime.executeReview)).toBeTrue();
+      expect(analyzed).toBeTrue();
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "COMPLETED",
+      });
+    } finally {
+      database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 }
 
 test("a delayed POST response preserves a newer same-head request for discovery and CI admission", async () => {

@@ -1180,8 +1180,24 @@ async function createProductionRoleRuntime(
               headSha: job.headSha,
               baseSha: job.baseSha,
               readonlyContext: canonicalizeJson({
-                pullRequest: coherent.pullRequest as unknown as JsonValue,
-                description: coherent.description as unknown as JsonValue,
+                pullRequest: {
+                  number: coherent.pullRequest.number,
+                  headRefOid: coherent.pullRequest.headRefOid,
+                  baseRefOid: coherent.pullRequest.baseRefOid,
+                  ...(coherent.pullRequest.baseRefName === undefined
+                    ? {}
+                    : { baseRefName: coherent.pullRequest.baseRefName }),
+                  authorLogin: coherent.pullRequest.authorLogin,
+                  requestedReviewers: coherent.pullRequest.requestedReviewers,
+                  state: coherent.pullRequest.state,
+                  isDraft: coherent.pullRequest.isDraft,
+                  mergeable: coherent.pullRequest.mergeable,
+                },
+                description: {
+                  schemaVersion: coherent.description.schemaVersion,
+                  observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+                  projection: coherent.description.projection as unknown as JsonValue,
+                },
                 checks: coherent.checks as unknown as JsonValue,
               }),
               environment: Object.fromEntries(

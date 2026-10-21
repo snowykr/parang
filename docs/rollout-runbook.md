@@ -322,6 +322,9 @@ v2 marker, revalidates authorization, then fences the deterministic native revie
 Blocking corrections take precedence within the shared renderer budget and are
 never silently omitted. Rendering fails closed if all blocking findings cannot
 fit; any truncation notice accounts only for omitted non-blocking findings.
+Full normalized PR prose stays in host-side freshness validation. Model stdin
+contains only PR metadata and the bounded title/body intent projection, including
+omitted-byte counts and its digests, not duplicate full descriptions.
 Citation validation streams the admitted immutable Git blob and returns only the
 cited line range, rather than imposing a 1 MiB limit on the entire source file.
 The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
