@@ -5,6 +5,7 @@ import { access, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
@@ -160,13 +161,21 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
       const repositories = new Repositories(database);
       const metadata = { ...pullRequest, title: "t".repeat(4_096), body };
       const description = createDescriptionObservationV1(metadata);
+      const checks = Array.from({ length: 1_000 }, (_, index) => ({
+        name: `CI ${index}`,
+        state: "SUCCESS",
+        bucket: "pass",
+        workflow: null,
+        link: `https://checks.example/${index}/${"x".repeat(1_100)}`,
+        running: false,
+      }));
       const requestedAt = new Date().toISOString();
       const job = admitNativeJob(repositories, repository, requestedAt, false, description);
       let analyzed = false;
       const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
         getPullRequest: async () => metadata,
-        getCoherentPullRequestObservation: async () => ({ pullRequest: metadata, checks: [], description }),
+        getCoherentPullRequestObservation: async () => ({ pullRequest: metadata, checks, description }),
         getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
         getPullRequestReviews: async () => [],
       } as unknown as GhGateway);
@@ -190,6 +199,10 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
             expect(context.description.observedDescriptionDigest).toBe(description.observedDescriptionDigest);
             expect(context.description.projection).toEqual(description.projection);
             expect(context.description.projection.body.omittedUtf8Bytes).toBeGreaterThan(0);
+            expect(Buffer.byteLength(canonicalizeJson(context.checks))).toBeLessThanOrEqual(65_536);
+            expect(context.checksSummary.totalCount).toBe(checks.length);
+            expect(context.checksSummary.omittedCount).toBe(checks.length - context.checks.length);
+            expect(context.checksSummary.omittedUtf8Bytes).toBeGreaterThan(1_000_000);
             return runGjcReviewSession({
               ...input,
               runner: async (request) => {
@@ -211,6 +224,22 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
       expect(analyzed).toBeTrue();
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
         state: "COMPLETED",
+      });
+      expect(
+        database.sqlite
+          .query(
+            "SELECT i.source_snapshot_digest FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id WHERE a.owner_job_id = ?",
+          )
+          .get(job.id),
+      ).toEqual({
+        source_snapshot_digest: sha256Hex(
+          canonicalizeJson({
+            headSha,
+            baseSha,
+            description: description as unknown as JsonValue,
+            checks: checks as unknown as JsonValue,
+          }),
+        ),
       });
     } finally {
       database.close();
@@ -557,12 +586,14 @@ async function runLocalCommand(
   args: readonly string[],
   cwd?: string,
   env?: Readonly<Record<string, string | undefined>>,
+  signal?: AbortSignal,
 ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
   const child = Bun.spawn([executable, ...args], {
     ...(cwd === undefined ? {} : { cwd }),
     env: { ...process.env, ...env },
     stdout: "pipe",
     stderr: "pipe",
+    ...(signal === undefined ? {} : { signal }),
   });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
@@ -572,8 +603,8 @@ async function runLocalCommand(
   return { exitCode, stdout, stderr };
 }
 
-async function runGit(args: readonly string[], cwd: string): Promise<string> {
-  const result = await runLocalCommand("git", args, cwd);
+async function runGit(args: readonly string[], cwd: string, signal?: AbortSignal): Promise<string> {
+  const result = await runLocalCommand("git", args, cwd, undefined, signal);
   if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
   return result.stdout.trim();
 }
@@ -2088,28 +2119,40 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
 test("supervised immutable range transport accepts late citations in large blobs and fails closed", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-evidence-range-"));
   const release = await acquireNativeFileLock(join(root, "custody.sqlite"), 0);
+  const controller = new AbortController();
+  let phase = "git-init";
+  const deadline = setTimeout(() => {
+    console.error(`Immutable range fixture stalled at ${phase}`);
+    controller.abort(new Error(`immutable range fixture stalled at ${phase}`));
+  }, 20_000);
+  let active: Promise<unknown> | undefined;
   try {
     const runner = createSupervisedCommandRunner(release.fd);
     const helper = fileURLToPath(new URL("../src/runtime/git-evidence-process.ts", import.meta.url));
     const unicode = "界".repeat(30_000);
     const tabPath = `tab${String.fromCharCode(9)}name.ts`;
-    await runGit(["init", "--quiet"], root);
+    await runGit(["init", "--quiet"], root, controller.signal);
     await writeFile(join(root, "large.ts"), `${"x".repeat(1_048_577)}\nprefix\n${unicode}\nexpected later 界\ntail`);
     await writeFile(join(root, "empty.ts"), "");
     await writeFile(join(root, "newline.ts"), "one\n\n");
     await writeFile(join(root, "bom.ts"), `prefix\n${String.fromCodePoint(0xfeff)}expected code\n`);
     await writeFile(join(root, tabPath), "expected tab path\n");
     await writeFile(join(root, "budget.ts"), `${"x".repeat(1_048_576)}\ny`);
-    await runGit(["add", "."], root);
+    phase = "git-add";
+    await runGit(["add", "."], root, controller.signal);
+    phase = "git-commit";
     await runGit(
       ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "evidence"],
       root,
+      controller.signal,
     );
-    const revision = await runGit(["rev-parse", "HEAD"], root);
+    phase = "git-revision";
+    const revision = await runGit(["rev-parse", "HEAD"], root, controller.signal);
     // A dirty checkout must have no effect on the immutable evidence reader.
     await writeFile(join(root, "large.ts"), "invented checkout content");
-    const read = (args: readonly string[]) => {
-      return runner({
+    const read = async (args: readonly string[]) => {
+      phase = `range-${JSON.stringify(args.slice(1))}`;
+      const running = runner({
         command: process.execPath,
         args: [helper, ...args],
         cwd: root,
@@ -2123,8 +2166,17 @@ test("supervised immutable range transport accepts late citations in large blobs
         maxStdoutBytes: 1_048_576,
         maxStderrBytes: 8_192,
         truncateOutput: false,
-        timeoutMs: 30_000,
+        timeoutMs: 10_000,
+        signal: controller.signal,
       });
+      active = running;
+      try {
+        return await running;
+      } catch (error) {
+        throw new Error(`Immutable range fixture failed at ${phase}`, { cause: error });
+      } finally {
+        active = undefined;
+      }
     };
     const readRange = async (sha: string, path: string, start: number, end: number) => {
       const result = await read([sha, path, String(start), String(end)]);
@@ -2204,6 +2256,9 @@ test("supervised immutable range transport accepts late citations in large blobs
       expect(result.stdout).toBe("");
     }
   } finally {
+    clearTimeout(deadline);
+    controller.abort();
+    await active?.catch(() => undefined);
     release();
     await rm(root, { recursive: true, force: true });
   }

@@ -325,6 +325,8 @@ fit; any truncation notice accounts only for omitted non-blocking findings.
 Full normalized PR prose stays in host-side freshness validation. Model stdin
 contains only PR metadata and the bounded title/body intent projection, including
 omitted-byte counts and its digests, not duplicate full descriptions.
+Serialized CI detail is limited to 64 KiB with explicit omitted-record/byte counts;
+authorization, source hashing and host rendering still use every observed check.
 Citation validation streams the admitted immutable Git blob and returns only the
 cited line range, rather than imposing a 1 MiB limit on the entire source file.
 The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
@@ -336,6 +338,10 @@ The historical durable target token `pr_comment` now denotes native review event
 `COMMENT`, never an issue-comment endpoint. Its textual verdict remains independent
 of GitHub approval state. A post-fence failure is publication-only reconciliation;
 neither missing observations nor model output authorizes a second POST.
+Confirmation and matching reconciliation atomically persist the verified remote
+submission time in the completed-review snapshot alongside action/run settlement.
+Requests after that remote time remain eligible even if the local response arrives
+later; requests answered before it cannot reopen through a crash between writes.
 Each new fence also seals `publication_protocol = github_review_v1`; the target
 token alone is not fence evidence. During the schema-85 to schema-86 upgrade,
 retained `formal_review` actions with persisted `post_fenced_at` evidence are

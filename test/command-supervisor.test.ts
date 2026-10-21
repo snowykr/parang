@@ -30,10 +30,23 @@ function running(pid: number): boolean {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
     throw error;
   }
 }
+
+test.each(["ENOENT", "ESRCH", "EACCES"])("supervisor liveness handles only disappearance code %s", (code) => {
+  const error = Object.assign(new Error("procfs fixture"), { code });
+  const read = spyOn(fs, "readFileSync").mockImplementation(() => {
+    throw error;
+  });
+  try {
+    if (code === "EACCES") expect(() => running(123)).toThrow(error);
+    else expect(running(123)).toBeFalse();
+  } finally {
+    read.mockRestore();
+  }
+});
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "parang-supervisor-regression-"));

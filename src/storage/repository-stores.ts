@@ -2794,11 +2794,13 @@ export class Repositories extends RepositoryWork {
             owner_job_epoch: string | null;
             verdict: "APPROVED" | "CHANGES_REQUESTED";
             head_sha: string;
+            repository_id: string;
+            pull_request_number: number;
             source_tree_id: string | null;
             channel: string;
           },
           [string, string]
-        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.source_tree_id, publication.channel
+        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.repository_id, publication.pull_request_number, publication.source_tree_id, publication.channel
         FROM action_reservations action JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
         WHERE action.id = ? AND publication.id = ? AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
           AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`)
@@ -2861,6 +2863,17 @@ export class Repositories extends RepositoryWork {
           proof.owner_job_epoch,
         ).changes;
       if (runCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner run");
+      if (proof.channel === "review")
+        this.recordCompletedReviewSnapshot({
+          repositoryId: proof.repository_id,
+          pullRequestNumber: proof.pull_request_number,
+          headSha: proof.head_sha,
+          answeredHeadSha: proof.head_sha,
+          status: "RESOLVED",
+          reviewState: review.reviewState,
+          verifiedCommentReview: review.reviewState === "COMMENTED",
+          submittedAt: review.submittedAt,
+        });
       return true;
     });
   }
@@ -3032,10 +3045,12 @@ export class Repositories extends RepositoryWork {
               channel: string;
               head_sha: string;
               verdict: string;
+              repository_id: string;
+              pull_request_number: number;
             },
             [string, string, string, string]
           >(
-            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, intents.channel, intents.head_sha, intents.verdict, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
+            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, intents.channel, intents.head_sha, intents.verdict, intents.repository_id, intents.pull_request_number, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
             LEFT JOIN review_agent_trees_v2 AS trees ON trees.id = intents.source_tree_id
@@ -3166,6 +3181,17 @@ export class Repositories extends RepositoryWork {
             if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
           }
         }
+        if (review && authority.channel === "review")
+          this.recordCompletedReviewSnapshot({
+            repositoryId: authority.repository_id,
+            pullRequestNumber: authority.pull_request_number,
+            headSha: authority.head_sha,
+            answeredHeadSha: authority.head_sha,
+            status: "RESOLVED",
+            reviewState: review.reviewState,
+            verifiedCommentReview: review.reviewState === "COMMENTED",
+            submittedAt: review.submittedAt,
+          });
       }
       return input.observation === "MATCH"
         ? "confirmed"

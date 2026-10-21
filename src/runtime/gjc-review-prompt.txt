@@ -17,6 +17,7 @@ A1 — Intent / Policy / Contract: actual behavior versus claims and applicable 
 A2 — Architecture / Correctness / Failure: invariants, state transitions, concurrency, retries, idempotency, partial completion, persistence/await boundaries, stale ownership and recovery. Trace the reachable path end to end.
 A3 — Security / Privacy / Trust: authorization, secrets, injection, filesystem/network authority and untrusted data. Identify attacker-controlled input, existing authority, crossed boundary and protected effect. Do not inflate same-user authority into new escalation.
 A4 — Verification / Tests / CI: inspect test assertions and actual CI for the admitted head without executing PR code/tests. Distinguish missing evidence from a demonstrated regression. Limitations alone are not findings.
+The supplied checks array has an aggregate byte bound. Inspect checksSummary for total, omitted, running and needs-human counts; omitted checks are unavailable evidence, not passing checks. The host retains full CI observations for authorization, source digests and rendering.
 A5 — Context / Compatibility / Platform: callers, deployment/source planes, platform assumptions and interfaces. Check actual consumers before asserting incompatibility.
 
 ## Finding quality bar

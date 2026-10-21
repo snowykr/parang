@@ -1,11 +1,13 @@
-import { SessionManager } from "@gajae-code/coding-agent";
-import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
 
 /** Embedding API owns tool authority; stdout carries only the terminal assistant text. */
 export async function runReviewProcess(preset: string, prompt: string): Promise<void> {
   const agentDir = process.env.GJC_CODING_AGENT_DIR;
   if (!agentDir) throw new TypeError("Review SDK requires its dedicated provider state directory");
+  const [{ SessionManager }, { createAgentSession }] = await Promise.all([
+    import("@gajae-code/coding-agent"),
+    import("@gajae-code/coding-agent/sdk"),
+  ]);
   const { session } = await createAgentSession({
     ...GJC_REVIEW_EXECUTION_POLICY,
     cwd: process.cwd(),

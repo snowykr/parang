@@ -67,6 +67,33 @@ export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.
 /** Active analysis sessions observe PR closure, never remote publication success. */
 export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
 
+function boundedReviewCheckContext(checks: readonly PullRequestCheck[]) {
+  const retained: JsonValue[] = [];
+  let retainedBytes = 2;
+  let omittedUtf8Bytes = 0;
+  for (const check of checks) {
+    const value = check as unknown as JsonValue;
+    const bytes = Buffer.byteLength(canonicalizeJson(value), "utf8");
+    const separatorBytes = retained.length === 0 ? 0 : 1;
+    if (retainedBytes + separatorBytes + bytes > 65_536) {
+      omittedUtf8Bytes += bytes;
+      continue;
+    }
+    retained.push(value);
+    retainedBytes += separatorBytes + bytes;
+  }
+  return {
+    checks: retained,
+    checksSummary: {
+      totalCount: checks.length,
+      omittedCount: checks.length - retained.length,
+      omittedUtf8Bytes,
+      runningCount: checks.filter((check) => check.running === true).length,
+      needsHumanCount: checks.filter((check) => isNeedsHuman(check)).length,
+    },
+  };
+}
+
 function executionCompletion(
   job: {
     readonly evidenceEpoch?: string;
@@ -1198,7 +1225,7 @@ async function createProductionRoleRuntime(
                   observedDescriptionDigest: coherent.description.observedDescriptionDigest,
                   projection: coherent.description.projection as unknown as JsonValue,
                 },
-                checks: coherent.checks as unknown as JsonValue,
+                ...boundedReviewCheckContext(coherent.checks),
               }),
               environment: Object.fromEntries(
                 Object.entries(environment).filter(
@@ -1513,16 +1540,6 @@ async function createProductionRoleRuntime(
             outcome: outcome.detail ?? null,
           } as const;
           if (outcome.kind === "published") {
-            options.repositories.recordCompletedReviewSnapshot({
-              repositoryId: repository.id,
-              pullRequestNumber: job.pullRequestNumber,
-              headSha: job.headSha,
-              answeredHeadSha: job.headSha,
-              status: "RESOLVED",
-              reviewState: commentReason === undefined ? verdict : "COMMENTED",
-              ...(commentReason === undefined ? {} : { verifiedCommentReview: true }),
-              submittedAt: outcome.publication.submittedAt,
-            });
             return {
               detail,
               completion: executionCompletion(

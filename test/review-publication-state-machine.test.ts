@@ -335,6 +335,86 @@ for (const [reconcile, target] of [
   });
 }
 
+for (const reconcile of [false, true]) {
+  test(`native ${reconcile ? "reconciliation" : "confirmation"} atomically records remote request consumption`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const { input, owner } = nativePublication(repositories);
+      const action = repositories.materializePublicationIntentV2(input);
+      const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, owner)!;
+      expect(
+        repositories.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(input),
+          bodyDigest: input.nativeAuthority.bodyDigest,
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      const newerRequest = new Date(Date.parse(requestEpoch) + 1_000).toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "webhook",
+        requestedAt: newerRequest,
+        requestEpoch: newerRequest,
+      });
+      const review = { ...publicationReview(), submittedAt: new Date(Date.parse(requestEpoch) + 2_000).toISOString() };
+      let settle: () => unknown;
+      if (reconcile) {
+        expect(
+          repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review"),
+        ).toBeTrue();
+        repositories.cancelReviewJob(owner.jobId, owner.jobClaimToken, "publication_ambiguous");
+        const work = repositories.claimPublicationReconciliationWork(1)[0]!;
+        settle = () =>
+          repositories.applyPublicationReconciliationObservation({ ...work, observation: "MATCH", review });
+      } else
+        settle = () => repositories.confirmPublicationPostV2({ ...action, publicationTarget: "formal_review", review });
+      // A snapshot failure must roll back the publication fence settlement too.
+      database.sqlite.exec(
+        "CREATE TRIGGER reject_completion_snapshot BEFORE INSERT ON completed_review_snapshots BEGIN SELECT RAISE(ABORT, 'injected snapshot failure'); END",
+      );
+      expect(settle).toThrow("injected snapshot failure");
+      expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
+        state: reconcile ? "RECONCILING" : "POST_FENCED",
+      });
+      expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+      database.sqlite.exec("DROP TRIGGER reject_completion_snapshot");
+      expect(settle()).toBe(reconcile ? "confirmed" : true);
+      // No production callback/remote refresh runs here: this is the state a
+      // restarted worker sees immediately after the settlement transaction.
+      expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ submittedAt: review.submittedAt }]);
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "webhook",
+        requestedAt: newerRequest,
+        requestEpoch: newerRequest,
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch: newerRequest,
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      const successor = advanceNativeEpoch(repositories);
+      expect(successor.jobId).toBe(owner.jobId);
+      expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
+    } finally {
+      database.close();
+    }
+  });
+}
+
 for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
   test(`historical native publication settles ${observation} without changing its successor`, () => {
     const database = new ParangDatabase(":memory:");
