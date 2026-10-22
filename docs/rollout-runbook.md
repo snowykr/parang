@@ -52,6 +52,105 @@ preserved. Restarting the control plane must not revoke healthy worker leases.
 Durable dashboard cancellations reach worker children on the next claim heartbeat
 (10 seconds by default), rather than through an in-process callback.
 
+### Native review execution budget
+
+Each native review receives its own default 60-minute host execution deadline.
+This is a safety ceiling, not an investigation target: finish when the review has
+sufficient evidence. The timer starts after controller worktree preparation and
+before native analysis; workspace preparation and final cleanup/drain do not share
+an aggregate 60-minute worker budget. Concurrent and subsequent reviews each get
+their own timer. The worker scheduler and Linux command supervisor impose no
+additional aggregate execution deadline.
+
+The native subordinate command explicitly uses `timeoutMs: null`, bypassing the
+command runner's 10-minute default without disabling cancellation. No absolute
+command deadline is supplied on this path. The installed SDK's control prompt
+lease defaults to 60 minutes and its maximum runtime to 6 hours. The native helper
+directly awaits `session.prompt`, not the SDK control transport that owns those
+leases, so they do not impose a shorter outer budget on native analysis. These
+are SDK defaults, not new Parang configuration options. Ordinary Git/GitHub helper
+commands retain their individual command limits.
+
+Deadline expiry, PR closure, claim revocation, and worker shutdown abort active
+analysis. The host awaits session settlement before workspace cleanup, and the
+supervisor requires descendant drain proof and output EOF before acknowledging
+completion. Cancellation sends SIGTERM and escalates after 250 milliseconds;
+that grace is not a cleanup completion guarantee. Drain/cleanup and remote API
+responses can extend total elapsed time beyond 60 minutes. There is no normal
+service runtime limit in either supported worker unit. On an explicit service
+stop, both system and user units instead apply a 90-second stop budget with
+`KillMode=control-group`; forced termination at that boundary must not be treated
+as successful drain or permission to delete an unproven workspace.
+
+### Retained review diagnostics
+
+Before materializing a new analysis checkout, the worker creates private host-owned
+evidence under `PARANG_WORKSPACE_ROOT/.review-diagnostics`, outside checkout deletion.
+The configured workspace must be owned, non-group/world-writable and non-symlinked;
+diagnostic directories/files must be private (0700/0600), owned and not links.
+Attempt/job identifiers are digested into fixed filenames. The SDK receives only a
+host-created checkpoint path, removed from its environment before tool sessions start.
+
+Host checkpoints retain stage, exact commits, result size/digest and terminal
+completion/timeout/cancel/rejection metadata. Schema-valid final analysis is retained
+with environment-secret and recognized credential redaction, even when citations or
+publication are later rejected. It is diagnostic evidence, not an accepted review:
+check the stage/outcome and normal immutable citation/publication fences. Malformed
+or incomplete output and exception/SDK stderr prose are not copied; only bounded
+metadata/digests are retained. Redaction is not universal DLP for arbitrary project
+content; restrict access as for unpublished review results. No intermediate thoughts,
+private transcripts, tool arguments/results, prompts or provider state are collected.
+
+The SDK helper hands off only terminal-eligible assistant text over one private,
+bounded local socket. Only the host validates against admitted commits, redacts
+known host secrets and credential patterns, then fsyncs and acknowledges retention.
+Host credentials are never passed to the helper. The helper awaits that acknowledgement
+before stdout or asynchronous disposal. Raw candidate text stays in memory, not in
+a producer-owned disk file; errored, aborted and tool-calling messages are not sent.
+Timeout or cancellation may discard stdout without losing acknowledged evidence.
+An abrupt host death before acknowledgement may lose the unacknowledged candidate;
+there is no insecure fallback. The private temporary socket is removed after drain
+and stores no content on disk. Neither acknowledgement nor a late valid result
+authorizes publication after failure.
+
+Installed SDK `session.subscribe` and task event-bus hooks supply fixed-size
+coordinator/child-role stage, tool, retry/wait, timing and terminal counters, plus
+the public session UUID. These are observation times, not provider compute times or
+proof of unique children/full drain. Concurrent critics share a role aggregate;
+the last observed role stage can overlap other children. Unavailable or invalid
+checkpoints are explicit limitations, never approval evidence. A hard kill can leave
+only the last fsynced checkpoint. The host retains final evidence before checkout
+cleanup; checkpoint persistence failures refuse that cleanup pass. The pre-materialization
+execution checkpoint is also a durable pending-finalization barrier, keyed by the
+checkout-name digest. Every authorized owner/live/age/startup reaper uses the same
+boundary: after independent custody/drain authorization, recover the last durable
+host/SDK checkpoints as `interrupted`, fsync them and only then clear the barrier
+and delete the checkout. This does not invent model success or certify drain.
+Unrecoverable ownership/storage failures preserve the checkout for repair; historical
+checkouts without diagnostic admission keep their existing custody contract.
+
+Each SDK checkpoint is at most 32 KiB, each host artifact at most 128 KiB. Collection
+has a 100,000-event counter ceiling with omitted counts, not an unbounded event log.
+At most 128 recognized files are admitted (including checkpoint/atomic-write space);
+oldest finalized files are count-evicted, not live checkpoints. Recognized artifacts
+expire after seven days; pruning runs on admission and the worker's hourly stale
+artifact sweep. Expired pending content is replaced by a durable `expired` receipt
+before its barrier is cleared; expiration is not completion or approval. Unknown
+entries and unsafe paths are never deleted. Capacity or
+ownership failure rejects new diagnostic admission rather than writing elsewhere.
+
+The five-critic protocol uses risk-based evidence assignments for changed persisted
+representations/derived identities: compare base producers with head consumers and
+old state, crash/restart/upgrade ordering, interruption windows and the strongest
+guard's actual execution time. A preexisting guard or passing same-version tests
+alone cannot refute a change-induced failure candidate. Bounded followups reuse
+reviewer context; fresh independent challenges address material conflicts or
+high-impact dismissals after the original investigation, without blanket duplication.
+This costs targeted investigation tokens/time and may expose more candidates; require
+reachability/counterevidence to control false positives and avoid anchoring on known
+examples. Prompt-contract tests establish wording/protocol consistency, not empirical
+model-quality improvement or guaranteed prevention of missed defects.
+
 The control-plane `/metrics` endpoint covers observation/ingress. Worker execution
 metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with
 `PARANG_WORKER_METRICS_PORT`. Scrape both processes to retain execution counters.

@@ -212,7 +212,8 @@ test.each([
 test("requires complete critic analysis and structured final JSON without external mutations or PR execution", async () => {
   const prompt = promptOf(await capture());
   expect(prompt).toContain("All substantive code analysis MUST be performed by critic subagents");
-  expect(prompt).toContain("task subagents with agent critic covering all A1–A5 axes");
+  expect(prompt).toContain("exactly FIVE initial task subagents, all with agent critic");
+  expect(prompt).toContain("one distinct primary axis each: A1, A2, A3, A4 and A5");
   expect(prompt).toContain("Wait for EVERY required critic to complete successfully");
   expect(prompt).toContain("Retry failed/missing review scopes");
   expect(prompt).toContain("may not replace missing critic analysis");
@@ -229,6 +230,90 @@ test("requires complete critic analysis and structured final JSON without extern
   expect(prompt).toContain("Do not give publication instructions to subagents");
   expect(prompt).toContain("SDK enforces the tool allowlist and shell prefixes");
   expect(prompt).toContain("not an OS sandbox or protection against compromised same-user binaries");
+});
+
+// Prompt contracts below verify instructions, not empirical review quality or model behavior.
+test("requires independent five-axis coverage without shrinking evidence investigation", () => {
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "Require each initial critic to submit its independent initial analysis before sharing conclusions with other critics",
+  );
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain("primary axis is minimum coverage, not a ceiling");
+    expect(instructions).toContain("follow relevant evidence across axes and expand the starting scope when necessary");
+    expect(instructions).toContain("No routine synchronous IRC waits or consensus rounds");
+    expect(instructions).toContain("do not duplicate active work");
+    expect(instructions).toContain(
+      "Necessary evidence investigation must not shrink to meet coordination or brevity targets",
+    );
+  }
+  for (const axis of ["A1", "A2", "A3", "A4", "A5"]) {
+    expect(GJC_REVIEW_PROMPT).toContain(`${axis} —`);
+    expect(GJC_REVIEW_PROMPT).toContain(`"${axis}": {"verdict": "APPROVED", "coverage":`);
+  }
+  expect(GJC_REVIEW_CRITIC).toContain("Submit your independent initial analysis before sharing conclusions");
+});
+
+test("bounds evidence followups without replacing independent adjudication or approving incomplete review", () => {
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain(
+      "missing evidence, exact repository path, strongest counterexample to test and termination criterion",
+    );
+    expect(instructions).toContain("concrete new risk, not speculative breadth");
+    expect(instructions).toContain("original reviewer context for factual followups");
+    expect(instructions).toContain("fresh independent critic countercheck");
+    expect(instructions).toContain("material conflicts or important adjudication");
+    expect(instructions).toContain("not majority voting");
+    expect(instructions).toContain("incomplete mandatory evidence");
+    expect(instructions).toContain("as approval or only an informational limitation");
+  }
+  expect(GJC_REVIEW_PROMPT).toContain("successful initial analysis for all five axes");
+  expect(GJC_REVIEW_PROMPT).toContain("any necessary followups or counterchecks");
+  expect(GJC_REVIEW_PROMPT).toContain("no publishable structured result is available and the host must fail closed");
+  expect(GJC_REVIEW_PROMPT).toContain("Unavailable optional evidence may be an honest limitation");
+});
+
+test("requires actual lifecycle and downstream evidence while preserving immutable host-owned analysis", () => {
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain("restart paths");
+    expect(instructions).toContain("platform contracts");
+    expect(instructions).toContain("crash/restart and upgrade recovery");
+    expect(instructions).toContain("historical-operation replay and provenance");
+    expect(instructions).toContain("actual downstream contracts");
+    expect(instructions).toContain("do not force irrelevant");
+    expect(instructions).toContain(
+      "Do not dismiss a guard or failure as inherited without checking whether the change makes its failure preconditions newly reachable",
+    );
+  }
+  expect(GJC_REVIEW_PROMPT).toContain("Trace actual producers, consumers, guards, final validators");
+  expect(GJC_REVIEW_PROMPT).toContain("Distinguish a changed intermediate value from a successful external effect");
+  expect(GJC_REVIEW_PROMPT).toContain("No unknown keys are permitted at any level");
+  expect(GJC_REVIEW_PROMPT).toContain("host independently verifies quotes against the admitted immutable revision");
+  expect(GJC_REVIEW_PROMPT).toContain("invented or stale citations fail closed");
+  expect(GJC_REVIEW_PROMPT).toContain("No host-owned IDs, publication events, body, marker, digest or provenance");
+  expect(GJC_REVIEW_CRITIC).toContain("host renderer and deterministic publisher own the consolidated review");
+});
+
+test("assigns cross-version recovery evidence and risk-based challenges in the prompt contract", () => {
+  expect(GJC_REVIEW_PROMPT).toContain(
+    "coordinator must explicitly assign the relevant A1/A2/A4 evidence investigation",
+  );
+  for (const instructions of [GJC_REVIEW_PROMPT, GJC_REVIEW_CRITIC]) {
+    expect(instructions).toContain("changed persisted representations or derived identity");
+    expect(instructions).toContain("compare the base producer with the head consumer using old persisted input");
+    expect(instructions).toContain("base-version interruption into head-version startup recovery");
+    expect(instructions).toContain("not just same-version steady-state");
+    expect(instructions).toContain("interruption windows and strongest guard timing");
+    expect(instructions).toContain(
+      'Important material candidate dismissal cannot rest on "preexisting guard" or "tests passed"',
+    );
+    expect(instructions).toContain("require concrete counterexample or guard-path evidence");
+    expect(instructions).toContain("independent challenge of high-impact candidate dismissals");
+    expect(instructions).toContain("distinct unresolved failure hypothesis after the original investigation completes");
+    expect(instructions).toContain("not blanket duplicate work");
+  }
+  expect(GJC_REVIEW_PROMPT).toContain("before a changed identity is consumed or a protected effect occurs");
+  expect(GJC_REVIEW_PROMPT).toContain("whether assertions cover old persisted input, cross-version startup recovery");
+  expect(GJC_REVIEW_PROMPT).toContain("Passing tests alone do not rebut an uncovered material failure path");
 });
 
 test("returns final assistant text unchanged for the host parser", async () => {
@@ -483,6 +568,18 @@ test("propagates unsuccessful GJC execution", async () => {
       }),
     ).rejects.toThrow("GJC review session exited with code 1");
     expect(await Bun.file(join(cwd, ".gjc/agents/critic.md")).exists()).toBeFalse();
+  });
+});
+
+test("SDK failure retains only stderr size and digest, never provider or tool prose", async () => {
+  await withCheckout(async (cwd) => {
+    const error = await runGjcReviewSession(
+      sessionInput(cwd, async () => ({ exitCode: 1, stdout: "", stderr: "Bearer private-provider-token tool output" })),
+    ).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("stderrDigest");
+    expect((error as Error).message).not.toContain("private-provider-token");
+    expect((error as Error).message).not.toContain("tool output");
   });
 });
 

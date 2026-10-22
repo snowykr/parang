@@ -7,6 +7,7 @@ import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { PullRequestReview } from "../github-user/gh-gateway.js";
 import { assertHeadSha, type CommandRunner } from "../github-user/types.js";
 import { GJC_REVIEW_EXECUTION_POLICY } from "./gjc-review-policy.js";
+import { startReviewTerminalHandoff, type TerminalHandoffRejection } from "./review-terminal-handoff.js";
 
 export const GJC_REVIEW_PROMPT = readFileSync(new URL("./gjc-review-prompt.txt", import.meta.url), "utf8");
 export const GJC_REVIEW_CRITIC = readFileSync(new URL("./gjc-review-critic.txt", import.meta.url), "utf8");
@@ -42,6 +43,11 @@ export interface GjcReviewSessionInput {
   readonly baseSha: string;
   readonly readonlyContext: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly diagnostics?: {
+    readonly executionPath: string;
+    readonly retainTerminalAnalysis: (text: string) => void;
+    readonly rejectTerminalResult: (reason: TerminalHandoffRejection, observedBytes: number) => void;
+  };
   readonly signal?: AbortSignal;
 }
 export interface GjcReviewSessionResult {
@@ -57,7 +63,11 @@ const hostSourceDigest = sha256Hex(
     Object.fromEntries(
       [
         "./gjc-review-session.ts",
+        "./gjc-controller-worktree.ts",
         "./gjc-review-process.ts",
+        "./gjc-review-diagnostics.ts",
+        "./review-diagnostic-store.ts",
+        "./review-terminal-handoff.ts",
         "./git-evidence-process.ts",
         "./process-wait.ts",
         "./process-wait-worker.ts",
@@ -128,8 +138,14 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   }
   const criticPath = join(agentsDir, "critic.md");
   const criticFile = await open(criticPath, "wx", 0o600);
+  let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
+    if (input.diagnostics)
+      handoff = await startReviewTerminalHandoff(
+        input.diagnostics.retainTerminalAnalysis,
+        input.diagnostics.rejectTerminalResult,
+      );
     const result = await input.runner({
       command,
       // The supported SDK message API returns only final assistant text, never a shell transcript.
@@ -142,6 +158,12 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
         GJC_CODING_AGENT_DIR: input.agentDir,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
+        ...(input.diagnostics === undefined
+          ? {}
+          : {
+              PARANG_REVIEW_DIAGNOSTIC_PATH: input.diagnostics.executionPath,
+              PARANG_REVIEW_TERMINAL_SOCKET: handoff!.path,
+            }),
       },
       timeoutMs: null,
       // Overflow is failure, never a potentially valid suffix of truncated output.
@@ -151,17 +173,18 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (result.exitCode !== 0) {
-      const diagnostic = result.stderr
-        .replace(/[\u0000-\u001F\u007F]/g, " ")
-        .trim()
-        .slice(-4_000);
       throw new Error(
-        `GJC review session exited with code ${result.exitCode}${diagnostic.length === 0 ? "" : `: ${diagnostic}`}`,
+        `GJC review session exited with code ${result.exitCode}: ${JSON.stringify({ stderrBytes: Buffer.byteLength(result.stderr), stderrDigest: sha256Hex(result.stderr) })}`,
       );
     }
+    handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };
   } finally {
-    await criticFile.close();
-    await unlink(criticPath);
+    try {
+      await handoff?.close();
+    } finally {
+      await criticFile.close();
+      await unlink(criticPath);
+    }
   }
 }

@@ -1,0 +1,481 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  controllerWorktreeMarker,
+  reclaimAuthorizedControllerWorktree,
+} from "../src/runtime/gjc-controller-worktree.js";
+import { ReviewDiagnosticsObserver } from "../src/runtime/gjc-review-diagnostics.js";
+import { bunCommandRunner } from "../src/runtime/production-command.js";
+import {
+  createReviewDiagnosticStore,
+  finalizeReviewDiagnosticsForCleanup,
+  pruneReviewDiagnostics,
+  REVIEW_DIAGNOSTIC_MAX_AGE_MS,
+  REVIEW_DIAGNOSTIC_MAX_BYTES,
+  REVIEW_DIAGNOSTIC_MAX_FILES,
+  writeReviewExecutionDiagnostics,
+} from "../src/runtime/review-diagnostic-store.js";
+import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
+
+let root: string;
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "parang-retained-evidence-"));
+});
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+function create(attemptId = "claim", environment = {}) {
+  return createReviewDiagnosticStore({
+    workspaceRoot: root,
+    checkoutName: `acme-widget-pr7-a${attemptId}`,
+    jobId: "job",
+    attemptId,
+    headSha,
+    baseSha,
+    environment,
+  });
+}
+function analysis(summary = "Inspected source.") {
+  return JSON.stringify({
+    schemaVersion: 1,
+    headSha,
+    baseSha,
+    verdict: "APPROVED",
+    summary,
+    findings: [],
+    verification: [],
+    limitations: [],
+    axes: Object.fromEntries(
+      ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+        axis,
+        { verdict: "APPROVED", coverage: "Read immutable changes." },
+      ]),
+    ),
+  });
+}
+
+test("structured result and execution metadata survive checkout deletion without private transcripts", async () => {
+  const checkout = join(root, "checkout");
+  await mkdir(checkout);
+  await writeFile(join(checkout, "private-transcript"), "must never be copied");
+  const evidence = create("claim", { GH_TOKEN: "host-secret-1234" });
+  const observer = new ReviewDiagnosticsObserver((snapshot) =>
+    writeReviewExecutionDiagnostics(evidence.executionPath, snapshot),
+  );
+  observer.stage("prompt");
+  observer.observeChildEvent({
+    agent: "critic",
+    event: { type: "tool_execution_start", toolName: "read", args: { secret: "tool-secret" } },
+  });
+  observer.finish("completed", true);
+  evidence.stage("parse");
+  evidence.captureResult(
+    analysis(
+      'host-secret-1234 Bearer unrecognized-credential ghp_0123456789012345 password="source-secret" https://name:password@host.invalid',
+    ),
+  );
+  evidence.finish("completed");
+  await rm(checkout, { recursive: true });
+  const text = await readFile(evidence.path, "utf8");
+  for (const secret of [
+    "host-secret-1234",
+    "unrecognized-credential",
+    "ghp_0123456789012345",
+    "source-secret",
+    "name:password",
+    "tool-secret",
+    "must never be copied",
+  ])
+    expect(text).not.toContain(secret);
+  const record = JSON.parse(text);
+  expect(record).toMatchObject({
+    outcome: "completed",
+    stage: "parse",
+    analysis: { verdict: "APPROVED" },
+    execution: { terminalAssistantAccepted: true, outcome: "completed" },
+  });
+  expect(record.jobId).toBeUndefined();
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_BYTES);
+  expect((await readdir(join(root, ".review-diagnostics"))).length).toBe(1);
+});
+
+for (const outcome of ["failed", "timeout", "cancelled"] as const) {
+  test(`${outcome} retains stage and rejection metadata, not malformed output or exception prose`, async () => {
+    const evidence = create();
+    evidence.stage("session");
+    evidence.captureResult("APPROVED secret unsupported prose");
+    evidence.finish(outcome, new Error("credential=top-secret tool output"));
+    const text = await readFile(evidence.path, "utf8");
+    expect(text).not.toContain("top-secret");
+    expect(text).not.toContain("unsupported prose");
+    expect(JSON.parse(text)).toMatchObject({
+      outcome,
+      stage: "session",
+      resultRejected: true,
+      rejection: { kind: "execution" },
+    });
+    expect(JSON.parse(text).analysis).toBeUndefined();
+  });
+}
+
+test("incomplete and oversized structured results are not retained as approvals", async () => {
+  for (const [index, output] of [JSON.stringify({ verdict: "APPROVED" }), analysis("x".repeat(70_000))].entries()) {
+    const evidence = create(`claim-${index}`);
+    evidence.captureResult(output);
+    evidence.finish("failed");
+    const record = JSON.parse(await readFile(evidence.path, "utf8"));
+    expect(record.resultRejected).toBeTrue();
+    expect(record.analysis).toBeUndefined();
+  }
+});
+
+test("valid final analysis remains diagnostic evidence when execution later fails", async () => {
+  const evidence = create();
+  evidence.stage("session");
+  evidence.captureResult(analysis());
+  evidence.finish("failed", new Error("teardown failed"));
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+    outcome: "failed",
+    stage: "session",
+    analysis: { verdict: "APPROVED" },
+    rejection: { kind: "execution" },
+  });
+});
+
+test("acknowledged handoff applies host-only secrets before its first durable write and preserves malformed diagnostics", async () => {
+  const hostSecret = "host-only-secret-not-in-producer-environment";
+  const evidence = create("claim", { GH_TOKEN: hostSecret });
+  const handoff = await startReviewTerminalHandoff(evidence.captureResult, evidence.rejectTerminalResult);
+  try {
+    await sendReviewTerminalAnalysis(handoff.path, analysis(hostSecret));
+    handoff.assertRetained();
+    expect(await readFile(evidence.path, "utf8")).not.toContain(hostSecret);
+  } finally {
+    await handoff.close();
+  }
+  evidence.finish("timeout");
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+    outcome: "timeout",
+    analysis: { verdict: "APPROVED" },
+  });
+  const malformed = create("malformed");
+  const invalidHandoff = await startReviewTerminalHandoff(malformed.captureResult, malformed.rejectTerminalResult);
+  try {
+    await sendReviewTerminalAnalysis(invalidHandoff.path, "private tool prose, not final JSON");
+  } finally {
+    await invalidHandoff.close();
+  }
+  malformed.finish("cancelled");
+  const rejected = await readFile(malformed.path, "utf8");
+  expect(JSON.parse(rejected).analysis).toBeUndefined();
+  expect(JSON.parse(rejected)).toMatchObject({ resultRejected: true, resultRejection: "json", resultBytes: 34 });
+  expect(JSON.parse(rejected).resultDigest).toMatch(/^[0-9a-f]{64}$/);
+  expect(rejected).not.toContain("private tool prose");
+});
+
+test("real command cancellation during SDK disposal retains the already-produced structured result", async () => {
+  const hostSecret = "host-only-secret-not-in-producer-environment";
+  const evidence = create("claim", { GH_TOKEN: hostSecret });
+  const handoff = await startReviewTerminalHandoff(evidence.captureResult, evidence.rejectTerminalResult);
+  evidence.stage("session");
+  const marker = join(root, "disposing");
+  const preload = join(root, "sdk-fixture.ts");
+  const processModule = fileURLToPath(new URL("../src/runtime/gjc-review-process.ts", import.meta.url));
+  await writeFile(
+    preload,
+    `import { mock } from "bun:test";
+import { writeFileSync } from "node:fs";
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({ SessionManager: { inMemory: () => ({}) } }));
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({ createAgentSession: async () => ({
+  session: {
+    sessionId: "11111111-1111-4111-8111-111111111111",
+    state: { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(analysis(hostSecret))} }] }] },
+    subscribe: () => () => {}, activateModelProfileForControl: async () => true,
+    prompt: async () => {}, abort: async () => {},
+    dispose: async () => { writeFileSync(${JSON.stringify(marker)}, "disposing"); await new Promise(() => { setInterval(() => {}, 1_000); }); },
+  }, eventBus: { on: () => () => {} },
+}) }));`,
+  );
+  const controller = new AbortController();
+  let running: Promise<unknown> | undefined;
+  try {
+    running = bunCommandRunner({
+      command: process.execPath,
+      args: ["--preload", preload, processModule, "review-low"],
+      cwd: root,
+      env: {
+        PATH: process.env.PATH,
+        GJC_CODING_AGENT_DIR: root,
+        PARANG_REVIEW_DIAGNOSTIC_PATH: evidence.executionPath,
+        PARANG_REVIEW_TERMINAL_SOCKET: handoff.path,
+      },
+      stdin: "host prompt",
+      signal: controller.signal,
+      timeoutMs: null,
+    }).then(
+      (result) => result,
+      (error: unknown) => error,
+    );
+    const until = Date.now() + 10_000;
+    while (!(await Bun.file(marker).exists())) {
+      if (Date.now() > until) throw new Error("SDK fixture did not reach disposal");
+      await Bun.sleep(5);
+    }
+    expect(JSON.parse(await readFile(evidence.path, "utf8")).analysis.verdict).toBe("APPROVED");
+    expect(await readFile(evidence.path, "utf8")).not.toContain(hostSecret);
+    controller.abort(new DOMException("cancel during disposal", "AbortError"));
+    const failure = await running;
+    expect(failure).toBeInstanceOf(Error);
+    evidence.finish("cancelled", failure);
+    expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+      outcome: "cancelled",
+      analysis: { verdict: "APPROVED" },
+      execution: { terminalAssistantAccepted: true },
+    });
+  } finally {
+    controller.abort();
+    await running;
+    await handoff.close();
+  }
+});
+
+test("private terminal handoff rejects overflow without retaining a truncated result and removes its socket", async () => {
+  const evidence = create();
+  const handoff = await startReviewTerminalHandoff(evidence.captureResult, evidence.rejectTerminalResult);
+  expect((await lstat(dirname(handoff.path))).mode & 0o077).toBe(0);
+  expect((await lstat(handoff.path)).mode & 0o077).toBe(0);
+  try {
+    await expect(sendReviewTerminalAnalysis(handoff.path, "x".repeat(65_537))).rejects.toThrow("not acknowledged");
+    expect(() => handoff.assertRetained()).toThrow("byte budget");
+  } finally {
+    await handoff.close();
+  }
+  evidence.finish("failed");
+  const retained = JSON.parse(await readFile(evidence.path, "utf8"));
+  expect(retained).toMatchObject({ resultRejected: true, resultRejection: "byte_budget" });
+  expect(retained.observedResultBytesLowerBound).toBeGreaterThanOrEqual(65_537);
+  expect(retained.analysis).toBeUndefined();
+  await expect(lstat(handoff.path)).rejects.toThrow();
+});
+
+test("terminal handoff rejects invalid UTF-8 and persistence failure without acknowledging success", async () => {
+  const evidence = create();
+  const handoff = await startReviewTerminalHandoff(evidence.captureResult, evidence.rejectTerminalResult);
+  try {
+    await new Promise<void>((resolve) => {
+      const socket = createConnection(handoff.path);
+      socket.once("error", () => {});
+      socket.once("close", () => resolve());
+      socket.once("connect", () => socket.end(Buffer.from([255])));
+      socket.resume();
+    });
+    expect(() => handoff.assertRetained()).toThrow("not UTF-8");
+  } finally {
+    await handoff.close();
+  }
+  evidence.finish("failed");
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+    resultRejected: true,
+    resultRejection: "utf8",
+  });
+  const failed = await startReviewTerminalHandoff(() => {
+    throw new Error("credential-in-exception");
+  }, evidence.rejectTerminalResult);
+  try {
+    await expect(sendReviewTerminalAnalysis(failed.path, analysis())).rejects.toThrow("not acknowledged");
+    expect(() => failed.assertRetained()).toThrow("persistence failed");
+  } finally {
+    await failed.close();
+  }
+});
+
+test("untrusted child metadata and overflowing checkpoints cannot enter retained evidence", async () => {
+  const evidence = create();
+  expect(() => writeReviewExecutionDiagnostics(evidence.executionPath, { prose: "x".repeat(32_768) })).toThrow(
+    "byte budget",
+  );
+  writeReviewExecutionDiagnostics(evidence.executionPath, { secret: "unknown child prose" });
+  evidence.finish("failed");
+  const text = await readFile(evidence.path, "utf8");
+  expect(JSON.parse(text).executionRejected).toBeTrue();
+  expect(text).not.toContain("unknown child prose");
+});
+
+test("retention evicts oldest finalized artifacts by count and removes expired checkpoints", async () => {
+  const evidence = create();
+  evidence.finish("completed");
+  const directory = join(root, ".review-diagnostics");
+  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES; index += 1)
+    await writeFile(join(directory, `${index.toString(16).padStart(64, "0")}.json`), "{}", { mode: 0o600 });
+  const unknown = join(directory, "keep-private-name");
+  await writeFile(unknown, "untouched");
+  pruneReviewDiagnostics(root);
+  const afterCount = await readdir(directory);
+  expect(afterCount.filter((name) => name.endsWith(".json")).length).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_FILES);
+  const expired = create("expired");
+  expired.captureResult(analysis("Private analysis retires with the retention policy."));
+  const old = expired.executionPath;
+  const date = new Date(Date.now() - REVIEW_DIAGNOSTIC_MAX_AGE_MS - 1_000);
+  await utimes(old, date, date);
+  await utimes(expired.path, date, date);
+  pruneReviewDiagnostics(root);
+  expect(await readdir(directory)).not.toContain(old.split("/").at(-1)!);
+  const expirationReceipt = JSON.parse(await readFile(expired.path, "utf8"));
+  expect(expirationReceipt).toMatchObject({ outcome: "expired" });
+  expect(expirationReceipt.analysis).toBeUndefined();
+  expect(await readFile(unknown, "utf8")).toBe("untouched");
+});
+
+test("the common authorized reaper recovers interrupted metadata before deleting a failed checkout", async () => {
+  const name = "acme-widget-pr7-aclaim";
+  const checkout = join(root, name);
+  await mkdir(join(checkout, ".git"), { recursive: true });
+  const marker = controllerWorktreeMarker({ workspaceRoot: root, checkoutName: name, headSha, baseSha });
+  await writeFile(join(checkout, ".git", ".parang-custody-v1"), marker.text);
+  const evidence = create();
+  evidence.stage("citations");
+  evidence.captureResult(analysis());
+  const observer = new ReviewDiagnosticsObserver((snapshot) =>
+    writeReviewExecutionDiagnostics(evidence.executionPath, snapshot),
+  );
+  observer.stage("prompt");
+  // Model a worker crash/finalization write failure. The pending checkpoint is
+  // durable; a later owner/live/startup reaper already has independent drain authority.
+  const staleTemporary = `${evidence.path}.tmp`;
+  const unrelated = join(root, "unrelated-evidence");
+  await writeFile(unrelated, "untouched", { mode: 0o600 });
+  await symlink(unrelated, staleTemporary);
+  const reclaim = () =>
+    reclaimAuthorizedControllerWorktree({
+      workspaceRoot: root,
+      name,
+      quarantineName: `.reaping-${name}-11111111-1111-4111-8111-111111111111`,
+      marker,
+    });
+  await expect(reclaim()).rejects.toThrow();
+  expect(await readdir(root)).toContain(name);
+  expect(await readFile(unrelated, "utf8")).toBe("untouched");
+  await rm(staleTemporary);
+  await writeFile(staleTemporary, "incomplete owned atomic write", { mode: 0o600 });
+  expect(await reclaim()).toBe("removed");
+  const retained = JSON.parse(await readFile(evidence.path, "utf8"));
+  expect(retained).toMatchObject({
+    outcome: "interrupted",
+    recoveredDuringCleanup: true,
+    stage: "citations",
+    analysis: { verdict: "APPROVED" },
+    execution: { stage: "prompt" },
+  });
+  expect(await readdir(root)).not.toContain(name);
+});
+
+test("interrupted recovery revalidates analysis and applies the recovery host's known secrets", async () => {
+  const evidence = create();
+  evidence.captureResult(analysis("newly-known-recovery-secret"));
+  const previous = process.env.PARANG_RECOVERY_SECRET;
+  try {
+    process.env.PARANG_RECOVERY_SECRET = "newly-known-recovery-secret";
+    finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim");
+    const retained = await readFile(evidence.path, "utf8");
+    expect(retained).not.toContain("newly-known-recovery-secret");
+    expect(JSON.parse(retained)).toMatchObject({ outcome: "interrupted", analysis: { verdict: "APPROVED" } });
+  } finally {
+    if (previous === undefined) delete process.env.PARANG_RECOVERY_SECRET;
+    else process.env.PARANG_RECOVERY_SECRET = previous;
+  }
+});
+
+test("retention cannot evict active checkpoints to admit unlimited reviews", async () => {
+  const evidence = create();
+  const directory = join(root, ".review-diagnostics");
+  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES; index += 1)
+    await writeFile(join(directory, `${index.toString(16).padStart(64, "0")}.execution.json`), "{}", { mode: 0o600 });
+  expect(() => create("another")).toThrow("capacity");
+  expect(await readFile(evidence.executionPath, "utf8")).toBe("");
+});
+
+test("count pruning preserves the oldest running host artifact as well as its SDK checkpoint", async () => {
+  const evidence = create();
+  const directory = join(root, ".review-diagnostics");
+  const earlier = new Date(Date.now() - 60 * 60_000);
+  await utimes(evidence.path, earlier, earlier);
+  await utimes(evidence.executionPath, earlier, earlier);
+  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES; index += 1) {
+    await writeFile(join(directory, `${index.toString(16).padStart(64, "0")}.json`), "{}", { mode: 0o600 });
+  }
+  pruneReviewDiagnostics(root);
+  expect(JSON.parse(await readFile(evidence.path, "utf8")).outcome).toBe("running");
+  evidence.stage("session");
+  evidence.finish("completed");
+  expect(JSON.parse(await readFile(evidence.path, "utf8")).outcome).toBe("completed");
+});
+
+test("admission reserves concurrent host and SDK writes without double-counting existing temporaries", async () => {
+  const first = create("active-0");
+  await writeFile(`${first.path}.tmp`, "in-flight-host", { mode: 0o600 });
+  await writeFile(`${first.executionPath}.tmp`, "in-flight-sdk", { mode: 0o600 });
+  const active = [
+    first,
+    ...Array.from({ length: Math.floor(REVIEW_DIAGNOSTIC_MAX_FILES / 4) - 1 }, (_, index) =>
+      create(`active-${index + 1}`),
+    ),
+  ];
+  expect(() => create("over-capacity")).toThrow("capacity");
+  expect(() => pruneReviewDiagnostics(root)).not.toThrow();
+  for (const evidence of active) expect(JSON.parse(await readFile(evidence.path, "utf8")).outcome).toBe("running");
+  expect((await readdir(join(root, ".review-diagnostics"))).length + active.length * 2 - 2).toBeLessThanOrEqual(
+    REVIEW_DIAGNOSTIC_MAX_FILES,
+  );
+});
+
+test("symlink roots, directories, files and hardlinks cannot redirect retained writes or deletion", async () => {
+  const outside = await mkdtemp(join(tmpdir(), "parang-evidence-outside-"));
+  try {
+    await rm(root, { recursive: true });
+    await symlink(outside, root);
+    expect(() => create()).toThrow();
+    await rm(root);
+    await mkdir(root, { mode: 0o700 });
+    await symlink(outside, join(root, ".review-diagnostics"));
+    expect(() => create()).toThrow();
+    await rm(join(root, ".review-diagnostics"));
+    const evidence = create();
+    const target = join(outside, "target");
+    await writeFile(target, "unchanged", { mode: 0o600 });
+    await rm(evidence.executionPath);
+    await symlink(target, evidence.executionPath);
+    expect(() => writeReviewExecutionDiagnostics(evidence.executionPath, {})).toThrow();
+    expect(() => pruneReviewDiagnostics(root)).toThrow();
+    await rm(evidence.executionPath);
+    await link(target, evidence.executionPath);
+    expect(() => writeReviewExecutionDiagnostics(evidence.executionPath, {})).toThrow();
+    expect(await readFile(target, "utf8")).toBe("unchanged");
+    expect(() => writeReviewExecutionDiagnostics(join(root, "..", "escape.execution.json"), {})).toThrow();
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("publicly readable diagnostic directories fail closed", async () => {
+  await mkdir(join(root, ".review-diagnostics"), { mode: 0o700 });
+  await chmod(join(root, ".review-diagnostics"), 0o755);
+  expect(() => create()).toThrow("private and owned");
+});

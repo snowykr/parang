@@ -1,7 +1,7 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +25,16 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+
+let fixtureWorkspaceRoot: string;
+
+beforeEach(async () => {
+  fixtureWorkspaceRoot = await mkdtemp(join(tmpdir(), "parang-production-review-workspace-"));
+});
+
+afterEach(async () => {
+  await rm(fixtureWorkspaceRoot, { recursive: true, force: true });
+});
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -213,7 +223,10 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
                 return bunCommandRunner({
                   ...request,
                   command: process.execPath,
-                  args: ["-e", `await Bun.stdin.text(); process.stdout.write(${JSON.stringify(analysisOutput())});`],
+                  args: [
+                    "-e",
+                    `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput())}); process.stdout.write(${JSON.stringify(analysisOutput())});`,
+                  ],
                 });
               },
             });
@@ -289,7 +302,7 @@ test("a delayed POST response preserves a newer same-head request for discovery 
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -353,7 +366,7 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "secret",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/agent",
       },
       seams: {
@@ -461,7 +474,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "secret",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/agent",
       },
       seams: {
@@ -488,7 +501,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
           if (!oldCustody) {
             if (!active.evidenceEpoch) throw new Error("expected admitted custody epoch");
             oldCustody = {
-              workspaceRoot: "/reviews",
+              workspaceRoot: fixtureWorkspaceRoot,
               checkoutName: "old-prefence-checkout",
               jobId: active.id,
               repositoryId: repository.id,
@@ -522,7 +535,9 @@ test("scheduler retires superseded prefence native work without bypassing custod
     const oldAction = database.sqlite.query("SELECT * FROM action_reservations").get() as Record<string, unknown>;
     expect(oldAction.state).toBe("DEFERRED");
     expect(bodies).toHaveLength(0);
-    expect(repositories.controllerWorktrees.claimTerminalCleanup("/reviews", oldCustody!.checkoutName)).toBeUndefined();
+    expect(
+      repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
+    ).toBeUndefined();
     const next = admitNativeJob(repositories, repository, "2026-09-04T00:00:00.000Z", false);
     expect(next.id).toBe(job.id);
     expect(next.evidenceEpoch).not.toBe(oldIntent.evidence_epoch);
@@ -557,9 +572,13 @@ test("scheduler retires superseded prefence native work without bypassing custod
     });
     // Retirement only removes the publication barrier. An unsettled launcher
     // still prevents reclamation until its ordinary no-launch receipt arrives.
-    expect(repositories.controllerWorktrees.claimTerminalCleanup("/reviews", oldCustody!.checkoutName)).toBeUndefined();
+    expect(
+      repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
+    ).toBeUndefined();
     expect(repositories.controllerWorktrees.recordExecutionNotStarted(oldCustody!, executionId!)).toBeTrue();
-    expect(repositories.controllerWorktrees.claimTerminalCleanup("/reviews", oldCustody!.checkoutName)).toBeDefined();
+    expect(
+      repositories.controllerWorktrees.claimTerminalCleanup(fixtureWorkspaceRoot, oldCustody!.checkoutName),
+    ).toBeDefined();
   } finally {
     custodyStatus?.mockRestore();
     database.close();
@@ -615,6 +634,7 @@ for (const scenario of [
   "not_requested",
   "disabled",
   "malformed",
+  "incomplete",
   "head_drift",
   "base_drift",
   "description_drift",
@@ -678,7 +698,7 @@ for (const scenario of [
         environment: {
           PARANG_GITHUB_USER_TOKEN: "secret",
           GH_TOKEN: "secret",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
         },
         seams: {
@@ -686,6 +706,18 @@ for (const scenario of [
           createWorktree: async () => ({
             path: "/reviews/pr7",
             cleanup: async () => {
+              const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+              expect(files).toHaveLength(1);
+              const retained = JSON.parse(
+                readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", files[0]!), "utf8"),
+              );
+              expect(retained.outcome).not.toBe("running");
+              expect(retained.headSha).toBe(job.headSha);
+              if (scenario === "malformed" || scenario === "incomplete") {
+                expect(retained.stage).toBe("parse");
+                expect(retained.resultRejected).toBeTrue();
+                expect(retained.analysis).toBeUndefined();
+              } else expect(retained.analysis.verdict).toBe("APPROVED");
               cleaned = true;
             },
           }),
@@ -694,14 +726,24 @@ for (const scenario of [
             expect(JSON.parse(input.readonlyContext).pullRequest.headRefOid).toBe(headSha);
             expect(input.environment?.PARANG_GITHUB_USER_TOKEN).toBeUndefined();
             expect(input.environment?.GH_TOKEN).toBeUndefined();
+            expect(input.diagnostics?.executionPath).toStartWith(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+            expect(input.readonlyContext).not.toContain(".review-diagnostics");
             analyzed = true;
             if (scenario === "policy_drift")
               repositories.upsertRepository({ ...configured, policyDigest: "f".repeat(64) });
-            return { stdout: scenario === "malformed" ? "Review submitted!" : analysisOutput(), stderr: "" };
+            return {
+              stdout:
+                scenario === "malformed"
+                  ? "Review submitted!"
+                  : scenario === "incomplete"
+                    ? JSON.stringify({ verdict: "APPROVED" })
+                    : analysisOutput(),
+              stderr: "",
+            };
           },
         },
       });
-      if (scenario === "malformed") {
+      if (scenario === "malformed" || scenario === "incomplete") {
         await expect(runtime.executeReview(job)).rejects.toThrow();
         expect(posts).toBe(0);
       } else {
@@ -835,7 +877,7 @@ for (const scenario of [
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
         },
         seams: {
@@ -946,7 +988,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
         },
         seams: {
@@ -973,6 +1015,16 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
             path: "/reviews/pr7",
             cleanup: async () => {
               expect(drained).toBeTrue();
+              const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+              expect(files).toHaveLength(1);
+              const retained = JSON.parse(
+                readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", files[0]!), "utf8"),
+              );
+              expect(retained.outcome).toBe(
+                scenario === "deadline" ? "timeout" : scenario === "cancel" ? "cancelled" : "closed",
+              );
+              // A late but structurally valid result is diagnostic evidence only, never permission to publish.
+              expect(retained.analysis.verdict).toBe("APPROVED");
               cleaned = true;
             },
           }),
@@ -1539,7 +1591,7 @@ test("worker protects preparation and pending cleanup from the workspace janitor
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -1591,7 +1643,7 @@ test("failed worktree preparation releases janitor ownership after rejection set
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
-      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: "/reviews" },
+      environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
       seams: {
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
@@ -1608,6 +1660,105 @@ test("failed worktree preparation releases janitor ownership after rejection set
     await expect(runtime.executeReview(job)).rejects.toThrow("preparation failed");
     expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
   } finally {
+    database.close();
+  }
+});
+
+test("each native review receives a fresh 60-minute deadline and drains after expiry", async () => {
+  const database = new ParangDatabase(":memory:");
+  const originalSetTimeout = globalThis.setTimeout;
+  const deadlines: { milliseconds: number; expire: () => void }[] = [];
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    milliseconds?: number,
+    ...args: unknown[]
+  ) => {
+    if (milliseconds !== undefined && milliseconds >= 30 * 60_000) {
+      deadlines.push({ milliseconds, expire: () => callback(...args) });
+      return originalSetTimeout(() => {}, 0);
+    }
+    return originalSetTimeout(callback, milliseconds, ...args);
+  }) as typeof setTimeout);
+  let releaseDrain: (() => void) | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    let launched!: () => void;
+    let observedAbort!: () => void;
+    let signal: AbortSignal | undefined;
+    let cleaned = false;
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        remoteObservationIntervalMs: 1_000,
+        gateway: nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getPullRequestReviews: async () => [],
+        } as unknown as GhGateway),
+        createWorktree: async () => ({
+          path: "/reviews/pr7",
+          cleanup: async () => {
+            cleaned = true;
+          },
+        }),
+        runReviewSession: async (input) => {
+          signal = input.signal;
+          const drain = new Promise<void>((resolve) => {
+            releaseDrain = resolve;
+          });
+          signal!.addEventListener("abort", () => observedAbort(), { once: true });
+          launched();
+          await drain;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    for (let index = 0; index < 2; index += 1) {
+      cleaned = false;
+      let settled = false;
+      const launch = new Promise<void>((resolve) => {
+        launched = resolve;
+      });
+      const abort = new Promise<void>((resolve) => {
+        observedAbort = resolve;
+      });
+      const execution = runtime.executeReview({ ...reviewJob(description), claimToken: `claim-${index}` });
+      void execution.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await Promise.race([launch, execution]);
+      expect(deadlines).toHaveLength(index + 1);
+      expect(deadlines[index]!.milliseconds).toBe(60 * 60_000);
+      expect(signal!.aborted).toBeFalse();
+      deadlines[index]!.expire();
+      await abort;
+      expect(signal!.aborted).toBeTrue();
+      expect(cleaned).toBeFalse();
+      expect(settled).toBeFalse();
+      releaseDrain!();
+      const result = await execution;
+      expect(result.completion).toMatchObject({ code: "review_session_stale", retry: "defer" });
+      expect(cleaned).toBeTrue();
+    }
+  } finally {
+    releaseDrain?.();
+    await runtime?.stopReviewRuntime?.();
+    timer.mockRestore();
     database.close();
   }
 });
@@ -1632,7 +1783,7 @@ test.each([
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -1709,7 +1860,7 @@ test("production rejects malformed analysis without reflecting model stdout into
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/agent",
       },
       seams: {
@@ -1766,7 +1917,7 @@ test("production reloads the execution preset for each review", async () => {
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       metrics: new ControlPlaneMetrics(registry),
@@ -1833,7 +1984,7 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -1903,7 +2054,7 @@ test("production rejects malformed or unreadable execution config without stale 
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -1966,7 +2117,7 @@ test("production keeps queued admission identity stable across a preset-only edi
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -2042,7 +2193,7 @@ test("production rejects exact-head drift after long-running analysis", async ()
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: {
@@ -2078,7 +2229,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
         },
         seams: {
@@ -2277,7 +2428,7 @@ for (const scenario of ["verified", "bom", "missing_bytes", "quote_mismatch", "r
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
         },
         runner: async (request) => {
@@ -2384,7 +2535,7 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
       repositories,
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
-        PARANG_WORKSPACE_ROOT: "/reviews",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
         PARANG_GJC_AGENT_DIR: "/gjc-agent",
       },
       seams: { gateway },
@@ -2448,7 +2599,7 @@ for (const running of [false, true]) {
           repositories,
           environment: {
             PARANG_GITHUB_USER_TOKEN: "github-token",
-            PARANG_WORKSPACE_ROOT: "/reviews",
+            PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
             PARANG_GJC_AGENT_DIR: "/gjc-agent",
           },
           seams: {
@@ -2552,7 +2703,7 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "github-token",
-          PARANG_WORKSPACE_ROOT: "/reviews",
+          PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/gjc-agent",
         },
         seams: {

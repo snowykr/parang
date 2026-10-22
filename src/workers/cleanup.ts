@@ -8,6 +8,7 @@ import {
   readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../runtime/gjc-controller-worktree.js";
+import { pruneReviewDiagnostics } from "../runtime/review-diagnostic-store.js";
 import type { ControllerWorktreeCustody } from "../storage/controller-worktree-custody.js";
 
 export interface StaleArtifactCleanupOptions {
@@ -106,6 +107,7 @@ export async function cleanupStaleArtifacts(options: StaleArtifactCleanupOptions
   const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
   const cutoff = (options.now ?? (() => new Date()))().getTime() - options.maxAgeMs;
   if (typeof options.reclaim !== "function") throw new TypeError("reclaim is required");
+  pruneReviewDiagnostics(workspaceRoot, (options.now ?? (() => new Date()))().getTime());
   return { workspacesRemoved: await removeStaleChildren(workspaceRoot, cutoff, options) };
 }
 
