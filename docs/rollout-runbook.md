@@ -105,6 +105,11 @@ the bounded host diagnostics instead. A shared provider directory is not treated
 safe merely because its configuration is trusted: normal SDK cache/error writers
 can otherwise copy review text into it. This scope assumes a dedicated worker
 profile, not arbitrary interactive sessions or memory stores sharing its auth DB.
+Hosts with AppArmor user-namespace restrictions must explicitly authorize the
+required namespace operation through their operator-managed policy. CI uses a
+named, test-only AppArmor domain for both the NoNewPrivileges probe and native
+tests; it does not disable the kernel-wide restriction. This is not production
+service-policy qualification. An unusable production sandbox still fails closed.
 
 Host checkpoints retain stage, exact commits, result size/digest and terminal
 completion/timeout/cancel/rejection metadata. Schema-valid final analysis is retained
