@@ -309,7 +309,13 @@ test("checkpoint writer failures propagate instead of claiming a completed check
   expect(() => observer.finish("completed", true)).toThrow("writer failed");
 });
 
-async function runAdapter(failWriter: boolean, rejectAbort = false, mode: "ok" | "tool" | "error" | "aborted" = "ok") {
+async function runAdapter(
+  failWriter: boolean,
+  rejectAbort = false,
+  mode: "ok" | "tool" | "error" | "aborted" = "ok",
+  critics: "complete" | "none" | "missing" | "failed" | "no_yield" | "late" = "complete",
+  diagnosticsEnabled = true,
+) {
   const cwd = await mkdtemp(join(tmpdir(), "parang-sdk-diagnostics-"));
   let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   const terminalResults: string[] = [];
@@ -339,16 +345,41 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, 
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({ createAgentSession: async () => {
   if (process.env.PARANG_REVIEW_DIAGNOSTIC_PATH || process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("Host custody path leaked to SDK");
   let listener;
+  let statuses = [];
   const handlers = new Map();
   const session = {
     sessionId: ${JSON.stringify(sessionId)}, state: { messages: [] },
     subscribe: (fn) => { listener = fn; return () => { listener = undefined; }; },
+    getSubagentLifecycleStatuses: () => statuses,
     activateModelProfileForControl: async () => true,
     prompt: async () => {
       listener({ type: "agent_start" });
-      handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: "completed", id: ${JSON.stringify(secret)}, description: ${JSON.stringify(secret)} });
+      const final = { role: "assistant", stopReason: ${JSON.stringify(mode === "error" ? "error" : mode === "aborted" ? "aborted" : "stop")}, content: [{ type: "text", text: ${JSON.stringify(mode === "ok" && critics === "complete" ? "terminal-only-result" : JSON.stringify({ schemaVersion: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), verdict: "APPROVED", summary: secret, findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }])) }))} }, ...(${JSON.stringify(mode)} === "tool" ? [{ type: "toolCall", id: "call", name: "read", arguments: {} }] : [])] };
+      if (${JSON.stringify(critics)} === "late") {
+        session.state.messages.push(final);
+        listener({ type: "message_end", message: final });
+      }
+      if (${JSON.stringify(critics)} !== "none") {
+        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+          agent: "critic", tasks: axes.map(id => ({ id, description: id, inheritContext: "none", assignment: ${JSON.stringify(secret)} })),
+          spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
+        } });
+        for (const [index, axis] of axes.entries()) {
+          if (${JSON.stringify(critics)} === "missing" && index === 4) break;
+          const id = "0-Session123." + index + "-" + axis;
+          const failed = ${JSON.stringify(critics)} === "failed" && index === 4;
+          handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: "started", id, index: 0, description: ${JSON.stringify(secret)} });
+          handlers.get("task:subagent:progress")?.({ agent: "critic", progress: { id, agent: "critic", status: failed ? "failed" : "completed", extractedToolData: { yield: ${JSON.stringify(critics)} === "no_yield" ? [] : [{ status: "success", data: { evidence: ${JSON.stringify(secret)} } }] } } });
+          handlers.get("task:subagent:lifecycle")?.({ agent: "critic", status: failed ? "failed" : "completed", id, index: 0 });
+        }
+        statuses = [${JSON.stringify(critics)} === "missing" ? "queued" : "completed"];
+      }
       listener({ type: "tool_execution_start", toolName: "read", toolCallId: ${JSON.stringify(secret)}, args: ${JSON.stringify(secret)} });
-      session.state.messages.push({ role: "assistant", stopReason: ${JSON.stringify(mode === "error" ? "error" : mode === "aborted" ? "aborted" : "stop")}, content: [{ type: "text", text: ${JSON.stringify(mode === "ok" ? "terminal-only-result" : JSON.stringify({ schemaVersion: 1, headSha: "a".repeat(40), baseSha: "b".repeat(40), verdict: "APPROVED", summary: secret, findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { verdict: "APPROVED", coverage: "Reviewed." }])) }))} }, ...(${JSON.stringify(mode)} === "tool" ? [{ type: "toolCall", id: "call", name: "read", arguments: {} }] : [])] });
+      if (${JSON.stringify(critics)} !== "late") {
+        session.state.messages.push(final);
+        listener({ type: "message_end", message: final });
+      }
     },
     abort: async () => {
       if (${rejectAbort}) { await new Promise((resolve) => setTimeout(resolve, 1)); throw new Error("abort cleanup failure"); }
@@ -364,8 +395,8 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       env: {
         ...process.env,
         GJC_CODING_AGENT_DIR: cwd,
-        PARANG_REVIEW_DIAGNOSTIC_PATH: evidence,
-        PARANG_REVIEW_TERMINAL_SOCKET: handoff.path,
+        PARANG_REVIEW_DIAGNOSTIC_PATH: diagnosticsEnabled ? evidence : undefined,
+        PARANG_REVIEW_TERMINAL_SOCKET: diagnosticsEnabled ? handoff.path : undefined,
       },
       stdin: new Blob(["host prompt"]),
       stdout: "pipe",
@@ -376,9 +407,11 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       new Response(child.stderr).text(),
       child.exited,
     ]);
-    const snapshot = parseReviewExecutionDiagnostics(JSON.parse(await readFile(evidence, "utf8")));
+    const snapshot = diagnosticsEnabled
+      ? parseReviewExecutionDiagnostics(JSON.parse(await readFile(evidence, "utf8")))
+      : undefined;
     expect(await readFile(disposed, "utf8")).toBe("disposed");
-    expect(JSON.stringify(snapshot)).not.toContain(secret);
+    expect(JSON.stringify(snapshot ?? {})).not.toContain(secret);
     return { stdout, stderr, exitCode, snapshot, terminalResults };
   } finally {
     await handoff?.close();
@@ -391,9 +424,9 @@ test("SDK adapter removes host path before creation, writes sanitized checkpoint
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toBe("terminal-only-result");
   expect(result.stderr).toBe("");
-  expect(result.snapshot.outcome).toBe("completed");
-  expect(result.snapshot.sessionId).toBe(sessionId);
-  expect(result.snapshot.aggregates[1]!.lifecycle.completed).toBe(1);
+  expect(result.snapshot?.outcome).toBe("completed");
+  expect(result.snapshot?.sessionId).toBe(sessionId);
+  expect(result.snapshot?.aggregates[1]?.lifecycle.completed).toBe(5);
   expect(result.terminalResults).toEqual(["terminal-only-result"]);
 });
 
@@ -402,7 +435,7 @@ test("SDK hook checkpoint failure aborts and fails adapter without terminal stdo
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("Review execution diagnostic checkpoint failed");
-  expect(result.snapshot.terminalAssistantAccepted).toBeFalse();
+  expect(result.snapshot?.terminalAssistantAccepted).toBeFalse();
 });
 
 test("rejecting SDK diagnostic abort is observed and delayed disposal still completes without stdout", async () => {
@@ -411,7 +444,7 @@ test("rejecting SDK diagnostic abort is observed and delayed disposal still comp
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("Review execution diagnostic checkpoint failed");
   expect(result.stderr).not.toContain("Unhandled");
-  expect(result.snapshot.terminalAssistantAccepted).toBeFalse();
+  expect(result.snapshot?.terminalAssistantAccepted).toBeFalse();
 });
 
 test.each([
@@ -423,5 +456,30 @@ test.each([
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
   expect(result.terminalResults).toEqual([]);
-  expect(result.snapshot.terminalAssistantAccepted).toBeFalse();
+  expect(result.snapshot?.terminalAssistantAccepted).toBeFalse();
+});
+
+test.each([
+  "none",
+  "missing",
+  "failed",
+  "no_yield",
+  "late",
+] as const)("schema-valid APPROVED synthesis with %s critic evidence never reaches handoff or stdout", async (critics) => {
+  const result = await runAdapter(false, false, "ok", critics);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
+  expect(result.terminalResults).toEqual([]);
+  expect(result.snapshot?.outcome).toBe("error");
+  expect(result.snapshot?.terminalAssistantAccepted).toBeFalse();
+});
+
+test("mandatory critic gate remains active with diagnostics disabled", async () => {
+  const result = await runAdapter(false, false, "ok", "none", false);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("Review required critic evidence is incomplete or invalid");
+  expect(result.snapshot).toBeUndefined();
+  expect(result.terminalResults).toEqual([]);
 });

@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   chmod,
   link,
@@ -16,6 +17,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sha256Hex } from "../src/contracts/canonical.js";
 import {
   controllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
@@ -204,15 +206,35 @@ test("real command cancellation during SDK disposal retains the already-produced
     `import { mock } from "bun:test";
 import { writeFileSync } from "node:fs";
 mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))}, () => ({ SessionManager: { inMemory: () => ({}) } }));
-mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({ createAgentSession: async () => ({
-  session: {
+mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk"))}, () => ({ createAgentSession: async () => {
+  let listener;
+  const handlers = new Map();
+  let statuses = [];
+  const session = {
     sessionId: "11111111-1111-4111-8111-111111111111",
     state: { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: ${JSON.stringify(analysis(hostSecret))} }] }] },
-    subscribe: () => () => {}, activateModelProfileForControl: async () => true,
-    prompt: async () => {}, abort: async () => {},
+    subscribe: fn => { listener = fn; return () => { listener = undefined; }; },
+    getSubagentLifecycleStatuses: () => statuses,
+    activateModelProfileForControl: async () => true,
+    prompt: async () => {
+      const axes = ["A1", "A2", "A3", "A4", "A5"];
+      listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+        agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
+        spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
+      } });
+      for (const [index, axis] of axes.entries()) {
+        const id = index + "-" + axis;
+        handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
+        handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+        handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
+      }
+      statuses = axes.map(() => "completed");
+      listener({ type: "message_end", message: session.state.messages[0] });
+    }, abort: async () => {},
     dispose: async () => { writeFileSync(${JSON.stringify(marker)}, "disposing"); await new Promise(() => { setInterval(() => {}, 1_000); }); },
-  }, eventBus: { on: () => () => {} },
-}) }));`,
+  };
+  return { session, eventBus: { on: (channel, fn) => { handlers.set(channel, fn); return () => handlers.delete(channel); } } };
+} }));`,
   );
   const controller = new AbortController();
   let running: Promise<unknown> | undefined;
@@ -457,6 +479,220 @@ test("the common authorized reaper recovers interrupted metadata before deleting
     execution: { stage: "prompt" },
   });
   expect(await readdir(root)).not.toContain(name);
+});
+
+test.each([
+  "host_write",
+  "host_fsync",
+  "host_close",
+  "host_directory_fsync",
+  "marker_open",
+  "marker_fsync",
+  "marker_directory_fsync",
+] as const)("initialization failure at %s leaves authorized restart cleanup recoverable", async (boundary) => {
+  const name = "acme-widget-pr7-aclaim";
+  const checkout = join(root, name);
+  await mkdir(join(checkout, ".git"), { recursive: true });
+  const marker = controllerWorktreeMarker({ workspaceRoot: root, checkoutName: name, headSha, baseSha });
+  await writeFile(join(checkout, ".git", ".parang-custody-v1"), marker.text);
+  const path = join(root, ".review-diagnostics", `${sha256Hex(name)}.json`);
+  const executionPath = path.replace(/\.json$/, ".execution.json");
+  const originalOpen = fs.openSync;
+  const originalWrite = fs.writeFileSync;
+  const originalFsync = fs.fsyncSync;
+  const originalClose = fs.closeSync;
+  let hostFd: number | undefined;
+  let markerFd: number | undefined;
+  let hostWritten = false;
+  let hostSynced = false;
+  let hostDirectorySynced = false;
+  const failure = new Error("fixture initial diagnostic persistence failure");
+  const open = spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
+    if (target === executionPath && boundary === "marker_open") throw failure;
+    if (target === executionPath) {
+      // Observe the producer boundary, not just the final state: the host must
+      // already be valid before even creating the recovery barrier.
+      expect(JSON.parse(fs.readFileSync(path, "utf8"))).toMatchObject({ outcome: "running", schemaVersion: 1 });
+      expect(hostSynced).toBeTrue();
+      expect(hostDirectorySynced).toBeTrue();
+    }
+    const fd = originalOpen(target, flags, mode);
+    if (target === path) hostFd = fd;
+    if (target === executionPath) markerFd = fd;
+    return fd;
+  });
+  const write = spyOn(fs, "writeFileSync").mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
+    if (args[0] === hostFd && boundary === "host_write") throw failure;
+    originalWrite(...args);
+    if (args[0] === hostFd) hostWritten = true;
+  });
+  const close = spyOn(fs, "closeSync").mockImplementation((fd) => {
+    const host = fd === hostFd && !fs.fstatSync(fd).isDirectory() && markerFd === undefined;
+    originalClose(fd);
+    if (host && boundary === "host_close") throw failure;
+  });
+  const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+    const directory = fs.fstatSync(fd).isDirectory();
+    if (
+      (boundary === "host_fsync" && !directory && fd === hostFd && markerFd === undefined) ||
+      (boundary === "host_directory_fsync" && directory && markerFd === undefined && hostWritten) ||
+      (boundary === "marker_fsync" && !directory && fd === markerFd) ||
+      (boundary === "marker_directory_fsync" && directory && markerFd !== undefined)
+    )
+      throw failure;
+    originalFsync(fd);
+    if (!directory && fd === hostFd && markerFd === undefined) hostSynced = true;
+    if (directory && hostSynced && markerFd === undefined) hostDirectorySynced = true;
+  });
+  try {
+    expect(() => create()).toThrow();
+  } finally {
+    sync.mockRestore();
+    close.mockRestore();
+    write.mockRestore();
+    open.mockRestore();
+  }
+  const hasMarker = boundary === "marker_fsync" || boundary === "marker_directory_fsync";
+  expect(await Bun.file(executionPath).exists()).toBe(hasMarker);
+  expect((await readdir(dirname(path))).some((name) => name.endsWith(".tmp"))).toBeFalse();
+  const hasHost = hostWritten;
+  if (hasHost)
+    expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
+      schemaVersion: 1,
+      headSha,
+      baseSha,
+      outcome: "running",
+      stage: "materialization",
+    });
+  else expect(await readFile(path, "utf8")).toBe("");
+  // No store was returned, so only the independently authorized restart reaper
+  // can finish custody. Pre-marker failures require no fabricated host receipt.
+  expect(
+    await reclaimAuthorizedControllerWorktree({
+      workspaceRoot: root,
+      name,
+      quarantineName: `.reaping-${name}-11111111-1111-4111-8111-111111111111`,
+      marker,
+    }),
+  ).toBe("removed");
+  expect(await readdir(root)).not.toContain(name);
+  expect(await Bun.file(executionPath).exists()).toBeFalse();
+  if (hasMarker)
+    expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
+      outcome: "interrupted",
+      recoveredDuringCleanup: true,
+      stage: "materialization",
+    });
+  else if (hasHost) expect(JSON.parse(await readFile(path, "utf8")).outcome).toBe("running");
+  else expect(await readFile(path, "utf8")).toBe("");
+});
+
+test.each([
+  "write",
+  "fsync",
+  "close",
+  "crash",
+] as const)("repeated pre-materialization %s failures do not strand temporary capacity or block later admission", async (boundary) => {
+  const directory = join(root, ".review-diagnostics");
+  await mkdir(directory, { mode: 0o700 });
+  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES + 4; index += 1) {
+    const attempt = `failed-${boundary}-${index}`;
+    const name = `acme-widget-pr7-a${attempt}`;
+    const path = join(directory, `${sha256Hex(name)}.json`);
+    if (boundary === "crash") {
+      pruneReviewDiagnostics(root, Date.now(), 4);
+      // Disk state after process death mid-initial-write: no checkout has
+      // materialized and no recovery marker or temporary was ever created.
+      await writeFile(path, '{"schemaVersion":', { mode: 0o600, flag: "wx" });
+    } else {
+      const originalOpen = fs.openSync;
+      const originalWrite = fs.writeFileSync;
+      const originalSync = fs.fsyncSync;
+      const originalClose = fs.closeSync;
+      let hostFd: number | undefined;
+      const failure = new Error("fixture repeated initial persistence failure");
+      const open = spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
+        const fd = originalOpen(target, flags, mode);
+        if (target === path) hostFd = fd;
+        return fd;
+      });
+      const write = spyOn(fs, "writeFileSync").mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
+        if (args[0] === hostFd && boundary === "write") {
+          originalWrite(args[0], '{"schemaVersion":');
+          throw failure;
+        }
+        originalWrite(...args);
+      });
+      const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+        if (fd === hostFd && boundary === "fsync") throw failure;
+        originalSync(fd);
+      });
+      const close = spyOn(fs, "closeSync").mockImplementation((fd) => {
+        originalClose(fd);
+        if (fd === hostFd && boundary === "close") throw failure;
+      });
+      try {
+        expect(() => create(attempt)).toThrow(failure.message);
+      } finally {
+        close.mockRestore();
+        sync.mockRestore();
+        write.mockRestore();
+        open.mockRestore();
+      }
+    }
+    expect(await Bun.file(join(root, name)).exists()).toBeFalse();
+    expect(await Bun.file(path.replace(/\.json$/, ".execution.json")).exists()).toBeFalse();
+    expect((await readdir(directory)).some((entry) => entry.endsWith(".tmp"))).toBeFalse();
+  }
+  // Restart retention, without a materialized checkout or cleanup-finalizer
+  // call, must suffice; ordinary host count eviction admits the next review.
+  pruneReviewDiagnostics(root);
+  const evidence = create(`after-${boundary}`);
+  evidence.stage("session");
+  evidence.finish("failed");
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({ outcome: "failed", stage: "session" });
+  expect((await readdir(directory)).length).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_FILES);
+  expect((await readdir(directory)).some((entry) => entry.endsWith(".tmp"))).toBeFalse();
+});
+
+test("a persisted initial checkpoint and marker recover without inventing model success", async () => {
+  const evidence = create();
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+    schemaVersion: 1,
+    outcome: "running",
+    stage: "materialization",
+    headSha,
+    baseSha,
+  });
+  expect(await readFile(evidence.executionPath, "utf8")).toBe("");
+  finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim");
+  const retained = JSON.parse(await readFile(evidence.path, "utf8"));
+  expect(retained).toMatchObject({ outcome: "interrupted", recoveredDuringCleanup: true });
+  expect(retained.analysis).toBeUndefined();
+  expect(retained.execution).toBeUndefined();
+  expect(await Bun.file(evidence.executionPath).exists()).toBeFalse();
+  expect(() => finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim")).not.toThrow();
+});
+
+test("a marker with corrupted host evidence still blocks authorized checkout deletion", async () => {
+  const name = "acme-widget-pr7-aclaim";
+  const checkout = join(root, name);
+  await mkdir(join(checkout, ".git"), { recursive: true });
+  const marker = controllerWorktreeMarker({ workspaceRoot: root, checkoutName: name, headSha, baseSha });
+  await writeFile(join(checkout, ".git", ".parang-custody-v1"), marker.text);
+  const evidence = create();
+  await writeFile(evidence.path, "");
+  await expect(
+    reclaimAuthorizedControllerWorktree({
+      workspaceRoot: root,
+      name,
+      quarantineName: `.reaping-${name}-11111111-1111-4111-8111-111111111111`,
+      marker,
+    }),
+  ).rejects.toThrow("host checkpoint is invalid");
+  expect(await readdir(root)).toContain(name);
+  expect(await Bun.file(evidence.executionPath).exists()).toBeTrue();
+  expect(await readFile(evidence.path, "utf8")).toBe("");
 });
 
 test("interrupted recovery revalidates analysis and applies the recovery host's known secrets", async () => {

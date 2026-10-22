@@ -122,7 +122,12 @@ checkpoints are explicit limitations, never approval evidence. A hard kill can l
 only the last fsynced checkpoint. The host retains final evidence before checkout
 cleanup; checkpoint persistence failures refuse that cleanup pass. The pre-materialization
 execution checkpoint is also a durable pending-finalization barrier, keyed by the
-checkout-name digest. Every authorized owner/live/age/startup reaper uses the same
+checkout-name digest. Initialization writes the bounded initial host record directly
+through its exclusive descriptor and fsyncs it and its directory before installing
+the marker; it creates no pre-marker atomic temporary. Markerless partial host files
+remain count-prunable, even when failure precedes checkout materialization. A marker
+therefore protects an already durable valid checkpoint; corrupt protected evidence
+still refuses deletion. Every authorized owner/live/age/startup reaper uses the same
 boundary: after independent custody/drain authorization, recover the last durable
 host/SDK checkpoints as `interrupted`, fsync them and only then clear the barrier
 and delete the checkout. This does not invent model success or certify drain.
@@ -150,6 +155,21 @@ This costs targeted investigation tokens/time and may expose more candidates; re
 reachability/counterevidence to control false positives and avoid anchoring on known
 examples. Prompt-contract tests establish wording/protocol consistency, not empirical
 model-quality improvement or guaranteed prevention of missed defects.
+
+Separately, trusted in-memory SDK observations gate terminal acceptance: one initial
+root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
+five distinct actual critic identities must successfully yield non-null data and
+complete. Queued starts and provider retries within one task are allowed. Before
+initial success, another task batch or critic steering/resume is rejected because
+it can rewrite shared compact context for unfinished initial critics. An initial
+failure invalidates this run; a fresh host attempt must start the original cohort,
+not recycle conclusion-informed initial results. Afterward factual resumes and new
+critic counterchecks remain available. The final message must be emitted after this
+barrier and with no pending/running/queued/paused child work, checked again at handoff.
+Late completion cannot qualify an earlier conclusion. These checks run even without
+diagnostics; diagnostic files never authorize acceptance. Public metadata cannot prove
+semantic independence, review adequacy or which followups are necessary, and does not
+attest that supplied result data is true. Those remain explicit reviewer obligations.
 
 The control-plane `/metrics` endpoint covers observation/ingress. Worker execution
 metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with

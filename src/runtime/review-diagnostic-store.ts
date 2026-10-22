@@ -418,21 +418,39 @@ export function createReviewDiagnosticStore(input: {
     stage: "materialization",
     outcome: "running",
   };
+  const serialize = (): string => {
+    const bytes = JSON.stringify(record);
+    if (Buffer.byteLength(bytes) > REVIEW_DIAGNOSTIC_MAX_BYTES)
+      throw new TypeError("Review diagnostic exceeds its byte budget");
+    return bytes;
+  };
+  // A pending marker makes cleanup require a recoverable host checkpoint. Commit
+  // directly through the exclusive host descriptor before installing that marker:
+  // interrupted admission leaves only a count-prunable host, never a protected
+  // orphan temporary. No reader consumes the host until the marker exists.
+  const initialBytes = serialize();
   const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-  closeSync(fd);
+  try {
+    writeFileSync(fd, initialBytes);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  syncDirectory(root);
+  const persist = (): void => {
+    atomicWrite(path, serialize(), REVIEW_DIAGNOSTIC_MAX_BYTES);
+  };
   const executionFd = openSync(
     executionPath,
     constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
     0o600,
   );
-  closeSync(executionFd);
-  const persist = (): void => {
-    const bytes = JSON.stringify(record);
-    if (Buffer.byteLength(bytes) > REVIEW_DIAGNOSTIC_MAX_BYTES)
-      throw new TypeError("Review diagnostic exceeds its byte budget");
-    atomicWrite(path, bytes, REVIEW_DIAGNOSTIC_MAX_BYTES);
-  };
-  persist();
+  try {
+    fsyncSync(executionFd);
+  } finally {
+    closeSync(executionFd);
+  }
+  syncDirectory(root);
   return {
     path,
     executionPath,

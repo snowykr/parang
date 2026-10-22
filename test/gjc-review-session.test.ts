@@ -131,20 +131,39 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     for (const [key, value] of Object.entries(policy)) {
       if (JSON.stringify(options[key]) !== JSON.stringify(value)) throw new Error("Unexpected execution policy");
     }
+    let listener;
+    const handlers = new Map();
+    let statuses = [];
     const session = {
       state: { messages: [] },
+      subscribe: fn => { listener = fn; return () => { listener = undefined; }; },
+      getSubagentLifecycleStatuses: () => statuses,
       activateModelProfileForControl: async (preset) => preset === "review-low",
       prompt: async (prompt) => {
-        session.state.messages.push({ role: "assistant", stopReason: "stop", content: [
+        const axes = ["A1", "A2", "A3", "A4", "A5"];
+        listener({ type: "tool_execution_start", toolName: "task", toolCallId: "initial", args: {
+          agent: "critic", tasks: axes.map(id => ({ id, description: id, assignment: "Inspect admitted source", inheritContext: "none" })),
+          spawnPlan: { whyParallel: "Independent axes", whyNotLocal: "Critic analysis required", independence: "No shared conclusions", expectedReceiptShape: "Structured findings", maxInlineTokens: 2000 },
+        } });
+        for (const [index, axis] of axes.entries()) {
+          const id = index + "-" + axis;
+          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "started", index: 0 });
+          handlers.get("task:subagent:progress")({ agent: "critic", progress: { id, agent: "critic", status: "completed", extractedToolData: { yield: [{ status: "success", data: { findings: [] } }] } } });
+          handlers.get("task:subagent:lifecycle")({ id, agent: "critic", status: "completed", index: 0 });
+        }
+        statuses = axes.map(() => "completed");
+        const final = { role: "assistant", stopReason: "stop", content: [
           { type: "text", text: JSON.stringify({ digest: createHash("sha256").update(prompt).digest("hex"),
             searchModel: process.env.GJC_OPENAI_CODE_WEB_SEARCH_MODEL,
             credentialsPresent: ["GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "PARANG_DASHBOARD_PASSWORD", "GJC_UNRELATED_SETTING"].some(key => process.env[key] !== undefined) }) },
-        ] });
+        ] };
+        session.state.messages.push(final);
+        listener({ type: "message_end", message: final });
       },
       abort: async () => {},
       dispose: async () => {},
     };
-    return { session };
+    return { session, eventBus: { on: (channel, fn) => { handlers.set(channel, fn); return () => handlers.delete(channel); } } };
   },
 }));
 `,
@@ -215,7 +234,13 @@ test("requires complete critic analysis and structured final JSON without extern
   expect(prompt).toContain("exactly FIVE initial task subagents, all with agent critic");
   expect(prompt).toContain("one distinct primary axis each: A1, A2, A3, A4 and A5");
   expect(prompt).toContain("Wait for EVERY required critic to complete successfully");
-  expect(prompt).toContain("Retry failed/missing review scopes");
+  expect(prompt).toContain("Use ONE initial task call with task IDs exactly A1, A2, A3, A4 and A5");
+  expect(prompt).toContain("explicit inheritContext none on every task");
+  expect(prompt).toContain("successful yield.result.data; prose-only completion is insufficient");
+  expect(prompt).toContain("An initial failed, aborted or paused task invalidates this cohort");
+  expect(prompt).toContain("do not synthesize or replace/resume that task within this run");
+  expect(prompt).toContain("no unfinished child work at final-message emission and handoff");
+  expect(prompt).toContain("do not prove semantic independence, actual review quality");
   expect(prompt).toContain("may not replace missing critic analysis");
   expect(prompt).toContain("Explicitly inspect the host-supplied intent_projection at description.projection");
   expect(prompt).toContain("including retained title/body text and omitted-byte metadata");
