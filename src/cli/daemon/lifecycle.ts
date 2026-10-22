@@ -62,6 +62,8 @@ export interface DaemonRuntime {
   >;
   /** Authenticated startup and periodic projection of currently resolved reviews. */
   readonly discoverCompletedReviews?: (repository: RepositoryConfig) => Promise<readonly CompletedReviewObservation[]>;
+  /** Bounded read-only recovery of durably fenced publication attempts. */
+  readonly reconcilePublications?: () => Promise<void>;
   /** Whether the authenticated reviewer is currently requested on this exact head, with a fresh request epoch when observed. */
   readonly isReviewRequested?: (
     repository: RepositoryConfig,
@@ -945,6 +947,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         );
         return;
       }
+      if (runtime.reconcilePublications) await observeIndependently(runtime.reconcilePublications);
       await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
       // A newer request/head must become a queued card before completed-review
       // discovery can retire the prior exact-head completion.
@@ -962,6 +965,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     periodicReconciliation = true;
     try {
       const refreshedExactHeads = new Set<string>();
+      if (!runtime.rateLimitGate?.isBlocked() && runtime.reconcilePublications)
+        await observeIndependently(runtime.reconcilePublications);
       await observeIndependently(refreshCompletedReviews);
       await observeIndependently(() => discoverOpenPullRequests(refreshedExactHeads));
       await observeIndependently(() => refreshPendingCi(refreshedExactHeads));

@@ -30,10 +30,23 @@ function running(pid: number): boolean {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
     throw error;
   }
 }
+
+test.each(["ENOENT", "ESRCH", "EACCES"])("supervisor liveness handles only disappearance code %s", (code) => {
+  const error = Object.assign(new Error("procfs fixture"), { code });
+  const read = spyOn(fs, "readFileSync").mockImplementation(() => {
+    throw error;
+  });
+  try {
+    if (code === "EACCES") expect(() => running(123)).toThrow(error);
+    else expect(running(123)).toBeFalse();
+  } finally {
+    read.mockRestore();
+  }
+});
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "parang-supervisor-regression-"));
@@ -624,6 +637,32 @@ test("proven no-child launch failure records drain but missing proof never grant
     expect(result.attempts).toMatchObject([{ outcome: "deferred" }]);
     expect(existsSync(join(f.checkout, "owned-content"))).toBe(true);
   } finally {
+    release();
+    f.database.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("supervised analysis environments replace rather than overlay the credential-bearing parent environment", async () => {
+  const f = await fixture();
+  const release = await acquireNativeFileLock(f.databasePath, 0);
+  const key = "PARANG_TEST_PARENT_ONLY_AUTHORITY";
+  const previous = process.env[key];
+  process.env[key] = "test-parent-only-sentinel";
+  try {
+    const result = await createSupervisedCommandRunner(release.fd)({
+      command: process.execPath,
+      args: ["-e", `process.stdout.write(process.env.${key} === undefined ? 'absent' : 'inherited')`],
+      env: { PATH: process.env.PATH },
+      cwd: f.checkout,
+      timeoutMs: 5_000,
+      executionCustody: { databasePath: f.databasePath, executionId: f.executionId },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("absent");
+  } finally {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
     release();
     f.database.close();
     await rm(f.root, { recursive: true, force: true });

@@ -155,6 +155,7 @@ function addPublicationIntent(
       timestamp,
     );
   if (actionState === undefined) return;
+  const fenced = ["POST_FENCED", "AMBIGUOUS", "RECONCILING"].includes(actionState);
   f.database.sqlite
     .query(
       `INSERT INTO action_reservations
@@ -170,14 +171,25 @@ function addPublicationIntent(
       pullRequestNumber,
       headSha,
       actionKey,
-      actionState,
-      ["POST_FENCED", "AMBIGUOUS", "RECONCILING"].includes(actionState) ? "pr_comment" : null,
+      fenced ? "RESERVED" : actionState,
+      null,
       ownerJobId ?? null,
       ownerJobEpoch ?? null,
       ownerJobId === undefined ? null : "other-owner-token",
       timestamp,
       timestamp,
     );
+  if (fenced) {
+    f.database.sqlite
+      .query(
+        "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'pr_comment', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?",
+      )
+      .run(timestamp, `live-cleanup-action-${suffix}`);
+    if (actionState !== "POST_FENCED")
+      f.database.sqlite
+        .query("UPDATE action_reservations SET state = ? WHERE id = ?")
+        .run(actionState, `live-cleanup-action-${suffix}`);
+  }
 }
 
 function addReviewRequestRecord(

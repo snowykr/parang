@@ -99,10 +99,17 @@ export type PublicationDependencies = PublicationDependenciesBase &
     | {
         readonly channel: "review";
         /** Immutable host-derived authority for a native review publication. */
-        readonly sourceAuthority: PublicationSourceAuthorityV1;
-        readonly sourceTreeId: string;
+        readonly sourceAuthority?: PublicationSourceAuthorityV1;
+        readonly sourceTreeId?: string;
         readonly sourceSnapshotDigest: string;
         readonly acceptedSynthesisDigest: string;
+        readonly nativeAuthority?: {
+          readonly jobId: string;
+          readonly jobClaimToken: string;
+          readonly sourceSnapshotDigest: string;
+          readonly acceptedSynthesisDigest: string;
+          readonly bodyDigest: string;
+        };
       }
     | {
         readonly channel: "ci_failure";
@@ -110,6 +117,7 @@ export type PublicationDependencies = PublicationDependenciesBase &
         readonly sourceTreeId?: never;
         readonly sourceSnapshotDigest?: never;
         readonly acceptedSynthesisDigest?: never;
+        readonly nativeAuthority?: never;
       }
   );
 
@@ -160,7 +168,8 @@ async function staleCode(
 function preflightStaleCode(
   error: unknown,
 ): Extract<PublicationOutcome, { readonly kind: "stale" }>["code"] | undefined {
-  if (!(error instanceof PublicationFailure) || error.phase !== "preflight") return undefined;
+  if (!(error instanceof PublicationFailure) || error.phase !== "preflight" || transientFailure(error))
+    return undefined;
   const message = error.message;
   if (/self-review issue comments cannot be bound/i.test(message)) return "self_review_unpublishable";
   if (/description changed/i.test(message)) return "description_changed";
@@ -203,20 +212,33 @@ export async function publishReview(
   }
   if (dependencies.channel === "review") {
     const authority = dependencies.sourceAuthority;
-    if (authority === undefined)
+    const native = dependencies.nativeAuthority;
+    if (native !== undefined) {
+      if (
+        authority !== undefined ||
+        dependencies.sourceTreeId !== undefined ||
+        native.jobId !== dependencies.jobId ||
+        native.jobClaimToken !== dependencies.jobClaimToken ||
+        native.sourceSnapshotDigest !== dependencies.sourceSnapshotDigest ||
+        native.acceptedSynthesisDigest !== dependencies.acceptedSynthesisDigest ||
+        native.bodyDigest !== publicationBodyDigestV2(dependencies.body)
+      )
+        return { kind: "stale", code: "publication_authority_mismatch" };
+    } else if (authority === undefined)
       return {
         kind: "stale",
         code: "publication_authority_mismatch",
         detail: { phase: "publication", code: "missing_source_authority" },
       };
     if (
-      String(verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-      String(authority.verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
-      authority.verdict !== verdict ||
-      dependencies.sourceTreeId !== authority.sourceTreeId ||
-      authority.treeId !== authority.sourceTreeId ||
-      dependencies.sourceSnapshotDigest !== authority.sourceSnapshotDigest ||
-      dependencies.acceptedSynthesisDigest !== authority.acceptedSynthesisDigest
+      authority !== undefined &&
+      (String(verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
+        String(authority.verdict) === "OWNER_CONFIRMATION_REQUIRED" ||
+        authority.verdict !== verdict ||
+        dependencies.sourceTreeId !== authority.sourceTreeId ||
+        authority.treeId !== authority.sourceTreeId ||
+        dependencies.sourceSnapshotDigest !== authority.sourceSnapshotDigest ||
+        dependencies.acceptedSynthesisDigest !== authority.acceptedSynthesisDigest)
     ) {
       return {
         kind: "stale",
@@ -311,10 +333,11 @@ export async function publishReview(
       body: dependencies.body,
       ...(dependencies.channel === "review"
         ? {
-            sourceTreeId: dependencies.sourceAuthority.sourceTreeId,
-            sourceSnapshotDigest: dependencies.sourceAuthority.sourceSnapshotDigest,
-            acceptedSynthesisDigest: dependencies.sourceAuthority.acceptedSynthesisDigest,
-            sourceAuthority: dependencies.sourceAuthority,
+            ...(dependencies.sourceTreeId === undefined ? {} : { sourceTreeId: dependencies.sourceTreeId }),
+            sourceSnapshotDigest: dependencies.sourceSnapshotDigest,
+            acceptedSynthesisDigest: dependencies.acceptedSynthesisDigest,
+            ...(dependencies.sourceAuthority === undefined ? {} : { sourceAuthority: dependencies.sourceAuthority }),
+            ...(dependencies.nativeAuthority === undefined ? {} : { nativeAuthority: dependencies.nativeAuthority }),
           }
         : {}),
     });
@@ -395,6 +418,7 @@ export async function publishReview(
         actionId: action.actionId,
         identityDigest: action.identityDigest,
         publicationTarget: fencedTarget,
+        review: publication,
       })
     )
       throw new Error("Unable to confirm fenced publication");

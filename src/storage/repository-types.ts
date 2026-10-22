@@ -5,6 +5,13 @@ export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
 
+export interface PublicationReviewResult {
+  readonly reviewId: number;
+  readonly reviewHeadSha: string;
+  readonly reviewState: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+  readonly submittedAt: string;
+}
+
 /**
  * Stable evidence used to decide whether a requested exact-head review may
  * start the review. Observation timestamps and CI row ids are
@@ -180,6 +187,22 @@ export class PublicationIdentityConflictError extends Error {
 
 /** Minimal durable storage boundary required by the v2 publication worker. */
 export interface PublicationStoreV2 {
+  retireSupersededNativePublicationsV2(input: {
+    readonly jobId: string;
+    readonly jobEpoch: string;
+    readonly jobClaimToken: string;
+  }): number;
+  readSealedNativePublicationV2(
+    input: Omit<PublicationIntentV2Identity, "verdict"> & {
+      readonly jobId: string;
+      readonly jobClaimToken: string;
+    },
+  ): {
+    readonly verdict: PublicationIntentV2Identity["verdict"];
+    readonly body: string;
+    readonly sourceSnapshotDigest: string;
+    readonly acceptedSynthesisDigest: string;
+  } | null;
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
@@ -187,6 +210,13 @@ export interface PublicationStoreV2 {
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
       readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
+      readonly nativeAuthority?: {
+        readonly jobId: string;
+        readonly jobClaimToken: string;
+        readonly sourceSnapshotDigest: string;
+        readonly acceptedSynthesisDigest: string;
+        readonly bodyDigest: string;
+      };
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
   reservePublicationIntentV2(
@@ -217,6 +247,7 @@ export interface PublicationStoreV2 {
     readonly actionId: string;
     readonly identityDigest: string;
     readonly publicationTarget: PublicationTarget;
+    readonly review: PublicationReviewResult;
   }): boolean;
   markPublicationPostAmbiguousV2(
     intentId: string,
@@ -301,6 +332,7 @@ export interface PublicationReconciliationWorkItem {
   readonly intentId: string;
   readonly actionState: "RECONCILING";
   readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol?: "github_review_v1";
   readonly identityDigest: string;
   readonly channel: "review" | "ci_failure";
   readonly repositoryId: string;

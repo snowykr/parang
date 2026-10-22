@@ -7,6 +7,15 @@ export interface FormalReviewHostSnapshot {
   readonly files: ReadonlyMap<string, Uint8Array>;
 }
 
+/** Rendering consumes presentation fields, never fabricates adjudication provenance. */
+export type ReviewDisplayFinding = Pick<
+  FinalFindingV1,
+  "findingId" | "severity" | "targetId" | "title" | "explanation" | "action"
+> & {
+  /** Findings without disposition metadata are conservatively treated as blocking. */
+  readonly blocking?: boolean;
+};
+
 export interface CiFailureRenderInput {
   readonly reviewedHeadSha: string;
   readonly baseSha: string;
@@ -23,8 +32,8 @@ export interface CiFailureRenderInput {
 export interface FormalReviewRenderInput {
   readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
   readonly summary: string;
-  /** Only host-adjudicated final findings may cross the formal review boundary. */
-  readonly findings: readonly FinalFindingV1[];
+  /** Findings must be validated by their host execution boundary before rendering. */
+  readonly findings: readonly (ReviewDisplayFinding | FinalFindingV1)[];
   readonly verification: readonly string[];
   readonly ciChecks?: readonly {
     readonly name: string;
@@ -32,8 +41,8 @@ export interface FormalReviewRenderInput {
     readonly bucket: string;
     readonly link?: string | null;
   }[];
-  /** Typed host-normalized limitations are informational and never verdict input. */
-  readonly limitations: readonly TypedLimitationV1[];
+  /** Host-normalized limitations are informational and never verdict input. */
+  readonly limitations: readonly Pick<TypedLimitationV1, "limitationId" | "fact">[];
   readonly axisCoverage: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", string>>;
   readonly axisVerdicts: Readonly<Record<"A1" | "A2" | "A3" | "A4" | "A5", "APPROVED" | "CHANGES_REQUESTED">>;
   readonly reviewedHeadSha: string;
@@ -50,7 +59,7 @@ export interface FormalReviewRenderInput {
 export function neutralizeUntrustedText(value: string): string {
   return decoder
     .decode(encoder.encode(value))
-    .replace(/\0/g, "�")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, "�")
     .replace(/\r\n?/g, "\n")
     .replace(/\\/g, "\\\\")
     .replace(/&/g, "&amp;")
@@ -82,8 +91,10 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
   };
   const severityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
+  const isBlocking = (finding: ReviewDisplayFinding) => finding.blocking !== false;
   const orderedFindings = [...input.findings].sort(
     (left, right) =>
+      Number(isBlocking(right)) - Number(isBlocking(left)) ||
       severityOrder[left.severity] - severityOrder[right.severity] ||
       left.targetId.localeCompare(right.targetId) ||
       left.title.localeCompare(right.title) ||
@@ -93,14 +104,17 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
   let findingsBytes = 0;
   for (const finding of orderedFindings) {
     const rendered = renderFinding(finding, findings.length + 1, clean);
-    const bytes = Buffer.byteLength(rendered, "utf8");
-    if (findingsBytes + bytes > 48_000) break;
+    const bytes = Buffer.byteLength(rendered, "utf8") + (findings.length ? 1 : 0);
+    if (findingsBytes + bytes > 48_000) {
+      if (isBlocking(finding)) throw new TypeError("Blocking findings exceed the review findings byte budget");
+      break;
+    }
     findings.push(rendered);
     findingsBytes += bytes;
   }
   if (findings.length < orderedFindings.length)
     findings.push(
-      `_${orderedFindings.length - findings.length} additional lower-priority findings were retained in the immutable review artifact but omitted because the publication body reached its byte budget._`,
+      `_${orderedFindings.length - findings.length} additional lower-priority findings were omitted from this publication body because it reached its byte budget._`,
     );
   const verification = input.verification.slice(0, 25).map((item) => `- ${clean(item, 512)}`);
   const checks = renderCiSummary(input.ciChecks ?? [], clean);
@@ -110,7 +124,7 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     .filter((item) => item !== "None.")
     .slice(0, 25)
     .map((item) => `- ${item}`);
-  return [
+  const body = [
     "## Verdict",
     "",
     `**${input.verdict}**`,
@@ -143,6 +157,9 @@ export function renderFormalReview(input: FormalReviewRenderInput): string {
     "",
     input.marker.startsWith("<!-- parang:pub.v2:") ? input.marker : `<!-- parang:${input.marker} -->`,
   ].join("\n");
+  if (Buffer.byteLength(body, "utf8") > 65_536)
+    throw new TypeError("Rendered review exceeds the native publication byte budget");
+  return body;
 }
 
 function renderCiSummary(
@@ -174,15 +191,16 @@ function renderCiSummary(
 }
 
 function renderFinding(
-  finding: FinalFindingV1,
+  finding: ReviewDisplayFinding,
   index: number,
   clean: (value: string, limit?: number) => string,
 ): string {
-  const title = clean(finding.title, 256).replace(/[.\s]+$/, "") || "Finding";
-  const detail = clean(`${finding.explanation} Action: ${finding.action}`, 2_500)
+  const blocking = finding.blocking !== false;
+  const title = clean(finding.title, blocking ? Number.POSITIVE_INFINITY : 256).replace(/[.\s]+$/, "") || "Finding";
+  const detail = clean(`${finding.explanation} Action: ${finding.action}`, blocking ? Number.POSITIVE_INFINITY : 2_500)
     .replace(/\\`/g, "`")
     .replace(/```/g, "\\`\\`\\`");
-  return `${index}. **[${finding.severity}] ${title}.**  \n   **Reference:** \`${clean(finding.targetId, 512)}\`  \n   ${detail}`;
+  return `${index}. **[${finding.severity}] ${title}.**  \n   **Reference:** \`${clean(finding.targetId, blocking ? Number.POSITIVE_INFINITY : 512)}\`  \n   ${detail}`;
 }
 
 function axisLabel(axis: "A1" | "A2" | "A3" | "A4" | "A5"): string {
@@ -208,6 +226,7 @@ export function renderCiFailureReview(input: CiFailureRenderInput): string {
       originRawFindingIds: [],
       targetId: check.name,
       action: "Restore required CI to passing.",
+      blocking: true,
       severity: "P1" as const,
       title: `Required check ${check.name} reported ${check.state} (${check.bucket})`,
       explanation: check.link === undefined ? "Required CI did not pass." : check.link,

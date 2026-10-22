@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
-import { commentReviewMarker } from "../src/runtime/gjc-review-session.js";
+import { renderFormalReview } from "../src/review/renderer.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -40,6 +40,22 @@ function pullRequest(number: number, state: string, headRefOid = head(String(num
 
 function review(state: string, commitId: string, submittedAt = reviewAt): PullRequestReview {
   return { id: Date.parse(submittedAt), state, commitId, login: "reviewer", submittedAt };
+}
+
+function canonicalBody(headSha: string): string {
+  return renderFormalReview({
+    verdict: "APPROVED",
+    summary: "Read-only analysis completed.",
+    findings: [],
+    verification: ["Inspected admitted revisions."],
+    limitations: [],
+    axisCoverage: { A1: "Inspected", A2: "Inspected", A3: "Inspected", A4: "Inspected", A5: "Inspected" },
+    axisVerdicts: { A1: "APPROVED", A2: "APPROVED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+    reviewedHeadSha: headSha,
+    baseSha: head("b"),
+    evidenceDigest: "e".repeat(64),
+    marker: `<!-- parang:pub.v2:${"c".repeat(64)} -->`,
+  });
 }
 
 function gatewayFor(
@@ -85,6 +101,11 @@ test.each([
   "qualified",
   "not_requested",
   "unmarked",
+  "invalid_marker",
+  "multiple_markers",
+  "wrong_head",
+  "wrong_state",
+  "invalid_time",
   "other_author",
   "disabled",
 ] as const)("COMMENT review discovery requires self-review evidence: %s", async (scenario) => {
@@ -98,9 +119,21 @@ test.each([
       authorLogin: scenario === "other_author" || scenario === "not_requested" ? "author" : "reviewer",
       requestedReviewers: scenario === "not_requested" ? [] : ["reviewer"],
     };
+    const body = canonicalBody(pr.headRefOid);
     const published = {
       ...review("COMMENTED", pr.headRefOid),
-      body: scenario === "unmarked" ? "A question" : commentReviewMarker(pr.headRefOid),
+      state: scenario === "wrong_state" ? "PENDING" : "COMMENTED",
+      submittedAt: scenario === "invalid_time" ? "not-a-date" : reviewAt,
+      body:
+        scenario === "unmarked"
+          ? "A question"
+          : scenario === "invalid_marker"
+            ? body.replace("pub.v2:", "pub.v2:INVALID")
+            : scenario === "multiple_markers"
+              ? `${body}\n${body}`
+              : scenario === "wrong_head"
+                ? canonicalBody(head("f"))
+                : body,
     };
     const runtime = await createProductionControlRuntime({
       config: { ...config, repositories: [configured] },
