@@ -61,6 +61,7 @@ import {
   required,
   storedReviewConfigId,
 } from "./production-command.js";
+import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
 
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
@@ -1083,8 +1084,21 @@ async function createProductionRoleRuntime(
             };
       activeWorktreeNames.add(worktreeName);
       let worktree: Awaited<ReturnType<typeof createControllerWorktree>> | undefined;
+      let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
+      let diagnosticOutcome: ReviewDiagnosticOutcome = "failed";
+      let diagnosticError: unknown;
+      const jobSignal = activeJobAborters.get(job.id)?.signal;
       try {
         if (sealed === null) {
+          diagnostics = createReviewDiagnosticStore({
+            workspaceRoot,
+            checkoutName: worktreeName,
+            jobId: job.id,
+            attemptId,
+            headSha: job.headSha,
+            baseSha: job.baseSha,
+            environment,
+          });
           const durableWorktreePath = resolve(workspaceRoot, worktreeName);
           if (existsSync(durableWorktreePath) && options.seams?.createWorktree === undefined) {
             const reclaim = options.repositories.controllerWorktrees.claimOwnerCleanup(custody);
@@ -1150,7 +1164,6 @@ async function createProductionRoleRuntime(
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const reviewAborter = new AbortController();
-        const jobSignal = activeJobAborters.get(job.id)?.signal;
         const abortReview = (): void =>
           reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
         if (jobSignal?.aborted) abortReview();
@@ -1183,10 +1196,11 @@ async function createProductionRoleRuntime(
           timeoutTimer = setTimeout(
             () => {
               timedOut = true;
+              diagnosticOutcome = "timeout";
               reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
               resolveTimeout({ kind: "timeout" });
             },
-            options.seams?.reviewSessionTimeoutMs ?? 30 * 60_000,
+            options.seams?.reviewSessionTimeoutMs ?? 60 * 60_000,
           );
         });
         try {
@@ -1198,6 +1212,7 @@ async function createProductionRoleRuntime(
             if (worktree === undefined) throw new Error("native analysis requires its controller worktree");
             const agentDir = required(environment, "PARANG_GJC_AGENT_DIR");
             options.metrics?.preset(preset);
+            diagnostics?.stage("session");
             const session = (options.seams?.runReviewSession ?? runGjcReviewSession)({
               runner: worktreeRunner,
               cwd: worktree.path,
@@ -1206,6 +1221,15 @@ async function createProductionRoleRuntime(
               pullRequestUrl,
               headSha: job.headSha,
               baseSha: job.baseSha,
+              ...(diagnostics === undefined
+                ? {}
+                : {
+                    diagnostics: {
+                      executionPath: diagnostics.executionPath,
+                      retainTerminalAnalysis: diagnostics.captureResult,
+                      rejectTerminalResult: diagnostics.rejectTerminalResult,
+                    },
+                  }),
               readonlyContext: canonicalizeJson({
                 pullRequest: {
                   number: coherent.pullRequest.number,
@@ -1237,7 +1261,10 @@ async function createProductionRoleRuntime(
               ),
               signal: reviewAborter.signal,
             }).then(
-              (result) => ({ kind: "ended" as const, result }),
+              (result) => {
+                diagnostics?.captureResult(result.stdout);
+                return { kind: "ended" as const, result };
+              },
               (error: unknown) => ({ kind: "failed" as const, error }),
             );
             const first = await Promise.race([
@@ -1248,6 +1275,7 @@ async function createProductionRoleRuntime(
               ),
             ]);
             if (first.kind === "closed" || first.kind === "timeout") {
+              diagnosticOutcome = first.kind;
               pollingAborter.abort();
               reviewAborter.abort(
                 new DOMException(
@@ -1262,7 +1290,7 @@ async function createProductionRoleRuntime(
               const detail = {
                 phase: "controller",
                 code: "review_session_stale",
-                reason: "Review session exceeded its 30 minute deadline.",
+                reason: "Review session exceeded its 60 minute deadline.",
                 preset,
               } as const;
               return {
@@ -1281,8 +1309,10 @@ async function createProductionRoleRuntime(
             pollingAborter.abort();
             if (first.kind === "ended" || first.kind === "failed") {
               const current = await gateway.getPullRequest(reviewRef);
-              if (current.state !== "OPEN")
+              if (current.state !== "OPEN") {
+                diagnosticOutcome = "closed";
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+              }
             }
             if (first.kind === "failed") {
               if (jobSignal?.aborted) throw jobSignal.reason;
@@ -1290,8 +1320,10 @@ async function createProductionRoleRuntime(
             }
             if (first.kind !== "ended") throw new Error("review analysis monitor ended unexpectedly");
             reviewAborter.signal.throwIfAborted();
+            diagnostics?.stage("parse");
             const analysis = parseNativeReviewAnalysis(first.result.stdout, job.headSha, job.baseSha);
             const reviewWorktreePath = worktree.path;
+            diagnostics?.stage("citations");
             await validateNativeReviewEvidence(analysis, async (revision, path, startLine, endLine) => {
               reviewAborter.signal.throwIfAborted();
               const result = await worktreeRunner({
@@ -1332,6 +1364,7 @@ async function createProductionRoleRuntime(
             const acceptedSynthesisDigest = nativeAnalysisDigest(analysis);
             const identity = { ...identityBase, verdict: analysis.verdict };
             const publicationMarker = publicationMarkerV2(identity);
+            diagnostics?.stage("render");
             const body = renderNativeReview(
               analysis,
               sourceSnapshotDigest,
@@ -1350,6 +1383,7 @@ async function createProductionRoleRuntime(
           if (!("kind" in prepared)) return prepared;
           reviewAborter.signal.throwIfAborted();
           const { verdict, body, sourceSnapshotDigest, acceptedSynthesisDigest } = prepared;
+          diagnostics?.stage("publication");
           const identity: PublicationIntentV2Identity = { ...identityBase, verdict };
           const publicationMarker = publicationMarkerV2(identity);
           let disposition: Extract<PublicationOutcome, { kind: "stale" }>["code"] | undefined;
@@ -1540,6 +1574,7 @@ async function createProductionRoleRuntime(
             outcome: outcome.detail ?? null,
           } as const;
           if (outcome.kind === "published") {
+            diagnosticOutcome = "completed";
             return {
               detail,
               completion: executionCompletion(
@@ -1577,7 +1612,8 @@ async function createProductionRoleRuntime(
                 "controller",
               ),
             };
-          if (outcome.kind === "deferred")
+          if (outcome.kind === "deferred") {
+            diagnosticOutcome = "deferred";
             return {
               detail,
               completion: executionCompletion(
@@ -1590,6 +1626,7 @@ async function createProductionRoleRuntime(
                 outcome.retryNotBefore,
               ),
             };
+          }
           const kind =
             outcomeCode === "head_changed"
               ? "stale_head"
@@ -1612,6 +1649,9 @@ async function createProductionRoleRuntime(
             ),
           };
         } catch (error) {
+          diagnosticError = error;
+          if (jobSignal?.aborted) diagnosticOutcome = "cancelled";
+          else if (timedOut) diagnosticOutcome = "timeout";
           if (jobSignal?.aborted) throw jobSignal.reason;
           if (timedOut) {
             const detail = { code: "review_session_stale", reason: "Review execution exceeded its deadline.", preset };
@@ -1634,8 +1674,18 @@ async function createProductionRoleRuntime(
           pollingAborter.abort();
           jobSignal?.removeEventListener("abort", abortReview);
         }
+      } catch (error) {
+        diagnosticError ??= error;
+        if (jobSignal?.aborted) {
+          diagnosticOutcome = "cancelled";
+          throw jobSignal.reason;
+        }
+        throw error;
       } finally {
         try {
+          // All model processes have drained before final metadata is retained.
+          // A persistence failure refuses checkout deletion instead of losing evidence.
+          diagnostics?.finish(diagnosticOutcome, diagnosticError);
           if (options.seams?.createWorktree !== undefined && worktree !== undefined) {
             const cleanup = (worktree as { readonly cleanup?: () => Promise<void> }).cleanup;
             if (cleanup) await cleanup();

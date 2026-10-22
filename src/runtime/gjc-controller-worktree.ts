@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from 
 import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 
 export interface ControllerWorktreeLease {
   readonly path: string;
@@ -409,6 +410,9 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   // that this owned checkout is gone. Keep the durable grant retryable.
   const rootStat = await lstat(root);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "refused";
+  // Every owner/live/age/startup reaper reaches this boundary after durable
+  // custody/drain authorization. Recover interrupted evidence before deletion.
+  finalizeReviewDiagnosticsForCleanup(root, input.name);
   const rootHandle = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     const openedRoot = await rootHandle.stat();

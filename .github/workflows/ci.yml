@@ -83,6 +83,36 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun test
+      - name: Install and verify native filesystem isolation
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap apparmor
+          sudo apparmor_parser --replace <<'PROFILE'
+          abi <abi/4.0>,
+          profile parang-ci-review flags=(unconfined) {
+            userns,
+            /usr/bin/bwrap ix,
+          }
+          PROFILE
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runner_groups="$(id -G)"
+          runner_groups="${runner_groups// /,}"
+          sudo --preserve-env aa-exec --profile parang-ci-review -- \
+            setpriv --reuid="$runner_uid" --regid="$runner_gid" --groups="$runner_groups" \
+            --no-new-privs env HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" \
+            bwrap --unshare-user --cap-drop ALL \
+            --die-with-parent --ro-bind / / -- /usr/bin/true
+      - name: Run complete suite in native namespace domain
+        run: |
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runner_groups="$(id -G)"
+          runner_groups="${runner_groups// /,}"
+          bun="$(command -v bun)"
+          sudo --preserve-env aa-exec --profile parang-ci-review -- \
+            setpriv --reuid="$runner_uid" --regid="$runner_gid" --groups="$runner_groups" \
+            --no-new-privs env HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" \
+            "$bun" test
       - name: CLI smoke test
         run: bun run cli -- config validate config/parang.example.toml

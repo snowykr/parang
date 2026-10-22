@@ -83,8 +83,36 @@ describe("CI workflow contracts", () => {
     expect(scripts["check:types"]).toBe("tsc --noEmit");
     expect(workflow.jobs.check!.steps.map((step) => step.run)).toContain("bun run check");
     const runs = workflow.jobs.test!.steps.map((step) => step.run);
-    expect(runs).toContain("bun test");
+    const suite = workflow.jobs.test!.steps.find(
+      (step) => step.name === "Run complete suite in native namespace domain",
+    );
+    expect(suite?.run).toContain('bun="$(command -v bun)"');
+    expect(suite?.run).toMatch(/"\$bun" test\s*$/);
     expect(runs).toContain("bun run cli -- config validate config/parang.example.toml");
+  });
+
+  test("authorizes namespaces in a scoped domain before dropping identity and enabling NNP", () => {
+    const setup = workflow.jobs.test!.steps.find(
+      (step) => step.name === "Install and verify native filesystem isolation",
+    );
+    const suite = workflow.jobs.test!.steps.find(
+      (step) => step.name === "Run complete suite in native namespace domain",
+    );
+    expect(setup?.run).toContain("sudo apparmor_parser --replace <<'PROFILE'");
+    expect(setup?.run).toContain("profile parang-ci-review flags=(unconfined)");
+    expect(setup?.run).toContain("userns,");
+    expect(setup?.run).toContain("/usr/bin/bwrap ix,");
+    for (const step of [setup, suite]) {
+      expect(step?.run).toContain('runner_uid="$(id -u)"');
+      expect(step?.run).toContain('runner_gid="$(id -g)"');
+      expect(step?.run).toContain('runner_groups="$(id -G)"');
+      expect(step?.run).toContain("sudo --preserve-env aa-exec --profile parang-ci-review --");
+      expect(step?.run).toContain('setpriv --reuid="$runner_uid" --regid="$runner_gid" --groups="$runner_groups"');
+      expect(step?.run).toContain('--no-new-privs env HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME"');
+      expect(step?.run).not.toContain("sysctl");
+      expect(step?.run).not.toContain("|| true");
+    }
+    expect(setup?.run).toContain("bwrap --unshare-user --cap-drop ALL");
   });
 
   test("verifies the pinned workflow linter checksum and requires ShellCheck", () => {
