@@ -1087,6 +1087,7 @@ async function createProductionRoleRuntime(
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       let diagnosticOutcome: ReviewDiagnosticOutcome = "failed";
       let diagnosticError: unknown;
+      const jobSignal = activeJobAborters.get(job.id)?.signal;
       try {
         if (sealed === null) {
           diagnostics = createReviewDiagnosticStore({
@@ -1163,7 +1164,6 @@ async function createProductionRoleRuntime(
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const reviewAborter = new AbortController();
-        const jobSignal = activeJobAborters.get(job.id)?.signal;
         const abortReview = (): void =>
           reviewAborter.abort(jobSignal?.reason ?? new DOMException("review job cancelled", "AbortError"));
         if (jobSignal?.aborted) abortReview();
@@ -1676,6 +1676,10 @@ async function createProductionRoleRuntime(
         }
       } catch (error) {
         diagnosticError ??= error;
+        if (jobSignal?.aborted) {
+          diagnosticOutcome = "cancelled";
+          throw jobSignal.reason;
+        }
         throw error;
       } finally {
         try {

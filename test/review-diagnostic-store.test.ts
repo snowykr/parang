@@ -271,7 +271,8 @@ test("private terminal handoff rejects overflow without retaining a truncated re
   evidence.finish("failed");
   const retained = JSON.parse(await readFile(evidence.path, "utf8"));
   expect(retained).toMatchObject({ resultRejected: true, resultRejection: "byte_budget" });
-  expect(retained.observedResultBytesLowerBound).toBeGreaterThanOrEqual(65_537);
+  expect(retained.declaredResultBytes).toBe(65_537);
+  expect(retained.observedResultBytesLowerBound).toBe(0);
   expect(retained.analysis).toBeUndefined();
   await expect(lstat(handoff.path)).rejects.toThrow();
 });
@@ -284,7 +285,7 @@ test("terminal handoff rejects invalid UTF-8 and persistence failure without ack
       const socket = createConnection(handoff.path);
       socket.once("error", () => {});
       socket.once("close", () => resolve());
-      socket.once("connect", () => socket.end(Buffer.from([255])));
+      socket.once("connect", () => socket.write(Buffer.from([0, 0, 0, 1, 255])));
       socket.resume();
     });
     expect(() => handoff.assertRetained()).toThrow("not UTF-8");
@@ -305,6 +306,77 @@ test("terminal handoff rejects invalid UTF-8 and persistence failure without ack
   } finally {
     await failed.close();
   }
+});
+
+test("framed handoff accepts the exact byte ceiling without relying on a half-close", async () => {
+  const evidence = create();
+  const handoff = await startReviewTerminalHandoff(evidence.captureResult, evidence.rejectTerminalResult);
+  try {
+    await sendReviewTerminalAnalysis(handoff.path, analysis().padEnd(65_536, " "));
+    handoff.assertRetained();
+  } finally {
+    await handoff.close();
+  }
+  evidence.finish("completed");
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+    resultBytes: 65_536,
+    analysis: { verdict: "APPROVED" },
+  });
+});
+
+test.each([
+  "header",
+  "incomplete",
+  "extra",
+] as const)("framed handoff rejects %s message and preserves its declared/observed sizes", async (scenario) => {
+  const evidence = create();
+  let observed!: () => void;
+  const rejected = new Promise<void>((resolve) => {
+    observed = resolve;
+  });
+  const handoff = await startReviewTerminalHandoff(evidence.captureResult, (...args) => {
+    evidence.rejectTerminalResult(...args);
+    observed();
+  });
+  try {
+    await new Promise<void>((resolve) => {
+      const socket = createConnection(handoff.path);
+      socket.once("error", () => {});
+      socket.once("close", () => resolve());
+      socket.once("connect", () =>
+        socket.write(
+          Buffer.from(
+            scenario === "header"
+              ? [0, 0]
+              : scenario === "incomplete"
+                ? [0, 0, 0, 10, 97, 98, 99]
+                : [0, 0, 0, 3, 97, 98, 99, 100],
+          ),
+          () => {
+            if (scenario !== "extra") setTimeout(() => socket.end(), 10);
+          },
+        ),
+      );
+      socket.resume();
+    });
+    await Promise.race([
+      rejected,
+      Bun.sleep(1_000).then(() => {
+        throw new Error("Host did not diagnose the incomplete frame");
+      }),
+    ]);
+    expect(() => handoff.assertRetained()).toThrow("frame is incomplete or invalid");
+  } finally {
+    await handoff.close();
+  }
+  evidence.finish("cancelled");
+  const retained = JSON.parse(await readFile(evidence.path, "utf8"));
+  expect(retained).toMatchObject({
+    resultRejection: "framing",
+    declaredResultBytes: scenario === "header" ? null : scenario === "incomplete" ? 10 : 3,
+    observedResultBytesLowerBound: scenario === "header" ? 0 : scenario === "incomplete" ? 3 : 4,
+  });
+  expect(retained.analysis).toBeUndefined();
 });
 
 test("untrusted child metadata and overflowing checkpoints cannot enter retained evidence", async () => {

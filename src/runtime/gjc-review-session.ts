@@ -46,7 +46,11 @@ export interface GjcReviewSessionInput {
   readonly diagnostics?: {
     readonly executionPath: string;
     readonly retainTerminalAnalysis: (text: string) => void;
-    readonly rejectTerminalResult: (reason: TerminalHandoffRejection, observedBytes: number) => void;
+    readonly rejectTerminalResult: (
+      reason: TerminalHandoffRejection,
+      observedBytes: number,
+      declaredBytes: number | null,
+    ) => void;
   };
   readonly signal?: AbortSignal;
 }

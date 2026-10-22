@@ -1632,7 +1632,10 @@ test("worker protects preparation and pending cleanup from the workspace janitor
   }
 });
 
-test("failed worktree preparation releases janitor ownership after rejection settles", async () => {
+test.each([
+  "failed",
+  "cancelled",
+] as const)("%s worktree preparation retains its outcome before releasing janitor ownership", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -1653,12 +1656,20 @@ test("failed worktree preparation releases janitor ownership after rejection set
         } as unknown as GhGateway),
         createWorktree: async () => {
           expect(runtime.isWorktreeReclaimable!(name)).toBeFalse();
+          if (scenario === "cancelled") runtime.abortReviewJob!(job.id, "cancelled during preparation");
           throw new Error("preparation failed");
         },
       },
     });
-    await expect(runtime.executeReview(job)).rejects.toThrow("preparation failed");
+    await expect(runtime.executeReview(job)).rejects.toThrow(
+      scenario === "cancelled" ? "cancelled during preparation" : "preparation failed",
+    );
     expect(runtime.isWorktreeReclaimable!(name)).toBeTrue();
+    const files = await readdir(join(fixtureWorkspaceRoot, ".review-diagnostics"));
+    expect(files).toHaveLength(1);
+    expect(
+      JSON.parse(readFileSync(join(fixtureWorkspaceRoot, ".review-diagnostics", files[0]!), "utf8")),
+    ).toMatchObject({ stage: "materialization", outcome: scenario });
   } finally {
     database.close();
   }

@@ -445,10 +445,15 @@ export function createReviewDiagnosticStore(input: {
       captureAnalysis(record, stdout, input.headSha, input.baseSha, secrets);
       persist();
     },
-    rejectTerminalResult(reason: "byte_budget" | "utf8", observedBytes: number): void {
+    rejectTerminalResult(
+      reason: "byte_budget" | "utf8" | "framing",
+      observedBytes: number,
+      declaredBytes: number | null,
+    ): void {
       record.resultRejected = true;
       record.resultRejection = reason;
       record.observedResultBytesLowerBound = observedBytes;
+      record.declaredResultBytes = declaredBytes;
       persist();
     },
     finish(outcome: ReviewDiagnosticOutcome, error?: unknown): void {
