@@ -168,6 +168,10 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
     const database = new ParangDatabase(":memory:");
     const root = await mkdtemp(join(tmpdir(), "parang-context-budget-"));
     try {
+      const checkout = join(root, "checkout");
+      await mkdir(checkout, { mode: 0o700 });
+      await mkdir(join(root, "provider-state"), { mode: 0o700 });
+      expect(Bun.spawnSync(["git", "init", "--quiet", checkout]).exitCode).toBe(0);
       const repositories = new Repositories(database);
       const metadata = { ...pullRequest, title: "t".repeat(4_096), body };
       const description = createDescriptionObservationV1(metadata);
@@ -199,7 +203,7 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
         },
         seams: {
           gateway,
-          createWorktree: async () => ({ path: root, cleanup: async () => {} }),
+          createWorktree: async () => ({ path: checkout, cleanup: async () => {} }),
           runReviewSession: async (input) => {
             const context = JSON.parse(input.readonlyContext);
             expect(context.pullRequest).not.toHaveProperty("body");
@@ -218,12 +222,15 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
               runner: async (request) => {
                 expect(Buffer.byteLength(request.stdin as string)).toBeLessThan(131_072);
                 analyzed = true;
-                // Exercise the real stdin budget and child transport, substituting
-                // only the SDK provider with deterministic terminal fixture output.
+                expect(request.command).toMatch(/(?:^|\/)bwrap$/);
+                const executableIndex = request.args.lastIndexOf(process.execPath);
+                expect(executableIndex).toBeGreaterThan(0);
+                // Exercise projected stdin, isolation and the actual handoff,
+                // substituting the analysis helper with deterministic fixture output.
                 return bunCommandRunner({
                   ...request,
-                  command: process.execPath,
                   args: [
+                    ...request.args.slice(0, executableIndex + 1),
                     "-e",
                     `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput())}); process.stdout.write(${JSON.stringify(analysisOutput())});`,
                   ],

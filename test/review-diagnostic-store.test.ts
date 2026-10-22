@@ -431,7 +431,7 @@ test("retention evicts oldest finalized artifacts by count and removes expired c
   await utimes(old, date, date);
   await utimes(expired.path, date, date);
   pruneReviewDiagnostics(root);
-  expect(await readdir(directory)).not.toContain(old.split("/").at(-1)!);
+  expect(await readdir(directory)).not.toContain(dirname(old).split("/").at(-1)!);
   const expirationReceipt = JSON.parse(await readFile(expired.path, "utf8"));
   expect(expirationReceipt).toMatchObject({ outcome: "expired" });
   expect(expirationReceipt.analysis).toBeUndefined();
@@ -496,7 +496,7 @@ test.each([
   const marker = controllerWorktreeMarker({ workspaceRoot: root, checkoutName: name, headSha, baseSha });
   await writeFile(join(checkout, ".git", ".parang-custody-v1"), marker.text);
   const path = join(root, ".review-diagnostics", `${sha256Hex(name)}.json`);
-  const executionPath = path.replace(/\.json$/, ".execution.json");
+  const executionPath = join(dirname(path), `${sha256Hex(name)}.producer`, "execution.json");
   const originalOpen = fs.openSync;
   const originalWrite = fs.writeFileSync;
   const originalFsync = fs.fsyncSync;
@@ -641,7 +641,7 @@ test.each([
       }
     }
     expect(await Bun.file(join(root, name)).exists()).toBeFalse();
-    expect(await Bun.file(path.replace(/\.json$/, ".execution.json")).exists()).toBeFalse();
+    expect(await Bun.file(join(directory, `${sha256Hex(name)}.producer`, "execution.json")).exists()).toBeFalse();
     expect((await readdir(directory)).some((entry) => entry.endsWith(".tmp"))).toBeFalse();
   }
   // Restart retention, without a materialized checkout or cleanup-finalizer
@@ -714,8 +714,11 @@ test("interrupted recovery revalidates analysis and applies the recovery host's 
 test("retention cannot evict active checkpoints to admit unlimited reviews", async () => {
   const evidence = create();
   const directory = join(root, ".review-diagnostics");
-  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES; index += 1)
-    await writeFile(join(directory, `${index.toString(16).padStart(64, "0")}.execution.json`), "{}", { mode: 0o600 });
+  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES; index += 1) {
+    const producer = join(directory, `${index.toString(16).padStart(64, "0")}.producer`);
+    await mkdir(producer, { mode: 0o700 });
+    await writeFile(join(producer, "execution.json"), "{}", { mode: 0o600 });
+  }
   expect(() => create("another")).toThrow("capacity");
   expect(await readFile(evidence.executionPath, "utf8")).toBe("");
 });
@@ -786,4 +789,217 @@ test("publicly readable diagnostic directories fail closed", async () => {
   await mkdir(join(root, ".review-diagnostics"), { mode: 0o700 });
   await chmod(join(root, ".review-diagnostics"), 0o755);
   expect(() => create()).toThrow("private and owned");
+});
+
+test("execution and its atomic temporary are confined to the producer directory, never beside host analysis", async () => {
+  const evidence = create();
+  expect(evidence.executionPath).toBe(
+    join(dirname(evidence.path), `${sha256Hex("acme-widget-pr7-aclaim")}.producer`, "execution.json"),
+  );
+  expect((await lstat(dirname(evidence.executionPath))).mode & 0o777).toBe(0o700);
+  expect(() => writeReviewExecutionDiagnostics(evidence.path.replace(/\.json$/, ".execution.json"), {})).toThrow();
+  const observer = new ReviewDiagnosticsObserver((snapshot) =>
+    writeReviewExecutionDiagnostics(evidence.executionPath, snapshot),
+  );
+  observer.stage("prompt");
+  const originalRename = fs.renameSync;
+  const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (to === evidence.executionPath) {
+      expect(from).toBe(join(dirname(evidence.executionPath), "execution.json.tmp"));
+      expect(fs.existsSync(`${evidence.path}.tmp`)).toBeFalse();
+    }
+    originalRename(from, to);
+  });
+  try {
+    observer.checkpoint();
+  } finally {
+    rename.mockRestore();
+  }
+  await writeFile(`${evidence.executionPath}.tmp`, "interrupted atomic update", { mode: 0o600 });
+  finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim");
+  expect(JSON.parse(await readFile(evidence.path, "utf8"))).toMatchObject({
+    outcome: "interrupted",
+    execution: { stage: "prompt" },
+  });
+  expect(fs.existsSync(dirname(evidence.executionPath))).toBeFalse();
+});
+
+test("repeated producer pre-marker crashes leave only count-prunable host records and empty directories", async () => {
+  const originalOpen = fs.openSync;
+  const open = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+    if (String(path).endsWith("/execution.json")) throw new Error("fixture crash before marker");
+    return originalOpen(path, flags, mode);
+  });
+  try {
+    for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES + 4; index += 1)
+      expect(() => create(`producer-crash-${index}`)).toThrow("fixture crash before marker");
+  } finally {
+    open.mockRestore();
+  }
+  pruneReviewDiagnostics(root);
+  const directory = join(root, ".review-diagnostics");
+  expect((await readdir(directory)).length).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_FILES);
+  const evidence = create("after-producer-crash");
+  evidence.finish("failed");
+  expect(fs.existsSync(dirname(evidence.executionPath))).toBeFalse();
+  expect(JSON.parse(await readFile(evidence.path, "utf8")).outcome).toBe("failed");
+});
+
+test("producer directory links and corrupt protected host evidence reject finish and recovery", async () => {
+  const evidence = create();
+  const producer = dirname(evidence.executionPath);
+  const outside = join(root, "synthetic-private");
+  await mkdir(outside, { mode: 0o700 });
+  await writeFile(join(outside, "execution.json"), "canary", { mode: 0o600 });
+  await rm(producer, { recursive: true });
+  await symlink(outside, producer);
+  expect(() => evidence.finish("failed")).toThrow("private and owned");
+  expect(() => finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim")).toThrow("private and owned");
+  expect(await readFile(join(outside, "execution.json"), "utf8")).toBe("canary");
+  await rm(producer);
+  await mkdir(producer, { mode: 0o700 });
+  await writeFile(evidence.executionPath, "", { mode: 0o600 });
+  await writeFile(evidence.path, "corrupt");
+  expect(() => evidence.finish("failed")).toThrow("host checkpoint is invalid");
+  expect(fs.existsSync(evidence.executionPath)).toBeTrue();
+});
+
+test.each([
+  "finish",
+  "recovery",
+] as const)("%s preserves the marker on temporary unlink or removal-fsync failure", async (operation) => {
+  for (const boundary of ["temporary_unlink", "temporary_fsync"] as const) {
+    const attempt = `${operation}-${boundary}`;
+    const evidence = create(attempt);
+    const producer = dirname(evidence.executionPath);
+    const temporary = `${evidence.executionPath}.tmp`;
+    await writeFile(temporary, "interrupted SDK update", { mode: 0o600 });
+    const metadata = fs.lstatSync(producer);
+    const originalUnlink = fs.unlinkSync;
+    const originalSync = fs.fsyncSync;
+    const failure = new Error(`fixture ${boundary}`);
+    let reached = false;
+    const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+      if (path === temporary && boundary === "temporary_unlink") {
+        reached = true;
+        throw failure;
+      }
+      originalUnlink(path);
+    });
+    const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+      const target = fs.fstatSync(fd);
+      if (boundary === "temporary_fsync" && target.dev === metadata.dev && target.ino === metadata.ino) {
+        expect(fs.existsSync(temporary)).toBeFalse();
+        expect(fs.existsSync(evidence.executionPath)).toBeTrue();
+        reached = true;
+        throw failure;
+      }
+      originalSync(fd);
+    });
+    try {
+      expect(() =>
+        operation === "finish"
+          ? evidence.finish("failed")
+          : finalizeReviewDiagnosticsForCleanup(root, `acme-widget-pr7-a${attempt}`),
+      ).toThrow(failure.message);
+    } finally {
+      sync.mockRestore();
+      unlink.mockRestore();
+    }
+    expect(reached).toBeTrue();
+    expect(fs.existsSync(evidence.executionPath)).toBeTrue();
+    expect(fs.existsSync(temporary)).toBe(boundary === "temporary_unlink");
+    expect(JSON.parse(await readFile(evidence.path, "utf8")).outcome).toBe(
+      operation === "finish" ? "failed" : "interrupted",
+    );
+    finalizeReviewDiagnosticsForCleanup(root, `acme-widget-pr7-a${attempt}`);
+    expect(fs.existsSync(producer)).toBeFalse();
+  }
+});
+
+test.each([
+  "before_marker_unlink",
+  "after_marker_unlink",
+] as const)("persisted %s producer cleanup boundaries remain recoverable across fresh admissions", async (boundary) => {
+  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES + 4; index += 1) {
+    const attempt = `${boundary}-${index}`;
+    const evidence = create(attempt);
+    const producer = dirname(evidence.executionPath);
+    const temporary = `${evidence.executionPath}.tmp`;
+    await writeFile(temporary, "interrupted SDK update", { mode: 0o600 });
+    const metadata = fs.lstatSync(producer);
+    const originalUnlink = fs.unlinkSync;
+    const originalSync = fs.fsyncSync;
+    const failure = new Error(`fixture crash ${boundary}`);
+    let temporaryRemovalSynced = false;
+    let reached = false;
+    const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+      const target = fs.fstatSync(fd);
+      if (target.dev === metadata.dev && target.ino === metadata.ino) {
+        expect(fs.existsSync(temporary)).toBeFalse();
+        if (!fs.existsSync(evidence.executionPath) && boundary === "after_marker_unlink") {
+          expect(temporaryRemovalSynced).toBeTrue();
+          reached = true;
+          throw failure;
+        }
+        originalSync(fd);
+        temporaryRemovalSynced = true;
+        return;
+      }
+      originalSync(fd);
+    });
+    const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+      if (path === evidence.executionPath) {
+        expect(temporaryRemovalSynced).toBeTrue();
+        expect(fs.existsSync(temporary)).toBeFalse();
+        if (boundary === "before_marker_unlink") {
+          reached = true;
+          throw failure;
+        }
+      }
+      originalUnlink(path);
+    });
+    try {
+      expect(() => evidence.finish("failed")).toThrow(failure.message);
+    } finally {
+      unlink.mockRestore();
+      sync.mockRestore();
+    }
+    expect(reached).toBeTrue();
+    expect(fs.existsSync(temporary)).toBeFalse();
+    expect(fs.existsSync(evidence.executionPath)).toBe(boundary === "before_marker_unlink");
+    // A fresh cleanup owner sees only disk state, never the old store object.
+    finalizeReviewDiagnosticsForCleanup(root, `acme-widget-pr7-a${attempt}`);
+    if (boundary === "before_marker_unlink") expect(fs.existsSync(producer)).toBeFalse();
+    else expect(await readdir(producer)).toEqual([]);
+    pruneReviewDiagnostics(root);
+  }
+  const fresh = create(`fresh-after-${boundary}`);
+  fresh.finish("completed");
+  expect(JSON.parse(await readFile(fresh.path, "utf8")).outcome).toBe("completed");
+  expect((await readdir(join(root, ".review-diagnostics"))).length).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_FILES);
+});
+
+test.each([
+  "unknown",
+  "symlink",
+  "hardlink",
+] as const)("producer cleanup refuses %s entries before removing its marker or temporary", async (kind) => {
+  const evidence = create();
+  const temporary = `${evidence.executionPath}.tmp`;
+  const producer = dirname(evidence.executionPath);
+  const outside = join(root, "synthetic-unsafe-target");
+  await writeFile(outside, "synthetic-canary", { mode: 0o600 });
+  if (kind === "unknown") {
+    await writeFile(temporary, "bounded temporary", { mode: 0o600 });
+    await writeFile(join(producer, "unknown"), "unknown", { mode: 0o600 });
+  } else if (kind === "symlink") await symlink(outside, temporary);
+  else await link(outside, temporary);
+  expect(() => evidence.finish("failed")).toThrow();
+  expect(fs.existsSync(evidence.executionPath)).toBeTrue();
+  expect(fs.existsSync(temporary)).toBeTrue();
+  expect(() => finalizeReviewDiagnosticsForCleanup(root, "acme-widget-pr7-aclaim")).toThrow();
+  expect(fs.existsSync(evidence.executionPath)).toBeTrue();
+  expect(fs.existsSync(temporary)).toBeTrue();
+  expect(await readFile(outside, "utf8")).toBe("synthetic-canary");
 });

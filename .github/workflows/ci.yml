@@ -83,6 +83,12 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Install and verify native filesystem isolation
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          setpriv --no-new-privs bwrap --unshare-user --cap-drop ALL \
+            --die-with-parent --ro-bind / / -- /usr/bin/true
       - run: bun test
       - name: CLI smoke test
         run: bun run cli -- config validate config/parang.example.toml

@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -22,7 +23,8 @@ export const REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES = 32_768;
 export const REVIEW_DIAGNOSTIC_MAX_FILES = 128;
 export const REVIEW_DIAGNOSTIC_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const directoryName = ".review-diagnostics";
-const evidenceName = /^[0-9a-f]{64}(?:\.execution)?\.json(?:\.tmp)?$/;
+const evidenceName = /^[0-9a-f]{64}\.json(?:\.tmp)?$/;
+const producerName = /^[0-9a-f]{64}\.producer$/;
 
 function ownedDirectory(path: string): void {
   const metadata = lstatSync(path);
@@ -72,10 +74,12 @@ function syncDirectory(path: string): void {
 function assertEvidencePath(path: string): void {
   if (
     resolve(path) !== path ||
-    !evidenceName.test(path.slice(path.lastIndexOf("/") + 1)) ||
-    dirname(path).split("/").at(-1) !== directoryName
+    path.slice(path.lastIndexOf("/") + 1) !== "execution.json" ||
+    !producerName.test(dirname(path).split("/").at(-1)!) ||
+    dirname(dirname(path)).split("/").at(-1) !== directoryName
   )
     throw new TypeError("Invalid review diagnostic path");
+  ownedDirectory(dirname(dirname(path)));
   ownedDirectory(dirname(path));
 }
 
@@ -105,7 +109,6 @@ function atomicWrite(path: string, bytes: string, maximum: number): void {
 /** Fixed-size checkpoint; no event payload or transcript is accepted by the caller. */
 export function writeReviewExecutionDiagnostics(path: string, snapshot: unknown): void {
   assertEvidencePath(path);
-  if (!path.endsWith(".execution.json")) throw new TypeError("Expected execution diagnostic path");
   ownedFile(path, REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
   const bytes = JSON.stringify(snapshot);
   if (Buffer.byteLength(bytes) > REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES)
@@ -125,12 +128,29 @@ export function pruneReviewDiagnostics(workspaceRoot: string, now = Date.now(), 
   ownedDirectory(root);
   const listFiles = () =>
     readdirSync(root)
-      .filter((name) => evidenceName.test(name))
+      .filter((name) => evidenceName.test(name) || producerName.test(name))
       .flatMap((name) => {
         const path = join(root, name);
         try {
+          if (producerName.test(name)) {
+            ownedDirectory(path);
+            const entries = readdirSync(path);
+            if (entries.some((entry) => entry !== "execution.json" && entry !== "execution.json.tmp"))
+              throw new Error("Unexpected review diagnostic producer entry");
+            if (!entries.length) return [{ path, name, mtime: lstatSync(path).mtimeMs, directory: true }];
+            return entries.map((entry) => {
+              const child = join(path, entry);
+              ownedFile(child, REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
+              return {
+                path: child,
+                name: `${name.slice(0, 64)}.${entry}`,
+                mtime: lstatSync(child).mtimeMs,
+                directory: false,
+              };
+            });
+          }
           ownedFile(path, REVIEW_DIAGNOSTIC_MAX_BYTES);
-          return [{ path, name, mtime: lstatSync(path).mtimeMs }];
+          return [{ path, name, mtime: lstatSync(path).mtimeMs, directory: false }];
         } catch (error) {
           if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
           throw error;
@@ -177,7 +197,8 @@ export function pruneReviewDiagnostics(workspaceRoot: string, now = Date.now(), 
     )
       continue;
     try {
-      unlinkSync(file.path);
+      if (file.directory) rmdirSync(file.path);
+      else unlinkSync(file.path);
     } catch (error) {
       if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
     }
@@ -186,6 +207,25 @@ export function pruneReviewDiagnostics(workspaceRoot: string, now = Date.now(), 
   }
   if (count > capacity) throw new Error("Review diagnostic capacity exhausted");
   syncDirectory(root);
+}
+
+function removeProducer(executionPath: string): void {
+  const directory = dirname(executionPath);
+  ownedDirectory(directory);
+  const entries = readdirSync(directory);
+  for (const name of entries) {
+    if (name !== "execution.json" && name !== "execution.json.tmp")
+      throw new Error("Unexpected review diagnostic producer entry");
+    ownedFile(join(directory, name), REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
+  }
+  // Keep the recovery barrier until temporary removal is durable. A crash or
+  // failed unlink/fsync must never strand a protected temporary without it.
+  if (entries.includes("execution.json.tmp")) unlinkSync(`${executionPath}.tmp`);
+  syncDirectory(directory);
+  unlinkSync(executionPath);
+  syncDirectory(directory);
+  rmdirSync(directory);
+  syncDirectory(dirname(directory));
 }
 
 function redactText(value: string, secrets: readonly string[]): string {
@@ -298,7 +338,15 @@ export function finalizeReviewDiagnosticsForCleanup(workspaceRoot: string, check
 }
 
 function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "interrupted" | "expired"): void {
-  const executionPath = join(root, `${name}.execution.json`);
+  const executionPath = join(root, `${name}.producer`, "execution.json");
+  try {
+    lstatSync(dirname(executionPath));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+  ownedDirectory(root);
+  ownedDirectory(dirname(executionPath));
   try {
     lstatSync(executionPath);
   } catch (error) {
@@ -307,7 +355,6 @@ function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
     throw error;
   }
-  ownedDirectory(root);
   ownedFile(executionPath, REVIEW_EXECUTION_DIAGNOSTIC_MAX_BYTES);
   const path = join(root, `${name}.json`);
   let record = readHostRecord(path);
@@ -367,8 +414,7 @@ function finalizePendingReviewDiagnostics(root: string, name: string, outcome: "
   }
   // An interrupted record is not model success or publication/drain proof. The
   // caller already owns those independent fences; this is only evidence custody.
-  unlinkSync(executionPath);
-  syncDirectory(root);
+  removeProducer(executionPath);
 }
 
 export function createReviewDiagnosticStore(input: {
@@ -407,7 +453,8 @@ export function createReviewDiagnosticStore(input: {
   };
   const name = sha256Hex(input.checkoutName);
   const path = join(root, `${name}.json`);
-  const executionPath = join(root, `${name}.execution.json`);
+  const producerDirectory = join(root, `${name}.producer`);
+  const executionPath = join(producerDirectory, "execution.json");
   const startedAt = Date.now();
   const secrets = environmentSecrets(input.environment);
   const record: Record<string, unknown> = {
@@ -440,6 +487,9 @@ export function createReviewDiagnosticStore(input: {
   const persist = (): void => {
     atomicWrite(path, serialize(), REVIEW_DIAGNOSTIC_MAX_BYTES);
   };
+  mkdirSync(producerDirectory, { mode: 0o700 });
+  ownedDirectory(producerDirectory);
+  syncDirectory(root);
   const executionFd = openSync(
     executionPath,
     constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
@@ -450,7 +500,7 @@ export function createReviewDiagnosticStore(input: {
   } finally {
     closeSync(executionFd);
   }
-  syncDirectory(root);
+  syncDirectory(producerDirectory);
   return {
     path,
     executionPath,
@@ -475,6 +525,8 @@ export function createReviewDiagnosticStore(input: {
       persist();
     },
     finish(outcome: ReviewDiagnosticOutcome, error?: unknown): void {
+      readHostRecord(path);
+      ownedDirectory(producerDirectory);
       record.outcome = outcome;
       record.updatedAt = Date.now();
       record.durationMs = Math.max(0, Date.now() - startedAt);
@@ -524,8 +576,7 @@ export function createReviewDiagnosticStore(input: {
         }
       }
       persist();
-      unlinkSync(executionPath);
-      syncDirectory(root);
+      removeProducer(executionPath);
     },
   };
 }

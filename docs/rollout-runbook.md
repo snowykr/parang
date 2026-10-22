@@ -90,6 +90,21 @@ The configured workspace must be owned, non-group/world-writable and non-symlink
 diagnostic directories/files must be private (0700/0600), owned and not links.
 Attempt/job identifiers are digested into fixed filenames. The SDK receives only a
 host-created checkpoint path, removed from its environment before tool sessions start.
+Its writable checkpoint and atomic temporary occupy a private per-attempt directory,
+separate from the host analysis records. The Linux Bubblewrap filesystem view exposes
+only that attempt's checkpoint directory, never the retained host record namespace
+or another review's checkout. Directory modes alone are not a same-UID model-tool
+boundary: confinement applies to the coordinator and every canonical SDK child,
+including direct/absolute paths, symlinks, archive/database outer files and Git operands.
+The supported SDK does not propagate a mandatory root extension veto into all task
+children, so a root-only hook or discovery-only extension is not relied on for privacy.
+The dedicated provider profile keeps its opaque authentication/configuration and token
+refresh persistence, but SDK-generated resident/blob/session caches are private to
+each attempt. SDK raw error/crash journals are unavailable in the review view; use
+the bounded host diagnostics instead. A shared provider directory is not treated as
+safe merely because its configuration is trusted: normal SDK cache/error writers
+can otherwise copy review text into it. This scope assumes a dedicated worker
+profile, not arbitrary interactive sessions or memory stores sharing its auth DB.
 
 Host checkpoints retain stage, exact commits, result size/digest and terminal
 completion/timeout/cancel/rejection metadata. Schema-valid final analysis is retained
@@ -503,8 +518,14 @@ discovery, MCP autoload, LSP and PR test/build execution are disabled. This is a
 application tool boundary: checkout-owned `.gjc` customization outside role files
 is rejected before launch because critic children perform their own discovery.
 Such files are not executed or silently deleted. This is an
-application tool policy, not an OS/network sandbox: same-user binaries, provider
-state and SDK internals remain trusted. Control and worker must use identical source
+application tool policy layered with Linux Bubblewrap filesystem confinement, not
+network isolation. Install `bubblewrap` and permit unprivileged user/mount namespaces
+under the actual worker service policy, including `NoNewPrivileges`; missing or
+unusable isolation fails closed. The filesystem view includes only the admitted
+checkout, selected trusted runtime/system paths, existing provider state and current
+checkpoint/socket surfaces, with private temporary storage. It preserves host PID,
+UID, process-group and `.gjc` custody identities rather than creating a PID namespace.
+Same-user binaries, provider state and SDK internals remain trusted. Control and worker must use identical source
 artifacts; their policy identity includes the renderer, validation, execution policy
 and publication implementation. Ordinary
 discussion comments do not complete jobs, and disabling self-review comments does
