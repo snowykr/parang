@@ -18,8 +18,19 @@ class Element {
   textContent = "";
   value: number | string = "";
   title = "";
+  href = "";
+  onclick?: () => Promise<void>;
+  onchange?: () => Promise<void>;
   attributes = new Map<string, string>();
   children: Element[] = [];
+  get childNodes() {
+    return this.children;
+  }
+  readonly classList = {
+    add: (name: string) => {
+      this.className += ` ${name}`;
+    },
+  };
   append(...children: Element[]) {
     this.children.push(...children);
   }
@@ -183,4 +194,86 @@ test("sort choice works before the initial request completes and survives empty 
   toggle();
   expect(rendered).toEqual([]);
   expect(state.cardSortDirection).toBe("desc");
+});
+
+test("rendered repository labels refresh independently of PR links, sorting and durable action keys", async () => {
+  const { script } = await source();
+  const nodes = new Map<string, Element>();
+  const $ = (id: string) => {
+    let node = nodes.get(id);
+    if (!node) {
+      node = new Element();
+      nodes.set(id, node);
+    }
+    return node;
+  };
+  const item = {
+    ...card(7, "2026-09-07T01:00:00Z"),
+    repositoryId: "opaque-internal-repository-id",
+    repositoryLabel: "Acme-Team/Widget-Core",
+    pullRequestUrl: "https://github.com/Acme-Team/Widget-Core/pull/7",
+    headSha: "a".repeat(40),
+    jobId: "job-key",
+    gate: { kind: "NONE", tag: "QUEUED" },
+    priority: 0,
+    cancellable: true,
+  };
+  const statuses = [
+    { cards: [item, { ...item, pullRequestNumber: 8, repositoryLabel: undefined, cancellable: false }] },
+    { cards: [{ ...item, repositoryLabel: "ACME-Team/widget-CORE" }] },
+    { cards: [{ ...item, kind: "COMPLETED", lane: "Completed", tag: "APPROVED", cancellable: false }] },
+  ];
+  const calls: Array<{ path: string; body?: string }> = [];
+  const functions = new Function(
+    "state",
+    "$",
+    "document",
+    "call",
+    "jsonOptions",
+    "say",
+    "message",
+    "openStop",
+    "openDismiss",
+    `${script.slice(script.indexOf("function renderTypedCard("), script.indexOf("function openStop("))};return {refresh,toggleCardSort};`,
+  )(
+    { busy: 0, refreshSequence: 0, refreshInFlight: 0, cardSortDirection: "desc" },
+    $,
+    { createElement: () => new Element(), createElementNS: () => new Element() },
+    async (path: string, options?: { body?: string }) => {
+      calls.push({ path, ...(options?.body === undefined ? {} : { body: options.body }) });
+      return path === "/dashboard/api/status" ? (statuses.shift() ?? { cards: [] }) : {};
+    },
+    (body: unknown) => ({ body: JSON.stringify(body) }),
+    () => {},
+    $("message"),
+    () => {},
+    () => {},
+  ) as { refresh: () => Promise<void>; toggleCardSort: () => void };
+  const descendants = (node: Element): Element[] => [node, ...node.children.flatMap(descendants)];
+  const matching = (className: string) => descendants($("board")).filter((node) => node.className === className);
+  await functions.refresh();
+  expect(matching("repo").map((node) => node.textContent)).toEqual(["Acme-Team/Widget-Core", "Repository unavailable"]);
+  expect(matching("pr").map((node) => node.textContent)).toEqual(["#7", "#8"]);
+  expect(matching("icon-button pr-link-button")[0]?.href).toBe(item.pullRequestUrl);
+  const priority = matching("select")[0]!;
+  expect(priority.attributes.get("aria-label")).toBe("Priority for Acme-Team/Widget-Core #7");
+  expect(descendants($("board")).some((node) => node.textContent.includes(item.repositoryId))).toBeFalse();
+  functions.toggleCardSort();
+  expect(matching("repo")[0]?.textContent).toBe("Acme-Team/Widget-Core");
+  priority.value = "50";
+  await priority.onchange?.();
+  expect(calls[1]).toEqual({
+    path: "/dashboard/api/priority",
+    body: JSON.stringify({ jobId: "job-key", priority: 50 }),
+  });
+  expect(matching("repo")[0]?.textContent).toBe("ACME-Team/widget-CORE");
+  expect(matching("select")[0]?.attributes.get("aria-label")).toBe("Priority for ACME-Team/widget-CORE #7");
+  await functions.refresh();
+  expect(matching("repo")[0]?.textContent).toBe("Acme-Team/Widget-Core");
+  const hide = matching("icon-button dismiss-button")[0]!;
+  await hide.onclick?.();
+  expect(calls.at(-2)).toEqual({
+    path: "/dashboard/api/dismiss-completed",
+    body: JSON.stringify({ repositoryId: item.repositoryId, pullRequestNumber: 7, headSha: item.headSha }),
+  });
 });

@@ -479,7 +479,8 @@ function renderTypedCard(item){
   pr.textContent='#'+String(item.pullRequestNumber??'—');
   const repo=document.createElement('div');
   repo.className='repo';
-  repo.textContent=String(item.repositoryId??'Unknown repository');
+  const repositoryLabel=item.repositoryLabel??'Repository unavailable';
+  repo.textContent=repositoryLabel;
   const subline=document.createElement('div');
   subline.className='card-subline';
   if(item.authorLogin){
@@ -659,7 +660,7 @@ function renderTypedCard(item){
     actions.className='card-actions';
     const select=document.createElement('select');
     select.className='select';
-    select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));
+    select.setAttribute('aria-label','Priority for '+repositoryLabel+' #'+String(item.pullRequestNumber));
     [['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{
       const option=document.createElement('option');
       option.value=value;

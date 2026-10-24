@@ -3950,7 +3950,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       })
       .map((card) => {
         const authorLogin = authorByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
-        return authorLogin === undefined ? card : { ...card, authorLogin };
+        const repository = repositoryById.get(card.repositoryId);
+        const repositoryLabel =
+          repository !== undefined &&
+          /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(repository.owner) &&
+          /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(repository.name)
+            ? `${repository.owner}/${repository.name}`
+            : undefined;
+        return {
+          ...card,
+          ...(authorLogin === undefined ? {} : { authorLogin }),
+          ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
+        };
       });
   }
 
