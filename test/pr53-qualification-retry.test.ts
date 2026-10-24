@@ -7,6 +7,7 @@ test("retry qualification accepts available budget before deadline", () => {
 
 test("retry qualification rejects exhausted budget and elapsed deadline", () => {
   expect(canStartQualificationRetry(2, 99, { maxAttempts: 2, deadlineMs: 100 })).toBeFalse();
+  expect(canStartQualificationRetry(0, 100, { maxAttempts: 2, deadlineMs: 100 })).toBeFalse();
   expect(canStartQualificationRetry(0, 101, { maxAttempts: 2, deadlineMs: 100 })).toBeFalse();
 });
 

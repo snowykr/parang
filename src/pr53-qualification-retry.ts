@@ -25,5 +25,5 @@ export function canStartQualificationRetry(
   ) {
     return false;
   }
-  return attemptsStarted < budget.maxAttempts && nowMs <= budget.deadlineMs;
+  return attemptsStarted < budget.maxAttempts && nowMs < budget.deadlineMs;
 }
