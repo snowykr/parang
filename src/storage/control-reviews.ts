@@ -200,15 +200,15 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
       return database.sqlite
         .query<{ sha: string; observedAt: string; source: string }, [string, number, string, number, string, number]>(`
         SELECT head_sha AS sha, observed_at AS observedAt, source FROM (
-          SELECT head_sha, observed_at, 'request_observation' AS source, 0 AS rank FROM review_requests
+          SELECT head_sha, observed_at, 'request_observation' AS source, 0 AS rank, rowid AS sequence FROM review_requests
             WHERE repository_id = ? AND pull_request_number = ?
           UNION ALL
-          SELECT head_sha, observed_at, 'ci_observation', 1 FROM ci_snapshots
+          SELECT head_sha, observed_at, 'ci_observation', 1, rowid FROM ci_snapshots
             WHERE repository_id = ? AND pull_request_number = ?
           UNION ALL
-          SELECT head_sha, requested_at, 'accepted_job', 2 FROM review_jobs
+          SELECT head_sha, requested_at, 'accepted_job', 2, rowid FROM review_jobs
             WHERE repository_id = ? AND pull_request_number = ?
-        ) ORDER BY (source = 'accepted_job'), observed_at DESC, rank, head_sha LIMIT 1
+        ) ORDER BY (source = 'accepted_job'), observed_at DESC, rank, sequence DESC, head_sha LIMIT 1
       `)
         .get(repositoryId, pullRequestNumber, repositoryId, pullRequestNumber, repositoryId, pullRequestNumber);
     },

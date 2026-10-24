@@ -177,6 +177,7 @@ test("top-level and nested help expose the command contract without dependencies
   expect(await runCli(["--help"], { io: output.io })).toBe(0);
   expect(await runCli(["help", "repo", "update"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("--required-ci-checks <json-array>");
+  expect(output.stdout.at(-1)).toContain("parang repo update acme/widget");
   expect(output.stdout.at(-1)).toContain("[] to clear required checks");
   expect(await runCli(["review", "cancel", "--help"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("Copy cancellation identity from review show");

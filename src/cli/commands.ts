@@ -360,7 +360,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "repo update <id> [--enabled <bool>] [--require-passed-ci <bool>] [--use-webhook <bool>] [--comment-on-self-review <bool>] [--ci-source <source>] [--required-ci-checks <json-array>]",
     summary: "Update repository policy fields.",
     details: [
-      "Example: parang repo update widget --enabled true --required-ci-checks '[\"CI\"]'",
+      "Example: parang repo update acme/widget --enabled true --required-ci-checks '[\"CI\"]'",
       "Returns {repository, outcome}; outcome is updated or pending. pending means policy was saved but webhook setup/cleanup has not converged.",
       "--required-ci-checks takes a JSON string array; pass [] to clear required checks. Mutations are not retried automatically.",
       "Boolean values are exactly true or false. Only supplied fields change; saved policies survive daemon restart.",

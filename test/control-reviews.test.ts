@@ -407,6 +407,47 @@ test("cancellation identities require live exact claims or pristine queues and s
   }
 });
 
+test("same-millisecond CI heads follow durable append order rather than lexical SHA", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("same-ms", "Acme", "Widget");
+    repositories.upsertRepository(configured);
+    const older = enqueue(repositories, configured.id, 7, "a".repeat(40));
+    database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id = ?").run(older.id);
+    const current = enqueue(repositories, configured.id, 7, "f".repeat(40));
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = '2026-10-24T00:00:00.000Z' WHERE repository_id = ?")
+      .run(configured.id);
+    const reader = createControlReviewReader(database);
+    expect(reader.observedHead(configured.id, 7)).toMatchObject({ sha: current.headSha, source: "ci_observation" });
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    expect(
+      await service.execute("review.status", { url: "https://github.com/acme/widget/pull/7", limit: 1, offset: 1 }),
+    ).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: current.headSha },
+      currentJob: { id: current.id },
+      history: { jobs: [{ id: older.id }] },
+    });
+    const claim = repositories.claimNextReviewJob();
+    expect(claim?.id).toBe(current.id);
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/7" })).toMatchObject({
+      disposition: "active",
+      currentJob: { id: current.id },
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("PR status selects observed head independently of bounded historic pages without mutations", async () => {
   const database = new ParangDatabase(":memory:");
   try {
