@@ -24,6 +24,12 @@ interface ControlReviewRow {
   readonly max_attempt: number;
   readonly has_running_run: number;
   readonly publication_fenced: number;
+  readonly attempt_state: string | null;
+  readonly attempt_verdict: string | null;
+  readonly publication_id: string | null;
+  readonly publication_native_state: string | null;
+  readonly publication_target: string | null;
+  readonly publication_verdict: string | null;
 }
 
 const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number,
@@ -61,9 +67,18 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
     WHERE actions.owner_job_id = jobs.id
       AND actions.owner_job_epoch IS jobs.evidence_epoch
       AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))
-    AS publication_fenced
+    AS publication_fenced,
+  (SELECT state FROM review_runs WHERE job_id = jobs.id ORDER BY attempt DESC LIMIT 1) AS attempt_state,
+  (SELECT verdict FROM review_runs WHERE job_id = jobs.id ORDER BY attempt DESC LIMIT 1) AS attempt_verdict,
+  publication.id AS publication_id, publication.state AS publication_native_state,
+  publication.publication_target, intent.verdict AS publication_verdict
   FROM review_jobs AS jobs
-  JOIN repositories ON repositories.id = jobs.repository_id`;
+  JOIN repositories ON repositories.id = jobs.repository_id
+  LEFT JOIN action_reservations AS publication ON publication.id = (
+    SELECT id FROM action_reservations WHERE owner_job_id = jobs.id
+      AND owner_job_epoch IS jobs.evidence_epoch ORDER BY updated_at DESC, id DESC LIMIT 1)
+  LEFT JOIN review_publication_intents AS intent ON intent.id = publication.publication_intent_id
+    AND intent.identity_digest = publication.identity_digest`;
 
 const safeCompletionCodes = new Set([
   "base_changed",
@@ -143,6 +158,25 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     ...(row.publication_state === null ? {} : { publicationState: row.publication_state }),
     cancellable: cancellation !== null,
     cancellation,
+    ...(row.attempt_state === null
+      ? {}
+      : {
+          latestAttempt: {
+            number: row.max_attempt,
+            state: row.attempt_state,
+            verdict: row.attempt_verdict,
+          },
+        }),
+    ...(row.publication_id === null || row.publication_native_state === null || row.publication_verdict === null
+      ? {}
+      : {
+          publication: {
+            id: row.publication_id,
+            state: row.publication_native_state,
+            target: row.publication_target,
+            verdict: row.publication_verdict,
+          },
+        }),
   };
 }
 
@@ -152,6 +186,32 @@ function queryTime(): string {
 
 export function createControlReviewReader(database: ParangDatabase): ControlReviewReader {
   return {
+    repository(host, owner, name) {
+      return database.sqlite
+        .query<{ id: string; owner: string; name: string }, [string, string, string]>(`
+        SELECT id, owner, name FROM repositories
+        WHERE COALESCE(github_host, 'github.com') = ? COLLATE NOCASE
+          AND owner = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
+        ORDER BY id LIMIT 1
+      `)
+        .get(host, owner, name);
+    },
+    observedHead(repositoryId, pullRequestNumber) {
+      return database.sqlite
+        .query<{ sha: string; observedAt: string; source: string }, [string, number, string, number, string, number]>(`
+        SELECT head_sha AS sha, observed_at AS observedAt, source FROM (
+          SELECT head_sha, observed_at, 'request_observation' AS source, 0 AS rank FROM review_requests
+            WHERE repository_id = ? AND pull_request_number = ?
+          UNION ALL
+          SELECT head_sha, observed_at, 'ci_observation', 1 FROM ci_snapshots
+            WHERE repository_id = ? AND pull_request_number = ?
+          UNION ALL
+          SELECT head_sha, requested_at, 'accepted_job', 2 FROM review_jobs
+            WHERE repository_id = ? AND pull_request_number = ?
+        ) ORDER BY (source = 'accepted_job'), observed_at DESC, rank, head_sha LIMIT 1
+      `)
+        .get(repositoryId, pullRequestNumber, repositoryId, pullRequestNumber, repositoryId, pullRequestNumber);
+    },
     list(filter) {
       const limit = filter.limit ?? 200;
       const offset = filter.offset ?? 0;
@@ -173,6 +233,10 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
       if (filter.pullRequestNumber !== undefined) {
         predicates.push("jobs.pull_request_number = ?");
         parameters.push(filter.pullRequestNumber);
+      }
+      if (filter.headSha !== undefined) {
+        predicates.push("jobs.head_sha = ? COLLATE NOCASE");
+        parameters.push(filter.headSha);
       }
       parameters.push(Math.min(limit, 500), offset);
 

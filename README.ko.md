@@ -9,7 +9,7 @@ GitHub PR을 관찰하고, GJC로 검토하고, 실제 게시 결과까지 추�
 [English](README.md) · **한국어**
 
 [![CI](https://github.com/snowykr/parang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snowykr/parang/actions/workflows/ci.yml)
-[![Bun](https://img.shields.io/badge/Bun-1.3.14-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-1.4.2-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-5E6AD2?style=flat-square)](LICENSE)
 
@@ -52,8 +52,8 @@ flowchart LR
 
 | 프로세스 | 책임 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `bun run cli -- daemon` |
-| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `bun run cli -- review-worker` |
+| **Control plane** | PR/CI/게시 관찰, 접수, dashboard, ingress, 알림 | `parang daemon` |
+| **Review worker** | durable claim, GJC 실행, heartbeat, workspace 정리 | `parang review-worker` |
 
 두 프로세스는 같은 DB와 설정을 사용합니다. DB 하나당 control plane 하나와 worker 하나를 운영하며, 중복 worker는 파일 잠금으로 차단합니다.
 
@@ -91,7 +91,7 @@ flowchart LR
 ### 준비물
 
 - **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
-- **Bun 1.3.14** — CI에 고정된 버전입니다.
+- **Bun 1.4.0 or newer** — required by the bundled review engine; CI pins 1.4.2.
 - **Git + GitHub CLI (`gh`)**
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**
 - 사용할 모델의 인증 정보와 프리셋이 설정된 **전용 GJC 상태 디렉터리**
@@ -104,7 +104,12 @@ GJC 실행 파일은 프로젝트 의존성에 포함됩니다. 모델 인증과
 git clone https://github.com/snowykr/parang.git
 cd parang
 bun install --frozen-lockfile --ignore-scripts
+bun run install:local --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+parang --help
 ```
+
+The user-prefix installer copies runtime sources/assets and production dependencies to `<prefix>/lib/parang`, exposing the executable `<prefix>/bin/parang`. Keep Bun 1.4.0 or newer on PATH, matching the bundled GJC engine minimum; Node alone is insufficient. No administrator access or package publication is needed. Installation is independent of the source checkout and refuses existing paths; use a fresh prefix for upgrades. Remove only the owned executable and `lib/parang` directory to uninstall. Developer-only launch: `bun run cli -- <command>`. See the [English CLI contract](README.md#5-add-a-repository-and-manage-reviews-in-the-browser) and `parang help review status` for observation freshness and history semantics.
 
 ### 2. 서비스 기본 설정
 
@@ -120,7 +125,7 @@ repositories = []
 apiUrl = "https://api.github.com"
 TOML
 
-bun run cli -- config validate "$HOME/.config/parang/config.toml"
+parang config validate "$HOME/.config/parang/config.toml"
 ```
 
 이 구성에는 chat이나 webhook 비밀정보가 필요하지 않습니다. 대시보드에서 추가한 저장소는 기본적으로 polling을 사용합니다. 고급 설정과 파일 기반 저장소 초기 등록은 [예제 설정](config/parang.example.toml)을 참고하세요. 예제 파일의 Slack·Discord 항목은 실제로 사용할 때만 추가합니다.
@@ -170,7 +175,7 @@ Control plane을 먼저 시작해 DB와 웹 화면을 준비합니다.
 
 ```bash
 # 터미널 A — 관찰과 웹 UI
-bun run cli -- daemon
+parang daemon
 ```
 
 **<http://127.0.0.1:8787/dashboard>**에 접속해 사용자명 `operator`와 앞에서 설정한 대시보드 비밀번호로 로그인하세요. 새 인스턴스에서는 보드와 저장소 목록이 비어 있습니다. 대시보드를 활성화하려면 사용자명과 비밀번호가 모두 비어 있지 않아야 합니다.
@@ -179,7 +184,7 @@ bun run cli -- daemon
 
 ```bash
 # 터미널 B — 모델 실행
-bun run cli -- review-worker
+parang review-worker
 ```
 
 위 주소는 Parang이 실행되는 호스트의 로컬 주소입니다. 다른 기기에서 접속하려면 인증된 HTTPS reverse proxy나 접근이 제한된 사설 네트워크 구성을 사용하세요. 관리 화면을 보호 없이 공개하지 마세요. 자세한 내용은 [운영](#운영)을 참고하세요.
@@ -213,17 +218,30 @@ bun run cli -- review-worker
 CLI는 외부 에이전트가 사용할 수 있는 데몬 클라이언트입니다. help는 데몬·설정·DB·자격증명 없이 동작합니다. 데몬 환경에 별도의 긴 무작위 `PARANG_CONTROL_TOKEN`을 설정해 machine API를 활성화한 뒤, CLI에는 해당 토큰과 데몬 URL만 전달하세요.
 
 ```bash
-bun run cli -- --help
-bun run cli -- repo update --help
+parang --help
+parang repo update --help
 export PARANG_CONTROL_URL=http://127.0.0.1:8787
 export PARANG_CONTROL_TOKEN='<데몬과 동일한 전용 토큰>'
-bun run cli -- repo add YOUR_ORG/YOUR_REPO --json
-bun run cli -- repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
-bun run cli -- review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
-bun run cli -- review list --repo YOUR_ORG/YOUR_REPO --json
-bun run cli -- review show '<job-id>' --json
-bun run cli -- runtime concurrency set 0 --json
+parang repo add YOUR_ORG/YOUR_REPO --json
+parang repo show YOUR_ORG/YOUR_REPO --json
+parang repo list --json
+parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
+parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci false --json
+parang repo update YOUR_ORG/YOUR_REPO --use-webhook true --json
+parang repo update YOUR_ORG/YOUR_REPO --use-webhook false --json
+parang repo update YOUR_ORG/YOUR_REPO --enabled false --json
+parang repo update YOUR_ORG/YOUR_REPO --enabled true --json
+parang review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --limit 20 --offset 0 --json
+parang review list --repo YOUR_ORG/YOUR_REPO --state RUNNING --limit 20 --offset 0 --json
+parang review list --repo YOUR_ORG/YOUR_REPO --state QUEUED --limit 20 --offset 0 --json
+parang review show '<job-id>' --json
+parang runtime concurrency get --json
+parang runtime concurrency set 3 --json
+parang runtime concurrency set 0 --json
 ```
+
+Concurrency is a durable simultaneous-PR limit (0..32); zero pauses starts and active reviews drain. `review status` is a read-only local observation, not a live GitHub access/head check. It never registers or requests a review. History is paginated independently of the current-head job; completed jobs do not prove publication. See `parang review status --help` for dispositions and limitations.
 
 CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해 동일한 데몬 제어를 사용합니다. 자동 접수에는 저장소 CI 정책이 계속 적용되며 CLI에 새로운 force/bypass 옵션은 없습니다. 접수 성공은 리뷰 완료가 아닙니다. 반환 outcome과 작업 상태를 확인하고, 연결 실패 후 변경 명령을 자동 재전송하지 마세요.
 
@@ -293,7 +311,7 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 ```bash
 bun run check   # Biome lint + TypeScript
 bun test        # 전체 테스트
-bun run cli -- config validate config/parang.example.toml
+parang config validate config/parang.example.toml
 ```
 
 CI는 PR의 실제 head SHA를 checkout해 검증합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.

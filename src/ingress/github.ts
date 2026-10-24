@@ -66,12 +66,16 @@ export function parseGitHubPullRequestUrl(url: string): {
   }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash)
     throw new TypeError("Pull request URL must not contain credentials, query, or fragment");
-  const parts = parsed.pathname.split("/").filter(Boolean);
+  const parts = parsed.pathname.replace(/\/$/, "").slice(1).split("/");
   const number = parts[3] === undefined ? undefined : Number(parts[3]);
   if (
     parts.length !== 4 ||
     parts[2] !== "pull" ||
     !number ||
+    number < 1 ||
+    !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(parts[0] ?? "") ||
+    !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(parts[1] ?? "") ||
+    parsed.port !== "" ||
     !Number.isSafeInteger(number) ||
     String(number) !== parts[3]
   )
@@ -95,7 +99,7 @@ export function manualGitHubReviewIntent(
     (candidate) =>
       candidate.enabled !== false &&
       candidate.externalId.toLowerCase() === externalId &&
-      (candidate.githubHost === undefined || candidate.githubHost === parsed.host),
+      (candidate.githubHost ?? "github.com").toLowerCase() === parsed.host.toLowerCase(),
   );
   if (!target) throw new TypeError("Pull request URL does not identify an enabled configured repository");
   const effectivePreset = presetId ?? target.reviewConfigId;

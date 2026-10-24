@@ -9,7 +9,7 @@ A self-hosted review service that watches GitHub pull requests, runs GJC, and tr
 **English** · [Korean](README.ko.md)
 
 [![CI](https://github.com/snowykr/parang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snowykr/parang/actions/workflows/ci.yml)
-[![Bun](https://img.shields.io/badge/Bun-1.3.14-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-1.4.2-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-5E6AD2?style=flat-square)](LICENSE)
 
@@ -52,8 +52,8 @@ flowchart LR
 
 | Process | Responsibilities | Command |
 | :--- | :--- | :--- |
-| **Control plane** | PR, CI, and publication observation; admission; dashboard; ingress; notifications | `bun run cli -- daemon` |
-| **Review worker** | Durable claims, GJC execution, heartbeats, and workspace cleanup | `bun run cli -- review-worker` |
+| **Control plane** | PR, CI, and publication observation; admission; dashboard; ingress; notifications | `parang daemon` |
+| **Review worker** | Durable claims, GJC execution, heartbeats, and workspace cleanup | `parang review-worker` |
 
 Both processes share the database and configuration. Run one control plane and one worker per database. A file lock rejects a second worker.
 
@@ -91,7 +91,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 ### Requirements
 
 - **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04.
-- **Bun 1.3.14** — the version pinned in CI.
+- **Bun 1.4.0 or newer** — required by the bundled review engine; CI pins 1.4.2.
 - **Git and GitHub CLI (`gh`)**
 - A **GitHub user token** that can access the target repositories and publish reviews
 - A **dedicated GJC state directory** with provider credentials and the selected model preset configured
@@ -104,7 +104,12 @@ The GJC executable is included as a project dependency. Follow the [GJC document
 git clone https://github.com/snowykr/parang.git
 cd parang
 bun install --frozen-lockfile --ignore-scripts
+bun run install:local --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+parang --help
 ```
+
+The user-prefix installer copies the complete runtime sources/assets and installs production dependencies under `<prefix>/lib/parang`; `<prefix>/bin/parang` is a real executable, not an alias or a link to this checkout. Keep Bun **1.4.0 or newer** on PATH (CI pins 1.4.2), matching the bundled GJC engine minimum. Commands work from any directory after installation; Node alone is insufficient. No registry publication, administrator access, services or global runtime configuration are involved. Existing installations are never overwritten: use a fresh prefix for an upgrade, switch your PATH, then remove only the old owned prefix. To uninstall the default installation, remove `$HOME/.local/bin/parang` and `$HOME/.local/lib/parang`. Developer-only source invocation remains `bun run cli -- <command>`.
 
 ### 2. Create the service configuration
 
@@ -120,7 +125,7 @@ repositories = []
 apiUrl = "https://api.github.com"
 TOML
 
-bun run cli -- config validate "$HOME/.config/parang/config.toml"
+parang config validate "$HOME/.config/parang/config.toml"
 ```
 
 This setup needs no chat or webhook secrets. Repositories added through the dashboard use polling by default. See the [example configuration](config/parang.example.toml) for advanced settings and file-based repository bootstrap. Add its Slack or Discord sections only when you intend to use those integrations.
@@ -170,7 +175,7 @@ Start the control plane first so it can prepare the database and serve the web i
 
 ```bash
 # Terminal A — observation and the web interface
-bun run cli -- daemon
+parang daemon
 ```
 
 Open **<http://127.0.0.1:8787/dashboard>** and sign in with `operator` and the dashboard password you set above. On a fresh instance, the board and repository list are empty. Both dashboard credentials must be nonempty to enable the dashboard.
@@ -179,7 +184,7 @@ After confirming that the dashboard loads, start the worker in a second terminal
 
 ```bash
 # Terminal B — model execution
-bun run cli -- review-worker
+parang review-worker
 ```
 
 The address above is local to the Parang host. For remote access, use an authenticated HTTPS reverse proxy or a deliberately restricted private-network setup; do not expose the administrative interface without protection. See [Operations](#operations).
@@ -213,17 +218,32 @@ The saved dashboard target survives restarts and overrides `maxConcurrentReviews
 The CLI is a daemon client suitable for external agents. Help works without a daemon, configuration, database, or credentials. Set a separate random `PARANG_CONTROL_TOKEN` in the daemon environment to enable the machine API, then give the CLI only that token and the daemon URL:
 
 ```bash
-bun run cli -- --help
-bun run cli -- repo update --help
+parang --help
+parang repo update --help
 export PARANG_CONTROL_URL=http://127.0.0.1:8787
 export PARANG_CONTROL_TOKEN='<same dedicated token as daemon>'
-bun run cli -- repo add YOUR_ORG/YOUR_REPO --json
-bun run cli -- repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
-bun run cli -- review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
-bun run cli -- review list --repo YOUR_ORG/YOUR_REPO --json
-bun run cli -- review show '<job-id>' --json
-bun run cli -- runtime concurrency set 0 --json
+parang repo add YOUR_ORG/YOUR_REPO --json
+parang repo show YOUR_ORG/YOUR_REPO --json
+parang repo list --json
+parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci true --json
+parang repo update YOUR_ORG/YOUR_REPO --require-passed-ci false --json
+parang repo update YOUR_ORG/YOUR_REPO --use-webhook true --json
+parang repo update YOUR_ORG/YOUR_REPO --use-webhook false --json
+parang repo update YOUR_ORG/YOUR_REPO --enabled false --json
+parang repo update YOUR_ORG/YOUR_REPO --enabled true --json
+parang review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --limit 20 --offset 0 --json
+parang review list --repo YOUR_ORG/YOUR_REPO --state RUNNING --limit 20 --offset 0 --json
+parang review list --repo YOUR_ORG/YOUR_REPO --state QUEUED --limit 20 --offset 0 --json
+parang review show '<job-id>' --json
+parang runtime concurrency get --json
+parang runtime concurrency set 3 --json
+parang runtime concurrency set 0 --json
 ```
+
+Concurrency is a durable simultaneous-PR limit from **0 through 32**, not a count of sub-agents inside each review. Zero pauses new starts; reducing it lets existing reviews drain without cancellation.
+
+`review status` reads only daemon-held evidence for a `github.com` PR URL (or an exact registered enterprise host/repository identity). It never registers, enqueues, fetches private PR details or checks GitHub access. `remoteAccess: not_checked` means a missing/private/inaccessible remote PR cannot be distinguished live. `never_seen` and `registration` distinguish an unknown PR from an unregistered repository; `registered_no_review` means an observed PR has no job. `stale_head` means only older-head jobs exist. `observedHead` includes its source and observation time, **not a guarantee of the current GitHub head**. `currentJob` is the newest request for that head, independent of history paging; `latestJob` may refer to an older head. `history.hasMore` supports bounded pagination. Native attempts and publication identity/state/target/verdict are exposed when recorded; a completed job alone is not proof of a published review, and raw errors/tokens are never returned. The PR link is canonical; a review-specific URL is not available in this local projection.
 
 The CLI and dashboard share the same daemon control operations, including the existing explicit manual-review admission behavior. Automatic review admission still uses the repository CI policy; CLI requests do not add a new force/bypass flag. Acceptance is not review completion. Read the returned outcome and query the job; do not automatically retry mutations after connection failure.
 
@@ -293,7 +313,7 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 ```bash
 bun run check   # Biome lint + TypeScript
 bun test        # Full test suite
-bun run cli -- config validate config/parang.example.toml
+parang config validate config/parang.example.toml
 ```
 
 CI checks out and validates the PR's actual head SHA. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.

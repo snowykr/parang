@@ -104,6 +104,8 @@ function fixture(
   };
   const dashboard = options.status ?? status();
   const reviews: ControlReviewReader = options.reviews ?? {
+    repository: () => null,
+    observedHead: () => null,
     list: (filter: ControlReviewFilter) =>
       dashboard.jobs
         .map((value) => reviewJobView(value, dashboard.cards))
@@ -202,6 +204,8 @@ test("manual review response excludes durable jobs whose output host differs fro
   const wrongHost = reviewJobView(job({ pullRequestUrl: "https://github.com.enterprise/acme/widget/pull/7" }), []);
   const { service } = fixture({
     reviews: {
+      repository: () => null,
+      observedHead: () => null,
       list: (filter) => {
         expect(filter).toEqual({ repositoryId: repository.id, pullRequestNumber: 7 });
         return [wrongHost];
@@ -231,6 +235,8 @@ test("review list forwards only public repository, state, and pagination filters
   const filters: ControlReviewFilter[] = [];
   const rows = [reviewJobView(job({ state: "COMPLETED" }), [])];
   const reviews: ControlReviewReader = {
+    repository: () => null,
+    observedHead: () => null,
     list: (filter) => {
       filters.push(filter);
       return rows;

@@ -167,6 +167,29 @@ const noOptions: readonly OptionDefinition[] = [];
 const controlCommands: readonly OperationalCommand[] = [
   {
     kind: "control",
+    path: ["review", "status"],
+    usage: "review status <url> [--limit <n>] [--offset <n>]",
+    summary: "Show the last locally observed PR head, disposition and review history without requesting a review.",
+    details: [
+      "Read-only daemon data: never fetches GitHub, registers repositories or admits reviews. Remote access and current remote head are not checked.",
+      "Distinguishes never_seen, registered_no_review, stale_head, active, queued, completed, failed and stopped.",
+      "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
+      "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
+    ],
+    operation: "review.status",
+    positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
+    options: [
+      option("limit", "Maximum history jobs (default 20)", integerValue(1, 500), "1..500"),
+      option("offset", "Skip history jobs (default 0)", nonnegativeIntegerValue, "nonnegative-int"),
+    ],
+    input: ({ positionals, options }) => ({
+      url: positionals[0] as string,
+      ...(options.limit === undefined ? {} : { limit: options.limit as number }),
+      ...(options.offset === undefined ? {} : { offset: options.offset as number }),
+    }),
+  },
+  {
+    kind: "control",
     path: ["status"],
     usage: "status",
     summary: "Show control-plane status.",

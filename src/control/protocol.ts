@@ -6,6 +6,7 @@ export const controlPath = "/control/v1";
 export const controlOperations = [
   "status",
   "review.request",
+  "review.status",
   "review.list",
   "review.show",
   "review.cancel",
@@ -37,17 +38,40 @@ export type ControlResponse =
 export interface ControlService {
   execute(operation: ControlOperation, input: Readonly<Record<string, unknown>>): Promise<unknown>;
 }
-export type ControlReviewJob = DashboardJob & { readonly cancellation: DashboardCancellationTarget | null };
+export type ControlReviewJob = DashboardJob & {
+  readonly cancellation: DashboardCancellationTarget | null;
+  readonly latestAttempt?: { readonly number: number; readonly state: string; readonly verdict: string | null };
+  readonly publication?: {
+    readonly id: string;
+    readonly state: string;
+    readonly target: string | null;
+    readonly verdict: string;
+  };
+};
 export interface ControlReviewFilter {
   readonly repositoryId?: string;
   readonly state?: JobState;
   readonly pullRequestNumber?: number;
+  readonly headSha?: string;
   readonly limit?: number;
   readonly offset?: number;
 }
 export interface ControlReviewReader {
+  repository(
+    host: string,
+    owner: string,
+    name: string,
+  ): { readonly id: string; readonly owner: string; readonly name: string } | null;
   list(filter: ControlReviewFilter): readonly ControlReviewJob[];
   get(jobId: string): ControlReviewJob | undefined;
+  observedHead(
+    repositoryId: string,
+    pullRequestNumber: number,
+  ): {
+    readonly sha: string;
+    readonly observedAt: string;
+    readonly source: string;
+  } | null;
 }
 export type RepositoryPolicyPatch = {
   readonly enabled?: boolean;

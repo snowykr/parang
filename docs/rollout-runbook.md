@@ -199,6 +199,27 @@ help work without production environment variables. Use `--json` for agents and
 read domain outcomes as well as exit codes. There are no automatic mutation
 retries, transport request-id deduplication, or wait/watch commands.
 
+For a user-local executable, run `bun run install:local --prefix "$HOME/.local"`
+from a dependency-installed checkout, then put `$HOME/.local/bin` and Bun on PATH.
+This copies runtime sources/assets and production dependencies; it does not deploy,
+restart services, publish a package or require privileged installation. Existing
+paths are refused; upgrades use a fresh prefix. Bun 1.4.0 or newer is required by
+the bundled GJC review engine; CI pins 1.4.2.
+Use `parang config validate <path>`, `parang daemon`, and `parang review-worker`
+outside the checkout; these remain local entrypoints. Operational commands use
+the existing authenticated daemon only. See the README for installed examples.
+
+`parang review list --state RUNNING` and `--state QUEUED` filter durable jobs before
+`--limit`/`--offset` pagination. `parang review status <PR URL>` is read-only local
+evidence: no GitHub access check, registration, request or remote-head refresh.
+Its observation timestamp/source and `local_observation_not_live` freshness must
+not be interpreted as a live remote head guarantee. History paging never changes
+the selected current-head job. A completed job is not proof of publication; inspect
+native attempt/publication evidence. Missing private and nonexistent PRs cannot be
+distinguished without a remote access check, which this operation never performs.
+`parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
+zero pauses starts, and lowering the limit drains existing reviews without aborts.
+
 TOML seeds missing repositories; durable policy edits survive restart. Provider
 and bundled review-policy identity are still reconciled against durable policies
 to revoke stale queued work. `repo remove` disables rather than deletes history;
