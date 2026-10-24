@@ -197,7 +197,7 @@ bun run cli -- review-worker
 
 ### 5. 브라우저에서 저장소 등록과 리뷰 관리
 
-1. **Repositories → Add repository**를 열고 정식 공개 GitHub 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 대시보드가 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출합니다. **Default branch**의 기본값은 `main`이며, 저장소의 기본 브랜치가 다르면 변경할 수 있습니다.
+1. **Settings → Add repository**를 열고 정식 공개 GitHub 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 대시보드가 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출합니다. **Default branch**의 기본값은 `main`이며, 저장소의 기본 브랜치가 다르면 변경할 수 있습니다.
 
    **Enable pull request reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
