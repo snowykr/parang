@@ -133,11 +133,35 @@ there is no insecure fallback. The private temporary socket is removed after dra
 and stores no content on disk. Neither acknowledgement nor a late valid result
 authorizes publication after failure.
 
-Installed SDK `session.subscribe` and task event-bus hooks supply fixed-size
-coordinator/child-role stage, tool, retry/wait, timing and terminal counters, plus
-the public session UUID. These are observation times, not provider compute times or
-proof of unique children/full drain. Concurrent critics share a role aggregate;
-the last observed role stage can overlap other children. Unavailable or invalid
+Installed SDK `session.subscribe` and task event-bus hooks supply fixed-size,
+saturating coordinator/child-role stage, tool, retry/wait, timing and terminal
+counters, plus the public session UUID. Streaming traffic never exhausts lifecycle
+or terminal observation admission. Counters saturate at `Number.MAX_SAFE_INTEGER`;
+a saturated value is a lower bound, not an exact count. These are observation
+times, not provider compute times or proof of full process drain. Concurrent critics
+share a role aggregate; the last observed role stage can overlap other children.
+Role aggregates alone cannot establish individual child completion or timing.
+
+Execution diagnostic schema v2 also retains at most 64 child lifecycle runs:
+SHA-256 of a nonempty, well-formed SDK ID of at most 512 UTF-16 code units, closed role/status,
+and host-monotonic start/end observation times. Raw IDs, assignments, task text,
+producer timestamps and event contents are not retained. Completed runs are never
+evicted; a resumed identity gets a new interval and overlapping identities remain
+separate. The roster is lifecycle-hook evidence only, not progress/message-end
+inference, provider compute time, yield validation or drain authority. Hashes are
+correlation identifiers, not encryption for guessable input.
+
+New starts beyond capacity and invalid identities increment `childLifecycle.omittedEvents`;
+their ends without retained starts, duplicate starts/ends, changed roles and invalid
+lifecycle statuses increment `unmatchedEvents`. Already admitted runs can still end
+at capacity. Never claim full reconciliation unless both counters are zero, every
+retained start has a terminal end, and per-role starts/ends independently match the
+aggregate lifecycle counts. A nonzero counter or open interval is an explicit
+limitation, not an inferred completion. No counter or roster authorizes acceptance.
+SDK-originated writes, including lifecycle/terminal bursts, are limited to one per
+second; host stage, abort and finish checkpoints persist immediately. An abrupt
+death may therefore lose the latest uncheckpointed second of observations.
+Unavailable or invalid
 checkpoints are explicit limitations, never approval evidence. A hard kill can leave
 only the last fsynced checkpoint. The host retains final evidence before checkout
 cleanup; checkpoint persistence failures refuse that cleanup pass. The pre-materialization
@@ -155,7 +179,9 @@ Unrecoverable ownership/storage failures preserve the checkout for repair; histo
 checkouts without diagnostic admission keep their existing custody contract.
 
 Each SDK checkpoint is at most 32 KiB, each host artifact at most 128 KiB. Collection
-has a 100,000-event counter ceiling with omitted counts, not an unbounded event log.
+retains fixed-size counters and the bounded lifecycle roster, never an event log.
+The strict parser accepts only schema v2; historical v1 checkpoints are not current
+lifecycle evidence and are not silently converted or treated as complete.
 At most 128 recognized files are admitted (including checkpoint/atomic-write space);
 oldest finalized files are count-evicted, not live checkpoints. Recognized artifacts
 expire after seven days; pruning runs on admission and the worker's hourly stale

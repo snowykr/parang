@@ -1,5 +1,6 @@
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
+import { sha256Hex } from "../contracts/canonical.js";
 
 const ROLES = ["coordinator", "critic", "executor", "planner", "architect", "researcher", "other"] as const;
 const STAGES = [
@@ -38,9 +39,10 @@ const EVENTS = [
   "other",
 ] as const;
 const OUTCOMES = ["running", "completed", "error", "aborted"] as const;
-export const REVIEW_DIAGNOSTIC_EVENT_LIMIT = 100_000;
+export const REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT = 64;
 const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 const MAX_MS = 365 * 24 * 60 * 60 * 1_000;
+const CHILD_STATUSES = ["running", "completed", "failed", "aborted", "paused"] as const;
 type Role = (typeof ROLES)[number];
 type Stage = (typeof STAGES)[number];
 type Status = (typeof STATUSES)[number];
@@ -69,12 +71,21 @@ export interface ReviewDiagnosticAggregate {
   assistantStops: { stop: number; length: number; toolUse: number; error: number; aborted: number; other: number };
 }
 
-/** SDK observations, not proof of provider computation, unique children, or complete child drain.
+export interface ReviewDiagnosticChildRun {
+  idDigest: string;
+  role: Role;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  status: (typeof CHILD_STATUSES)[number];
+}
+
+/** SDK observations, not proof of provider computation or complete child drain.
  * Child aggregates describe the latest observation for a role; concurrent children can overlap.
+ * Child runs pair lifecycle starts/ends only; overflow/unmatched events prevent full reconciliation.
  * Relative times are host monotonic observations, never producer-supplied timestamps.
  */
 export interface ReviewExecutionDiagnostics {
-  schema: "parang.review-execution-diagnostics.v1";
+  schema: "parang.review-execution-diagnostics.v2";
   sessionId: string | null;
   outcome: Outcome;
   stage: Stage;
@@ -82,15 +93,23 @@ export interface ReviewExecutionDiagnostics {
   abortRequested: boolean;
   terminalAssistantAccepted: boolean;
   observedEvents: number;
-  omittedEvents: number;
-  eventLimit: number;
+  counterLimit: number;
   eventNames: typeof EVENTS;
   stageNames: typeof STAGES;
   aggregates: ReviewDiagnosticAggregate[];
+  childLifecycle: {
+    runLimit: number;
+    omittedEvents: number;
+    unmatchedEvents: number;
+    runs: ReviewDiagnosticChildRun[];
+  };
 }
 
 function increment(value: number): number {
   return Math.min(MAX_NUMBER, value + 1);
+}
+function sumCounters(values: number[]): number {
+  return values.reduce((sum, value) => Math.min(MAX_NUMBER, sum + value), 0);
 }
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -118,13 +137,13 @@ function aggregate(role: Role): ReviewDiagnosticAggregate {
   };
 }
 
-/** Retains fixed-size counters only. No event, message, tool argument, ID, or output is retained. */
+/** Fixed counters and a bounded lifecycle roster. No raw ID, event, message, tool argument or output is retained. */
 export class ReviewDiagnosticsObserver {
   private readonly startedAt: number;
   private lastCheckpointAt = -1_000;
   private dirty = true;
   private readonly data: ReviewExecutionDiagnostics = {
-    schema: "parang.review-execution-diagnostics.v1",
+    schema: "parang.review-execution-diagnostics.v2",
     sessionId: null,
     outcome: "running",
     stage: "startup",
@@ -132,11 +151,16 @@ export class ReviewDiagnosticsObserver {
     abortRequested: false,
     terminalAssistantAccepted: false,
     observedEvents: 0,
-    omittedEvents: 0,
-    eventLimit: REVIEW_DIAGNOSTIC_EVENT_LIMIT,
+    counterLimit: MAX_NUMBER,
     eventNames: EVENTS,
     stageNames: STAGES,
     aggregates: ROLES.map(aggregate),
+    childLifecycle: {
+      runLimit: REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT,
+      omittedEvents: 0,
+      unmatchedEvents: 0,
+      runs: [],
+    },
   };
 
   constructor(
@@ -204,22 +228,17 @@ export class ReviewDiagnosticsObserver {
     return allowed(value, ROLES.slice(1), "other");
   }
 
-  private observe(role: Role, name: (typeof EVENTS)[number]): ReviewDiagnosticAggregate | undefined {
+  private observe(role: Role, name: (typeof EVENTS)[number]): ReviewDiagnosticAggregate {
     this.dirty = true;
-    if (this.data.observedEvents >= REVIEW_DIAGNOSTIC_EVENT_LIMIT) {
-      this.data.omittedEvents = increment(this.data.omittedEvents);
-      this.checkpoint();
-      return undefined;
-    }
-    this.data.observedEvents += 1;
+    this.data.observedEvents = increment(this.data.observedEvents);
     const target = this.data.aggregates[ROLES.indexOf(role)]!;
     const at = this.elapsed();
     if (target.observations === 0 && role !== "coordinator") target.stageStartedAtMs = at;
-    target.observations += 1;
+    target.observations = increment(target.observations);
     target.firstObservedAtMs ??= at;
     target.lastObservedAtMs = at;
     const index = EVENTS.indexOf(name);
-    target.events[index] = target.events[index]! + 1;
+    target.events[index] = increment(target.events[index]!);
     return target;
   }
 
@@ -228,9 +247,7 @@ export class ReviewDiagnosticsObserver {
     if (!event) return;
     const name = allowed(event.type, EVENTS, "other");
     const target = this.observe(role, name);
-    if (!target) return;
     let stage: Stage | undefined;
-    let urgent = false;
     switch (name) {
       case "agent_start":
         target.status = "running";
@@ -244,14 +261,14 @@ export class ReviewDiagnosticsObserver {
         break;
       case "tool_execution_start": {
         const tool = target.tools[TOOLS.indexOf(allowed(event.toolName, TOOLS, "other"))]!;
-        tool.started += 1;
+        tool.started = increment(tool.started);
         stage = tool.name === "task" || tool.name === "subagent" ? "delegation" : "tool";
         break;
       }
       case "tool_execution_end": {
         const tool = target.tools[TOOLS.indexOf(allowed(event.toolName, TOOLS, "other"))]!;
-        tool.ended += 1;
-        if (event.isError === true) tool.errors += 1;
+        tool.ended = increment(tool.ended);
+        if (event.isError === true) tool.errors = increment(tool.errors);
         stage = "turn";
         break;
       }
@@ -275,19 +292,17 @@ export class ReviewDiagnosticsObserver {
             ["stop", "length", "toolUse", "error", "aborted", "other"] as const,
             "other",
           );
-          target.assistantStops[reason] += 1;
+          target.assistantStops[reason] = increment(target.assistantStops[reason]);
           if (reason === "error" || reason === "aborted") {
             target.status = reason === "error" ? "failed" : "aborted";
-            urgent = true;
           }
         }
         break;
       }
       case "agent_failed":
-        target.terminal.failed += 1;
+        target.terminal.failed = increment(target.terminal.failed);
         target.status = "failed";
         stage = "terminal";
-        urgent = true;
         break;
       case "agent_end": {
         const reason = allowed(
@@ -295,33 +310,65 @@ export class ReviewDiagnosticsObserver {
           ["completed", "cancelled", "paused", "maintenance", "unspecified"] as const,
           "unspecified",
         );
-        target.terminal[reason] += 1;
+        target.terminal[reason] = increment(target.terminal[reason]);
         if (reason === "cancelled") target.status = "aborted";
         else if (reason === "paused") target.status = "paused";
         else if (reason === "completed" && target.status !== "failed") target.status = "completed";
         stage = "terminal";
-        urgent = true;
         break;
       }
     }
     if (stage) this.transition(target, stage);
-    // Stream/tool traffic is debounced; low-frequency wait and terminal transitions are durable immediately.
-    this.checkpoint(
-      urgent || name === "auto_retry_start" || name === "auto_compaction_start" || name === "agent_start",
-    );
+    // All SDK traffic is debounced, including terminal floods. Host finish/abort/stage force durability.
+    this.checkpoint();
+  }
+
+  private observeChildLifecycle(role: Role, id: unknown, status: (typeof CHILD_STATUSES)[number]): void {
+    const lifecycle = this.data.childLifecycle;
+    // Bound hashing work and never retain arbitrary SDK identity text.
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      id.length > 512 ||
+      Buffer.from(id, "utf8").toString("utf8") !== id
+    ) {
+      lifecycle.omittedEvents = increment(lifecycle.omittedEvents);
+      return;
+    }
+    const digest = sha256Hex(id);
+    const active = lifecycle.runs.find((run) => run.idDigest === digest && run.endedAtMs === null);
+    if (status === "running") {
+      if (active || lifecycle.runs.some((run) => run.idDigest === digest && run.role !== role)) {
+        lifecycle.unmatchedEvents = increment(lifecycle.unmatchedEvents);
+      } else if (lifecycle.runs.length === REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT) {
+        lifecycle.omittedEvents = increment(lifecycle.omittedEvents);
+      } else {
+        lifecycle.runs.push({ idDigest: digest, role, startedAtMs: this.elapsed(), endedAtMs: null, status });
+      }
+    } else if (active && active.role === role) {
+      active.endedAtMs = this.elapsed();
+      active.status = status;
+    } else {
+      // Includes ends for overflowed starts. No fabricated start time or silently paired duplicate.
+      lifecycle.unmatchedEvents = increment(lifecycle.unmatchedEvents);
+    }
   }
 
   observeLifecycle(value: unknown): void {
     const payload = record(value) as Partial<SubagentLifecyclePayload> | undefined;
     if (!payload) return;
     const target = this.observe(this.childRole(payload.agent), "lifecycle");
-    if (!target) return;
     const status = allowed(payload.status, ["started", "completed", "failed", "aborted", "paused"] as const, "started");
-    if (!["started", "completed", "failed", "aborted", "paused"].includes(payload.status as string)) return;
-    target.lifecycle[status] += 1;
+    if (!["started", "completed", "failed", "aborted", "paused"].includes(payload.status as string)) {
+      this.data.childLifecycle.unmatchedEvents = increment(this.data.childLifecycle.unmatchedEvents);
+      this.checkpoint();
+      return;
+    }
+    target.lifecycle[status] = increment(target.lifecycle[status]);
     target.status = status === "started" ? "running" : status;
+    this.observeChildLifecycle(target.role, payload.id, status === "started" ? "running" : status);
     this.transition(target, status === "started" ? "turn" : "terminal");
-    this.checkpoint(true);
+    this.checkpoint();
   }
 
   observeProgress(value: unknown): void {
@@ -329,7 +376,6 @@ export class ReviewDiagnosticsObserver {
     const progress = record(payload?.progress);
     if (!payload || !progress) return;
     const target = this.observe(this.childRole(payload.agent), "progress");
-    if (!target) return;
     target.status = allowed(progress.status, STATUSES, "unknown");
     if (record(progress.retryState)) this.transition(target, "retry_wait");
     else if (typeof progress.currentTool === "string") {
@@ -385,7 +431,7 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
   }
   function counters(input: unknown, keys: readonly string[]): void {
     const values = object(input, keys);
-    for (const key of keys) number(values[key], REVIEW_DIAGNOSTIC_EVENT_LIMIT);
+    for (const key of keys) number(values[key]);
   }
   const root = object(value, [
     "schema",
@@ -396,13 +442,13 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     "abortRequested",
     "terminalAssistantAccepted",
     "observedEvents",
-    "omittedEvents",
-    "eventLimit",
+    "counterLimit",
     "eventNames",
     "stageNames",
     "aggregates",
+    "childLifecycle",
   ]);
-  if (root.schema !== "parang.review-execution-diagnostics.v1") invalid();
+  if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();
   if (
     root.sessionId !== null &&
     (typeof root.sessionId !== "string" ||
@@ -413,10 +459,9 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
   enumeration(root.stage, STAGES);
   number(root.elapsedMs, MAX_MS);
   if (typeof root.abortRequested !== "boolean" || typeof root.terminalAssistantAccepted !== "boolean") invalid();
-  number(root.observedEvents, REVIEW_DIAGNOSTIC_EVENT_LIMIT);
-  number(root.omittedEvents);
+  number(root.observedEvents);
   if (
-    root.eventLimit !== REVIEW_DIAGNOSTIC_EVENT_LIMIT ||
+    root.counterLimit !== MAX_NUMBER ||
     !Array.isArray(root.eventNames) ||
     root.eventNames.length !== EVENTS.length ||
     EVENTS.some((name, index) => (root.eventNames as unknown[])[index] !== name)
@@ -447,8 +492,8 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
       "assistantStops",
     ]);
     if (item.role !== ROLES[i]) invalid();
-    number(item.observations, REVIEW_DIAGNOSTIC_EVENT_LIMIT);
-    observations += item.observations as number;
+    number(item.observations);
+    observations = sumCounters([observations, item.observations as number]);
     enumeration(item.stage, STAGES);
     enumeration(item.status, STATUSES);
     number(item.stageStartedAtMs, root.elapsedMs as number);
@@ -457,19 +502,20 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     for (const key of ["firstObservedAtMs", "lastObservedAtMs"])
       if (item[key] !== null) number(item[key], root.elapsedMs as number);
     if ((item.observations === 0) !== (item.firstObservedAtMs === null && item.lastObservedAtMs === null)) invalid();
+    if ((item.firstObservedAtMs === null) !== (item.lastObservedAtMs === null)) invalid();
     if (
       item.firstObservedAtMs !== null &&
       (item.lastObservedAtMs === null || (item.firstObservedAtMs as number) > (item.lastObservedAtMs as number))
     )
       invalid();
     if (!Array.isArray(item.events) || item.events.length !== EVENTS.length) invalid();
-    for (const count of item.events as unknown[]) number(count, REVIEW_DIAGNOSTIC_EVENT_LIMIT);
-    if ((item.events as number[]).reduce((sum, count) => sum + count, 0) !== item.observations) invalid();
+    for (const count of item.events as unknown[]) number(count);
+    if (sumCounters(item.events as number[]) !== item.observations) invalid();
     if (!Array.isArray(item.tools) || item.tools.length !== TOOLS.length) invalid();
     for (let t = 0; t < TOOLS.length; t += 1) {
       const tool = object((item.tools as unknown[])[t], ["name", "started", "ended", "errors"]);
       if (tool.name !== TOOLS[t]) invalid();
-      for (const key of ["started", "ended", "errors"]) number(tool[key], REVIEW_DIAGNOSTIC_EVENT_LIMIT);
+      for (const key of ["started", "ended", "errors"]) number(tool[key]);
       if ((tool.errors as number) > (tool.ended as number)) invalid();
     }
     counters(item.lifecycle, ["started", "completed", "failed", "aborted", "paused"]);
@@ -477,6 +523,44 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     counters(item.assistantStops, ["stop", "length", "toolUse", "error", "aborted", "other"]);
   }
   if (observations !== root.observedEvents) invalid();
+  const children = object(root.childLifecycle, ["runLimit", "omittedEvents", "unmatchedEvents", "runs"]);
+  if (children.runLimit !== REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT) invalid();
+  number(children.omittedEvents);
+  number(children.unmatchedEvents);
+  if (!Array.isArray(children.runs) || children.runs.length > REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT) invalid();
+  const previous = new Map<string, Record<string, unknown>>();
+  const counts = ROLES.map(() => ({ started: 0, completed: 0, failed: 0, aborted: 0, paused: 0 }));
+  for (const value of children.runs as unknown[]) {
+    const run = object(value, ["idDigest", "role", "startedAtMs", "endedAtMs", "status"]);
+    if (typeof run.idDigest !== "string" || !/^[0-9a-f]{64}$/.test(run.idDigest)) invalid();
+    enumeration(run.role, ROLES.slice(1));
+    enumeration(run.status, CHILD_STATUSES);
+    number(run.startedAtMs, root.elapsedMs as number);
+    if (run.endedAtMs !== null) {
+      number(run.endedAtMs, root.elapsedMs as number);
+      if ((run.endedAtMs as number) < (run.startedAtMs as number)) invalid();
+    }
+    if ((run.status === "running") !== (run.endedAtMs === null)) invalid();
+    const prior = previous.get(run.idDigest as string);
+    if (
+      prior &&
+      (prior.role !== run.role || prior.endedAtMs === null || (prior.endedAtMs as number) > (run.startedAtMs as number))
+    )
+      invalid();
+    previous.set(run.idDigest as string, run);
+    const count = counts[ROLES.indexOf(run.role as Role)]!;
+    count.started += 1;
+    if (run.status !== "running") count[run.status as Exclude<(typeof CHILD_STATUSES)[number], "running">] += 1;
+  }
+  for (let i = 1; i < ROLES.length; i += 1) {
+    const aggregate = (root.aggregates as ReviewDiagnosticAggregate[])[i]!;
+    const count = counts[i]!;
+    for (const key of ["started", "completed", "failed", "aborted", "paused"] as const) {
+      if (count[key] > aggregate.lifecycle[key]) invalid();
+      if (children.omittedEvents === 0 && children.unmatchedEvents === 0 && count[key] !== aggregate.lifecycle[key])
+        invalid();
+    }
+  }
   if (root.terminalAssistantAccepted === true && root.outcome !== "completed") invalid();
   const json = JSON.stringify(value);
   if (Buffer.byteLength(json) > 32_768) invalid();

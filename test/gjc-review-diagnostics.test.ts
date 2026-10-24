@@ -7,7 +7,7 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import {
   parseReviewExecutionDiagnostics,
-  REVIEW_DIAGNOSTIC_EVENT_LIMIT,
+  REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT,
   ReviewDiagnosticsObserver,
   type ReviewExecutionDiagnostics,
 } from "../src/runtime/gjc-review-diagnostics.js";
@@ -156,9 +156,9 @@ test("real SDK event types retain only closed metadata across coordinator and ch
   expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(32_768);
 });
 
-test("bounded aggregate memory, event cap and omission count survive hostile high-cardinality child traffic", () => {
+test("fixed aggregate memory keeps counting after hostile high-cardinality child traffic", () => {
   const { observer, saved, writes } = fixture();
-  for (let index = 0; index < REVIEW_DIAGNOSTIC_EVENT_LIMIT + 17; index += 1) {
+  for (let index = 0; index < 100_017; index += 1) {
     observer.observeChildEvent({
       agent: `${secret}-${index}`,
       index,
@@ -167,15 +167,263 @@ test("bounded aggregate memory, event cap and omission count survive hostile hig
   }
   observer.finish("error");
   const snapshot = parseReviewExecutionDiagnostics(saved());
-  expect(snapshot.observedEvents).toBe(REVIEW_DIAGNOSTIC_EVENT_LIMIT);
-  expect(snapshot.omittedEvents).toBe(17);
+  expect(snapshot.observedEvents).toBe(100_017);
+  expect(snapshot.childLifecycle.runs).toHaveLength(0);
   expect(snapshot.aggregates).toHaveLength(7);
   expect(writes()).toBe(2);
   expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThanOrEqual(32_768);
   expect(JSON.stringify(snapshot)).not.toContain(secret);
 });
 
-test("stream updates debounce but terminal and abort checkpoints persist immediately", () => {
+test("mixed streaming flood preserves overlapping initial critics, followups, resumes and terminal timing", () => {
+  const { observer, advance, saved, writes } = fixture();
+  const lifecycle = (id: string, status: string) => observer.observeLifecycle({ id, agent: "critic", status });
+  observer.stage("prompt");
+  for (let i = 1; i <= 5; i += 1) {
+    advance(10);
+    lifecycle(`namespace.0-A${i}`, "started");
+  }
+  for (let i = 0; i < 120_003; i += 1) {
+    if (i % 10_000 === 0) advance(1_000);
+    if (i % 3 === 0)
+      observer.observeSession({
+        type: "tool_execution_update",
+        toolName: "task",
+        toolCallId: secret,
+        args: secret,
+        partialResult: secret,
+      });
+    else if (i % 3 === 1)
+      observer.observeChildEvent({
+        agent: "critic",
+        event: { type: "message_update", message: secret, assistantMessageEvent: { delta: secret } },
+      });
+    else
+      observer.observeProgress({ agent: "critic", progress: { status: "running", currentTool: "read", task: secret } });
+  }
+  lifecycle("namespace.0-A1", "completed");
+  advance(20);
+  lifecycle("namespace.0-A2", "failed");
+  lifecycle("namespace.0-A3", "aborted");
+  lifecycle("namespace.0-A4", "paused");
+  lifecycle("namespace.1-followup", "started");
+  advance(30);
+  lifecycle("namespace.0-A4", "started");
+  lifecycle("namespace.0-A5", "completed");
+  advance(40);
+  lifecycle("namespace.1-followup", "completed");
+  lifecycle("namespace.0-A4", "completed");
+  observer.observeSession({ type: "agent_end", messages: [], stopReason: "completed" });
+  observer.finish("completed", true);
+  const snapshot = parseReviewExecutionDiagnostics(JSON.parse(JSON.stringify(saved())));
+  expect(snapshot.observedEvents).toBe(120_018);
+  expect(snapshot.aggregates[1]!.lifecycle).toEqual({ started: 7, completed: 4, failed: 1, aborted: 1, paused: 1 });
+  expect(snapshot.childLifecycle.omittedEvents).toBe(0);
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(0);
+  expect(
+    snapshot.childLifecycle.runs.map(({ startedAtMs, endedAtMs, status }) => [startedAtMs, endedAtMs, status]),
+  ).toEqual([
+    [10, 13_050, "completed"],
+    [20, 13_070, "failed"],
+    [30, 13_070, "aborted"],
+    [40, 13_070, "paused"],
+    [50, 13_100, "completed"],
+    [13_070, 13_140, "completed"],
+    [13_100, 13_140, "completed"],
+  ]);
+  expect(snapshot.childLifecycle.runs[3]!.idDigest).toBe(snapshot.childLifecycle.runs[6]!.idDigest);
+  expect(snapshot.aggregates[0]!.terminal.completed).toBe(1);
+  expect(snapshot.aggregates[0]!.stageDurationsMs[snapshot.stageNames.indexOf("prompt")]).toBe(13_140);
+  expect(snapshot.elapsedMs).toBe(13_140);
+  expect(writes()).toBe(15);
+  expect(JSON.stringify(snapshot)).not.toContain(secret);
+  expect(JSON.stringify(snapshot)).not.toContain("namespace");
+});
+
+test.each([
+  "completed",
+  "failed",
+  "aborted",
+] as const)("late %s lifecycle and coordinator outcome survive 100000 updates", (status) => {
+  const { observer, advance, saved } = fixture();
+  observer.observeLifecycle({ id: "child", agent: "critic", status: "started" });
+  for (let i = 0; i < 100_001; i += 1)
+    observer.observeChildEvent({ agent: "critic", event: { type: "tool_execution_update", partialResult: secret } });
+  advance(5_000);
+  observer.observeLifecycle({ id: "child", agent: "critic", status });
+  if (status === "failed")
+    observer.observeSession({ type: "agent_failed", error: secret } as unknown as AgentSessionEvent);
+  else
+    observer.observeSession({
+      type: "agent_end",
+      messages: [],
+      stopReason: status === "aborted" ? "cancelled" : "completed",
+    });
+  if (status === "aborted") observer.abort();
+  observer.finish(status === "failed" ? "error" : status, status === "completed");
+  const snapshot = parseReviewExecutionDiagnostics(saved());
+  expect(snapshot.observedEvents).toBe(100_004);
+  expect(snapshot.aggregates[0]!.status).toBe(status);
+  expect(snapshot.aggregates[1]!.lifecycle[status]).toBe(1);
+  expect(snapshot.childLifecycle.runs[0]).toMatchObject({ startedAtMs: 0, endedAtMs: 5_000, status });
+  expect(snapshot.childLifecycle.omittedEvents).toBe(0);
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(0);
+});
+
+test("bounded lifecycle roster preserves admitted completions at capacity and exposes overflow and unpaired events", () => {
+  const { observer, advance } = fixture();
+  for (let i = 0; i < REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT + 9; i += 1)
+    observer.observeLifecycle({ id: `child-${i}`, agent: "critic", status: "started" });
+  advance(123);
+  for (let i = 0; i < REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT + 9; i += 1)
+    observer.observeLifecycle({ id: `child-${i}`, agent: "critic", status: "completed" });
+  observer.observeLifecycle({ id: secret.repeat(100), agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "", agent: "critic", status: "failed" });
+  observer.observeLifecycle({ id: "bad-status", agent: "critic", status: secret });
+  const snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.childLifecycle.runs).toHaveLength(REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT);
+  expect(snapshot.childLifecycle.runs.every((run) => run.status === "completed" && run.endedAtMs === 123)).toBeTrue();
+  expect(snapshot.childLifecycle.omittedEvents).toBe(11);
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(10);
+  expect(snapshot.aggregates[1]!.lifecycle.completed).toBe(REVIEW_DIAGNOSTIC_CHILD_RUN_LIMIT + 9);
+  expect(JSON.stringify(snapshot)).not.toContain(secret);
+});
+
+test("duplicate starts, role mismatch and ends without starts cannot invent a child interval", () => {
+  const { observer } = fixture();
+  observer.observeLifecycle({ id: "child", agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "child", agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "child", agent: "executor", status: "completed" });
+  observer.observeLifecycle({ id: "missing", agent: "critic", status: "completed" });
+  let snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(3);
+  expect(snapshot.childLifecycle.runs[0]!.endedAtMs).toBeNull();
+  observer.observeLifecycle({ id: "child", agent: "critic", status: "completed" });
+  observer.observeLifecycle({ id: "child", agent: "executor", status: "started" });
+  snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(4);
+  expect(snapshot.childLifecycle.runs).toHaveLength(1);
+});
+
+test("malformed UTF-16 identities cannot alias each other or valid Unicode identities", () => {
+  const { observer } = fixture();
+  observer.observeLifecycle({ id: "\ud800", agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "\ud801", agent: "critic", status: "completed" });
+  observer.observeLifecycle({ id: "\ufffd", agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "\udc00", agent: "critic", status: "completed" });
+  observer.observeLifecycle({ id: "child-𝄞", agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "child-𝄞", agent: "critic", status: "completed" });
+  const snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.childLifecycle.omittedEvents).toBe(3);
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(0);
+  expect(snapshot.childLifecycle.runs).toHaveLength(2);
+  expect(snapshot.childLifecycle.runs[0]!.endedAtMs).toBeNull();
+  expect(snapshot.childLifecycle.runs[1]!.status).toBe("completed");
+});
+
+test("even terminal/lifecycle floods impose one SDK checkpoint per second, not one write per event", () => {
+  const { observer, advance, saved, writes } = fixture();
+  for (let i = 0; i < 100_002; i += 1) {
+    const id = `child-${Math.floor(i / 2)}`;
+    observer.observeLifecycle({ id, agent: "critic", status: i % 2 === 0 ? "started" : "completed" });
+    observer.observeChildEvent({ agent: "critic", event: { type: i % 2 === 0 ? "agent_start" : "agent_end" } });
+    observer.observeSession({ type: "agent_end", messages: [], stopReason: "completed" });
+  }
+  expect(writes()).toBe(1);
+  advance(999);
+  observer.checkpoint();
+  expect(writes()).toBe(1);
+  advance(1);
+  observer.checkpoint();
+  expect(writes()).toBe(2);
+  observer.finish("completed", true);
+  expect(writes()).toBe(3);
+  const snapshot = parseReviewExecutionDiagnostics(saved());
+  expect(snapshot.observedEvents).toBe(300_006);
+  expect(snapshot.childLifecycle.runs).toHaveLength(64);
+  expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThanOrEqual(32_768);
+});
+
+test("strict child parser rejects private strings, oversized rosters, impossible intervals and conflicting identities", () => {
+  const { observer, advance } = fixture();
+  observer.observeLifecycle({ id: "child", agent: "critic", status: "started" });
+  advance(20);
+  observer.observeLifecycle({ id: "child", agent: "critic", status: "completed" });
+  const mutations: Array<(value: ReviewExecutionDiagnostics) => void> = [
+    (value) => {
+      value.childLifecycle.runs[0]!.idDigest = secret;
+    },
+    (value) => {
+      value.childLifecycle.runLimit = 65;
+    },
+    (value) => {
+      value.childLifecycle.unmatchedEvents = -1;
+    },
+    (value) => {
+      value.childLifecycle.runs = Array(65).fill(value.childLifecycle.runs[0]);
+    },
+    (value) => {
+      value.childLifecycle.runs[0]!.startedAtMs = 21;
+    },
+    (value) => {
+      value.childLifecycle.runs[0]!.endedAtMs = null;
+    },
+    (value) => {
+      value.childLifecycle.runs[0]!.status = "running";
+    },
+    (value) => {
+      value.childLifecycle.runs[0]!.role = "coordinator";
+    },
+    (value) => {
+      value.childLifecycle.runs.push({ ...value.childLifecycle.runs[0]! });
+    },
+    (value) => {
+      value.childLifecycle.runs = [];
+    },
+  ];
+  for (const mutate of mutations) {
+    const snapshot = observer.snapshot();
+    mutate(snapshot);
+    expect(() => parseReviewExecutionDiagnostics(snapshot)).toThrow("Invalid review execution diagnostics");
+  }
+});
+
+test("counter saturation preserves transitions and the maximum representable checkpoint stays within its byte budget", () => {
+  const { observer, advance } = fixture();
+  for (let i = 0; i < 64; i += 1) {
+    observer.observeLifecycle({ id: `child-${i}`, agent: "critic", status: "started" });
+    observer.observeLifecycle({ id: `child-${i}`, agent: "critic", status: "completed" });
+  }
+  advance(365 * 24 * 60 * 60 * 1_000);
+  const data = (observer as unknown as { data: ReviewExecutionDiagnostics }).data;
+  const max = Number.MAX_SAFE_INTEGER;
+  data.observedEvents = max;
+  data.childLifecycle.omittedEvents = max;
+  data.childLifecycle.unmatchedEvents = max;
+  for (const target of data.aggregates) {
+    target.observations = max;
+    target.events.fill(max);
+    target.firstObservedAtMs = 0;
+    target.lastObservedAtMs = 0;
+    target.stageDurationsMs.fill(365 * 24 * 60 * 60 * 1_000);
+    for (const counters of [target.lifecycle, target.terminal, target.assistantStops])
+      for (const key of Object.keys(counters)) (counters as Record<string, number>)[key] = max;
+    for (const tool of target.tools) tool.started = tool.ended = tool.errors = max;
+  }
+  observer.observeSession({ type: "agent_end", messages: [], stopReason: "completed" });
+  observer.observeLifecycle({ id: "overflow", agent: "critic", status: "started" });
+  observer.observeLifecycle({ id: "overflow", agent: "critic", status: "failed" });
+  const snapshot = parseReviewExecutionDiagnostics(observer.snapshot());
+  expect(snapshot.observedEvents).toBe(max);
+  expect(snapshot.aggregates[0]!.terminal.completed).toBe(max);
+  expect(snapshot.aggregates[1]!.lifecycle.failed).toBe(max);
+  expect(snapshot.aggregates[1]!.status).toBe("failed");
+  expect(snapshot.childLifecycle.omittedEvents).toBe(max);
+  expect(snapshot.childLifecycle.unmatchedEvents).toBe(max);
+  expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThanOrEqual(32_768);
+});
+
+test("SDK stream and terminal events debounce but host abort and finish persist immediately", () => {
   const { observer, advance, saved, writes } = fixture();
   observer.stage("prompt");
   for (let i = 0; i < 200; i += 1) {
@@ -192,9 +440,11 @@ test("stream updates debounce but terminal and abort checkpoints persist immedia
   observer.checkpoint();
   expect(writes()).toBe(2);
   observer.observeSession({ type: "agent_end", messages: [], stopReason: "cancelled" });
-  expect(writes()).toBe(3);
+  expect(writes()).toBe(2);
   observer.abort();
+  expect(writes()).toBe(3);
   observer.finish("aborted");
+  expect(writes()).toBe(4);
   const snapshot = parseReviewExecutionDiagnostics(saved());
   expect(snapshot.outcome).toBe("aborted");
   expect(snapshot.abortRequested).toBeTrue();
@@ -246,13 +496,13 @@ test("strict host parser rejects extra keys, arbitrary strings, malformed shapes
       value.elapsedMs = -1;
     },
     (value) => {
-      value.omittedEvents = Number.MAX_SAFE_INTEGER + 1;
+      value.childLifecycle.omittedEvents = Number.MAX_SAFE_INTEGER + 1;
     },
     (value) => {
-      value.observedEvents = REVIEW_DIAGNOSTIC_EVENT_LIMIT + 1;
+      value.observedEvents = Number.MAX_SAFE_INTEGER + 1;
     },
     (value) => {
-      value.eventLimit = 1;
+      value.counterLimit = 1;
     },
     (value) => {
       value.eventNames[0] = secret;
@@ -283,6 +533,18 @@ test("strict host parser rejects extra keys, arbitrary strings, malformed shapes
     },
     (value) => {
       value.aggregates[0].events[0] = 1;
+    },
+    (value) => {
+      value.aggregates[0].observations = 1;
+      value.aggregates[0].events[0] = 1;
+      value.observedEvents = 1;
+      value.aggregates[0].lastObservedAtMs = 0;
+    },
+    (value) => {
+      value.aggregates[0].observations = 1;
+      value.aggregates[0].events[0] = 1;
+      value.observedEvents = 1;
+      value.aggregates[0].firstObservedAtMs = 0;
     },
     (value) => {
       value.aggregates[0].lifecycle.started = NaN;
