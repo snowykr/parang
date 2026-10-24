@@ -159,11 +159,12 @@ retained start has a terminal end, and per-role starts/ends independently match 
 aggregate lifecycle counts. A nonzero counter or open interval is an explicit
 limitation, not an inferred completion. No counter or roster authorizes acceptance.
 SDK-originated writes, including lifecycle/terminal bursts, are limited to one per
-second; host stage, abort and finish checkpoints persist immediately. An abrupt
-death may therefore lose the latest uncheckpointed second of observations.
-Unavailable or invalid
-checkpoints are explicit limitations, never approval evidence. A hard kill can leave
-only the last fsynced checkpoint. The host retains final evidence before checkout
+second; host stage, abort and finish checkpoints persist immediately. This is a
+write-rate limit, not a one-second durability guarantee: timer/throttle phasing and
+event-loop scheduling delays can extend the interval between checkpoints. An abrupt
+death may lose all observations since the last successful fsynced checkpoint.
+Unavailable or invalid checkpoints are explicit limitations, never approval evidence.
+The host retains final evidence before checkout
 cleanup; checkpoint persistence failures refuse that cleanup pass. The pre-materialization
 execution checkpoint is also a durable pending-finalization barrier, keyed by the
 checkout-name digest. Initialization writes the bounded initial host record directly
