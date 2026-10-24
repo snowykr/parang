@@ -79,10 +79,17 @@ test("structured result and execution metadata survive checkout deletion without
   await mkdir(checkout);
   await writeFile(join(checkout, "private-transcript"), "must never be copied");
   const evidence = create("claim", { GH_TOKEN: "host-secret-1234" });
-  const observer = new ReviewDiagnosticsObserver((snapshot) =>
-    writeReviewExecutionDiagnostics(evidence.executionPath, snapshot),
+  let time = 0;
+  const observer = new ReviewDiagnosticsObserver(
+    (snapshot) => writeReviewExecutionDiagnostics(evidence.executionPath, snapshot),
+    () => time,
   );
   observer.stage("prompt");
+  observer.observeLifecycle({ id: "private-child-id", agent: "critic", status: "started" });
+  for (let i = 0; i < 100_001; i += 1)
+    observer.observeChildEvent({ agent: "critic", event: { type: "message_update", message: "private-stream" } });
+  time = 5_000;
+  observer.observeLifecycle({ id: "private-child-id", agent: "critic", status: "completed" });
   observer.observeChildEvent({
     agent: "critic",
     event: { type: "tool_execution_start", toolName: "read", args: { secret: "tool-secret" } },
@@ -104,6 +111,8 @@ test("structured result and execution metadata survive checkout deletion without
     "source-secret",
     "name:password",
     "tool-secret",
+    "private-child-id",
+    "private-stream",
     "must never be copied",
   ])
     expect(text).not.toContain(secret);
@@ -114,6 +123,21 @@ test("structured result and execution metadata survive checkout deletion without
     analysis: { verdict: "APPROVED" },
     execution: { terminalAssistantAccepted: true, outcome: "completed" },
   });
+  expect(record.execution.childLifecycle).toEqual({
+    runLimit: 64,
+    omittedEvents: 0,
+    unmatchedEvents: 0,
+    runs: [
+      {
+        idDigest: sha256Hex("private-child-id"),
+        role: "critic",
+        startedAtMs: 0,
+        endedAtMs: 5_000,
+        status: "completed",
+      },
+    ],
+  });
+  expect(record.execution.observedEvents).toBe(100_004);
   expect(record.jobId).toBeUndefined();
   expect(Buffer.byteLength(text)).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_BYTES);
   expect((await readdir(join(root, ".review-diagnostics"))).length).toBe(1);
