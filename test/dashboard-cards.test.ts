@@ -47,6 +47,77 @@ function cards(repositories: Repositories): readonly DashboardCard[] {
 function completion(code: string): ReviewCompletion {
   return { kind: "ci_running", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
+test("card status uses repository metadata casing and hyphens without changing durable identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const policy = {
+    ...repository,
+    id: "internal-repository-key-not-a-github-path",
+    externalId: "Acme-Team/Widget-Core",
+    owner: "Acme-Team",
+    name: "Widget-Core",
+  };
+  const handler = createDashboardHandler({
+    controls: {
+      status: () => repositories.dashboardStatus(),
+      setPriority: () => "updated",
+      cancel: async () => "cancelled",
+      dismissMerged: () => "dismissed",
+      concurrency: () => ({ target: 1, active: 0 }),
+      setConcurrency: (target) => ({ target, active: 0 }),
+    },
+  });
+  const status = async () =>
+    (await (await handler(new Request("http://localhost/dashboard/api/status"))).json()) as { cards: DashboardCard[] };
+  try {
+    repositories.upsertRepository(policy);
+    repositories.upsertReviewRequest({
+      repositoryId: policy.id,
+      pullRequestNumber: 7,
+      headSha: head("a"),
+      source: "poll",
+    });
+    repositories.recordPullRequestAuthor(policy.id, 7, "octocat");
+    const original = (await status()).cards;
+    expect(original).toHaveLength(1);
+    expect(original[0]).toMatchObject({
+      repositoryId: policy.id,
+      repositoryLabel: "Acme-Team/Widget-Core",
+      pullRequestUrl: "https://github.com/Acme-Team/Widget-Core/pull/7",
+      authorLogin: "octocat",
+      kind: "REQUESTED_AWAITING_CI",
+    });
+
+    database.sqlite
+      .query("UPDATE repositories SET owner = ?, name = ? WHERE id = ?")
+      .run("ACME-Team", "widget-CORE", policy.id);
+    const refreshed = (await status()).cards;
+    expect(refreshed).toHaveLength(1);
+    expect(refreshed[0]).toMatchObject({
+      ...original[0],
+      repositoryLabel: "ACME-Team/widget-CORE",
+      pullRequestUrl: "https://github.com/ACME-Team/widget-CORE/pull/7",
+    });
+    expect(repositories.listRepositories()[0]).toMatchObject({ id: policy.id, externalId: policy.externalId });
+
+    for (const [owner, name] of [
+      ["", "Widget"],
+      ["Acme/Team", "Widget"],
+      ["-Acme", "Widget"],
+      ["Acme", ""],
+      ["Acme", ".."],
+      ["Acme", "Widget/Core"],
+    ]) {
+      database.sqlite.query("UPDATE repositories SET owner = ?, name = ? WHERE id = ?").run(owner!, name!, policy.id);
+      const invalid = (await status()).cards;
+      expect(invalid).toHaveLength(1);
+      expect(invalid[0]).not.toHaveProperty("repositoryLabel");
+      expect(invalid[0]?.repositoryId).toBe(policy.id);
+    }
+  } finally {
+    database.close();
+  }
+});
 test("same-head CI readiness requires the policy that evaluated the observation", () => {
   const { database, repositories } = fixture();
   try {

@@ -606,6 +606,8 @@ export type DashboardCancellationTarget =
 
 export interface DashboardCardBase {
   readonly repositoryId: string;
+  /** Display-only owner/name from repository metadata, preserving casing; absent when unavailable or invalid. */
+  readonly repositoryLabel?: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;
