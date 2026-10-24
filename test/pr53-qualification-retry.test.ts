@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { canStartQualificationRetry } from "../src/pr53-qualification-retry.ts";
+import { canStartQualificationRetry } from "../src/pr53-qualification-retry";
 
 test("retry qualification accepts available budget before deadline", () => {
   expect(canStartQualificationRetry(0, 99, { maxAttempts: 2, deadlineMs: 100 })).toBeTrue();
