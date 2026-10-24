@@ -195,7 +195,7 @@ The address above is local to the Parang host. For remote access, use an authent
 
 ### 5. Add a repository and manage reviews in the browser
 
-1. Open **Repositories → Add repository** and enter one canonical public GitHub repository URL, for example `https://github.com/Yeachan-Heo/gajae-code`. The dashboard derives the local ID, external ID, owner, and repository name from the URL. **Default branch** defaults to `main`; change it when the repository uses a different default branch.
+1. Open **Settings → Add repository** and enter one canonical public GitHub repository URL, for example `https://github.com/Yeachan-Heo/gajae-code`. The dashboard derives the local ID, external ID, owner, and repository name from the URL. **Default branch** defaults to `main`; change it when the repository uses a different default branch.
 
    Keep **Enable pull request reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
 

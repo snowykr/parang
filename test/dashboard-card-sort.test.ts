@@ -111,6 +111,9 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
     }));
   const status = { cards, concurrency: { target: 3, active: 2 } };
   functions.drawCards(status);
+  const metricValues = () =>
+    ["metric-active", "metric-queued", "metric-completed", "metric-inactive"].map((id) => $(id).textContent);
+  expect(metricValues()).toEqual(["2", "2", "2", "2"]);
   expect(order()).toEqual([
     { name: "In progress", cards: ["3", "4"] },
     { name: "Queued", cards: ["2", "1"] },
@@ -134,6 +137,7 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
   expect(state.lastStatus).toBe(status);
   const updated = { ...status, cards: [card(9, "2026-09-07T03:00:00Z"), ...cards] };
   functions.drawCards(updated);
+  expect(metricValues()).toEqual(["2", "3", "2", "2"]);
   expect(order()[1]!.cards).toEqual(["1", "2", "9"]);
   $("message").textContent = "Failed to refresh";
   functions.toggleCardSort();
@@ -142,6 +146,8 @@ test("sort toggle redraws each lane without refreshing data, changing controls o
   expect($("sort-cards").attributes.get("aria-pressed")).toBe("false");
   expect($("message").textContent).toBe("Failed to refresh");
   expect(status.cards).toEqual(cards);
+  functions.drawCards({ cards: [], concurrency: { target: 0, active: 0 } });
+  expect(metricValues()).toEqual(["0", "0", "0", "0"]);
   expect(script).toContain("cardSortDirection:'desc'");
   expect(script).toContain("$('sort-cards').onclick=toggleCardSort");
   const toolbar = html.slice(html.indexOf('<div class="board-status">'), html.indexOf('<div id="board"'));

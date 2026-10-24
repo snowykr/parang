@@ -76,6 +76,117 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
   ).toBe(200);
 });
 
+test("dashboard starts with navigation and renders only metric titles and values", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  expect(page).toContain('<body><main>\n<nav class="tabs" aria-label="Dashboard sections">');
+  for (const removed of [
+    "<header",
+    ".topbar",
+    ".top-actions",
+    ".brand",
+    ".subhead",
+    "Parang control center",
+    "Review operations at a glance",
+    "running now",
+    "awaiting review",
+    "current-head reviews",
+    "inactive lane",
+  ]) {
+    expect(page).not.toContain(removed);
+  }
+  const titles: string[] = [];
+  const values: { id: string | null; text: string }[] = [];
+  let metricCount = 0;
+  let noteCount = 0;
+  const rewriter = new HTMLRewriter()
+    .on(".metrics > .metric", { element: () => void metricCount++ })
+    .on(".metrics .metric-label", {
+      text: (text) => {
+        if (text.text) titles.push(text.text);
+      },
+    })
+    .on(".metrics .metric-value", {
+      element: (element) => void values.push({ id: element.getAttribute("id"), text: "" }),
+      text: (text) => {
+        values[values.length - 1]!.text += text.text;
+      },
+    })
+    .on(".metrics .metric-note", { element: () => void noteCount++ });
+  await rewriter.transform(new Response(page)).text();
+  expect(metricCount).toBe(4);
+  expect(noteCount).toBe(0);
+  expect(titles).toEqual(["Active reviews", "Queued", "Completed", "Inactive"]);
+  expect(values).toEqual([
+    { id: "metric-active", text: "—" },
+    { id: "metric-queued", text: "—" },
+    { id: "metric-completed", text: "—" },
+    { id: "metric-inactive", text: "—" },
+  ]);
+  // Retry timestamps on review cards still use this shared style.
+  expect(page).toContain(".metric-note{color:var(--subtle);font-size:12px;margin-top:2px}");
+  expect(page).toContain("retryAt.className='metric-note'");
+});
+
+test("Settings retains the repositories panel, hash and navigation behavior", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const tabs = [...page.matchAll(/<button class="tab"[^>]*data-tab="([^"]+)"[^>]*>([^<]+)<\/button>/g)].map(
+    ([, name, label]) => ({
+      dataset: { tab: name },
+      label,
+      selected: "false",
+      onclick: () => {},
+      setAttribute(_name: string, value: string) {
+        this.selected = value;
+      },
+    }),
+  );
+  expect(tabs.map((tab) => [tab.dataset.tab, tab.label])).toEqual([
+    ["overview", "Overview"],
+    ["reviews", "Reviews"],
+    ["repositories", "Settings"],
+  ]);
+  const panels = ["overview", "reviews", "repositories"].map((name) => ({
+    dataset: { panel: name },
+    classList: { toggle: (_name: string, active: boolean) => activePanels.set(name, active) },
+  }));
+  const activePanels = new Map<string, boolean>();
+  const hashes: string[] = [];
+  const refreshed: string[] = [];
+  const script = page.split("<script>")[1]!.split("</script>")[0]!;
+  const selectTab = new Function(
+    "document",
+    "history",
+    "refreshRepositories",
+    "refreshSessions",
+    `${script.slice(script.indexOf("function selectTab("), script.indexOf("$('review-form').onsubmit"))};return selectTab;`,
+  )(
+    { querySelectorAll: (selector: string) => (selector === ".tab" ? tabs : panels) },
+    { replaceState: (_state: unknown, _unused: string, hash: string) => hashes.push(hash) },
+    () => refreshed.push("repositories"),
+    () => refreshed.push("reviews"),
+  ) as (name: string, persist?: boolean) => void;
+  tabs[2]!.onclick();
+  expect(tabs.map((tab) => tab.selected)).toEqual(["false", "false", "true"]);
+  expect([...activePanels.values()]).toEqual([false, false, true]);
+  expect(hashes).toEqual(["#repositories"]);
+  expect(refreshed).toEqual(["repositories"]);
+  tabs[1]!.onclick();
+  expect(tabs.map((tab) => tab.selected)).toEqual(["false", "true", "false"]);
+  expect([...activePanels.values()]).toEqual([false, true, false]);
+  tabs[0]!.onclick();
+  expect(tabs.map((tab) => tab.selected)).toEqual(["true", "false", "false"]);
+  expect([...activePanels.values()]).toEqual([true, false, false]);
+  expect(hashes).toEqual(["#repositories", "#reviews", "#overview"]);
+  expect(refreshed).toEqual(["repositories", "reviews"]);
+  selectTab("repositories", false);
+  expect(tabs[2]!.selected).toBe("true");
+  expect(hashes).toHaveLength(3);
+});
+
 test("trusted-network dashboard omits Basic authentication", async () => {
   const controls: DashboardControl = {
     status: () => ({
@@ -2128,7 +2239,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("linkSvg.append(linkPath)");
   expect(page).not.toContain("link.textContent='Open'");
   expect(page).toContain(".status-dot{display:none}");
-  expect(page).toContain(".brand-mark{display:none}");
+  expect(page).not.toContain(".brand-mark");
   expect(page).toContain("card-top-actions");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
   expect(page).not.toContain(
