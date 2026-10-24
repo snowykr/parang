@@ -311,7 +311,8 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 ```bash
 bun run check   # Biome lint + TypeScript
 bun test        # 전체 테스트
-parang config validate config/parang.example.toml
+# Developer-only: validate this checkout rather than an installed snapshot.
+bun run cli -- config validate config/parang.example.toml
 ```
 
 CI는 PR의 실제 head SHA를 checkout해 검증합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.

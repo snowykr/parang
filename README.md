@@ -331,7 +331,8 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 ```bash
 bun run check   # Biome lint + TypeScript
 bun test        # Full test suite
-parang config validate config/parang.example.toml
+# Developer-only: validate this checkout rather than an installed snapshot.
+bun run cli -- config validate config/parang.example.toml
 ```
 
 CI checks out and validates the PR's actual head SHA. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
