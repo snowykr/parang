@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { createServer, type RequestListener } from "node:http";
+import type { RequestListener } from "node:http";
+import { createServer } from "node:https";
+import { testTls, testCertificatePath } from "./fixtures/tls.js";
 import { ControlError } from "../src/control/protocol.js";
 import { createControlClient } from "../src/cli/control-client.js";
 
@@ -30,6 +32,9 @@ test("control client validates credentials lazily and rejects insecure remote en
     let fetchCount = 0;
     for (const invalidEndpoint of [
       "http://control.example.com",
+      "http://localhost:8787",
+      "http://127.0.0.1:8787",
+      "http://[::1]:8787",
       "https://control.example.com/..",
       "https://user:password@control.example.com",
       "https://control.example.com/?mode=debug",
@@ -188,7 +193,7 @@ test("bounded web response iteration cancels oversized bodies and releases locks
 });
 
 async function localServer(listener: RequestListener) {
-  const server = createServer(listener);
+  const server = createServer(testTls, listener);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "::", resolve);
@@ -197,7 +202,7 @@ async function localServer(listener: RequestListener) {
   if (address === null || typeof address === "string") throw new Error("Expected TCP server address");
   return {
     port: address.port,
-    endpoint: `http://127.0.0.1:${address.port}`,
+    endpoint: `https://127.0.0.1:${address.port}`,
     async close() {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
@@ -207,7 +212,7 @@ async function localServer(listener: RequestListener) {
   };
 }
 
-test("plaintext loopback control mutations ignore inherited uppercase and lowercase proxies", async () => {
+test("authenticated TLS control mutations ignore inherited uppercase and lowercase proxies", async () => {
   const requests: {
     authorization: string | undefined;
     url: string | undefined;
@@ -245,7 +250,7 @@ test("plaintext loopback control mutations ignore inherited uppercase and lowerc
     const results = [];
     try {
       for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
-        const client = createControlClient({ endpoint: "http://" + host + ":" + process.env.CONTROL_TEST_PORT });
+        const client = createControlClient({ endpoint: "https://" + host + ":" + process.env.CONTROL_TEST_PORT });
         results.push(await client.execute("review.request", { url: "https://github.com/acme/widget/pull/4" }));
       }
       console.log(JSON.stringify({ results }));
@@ -259,6 +264,7 @@ test("plaintext loopback control mutations ignore inherited uppercase and lowerc
       const env: Record<string, string | undefined> = {
         ...process.env,
         PARANG_CONTROL_TOKEN: token,
+        PARANG_CONTROL_CA_FILE: testCertificatePath,
         CONTROL_TEST_PORT: String(control.port),
       };
       for (const name of names) env[name] = "";
@@ -311,7 +317,7 @@ test("direct loopback transport rejects redirects without following or retrying"
   });
   try {
     const error = await rejectedError(
-      createControlClient({ endpoint: control.endpoint, token }).execute("repo.update", {
+      createControlClient({ endpoint: control.endpoint, token, ca: testTls.cert }).execute("repo.update", {
         id: "widget",
         patch: { enabled: false },
       }),
@@ -349,7 +355,7 @@ test("direct loopback transport retains bounded reading and strict response vali
     });
     try {
       const error = await rejectedError(
-        createControlClient({ endpoint: control.endpoint, token }).execute("status", {}),
+        createControlClient({ endpoint: control.endpoint, token, ca: testTls.cert }).execute("status", {}),
       );
       expect(error.code).toBe("FAILED");
       expect(error.message).toContain(fixture.message);
@@ -373,7 +379,7 @@ test("direct loopback transport redacts daemon errors and sanitizes interrupted 
     });
     try {
       const error = await rejectedError(
-        createControlClient({ endpoint: control.endpoint, token }).execute("status", {}),
+        createControlClient({ endpoint: control.endpoint, token, ca: testTls.cert }).execute("status", {}),
       );
       expect(error.code).toBe(interrupted ? "UNAVAILABLE" : "UNAUTHORIZED");
       expect(error.message).not.toContain(token);
@@ -394,7 +400,10 @@ test("direct loopback transport accepts a response exactly at the byte limit", a
     response.end(JSON.stringify({ ok: true, data }));
   });
   try {
-    const result = await createControlClient({ endpoint: control.endpoint, token }).execute("status", {});
+    const result = await createControlClient({ endpoint: control.endpoint, token, ca: testTls.cert }).execute(
+      "status",
+      {},
+    );
     expect(result).toBe(data);
     expect(requests).toBe(1);
   } finally {
@@ -418,7 +427,7 @@ test("direct loopback timeout bounds waiting for headers and reading the body", 
     });
   });
   try {
-    const client = createControlClient({ endpoint: control.endpoint, token });
+    const client = createControlClient({ endpoint: control.endpoint, token, ca: testTls.cert });
     const errors = await Promise.all([
       rejectedError(client.execute("status", { headers: true })),
       rejectedError(client.execute("status", { headers: false })),
@@ -432,3 +441,31 @@ test("direct loopback timeout bounds waiting for headers and reading the body", 
     await control.close();
   }
 }, 20_000);
+
+test("a loopback port takeover never receives the control bearer without a trusted TLS identity", async () => {
+  let captured = 0;
+  const impostor = await localServer((request, response) => {
+    if (request.headers.authorization !== undefined) captured += 1;
+    response.end(JSON.stringify({ ok: true, data: {} }));
+  });
+  try {
+    const insecure = createControlClient({ endpoint: impostor.endpoint.replace("https:", "http:"), token });
+    expect(
+      await rejectedError(insecure.execute("repo.update", { id: "widget", patch: { enabled: false } })),
+    ).toMatchObject({ code: "USAGE" });
+    const untrusted = createControlClient({ endpoint: impostor.endpoint, token });
+    expect(
+      await rejectedError(untrusted.execute("repo.update", { id: "widget", patch: { enabled: false } })),
+    ).toMatchObject({ code: "UNAVAILABLE" });
+    expect(captured).toBe(0);
+    const wrongHostname = createControlClient({
+      endpoint: impostor.endpoint.replace("127.0.0.1", "127.0.0.2"),
+      token,
+      ca: testTls.cert,
+    });
+    expect(await rejectedError(wrongHostname.execute("status", {}))).toMatchObject({ code: "UNAVAILABLE" });
+    expect(captured).toBe(0);
+  } finally {
+    await impostor.close();
+  }
+});

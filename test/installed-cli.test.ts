@@ -12,6 +12,7 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { testTls } from "./fixtures/tls.js";
 
 async function capture(command: string[], cwd: string, env: Record<string, string>) {
   const child = Bun.spawn(command, { cwd, env, stdout: "pipe", stderr: "pipe" });
@@ -31,12 +32,15 @@ test("isolated user-prefix executable supports every command outside the checkou
   const runtime = join(home, "runtime");
   await mkdir(runtime, { recursive: true });
   await mkdir(outside);
+  const caPath = join(outside, "control-ca.pem");
+  await writeFile(caPath, testTls.cert);
   symlinkSync(process.execPath, join(runtime, "bun"));
   const env = {
     HOME: home,
     PATH: `${join(prefix, "bin")}:${runtime}`,
     PARANG_CONFIG_PATH: join(outside, "missing.toml"),
     PARANG_DATABASE_PATH: join(outside, "must-not-create.sqlite"),
+    PARANG_CONTROL_CA_FILE: caPath,
   };
   const source = new URL("..", import.meta.url).pathname;
   const installed = await capture([process.execPath, "run", "install:local", "--prefix", prefix], source, env);
@@ -119,6 +123,7 @@ test("isolated user-prefix executable supports every command outside the checkou
       createReviewIngress(repositories, observationRuntime),
     );
     return Bun.serve({
+      tls: testTls,
       port: 0,
       hostname: "127.0.0.1",
       fetch: createControlHandler({

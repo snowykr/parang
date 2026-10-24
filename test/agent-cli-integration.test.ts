@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControlHandler } from "../src/http/control.js";
 import { ControlError, type ControlOperation } from "../src/control/protocol.js";
+import { testTls, testCertificatePath } from "./fixtures/tls.js";
 
 const bin = new URL("../src/cli/bin.ts", import.meta.url).pathname;
 
@@ -23,6 +24,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
     },
   });
   const server = Bun.serve({
+    tls: testTls,
     port: 0,
     hostname: "127.0.0.1",
     fetch(request) {
@@ -38,6 +40,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
         PARANG_CONFIG_PATH: join(directory, "missing-config.toml"),
         PARANG_CONTROL_URL: controlUrl,
         PARANG_CONTROL_TOKEN: token,
+        PARANG_CONTROL_CA_FILE: testCertificatePath,
       },
       stdout: "pipe",
       stderr: "pipe",

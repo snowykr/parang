@@ -93,6 +93,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 - **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04.
 - **Bun 1.4.0 or newer** — required by the bundled review engine; CI pins 1.4.2.
 - **Git and GitHub CLI (`gh`)**
+- **Linux `setsid` (util-linux)** on PATH for native child-process supervision; development TLS tests also require OpenSSL.
 - A **GitHub user token** that can access the target repositories and publish reviews
 - A **dedicated GJC state directory** with provider credentials and the selected model preset configured
 
@@ -220,7 +221,7 @@ The CLI is a daemon client suitable for external agents. Help works without a da
 ```bash
 parang --help
 parang repo update --help
-export PARANG_CONTROL_URL=http://127.0.0.1:8787
+export PARANG_CONTROL_URL=https://localhost:8787
 export PARANG_CONTROL_TOKEN='<same dedicated token as daemon>'
 parang repo add YOUR_ORG/YOUR_REPO --json
 parang repo show YOUR_ORG/YOUR_REPO --json
@@ -251,7 +252,24 @@ Use the `cancellation` identity returned by `review show`: running work requires
 
 Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
 
-Repository policy edits are durable in SQLite. TOML seeds missing repositories; restarting does not overwrite saved policy edits. The CLI never opens or seeds SQLite. Loopback HTTP connects directly, ignoring proxy environment variables. Remote access requires HTTPS (or an SSH tunnel to loopback); `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+Repository policy edits are durable in SQLite. TOML seeds missing repositories; restarting does not overwrite saved policy edits. The CLI never opens or seeds SQLite. **Every CLI connection requires authenticated HTTPS, including loopback**: a different local UID can occupy an unprivileged HTTP port while the daemon is stopped and capture a bearer token. Plaintext HTTP is rejected before transmitting credentials. Direct TLS transport ignores inherited proxies, verifies the certificate chain and hostname, and has no insecure bypass. `--endpoint <URL>` overrides `PARANG_CONTROL_URL`. Dashboard Basic credentials and trusted-tailnet mode do not authenticate `/control/v1`.
+
+Use an existing HTTPS reverse proxy with a trusted certificate, or configure both `PARANG_TLS_CERT_FILE` and `PARANG_TLS_KEY_FILE` **before starting the single daemon** to enable TLS on its existing listener (dashboard, webhook and control URLs then use HTTPS). Restrict the private key to the daemon owner. For a private CA, give the CLI its public PEM certificate via `PARANG_CONTROL_CA_FILE`; never distribute the server key. A local development setup can create a private identity without administrator access:
+
+```bash
+mkdir -p "$HOME/.config/parang/tls"
+chmod 700 "$HOME/.config/parang/tls"
+openssl req -x509 -newkey rsa:3072 -nodes -days 30 -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1' \
+  -keyout "$HOME/.config/parang/tls/key.pem" -out "$HOME/.config/parang/tls/cert.pem"
+chmod 600 "$HOME/.config/parang/tls/key.pem"
+export PARANG_TLS_CERT_FILE="$HOME/.config/parang/tls/cert.pem"
+export PARANG_TLS_KEY_FILE="$HOME/.config/parang/tls/key.pem"
+export PARANG_CONTROL_CA_FILE="$PARANG_TLS_CERT_FILE"
+# Start the one configured daemon with these variables; do not start a second instance.
+```
+
+The TLS files are optional for a polling/dashboard-only HTTP daemon or when a trusted HTTPS proxy terminates TLS; the CLI itself never permits HTTP. An SSH tunnel must retain verified TLS inside the tunnel. This deliberately tightens #34's original trusted-loopback HTTP exception after the native review identified cross-UID port takeover.
 
 `--json` returns `{ok:true,data}` on stdout or `{ok:false,error:{code,message}}` on stderr. Exit codes: `0` success, `2` usage, `3` not found, `4` conflict, `5` connection/authentication unavailable, `1` unexpected failure. A successful RPC may still report a blocked/stale/pending domain outcome; inspect `data`. Credentials must stay in the environment, not command arguments. MCP, wait/watch, transport request deduplication, and Unix sockets are not implemented.
 

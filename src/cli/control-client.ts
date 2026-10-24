@@ -1,5 +1,6 @@
 // Explicit npm entry avoids Bun's built-in, fetch-backed undici shim.
 import { Client, type Dispatcher } from "undici/index.js";
+import { readFileSync } from "node:fs";
 import {
   ControlError,
   controlOperations,
@@ -9,7 +10,7 @@ import {
   type ControlService,
 } from "../control/protocol.js";
 
-const DEFAULT_ENDPOINT = "http://127.0.0.1:8787";
+const DEFAULT_ENDPOINT = "https://localhost:8787";
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 type TransportResponse = Pick<Response, "headers" | "ok" | "status"> & {
@@ -28,12 +29,11 @@ const statusesByErrorCode: Readonly<Record<ControlErrorCode, readonly number[]>>
 export interface ControlClientOptions {
   readonly endpoint?: string;
   readonly token?: string;
+  readonly ca?: string;
   readonly fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 export function createControlClient(options: ControlClientOptions = {}): ControlService {
-  const fetcher = options.fetch ?? globalThis.fetch;
-
   return {
     async execute(operation, input) {
       if (!(controlOperations as readonly string[]).includes(operation)) {
@@ -70,11 +70,16 @@ export function createControlClient(options: ControlClientOptions = {}): Control
             redirect: "error" as const,
             signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           };
-          if (url.protocol === "http:") {
-            client = new Client(url.origin, { pipelining: 0 });
-            response = await requestLoopback(client, init);
+          if (options.fetch !== undefined) {
+            response = await options.fetch(url, init);
           } else {
-            response = await fetcher(url, init);
+            const caPath = process.env.PARANG_CONTROL_CA_FILE;
+            const ca = options.ca ?? (caPath === undefined ? undefined : readFileSync(caPath, "utf8"));
+            client = new Client(url.origin, {
+              pipelining: 0,
+              connect: { rejectUnauthorized: true, ...(ca === undefined ? {} : { ca }) },
+            });
+            response = await requestControl(client, init);
           }
         } catch {
           throw new ControlError("UNAVAILABLE", "Control service request failed or timed out");
@@ -96,7 +101,7 @@ export function createControlClient(options: ControlClientOptions = {}): Control
   };
 }
 
-async function requestLoopback(
+async function requestControl(
   client: Client,
   init: { headers: Record<string, string>; body: string; signal: AbortSignal },
 ): Promise<TransportResponse> {
@@ -129,7 +134,7 @@ function validateEndpoint(value: string): string {
     }
     url = new URL(value);
   } catch {
-    throw new ControlError("USAGE", "PARANG_CONTROL_URL must be an HTTP loopback or HTTPS URL without a path");
+    throw new ControlError("USAGE", "PARANG_CONTROL_URL must be an HTTPS URL without a path");
   }
 
   if (
@@ -142,11 +147,8 @@ function validateEndpoint(value: string): string {
     throw new ControlError("USAGE", "PARANG_CONTROL_URL must not contain credentials, a path, a query, or a fragment");
   }
 
-  const isHttpLoopback =
-    url.protocol === "http:" &&
-    (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
-  if (!isHttpLoopback && url.protocol !== "https:") {
-    throw new ControlError("USAGE", "PARANG_CONTROL_URL must use HTTP on loopback or HTTPS");
+  if (url.protocol !== "https:") {
+    throw new ControlError("USAGE", "PARANG_CONTROL_URL must use authenticated HTTPS, including on loopback");
   }
 
   return url.origin;

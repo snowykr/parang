@@ -75,7 +75,6 @@ export function parseGitHubPullRequestUrl(url: string): {
     number < 1 ||
     !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(parts[0] ?? "") ||
     !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(parts[1] ?? "") ||
-    parsed.port !== "" ||
     !Number.isSafeInteger(number) ||
     String(number) !== parts[3]
   )

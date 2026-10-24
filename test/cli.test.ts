@@ -183,7 +183,7 @@ test("top-level and nested help expose the command contract without dependencies
   expect(await runCli(["help", "review", "request"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("accepted means admitted, not completed");
   expect(output.stdout[0]).toContain("PARANG_CONTROL_TOKEN");
-  expect(output.stdout[0]).toContain("http://127.0.0.1:8787");
+  expect(output.stdout[0]).toContain("https://localhost:8787");
   expect(output.stdout[0]).toContain(
     "Exit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.",
   );

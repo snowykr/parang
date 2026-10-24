@@ -6,6 +6,12 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { configuredGitHubHost } from "../src/cli/repository-api.js";
+import { runCli } from "../src/cli/commands.js";
+import { githubWebhookReviewIntent } from "../src/ingress/github.js";
+import { startWebhookServer } from "../src/http/server.js";
+import { createControlClient } from "../src/cli/control-client.js";
+import { testTls } from "./fixtures/tls.js";
 
 test("invalid control token fails before opening daemon config, database or workers", async () => {
   const previous = process.env.PARANG_CONTROL_TOKEN;
@@ -229,5 +235,154 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
   } finally {
     server.stop(true);
     database.close();
+  }
+});
+
+test("configured Enterprise HTTPS ports survive CLI status/request and webhook intent parsing", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const host = configuredGitHubHost({
+      providers: { github: { apiUrl: "https://ghe.example.com:8443" } },
+      repositories: [],
+    });
+    expect(host).toBe("ghe.example.com:8443");
+    const repository = {
+      id: "enterprise",
+      provider: "github" as const,
+      externalId: "Acme/Widget",
+      owner: "Acme",
+      name: "Widget",
+      defaultBranch: "main",
+      enabled: true,
+      useWebhook: true,
+      githubHost: host!,
+      reviewConfigId: "c".repeat(64),
+    };
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const url = "https://ghe.example.com:8443/Acme/Widget/pull/8";
+    const description = createDescriptionObservationV1({ title: "Enterprise", body: "Configured host port" });
+    const observation = {
+      repositoryId: repository.id,
+      pullRequestNumber: 8,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      reviewConfigId: repository.reviewConfigId,
+      status: "PASSED" as const,
+      running: false,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    };
+    const runtime = { resolvePullRequest: async () => observation, refreshCi: async () => observation };
+    const lifecycle = { list: () => [repository], add: () => {}, remove: () => false, status: () => ({}) };
+    const controls = createDashboardControls(
+      repositories,
+      runtime,
+      3,
+      lifecycle,
+      createReviewIngress(repositories, runtime),
+    );
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const cli = async (command: string[]) => {
+      let stdout = "",
+        stderr = "";
+      const code = await runCli([...command, "--json"], {
+        control: service,
+        io: {
+          writeStdout: (text) => {
+            stdout += text;
+          },
+          writeStderr: (text) => {
+            stderr += text;
+          },
+        },
+      });
+      expect(stderr).toBe("");
+      expect(code).toBe(0);
+      return JSON.parse(stdout).data;
+    };
+    expect(await cli(["review", "status", url])).toMatchObject({
+      registration: "registered",
+      disposition: "never_seen",
+      pullRequestUrl: url,
+    });
+    expect(await cli(["review", "request", url])).toMatchObject({
+      outcome: "accepted",
+      jobs: [{ pullRequestUrl: url }],
+    });
+    expect(await cli(["review", "status", url])).toMatchObject({
+      disposition: "queued",
+      currentJob: { pullRequestUrl: url },
+    });
+    expect(
+      githubWebhookReviewIntent(
+        {
+          deliveryId: "enterprise-port",
+          event: "pull_request",
+          payload: {
+            action: "synchronize",
+            number: 8,
+            repository: { full_name: repository.externalId },
+            sender: { login: "fixture" },
+            pull_request: { html_url: url, head: { sha: observation.headSha }, base: { sha: observation.baseSha } },
+          },
+        },
+        [repository],
+      ),
+    ).toMatchObject({ repositoryId: repository.id, pullRequestNumber: 8, pullRequestUrl: url });
+    await expect(service.execute("review.status", { url: url.replace(":8443", ":8444") })).rejects.toMatchObject({
+      code: "USAGE",
+    });
+    await expect(service.execute("review.request", { url: url.replace(":8443", ":8444") })).rejects.toMatchObject({
+      code: "USAGE",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("the existing daemon listener serves authenticated machine control over TLS", async () => {
+  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+  const port = probe.port!;
+  probe.stop(true);
+  const server = startWebhookServer({
+    hostname: "127.0.0.1",
+    port,
+    tls: testTls,
+    control: createControlHandler({ token: "tls-fixture", service: { execute: async () => ({ ready: true }) } }),
+  });
+  try {
+    expect(
+      await createControlClient({ endpoint: server.url.origin, token: "tls-fixture", ca: testTls.cert }).execute(
+        "status",
+        {},
+      ),
+    ).toEqual({ ready: true });
+    await expect(
+      createControlClient({ endpoint: server.url.origin, token: "wrong", ca: testTls.cert }).execute("status", {}),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(
+      createControlClient({ endpoint: server.url.origin, token: "tls-fixture" }).execute("status", {}),
+    ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("daemon rejects partial TLS identity configuration before opening config or SQLite", async () => {
+  const cert = process.env.PARANG_TLS_CERT_FILE,
+    key = process.env.PARANG_TLS_KEY_FILE;
+  try {
+    process.env.PARANG_TLS_CERT_FILE = "/missing/test-cert.pem";
+    delete process.env.PARANG_TLS_KEY_FILE;
+    await expect(runDaemon("/missing/config.toml")).rejects.toThrow("must be configured together");
+    process.env.PARANG_TLS_KEY_FILE = "/missing/test-key.pem";
+    await expect(runDaemon("/missing/config.toml")).rejects.toThrow("Unable to read daemon TLS");
+  } finally {
+    if (cert === undefined) delete process.env.PARANG_TLS_CERT_FILE;
+    else process.env.PARANG_TLS_CERT_FILE = cert;
+    if (key === undefined) delete process.env.PARANG_TLS_KEY_FILE;
+    else process.env.PARANG_TLS_KEY_FILE = key;
   }
 });
