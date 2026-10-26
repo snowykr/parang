@@ -164,7 +164,7 @@ export type ReviewRequestAuthorityDecision =
         | "no_current_head_review"
         | "assigned_without_request_event"
         | "current_head_review_dismissed"
-        | "requested_after_current_head_review";
+        | "current_head_review_unmatched";
     }>
   | Readonly<{
       kind: "not_requested";
@@ -195,41 +195,33 @@ export function resolveReviewRequestAuthority(
   );
   if (assigned === undefined) return { kind: "not_requested", reason: "viewer_not_assigned" };
   const viewerRequests = input.requests.filter((request) => request.login.toLowerCase() === viewer);
-  if (viewerRequests.length === 0) {
-    const currentHeadReviewExists = effectiveReviews.some(
-      (review) =>
-        review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
-    );
-    return currentHeadReviewExists
-      ? { kind: "not_requested", reason: "current_head_review_effective" }
-      : {
-          kind: "requested",
-          requestEpoch: `1970-01-01T00:00:00.${BigInt(
-            `0x${sha256Hex(canonicalizeJson({ schemaVersion: 1, repositoryIdentity: input.repositoryIdentity.toLowerCase(), pullRequestNumber: input.pullRequestNumber, headSha: input.headSha.toLowerCase(), reviewerLogin: viewer })).slice(0, 16)}`,
-          )
-            .toString()
-            .padStart(20, "0")}Z`,
-          reason: "assigned_without_request_event",
-        };
-  }
   if (viewerRequests.some((request) => !Number.isFinite(Date.parse(request.requestedAt))))
     return { kind: "not_requested", reason: "invalid_timestamp" };
-  const latestRequest = viewerRequests.reduce((latest, request) =>
-    Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
-  );
+  const requestEpoch =
+    viewerRequests.length === 0
+      ? `1970-01-01T00:00:00.${BigInt(
+          `0x${sha256Hex(canonicalizeJson({ schemaVersion: 1, repositoryIdentity: input.repositoryIdentity.toLowerCase(), pullRequestNumber: input.pullRequestNumber, headSha: input.headSha.toLowerCase(), reviewerLogin: viewer })).slice(0, 16)}`,
+        )
+          .toString()
+          .padStart(20, "0")}Z`
+      : viewerRequests.reduce((latest, request) =>
+          Date.parse(request.requestedAt) > Date.parse(latest.requestedAt) ? request : latest,
+        ).requestedAt;
   const currentHeadReviews = effectiveReviews.filter(
     (review) => review.login.toLowerCase() === viewer && review.commitId.toLowerCase() === input.headSha.toLowerCase(),
   );
   if (currentHeadReviews.length === 0)
-    return { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "no_current_head_review" };
+    return {
+      kind: "requested",
+      requestEpoch,
+      reason: viewerRequests.length === 0 ? "assigned_without_request_event" : "no_current_head_review",
+    };
   const latestReview = currentHeadReviews.reduce((latest, review) => (review.id > latest.id ? review : latest));
-  const reviewTime = Date.parse(latestReview.submittedAt);
-  if (!Number.isFinite(reviewTime)) return { kind: "not_requested", reason: "invalid_timestamp" };
   if (latestReview.state.toUpperCase() === "DISMISSED")
-    return { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "current_head_review_dismissed" };
-  return Date.parse(latestRequest.requestedAt) > reviewTime
-    ? { kind: "requested", requestEpoch: latestRequest.requestedAt, reason: "requested_after_current_head_review" }
-    : { kind: "not_requested", reason: "current_head_review_effective" };
+    return { kind: "requested", requestEpoch, reason: "current_head_review_dismissed" };
+  // Remote submission time cannot prove which sealed request epoch a review
+  // answered. Exact local publication evidence is checked by the worker gate.
+  return { kind: "requested", requestEpoch, reason: "current_head_review_unmatched" };
 }
 
 export function reviewRequestEpochsConverge(
@@ -474,8 +466,22 @@ async function createProductionRoleRuntime(
           expectedRequestEpoch: expectedRequestEpoch ?? null,
         },
       );
+      return false;
     }
-    return current;
+    const completedRequestEpoch = expectedRequestEpoch ?? live.requestEpoch;
+    if (
+      options.repositories.hasEffectiveFormalReview(repository.id, pullRequestNumber, headSha, completedRequestEpoch)
+    ) {
+      options.metrics?.reviewRequestAuthority("current_head_review_effective");
+      options.repositories.appendAudit(
+        repository.id,
+        "review.request.live_rejected",
+        `${pullRequestNumber}:${headSha}`,
+        { reason: "current_head_review_effective", requestEpoch: completedRequestEpoch },
+      );
+      return false;
+    }
+    return true;
   };
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,

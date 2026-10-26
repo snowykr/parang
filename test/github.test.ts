@@ -880,10 +880,14 @@ test("exact-head authority accepts a direct assignment when GitHub omits its tim
       ...base,
       reviews: [{ id: 10, state: "APPROVED", commitId: head, login: "snowykr", submittedAt: "2026-08-24T22:00:00Z" }],
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "1970-01-01T00:00:00.05354606779474172477Z",
+    reason: "current_head_review_unmatched",
+  });
 });
 
-test("exact-head authority suppresses an effective review, reopens after a newer request, and honors latest dismissal", () => {
+test("exact-head authority preserves request epochs across later reviews and honors latest dismissal", () => {
   const head = "b".repeat(40);
   const base = {
     repositoryIdentity: "acme/widget",
@@ -899,14 +903,22 @@ test("exact-head authority suppresses an effective review, reopens after a newer
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
       reviews: [review],
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T21:00:00Z",
+    reason: "current_head_review_unmatched",
+  });
   expect(
     resolveReviewRequestAuthority({
       ...base,
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T23:00:00Z" }],
       reviews: [review],
     }),
-  ).toEqual({ kind: "requested", requestEpoch: "2026-08-24T23:00:00Z", reason: "requested_after_current_head_review" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T23:00:00Z",
+    reason: "current_head_review_unmatched",
+  });
   expect(
     resolveReviewRequestAuthority({
       ...base,
@@ -920,7 +932,11 @@ test("exact-head authority suppresses an effective review, reopens after a newer
       requests: [{ login: "snowykr", requestedAt: "2026-08-24T21:00:00Z" }],
       reviews: [review, { ...review, id: 11, state: "DISMISSED", submittedAt: "invalid" }],
     }),
-  ).toEqual({ kind: "not_requested", reason: "invalid_timestamp" });
+  ).toEqual({
+    kind: "requested",
+    requestEpoch: "2026-08-24T21:00:00Z",
+    reason: "current_head_review_dismissed",
+  });
 });
 
 test("exact-head authority requires direct viewer assignment", () => {

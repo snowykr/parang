@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 86;
+export const SCHEMA_VERSION = 87;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2917,6 +2917,10 @@ WHEN EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.publica
   )
 BEGIN SELECT RAISE(ABORT, 'native publication requires exact durable owner'); END;
 `,
+  },
+  {
+    version: 87,
+    sql: `ALTER TABLE completed_review_snapshots ADD COLUMN request_epoch TEXT;`,
   },
 ];
 /*

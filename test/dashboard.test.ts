@@ -1471,6 +1471,7 @@ test("completed-card dismissal is local and a later review request supersedes it
       headSha,
       status: "RESOLVED",
       reviewState: "APPROVED",
+      requestEpoch: "2026-08-20T00:00:00.000Z",
       submittedAt: "2026-08-21T00:00:00.000Z",
     });
     const consumedRequest = database.sqlite

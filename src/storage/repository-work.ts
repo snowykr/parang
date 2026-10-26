@@ -2525,31 +2525,31 @@ export class RepositoryWork extends RepositoryLifecycle {
         previous.head_sha.toLowerCase() === request.headSha.toLowerCase()
       ) {
         const local = this.database.sqlite
-          .query<{ submitted_at: string | null }, [string, number, string]>(
-            "SELECT MAX(j.request_epoch) AS submitted_at FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND j.completion_code IN ('publication_confirmed', 'publication_reconciled')",
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            "SELECT MAX(j.request_epoch) AS request_epoch FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND j.completion_code IN ('publication_confirmed', 'publication_reconciled')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
         const intent = this.database.sqlite
-          .query<{ submitted_at: string | null }, [string, number, string]>(
-            `SELECT MAX(intents.request_epoch) AS submitted_at
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            `SELECT MAX(intents.request_epoch) AS request_epoch
            FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
            WHERE intents.repository_id = ? AND intents.pull_request_number = ? AND lower(intents.head_sha) = lower(?)
              AND actions.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'`,
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
         const remote = this.database.sqlite
-          .query<{ submitted_at: string | null }, [string, number, string]>(
-            "SELECT MAX(submitted_at) AS submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            "SELECT MAX(request_epoch) AS request_epoch FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
-        const durableSubmittedAt = [local?.submitted_at, intent?.submitted_at, remote?.submitted_at]
+        const durableRequestEpoch = [local?.request_epoch, intent?.request_epoch, remote?.request_epoch]
           .filter((value): value is string => value !== null && value !== undefined)
           .sort()
           .at(-1);
         const requestAt = request.requestedAt === undefined ? undefined : Date.parse(request.requestedAt);
-        const durableAt = durableSubmittedAt === undefined ? Number.NaN : Date.parse(durableSubmittedAt);
+        const durableAt = durableRequestEpoch === undefined ? Number.NaN : Date.parse(durableRequestEpoch);
         if (
-          durableSubmittedAt !== undefined &&
+          durableRequestEpoch !== undefined &&
           (requestAt === undefined ||
             !Number.isFinite(requestAt) ||
             !Number.isFinite(durableAt) ||
@@ -2786,7 +2786,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 AND completed.pull_request_number = requests.pull_request_number
                 AND completed.head_sha = requests.head_sha
                 AND completed.status IN ('RESOLVED', 'MERGED')
-                AND (requests.requested_at IS NULL OR completed.submitted_at IS NULL OR completed.submitted_at >= requests.requested_at)
+                AND completed.request_epoch = requests.request_epoch
             )
             AND NOT EXISTS (
               SELECT 1 FROM ci_snapshots AS pending
@@ -4676,6 +4676,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       (snapshot.reviewState !== "CHANGES_REQUESTED" || snapshot.submittedAt === undefined)
     )
       throw new TypeError("merged completed review requires CHANGES_REQUESTED review state and submitted time");
+    if (snapshot.requestEpoch !== undefined && !Number.isFinite(Date.parse(snapshot.requestEpoch)))
+      throw new TypeError("completed review request epoch must be a valid timestamp");
     if (
       snapshot.status === "STALE" &&
       !/^(?:closed|merged|merged_with_fix|dismissed|new_request|stale_head)$/i.test(snapshot.staleReason ?? "")
@@ -4696,7 +4698,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at, verified_comment_review) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at, verified_comment_review, request_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -4709,6 +4711,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.submittedAt ?? null,
         snapshot.observedAt ?? now(),
         snapshot.verifiedCommentReview === true ? 1 : 0,
+        snapshot.requestEpoch ?? null,
       );
     if (
       snapshot.status === "RESOLVED" &&
@@ -4719,7 +4722,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       Number.isFinite(Date.parse(snapshot.submittedAt))
     ) {
       const submittedAt = snapshot.submittedAt;
+      const requestEpoch = snapshot.requestEpoch;
       const answeredHeadSha = snapshot.answeredHeadSha ?? snapshot.headSha;
+      if (requestEpoch === undefined) return id;
       this.database.transaction(() => {
         // A formal review consumes only the request it answers, never a later
         // re-request. Do not cancel a running GJC turn: its review monitor owns
@@ -4728,13 +4733,13 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND cleared_at IS NULL
-            AND julianday(COALESCE(request_epoch, requested_at, observed_at)) <= julianday(?)`)
+            AND request_epoch = ?`)
           .run(
             snapshot.observedAt ?? now(),
             snapshot.repositoryId,
             snapshot.pullRequestNumber,
             answeredHeadSha,
-            submittedAt,
+            requestEpoch,
           );
         // Settle work which has not started, or whose successful outcome was
         // overwritten by erroneous CI readmission. Preserve attempt history.
@@ -4748,8 +4753,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           error = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND state IN ('QUEUED', 'FAILED', 'CANCELLED')
-            AND julianday(COALESCE(request_epoch, requested_at)) <= julianday(?)`)
-            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, submittedAt);
+            AND request_epoch = ?`)
+            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, requestEpoch);
       });
     }
     return id;
@@ -4764,27 +4769,21 @@ export class RepositoryWork extends RepositoryLifecycle {
     const snapshot = this.database.sqlite
       .query<
         {
-          head_sha: string;
-          status: string;
-          review_state: string | null;
           submitted_at: string | null;
-          verified_comment_review: number;
+          request_epoch: string | null;
         },
-        [string, number]
-      >(`SELECT head_sha, status, review_state, submitted_at, verified_comment_review FROM completed_review_snapshots
-      WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1`)
-      .get(repositoryId, pullRequestNumber);
-    return (
-      snapshot !== null &&
-      snapshot.head_sha.toLowerCase() === headSha.toLowerCase() &&
-      snapshot.status === "RESOLVED" &&
-      (snapshot.review_state === "APPROVED" ||
-        snapshot.review_state === "CHANGES_REQUESTED" ||
-        (snapshot.review_state === "COMMENTED" && snapshot.verified_comment_review === 1)) &&
-      snapshot.submitted_at !== null &&
-      Number.isFinite(Date.parse(snapshot.submitted_at)) &&
-      (requestEpoch === undefined || Date.parse(requestEpoch) <= Date.parse(snapshot.submitted_at))
-    );
+        [string, number, string, string | null, string | null]
+      >(`WITH latest AS (
+        SELECT head_sha, status, review_state, submitted_at, verified_comment_review, request_epoch
+        FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ?
+        ORDER BY rowid DESC LIMIT 1
+      )
+      SELECT submitted_at, request_epoch FROM latest
+      WHERE lower(head_sha) = lower(?) AND status = 'RESOLVED'
+        AND (review_state IN ('APPROVED', 'CHANGES_REQUESTED') OR (review_state = 'COMMENTED' AND verified_comment_review = 1))
+        AND submitted_at IS NOT NULL AND (? IS NULL OR request_epoch = ?)`)
+      .get(repositoryId, pullRequestNumber, headSha, requestEpoch ?? null, requestEpoch ?? null);
+    return snapshot !== null && snapshot.submitted_at !== null && Number.isFinite(Date.parse(snapshot.submitted_at));
   }
   /** Latest completed-review observations used to seed bounded GitHub revalidation. */
   listOpenCompletedReviewSnapshots(maxAgeMs = Number.POSITIVE_INFINITY): readonly CompletedReviewSnapshot[] {
@@ -4800,9 +4799,10 @@ export class RepositoryWork extends RepositoryLifecycle {
               stale_reason: string | null;
               submitted_at: string | null;
               observed_at: string;
+              request_epoch: string | null;
             },
             [string]
-          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at
+          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at, current.request_epoch
         FROM completed_review_snapshots AS current
         WHERE current.status = 'RESOLVED' AND current.observed_at >= ? AND NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS newer
@@ -4822,9 +4822,10 @@ export class RepositoryWork extends RepositoryLifecycle {
               stale_reason: string | null;
               submitted_at: string | null;
               observed_at: string;
+              request_epoch: string | null;
             },
             []
-          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at
+          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at, current.request_epoch
         FROM completed_review_snapshots AS current
         WHERE current.status = 'RESOLVED' AND NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS newer
@@ -4841,6 +4842,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.review_state === null ? {} : { reviewState: row.review_state }),
       ...(row.stale_reason === null ? {} : { staleReason: row.stale_reason }),
       ...(row.submitted_at === null ? {} : { submittedAt: row.submitted_at }),
+      ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
       observedAt: row.observed_at,
     }));
   }
@@ -6158,7 +6160,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND completed.status = 'RESOLVED'
             AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
               OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
-            AND julianday(COALESCE(review_jobs.request_epoch, review_jobs.requested_at)) <= julianday(completed.submitted_at)
+            AND completed.request_epoch = review_jobs.request_epoch
             AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
               WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
         )

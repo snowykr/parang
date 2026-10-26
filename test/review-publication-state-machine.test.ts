@@ -336,7 +336,7 @@ for (const [reconcile, target] of [
 }
 
 for (const reconcile of [false, true]) {
-  test(`native ${reconcile ? "reconciliation" : "confirmation"} atomically records remote request consumption`, () => {
+  test(`native ${reconcile ? "reconciliation" : "confirmation"} preserves a later same-head request epoch`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -387,15 +387,8 @@ for (const reconcile of [false, true]) {
       // No production callback/remote refresh runs here: this is the state a
       // restarted worker sees immediately after the settlement transaction.
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ submittedAt: review.submittedAt }]);
-      repositories.upsertReviewRequest({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        source: "webhook",
-        requestedAt: newerRequest,
-        requestEpoch: newerRequest,
-      });
-      expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
+      expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ requestEpoch: requestEpoch }]);
+      expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
       repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
         baseSha,
         reviewConfigId,
@@ -405,10 +398,8 @@ for (const reconcile of [false, true]) {
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
       });
-      expect(repositories.claimNextReviewJob()).toBeNull();
-      const successor = advanceNativeEpoch(repositories);
-      expect(successor.jobId).toBe(owner.jobId);
-      expect(successor.jobEpoch).not.toBe(owner.jobEpoch);
+      const successor = repositories.claimNextReviewJob();
+      expect(successor?.requestEpoch).toBe(newerRequest);
     } finally {
       database.close();
     }

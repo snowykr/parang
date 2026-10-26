@@ -783,8 +783,8 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(86);
-  expect(migrations.at(-1)?.version).toBe(86);
+  expect(SCHEMA_VERSION).toBe(87);
+  expect(migrations.at(-1)?.version).toBe(87);
   expect(migrations.find((migration) => migration.version === 78)?.sql).toContain("controller_worktree_custody_v1");
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
@@ -3450,6 +3450,7 @@ test("resolved COMMENTED self review consumes only its answered request and prev
       status: "RESOLVED",
       reviewState: "COMMENTED",
       verifiedCommentReview: true,
+      requestEpoch: requestedAt,
       submittedAt,
     });
     expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id)).toEqual(

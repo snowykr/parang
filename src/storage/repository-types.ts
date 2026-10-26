@@ -845,6 +845,8 @@ export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Exact sealed request epoch answered by this publication, when proven. */
+  readonly requestEpoch?: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
@@ -859,6 +861,8 @@ export interface CompletedReviewObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Exact sealed request epoch answered by this publication, when proven. */
+  readonly requestEpoch?: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
