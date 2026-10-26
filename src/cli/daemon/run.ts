@@ -1,10 +1,10 @@
 import { loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
+import { createControlService } from "../../control/service.js";
 import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
-import { createControlHandler, validateControlToken } from "../../http/control.js";
-import { createControlService } from "../../control/service.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import {
   dispatchVerifiedChatEvent,
@@ -31,9 +31,9 @@ import {
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../../runtime/production.js";
+import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
@@ -655,7 +655,6 @@ function jsonInteractionType(body: string): number | undefined {
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
   const githubHost = configuredGitHubHost(config);
   const policyDigest = gjcReviewPolicyDigest();
-  const configuredRepositoryIds = new Set(config.repositories.map((repository) => repository.id));
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
@@ -664,19 +663,15 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       policyDigest,
       ...(githubHost === undefined ? {} : { githubHost }),
     });
-    repositories.setCiSource(repository.id, repository.ciSource ?? "rest_check_runs");
-    repositories.reconcileRepositoryPolicy(
-      repository.id,
-      reviewConfigId,
-      repository.commentOnSelfReview,
-      policyDigest,
-    );
   }
+  const configuredById = new Map(config.repositories.map((repository) => [repository.id, repository]));
   for (const repository of repositories.listRepositories()) {
-    if (configuredRepositoryIds.has(repository.id)) continue;
+    const configured = configuredById.get(repository.id);
+    const policyIdentity =
+      configured === undefined ? repository : { ...repository, enabled: configured.enabled !== false };
     repositories.reconcileRepositoryPolicy(
       repository.id,
-      policyReviewConfigId(repository, config.providers),
+      policyReviewConfigId(policyIdentity, config.providers),
       repository.commentOnSelfReview,
       policyDigest,
     );

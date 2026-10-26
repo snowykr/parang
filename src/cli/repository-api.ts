@@ -1,19 +1,19 @@
+import { randomUUID } from "node:crypto";
 import { ConfigError, githubApiHost, parseRepository } from "../config/load.js";
-import { requiresPassedCi, type ParangConfig, type RepositoryConfig } from "../config/types.js";
-import type { Repositories, RepositoryInput } from "../storage/repositories.js";
+import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../config/types.js";
+import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
-import { bunCommandRunner } from "../runtime/production.js";
-import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
-import { policyReviewConfigId } from "./policy-identity.js";
-import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
-import { manualGitHubReviewIntent } from "../ingress/github.js";
-import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
-import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
-import { randomUUID } from "node:crypto";
+import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { ReviewIngressDispatcher } from "../ingress/dispatch.js";
+import { manualGitHubReviewIntent } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
+import { bunCommandRunner } from "../runtime/production.js";
+import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
+import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import type { RetryReviewOutcome } from "../storage/repository-types.js";
+import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
@@ -466,7 +466,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (current === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
       let parsed: RepositoryConfig;
       try {
-        const { reviewConfigId: _reviewConfigId, ...currentPolicy } = policyRepository(current);
+        const {
+          reviewConfigId: _reviewConfigId,
+          policyDigest: _policyDigest,
+          ...currentPolicy
+        } = policyRepository(current);
         parsed = parseRepository({ ...currentPolicy, ...patch });
       } catch (error) {
         throw new ControlError("USAGE", error instanceof Error ? error.message : "Repository policy patch is invalid");
