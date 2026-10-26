@@ -3,9 +3,13 @@ import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 
 test("classifies GraphQL and REST rate-limit responses", () => {
-  expect(classifyGhError({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] })).toMatchObject({ kind: "graphql_primary" });
+  expect(classifyGhError({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] })).toMatchObject({
+    kind: "graphql_primary",
+  });
   expect(classifyGhError(new GhApiError(403, "API rate limit exceeded"))).toMatchObject({ kind: "rest_primary" });
-  expect(classifyGhError(new GhApiError(403, "secondary rate limit; Retry-After: 12"))).toMatchObject({ kind: "secondary" });
+  expect(classifyGhError(new GhApiError(403, "secondary rate limit; Retry-After: 12"))).toMatchObject({
+    kind: "secondary",
+  });
   expect(classifyGhError(new Error("bad credentials"))).toBeUndefined();
 });
 

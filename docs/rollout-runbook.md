@@ -52,6 +52,172 @@ preserved. Restarting the control plane must not revoke healthy worker leases.
 Durable dashboard cancellations reach worker children on the next claim heartbeat
 (10 seconds by default), rather than through an in-process callback.
 
+### Native review execution budget
+
+Each native review receives its own default 60-minute host execution deadline.
+This is a safety ceiling, not an investigation target: finish when the review has
+sufficient evidence. The timer starts after controller worktree preparation and
+before native analysis; workspace preparation and final cleanup/drain do not share
+an aggregate 60-minute worker budget. Concurrent and subsequent reviews each get
+their own timer. The worker scheduler and Linux command supervisor impose no
+additional aggregate execution deadline.
+
+The native subordinate command explicitly uses `timeoutMs: null`, bypassing the
+command runner's 10-minute default without disabling cancellation. No absolute
+command deadline is supplied on this path. The installed SDK's control prompt
+lease defaults to 60 minutes and its maximum runtime to 6 hours. The native helper
+directly awaits `session.prompt`, not the SDK control transport that owns those
+leases, so they do not impose a shorter outer budget on native analysis. These
+are SDK defaults, not new Parang configuration options. Ordinary Git/GitHub helper
+commands retain their individual command limits.
+
+Deadline expiry, PR closure, claim revocation, and worker shutdown abort active
+analysis. The host awaits session settlement before workspace cleanup, and the
+supervisor requires descendant drain proof and output EOF before acknowledging
+completion. Cancellation sends SIGTERM and escalates after 250 milliseconds;
+that grace is not a cleanup completion guarantee. Drain/cleanup and remote API
+responses can extend total elapsed time beyond 60 minutes. There is no normal
+service runtime limit in either supported worker unit. On an explicit service
+stop, both system and user units instead apply a 90-second stop budget with
+`KillMode=control-group`; forced termination at that boundary must not be treated
+as successful drain or permission to delete an unproven workspace.
+
+### Retained review diagnostics
+
+Before materializing a new analysis checkout, the worker creates private host-owned
+evidence under `PARANG_WORKSPACE_ROOT/.review-diagnostics`, outside checkout deletion.
+The configured workspace must be owned, non-group/world-writable and non-symlinked;
+diagnostic directories/files must be private (0700/0600), owned and not links.
+Attempt/job identifiers are digested into fixed filenames. The SDK receives only a
+host-created checkpoint path, removed from its environment before tool sessions start.
+Its writable checkpoint and atomic temporary occupy a private per-attempt directory,
+separate from the host analysis records. The Linux Bubblewrap filesystem view exposes
+only that attempt's checkpoint directory, never the retained host record namespace
+or another review's checkout. Directory modes alone are not a same-UID model-tool
+boundary: confinement applies to the coordinator and every canonical SDK child,
+including direct/absolute paths, symlinks, archive/database outer files and Git operands.
+The supported SDK does not propagate a mandatory root extension veto into all task
+children, so a root-only hook or discovery-only extension is not relied on for privacy.
+The dedicated provider profile keeps its opaque authentication/configuration and token
+refresh persistence, but SDK-generated resident/blob/session caches are private to
+each attempt. SDK raw error/crash journals are unavailable in the review view; use
+the bounded host diagnostics instead. A shared provider directory is not treated as
+safe merely because its configuration is trusted: normal SDK cache/error writers
+can otherwise copy review text into it. This scope assumes a dedicated worker
+profile, not arbitrary interactive sessions or memory stores sharing its auth DB.
+Hosts with AppArmor user-namespace restrictions must explicitly authorize the
+required namespace operation through their operator-managed policy. CI uses a
+named, test-only AppArmor domain for both the NoNewPrivileges probe and native
+tests; it does not disable the kernel-wide restriction. This is not production
+service-policy qualification. An unusable production sandbox still fails closed.
+
+Host checkpoints retain stage, exact commits, result size/digest and terminal
+completion/timeout/cancel/rejection metadata. Schema-valid final analysis is retained
+with environment-secret and recognized credential redaction, even when citations or
+publication are later rejected. It is diagnostic evidence, not an accepted review:
+check the stage/outcome and normal immutable citation/publication fences. Malformed
+or incomplete output and exception/SDK stderr prose are not copied; only bounded
+metadata/digests are retained. Redaction is not universal DLP for arbitrary project
+content; restrict access as for unpublished review results. No intermediate thoughts,
+private transcripts, tool arguments/results, prompts or provider state are collected.
+
+The SDK helper hands off only terminal-eligible assistant text over one private,
+bounded local socket. Only the host validates against admitted commits, redacts
+known host secrets and credential patterns, then fsyncs and acknowledges retention.
+Host credentials are never passed to the helper. The helper awaits that acknowledgement
+before stdout or asynchronous disposal. Raw candidate text stays in memory, not in
+a producer-owned disk file; errored, aborted and tool-calling messages are not sent.
+Timeout or cancellation may discard stdout without losing acknowledged evidence.
+An abrupt host death before acknowledgement may lose the unacknowledged candidate;
+there is no insecure fallback. The private temporary socket is removed after drain
+and stores no content on disk. Neither acknowledgement nor a late valid result
+authorizes publication after failure.
+
+Installed SDK `session.subscribe` and task event-bus hooks supply fixed-size,
+saturating coordinator/child-role stage, tool, retry/wait, timing and terminal
+counters, plus the public session UUID. Streaming traffic never exhausts lifecycle
+or terminal observation admission. Counters saturate at `Number.MAX_SAFE_INTEGER`;
+a saturated value is a lower bound, not an exact count. These are observation
+times, not provider compute times or proof of full process drain. Concurrent critics
+share a role aggregate; the last observed role stage can overlap other children.
+Role aggregates alone cannot establish individual child completion or timing.
+
+Execution diagnostic schema v2 also retains at most 64 child lifecycle runs:
+SHA-256 of a nonempty, well-formed SDK ID of at most 512 UTF-16 code units, closed role/status,
+and host-monotonic start/end observation times. Raw IDs, assignments, task text,
+producer timestamps and event contents are not retained. Completed runs are never
+evicted; a resumed identity gets a new interval and overlapping identities remain
+separate. The roster is lifecycle-hook evidence only, not progress/message-end
+inference, provider compute time, yield validation or drain authority. Hashes are
+correlation identifiers, not encryption for guessable input.
+
+New starts beyond capacity and invalid identities increment `childLifecycle.omittedEvents`;
+their ends without retained starts, duplicate starts/ends, changed roles and invalid
+lifecycle statuses increment `unmatchedEvents`. Already admitted runs can still end
+at capacity. Never claim full reconciliation unless both counters are zero, every
+retained start has a terminal end, and per-role starts/ends independently match the
+aggregate lifecycle counts. A nonzero counter or open interval is an explicit
+limitation, not an inferred completion. No counter or roster authorizes acceptance.
+SDK-originated writes, including lifecycle/terminal bursts, are limited to one per
+second; host stage, abort and finish checkpoints persist immediately. This is a
+write-rate limit, not a one-second durability guarantee: timer/throttle phasing and
+event-loop scheduling delays can extend the interval between checkpoints. An abrupt
+death may lose all observations since the last successful fsynced checkpoint.
+Unavailable or invalid checkpoints are explicit limitations, never approval evidence.
+The host retains final evidence before checkout
+cleanup; checkpoint persistence failures refuse that cleanup pass. The pre-materialization
+execution checkpoint is also a durable pending-finalization barrier, keyed by the
+checkout-name digest. Initialization writes the bounded initial host record directly
+through its exclusive descriptor and fsyncs it and its directory before installing
+the marker; it creates no pre-marker atomic temporary. Markerless partial host files
+remain count-prunable, even when failure precedes checkout materialization. A marker
+therefore protects an already durable valid checkpoint; corrupt protected evidence
+still refuses deletion. Every authorized owner/live/age/startup reaper uses the same
+boundary: after independent custody/drain authorization, recover the last durable
+host/SDK checkpoints as `interrupted`, fsync them and only then clear the barrier
+and delete the checkout. This does not invent model success or certify drain.
+Unrecoverable ownership/storage failures preserve the checkout for repair; historical
+checkouts without diagnostic admission keep their existing custody contract.
+
+Each SDK checkpoint is at most 32 KiB, each host artifact at most 128 KiB. Collection
+retains fixed-size counters and the bounded lifecycle roster, never an event log.
+The strict parser accepts only schema v2; historical v1 checkpoints are not current
+lifecycle evidence and are not silently converted or treated as complete.
+At most 128 recognized files are admitted (including checkpoint/atomic-write space);
+oldest finalized files are count-evicted, not live checkpoints. Recognized artifacts
+expire after seven days; pruning runs on admission and the worker's hourly stale
+artifact sweep. Expired pending content is replaced by a durable `expired` receipt
+before its barrier is cleared; expiration is not completion or approval. Unknown
+entries and unsafe paths are never deleted. Capacity or
+ownership failure rejects new diagnostic admission rather than writing elsewhere.
+
+The five-critic protocol uses risk-based evidence assignments for changed persisted
+representations/derived identities: compare base producers with head consumers and
+old state, crash/restart/upgrade ordering, interruption windows and the strongest
+guard's actual execution time. A preexisting guard or passing same-version tests
+alone cannot refute a change-induced failure candidate. Bounded followups reuse
+reviewer context; fresh independent challenges address material conflicts or
+high-impact dismissals after the original investigation, without blanket duplication.
+This costs targeted investigation tokens/time and may expose more candidates; require
+reachability/counterevidence to control false positives and avoid anchoring on known
+examples. Prompt-contract tests establish wording/protocol consistency, not empirical
+model-quality improvement or guaranteed prevention of missed defects.
+
+Separately, trusted in-memory SDK observations gate terminal acceptance: one initial
+root task batch must request critic IDs A1–A5 with explicit `inheritContext: none`;
+five distinct actual critic identities must successfully yield non-null data and
+complete. Queued starts and provider retries within one task are allowed. Before
+initial success, another task batch or critic steering/resume is rejected because
+it can rewrite shared compact context for unfinished initial critics. An initial
+failure invalidates this run; a fresh host attempt must start the original cohort,
+not recycle conclusion-informed initial results. Afterward factual resumes and new
+critic counterchecks remain available. The final message must be emitted after this
+barrier and with no pending/running/queued/paused child work, checked again at handoff.
+Late completion cannot qualify an earlier conclusion. These checks run even without
+diagnostics; diagnostic files never authorize acceptance. Public metadata cannot prove
+semantic independence, review adequacy or which followups are necessary, and does not
+attest that supplied result data is true. Those remain explicit reviewer obligations.
+
 The control-plane `/metrics` endpoint covers observation/ingress. Worker execution
 metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with
 `PARANG_WORKER_METRICS_PORT`. Scrape both processes to retain execution counters.
@@ -118,13 +284,74 @@ without preventing other recovery records or worker startup. Competing reapers
 must reconcile the recorded quarantine after a lost rename and cannot report
 `gone` while either recorded path still exists.
 
-The workspace janitor treats `PARANG_CLEANUP_MAX_AGE_MS` only as a scan delay.
-It can remove a checkout only when its durable custody record, terminal job
-state, and publication-recovery state authorize the recorded quarantine path.
-Closed PR status, mtime, and process-local activity never authorize removal.
-Unknown or legacy unmarked workspace children remain preserved. Historical
-SQLite backups and `PARANG_GJC_AGENT_DIR` state are operator-owned and are not
-Parang cleanup targets.
+Normal execution-finally cleanup remains the fast path, including for open PRs.
+Cancellation revokes that owner's authority; it does not authorize a stale
+owner to delete its checkout. After worker readiness, a serialized live sweep
+considers at most 50 durable custody records every 30 seconds, independently of
+mtime and `PARANG_CLEANUP_MAX_AGE_MS`. A rotating name cursor prevents blocked
+records from starving later generations. This is a per-cycle work bound, not a
+wall-clock deletion deadline: large trees and filesystem failures can delay a
+pass. Shutdown drains the in-flight pass before releasing worker custody.
+
+The latest durable authenticated PR observation supplies the close/merge
+trigger only for `STALE` with reason `closed`, `merged`, or `merged_with_fix`.
+All owned generations for that repository/PR are considered. Newer observations,
+requests, CI evidence, queued/running jobs, active execution, and unresolved
+action/publication recovery defer the applicable cleanup claim. The worker
+rechecks the lifecycle observation identity when claiming, not from dashboard
+visibility or a dashboard GET. `MERGED` (the MERGED WITHOUT FIX card) is excluded
+from this **new lifecycle trigger**; this does not promise checkout retention
+against normal finally, independent terminal recovery, or existing cleanup.
+
+Every live removal still requires terminal job authority, positive execution
+drain proof, exact durable root/name/marker identity,
+and the recorded quarantine. Deferred records retry on later passes; filesystem
+failures remain `REAPING` for retry/restart, while marker/path refusals become
+`PRESERVED`, never successful reclaims. Already-gone paths settle idempotently.
+The generic filesystem janitor still scans hourly with the configured age delay
+(seven days by default), using the same live fences. Startup preserves interrupted
+`MATERIALIZING` trees when there is no durable execution-drain proof; an exact
+marker identifies the tree but is not proof that a detached materializer exited.
+Live cancellations remain eligible for reclamation after the worker provides
+positive execution-drain proof.
+
+The directly invoked worker uses the same crash fence as managed execution:
+each native command runs under an isolated Linux child-subreaper supervisor.
+The supervisor inherits the singleton database lock, but the command does not.
+It retains that lock until all descendants have been reaped, including detached
+grandchildren that close their standard streams. Worker death closes a private
+control pipe; the supervisor cancels only its owned execution and drains it
+before releasing custody. A replacement worker cannot enter startup cleanup
+while that lock remains held. Closing the worker's descriptor never explicitly
+unlocks a surviving supervisor's shared lock.
+
+Each checkout command also has a durable `OPEN` execution record committed
+before launch. Only the supervisor's positive kernel drain proof changes it to
+`DRAINED`, before reporting completion. An interrupted launch, helper failure,
+or missing durable acknowledgment cannot authorize owner, startup, live, or
+quarantine recovery cleanup. A positively certified failure before helper creation
+instead records the exact execution as `NOT_STARTED`; no execution tree exists
+to drain, so normal fenced cleanup can recover from transient descriptor or spawn
+failures. An exception after helper creation may have begun is never such proof.
+Startup can retry interrupted materialization only when at least one persisted
+execution receipt exists and every execution is settled; an empty registration
+alone still preserves the checkout. Terminal/job/action/publication fences remain required.
+The concrete runtime rejects generic or omitted command runners rather than
+accepting a runner that cannot produce these receipts. Ambiguous records remain blocked rather than guessing
+from PID disappearance, lease age, or an empty process-local active set.
+Existing pre-protocol custody records have no retroactive execution proof and
+remain unreclaimable automatically, including existing `REAPING` grants. New
+attempts continue to reclaim normally after verified drain; this does not
+authorize deleting old artifacts or modifying running services during rollout.
+
+Unknown/unowned or legacy unmarked children, `QUARANTINED`/`PRESERVED` artifacts,
+shared `.gjc` and credentials, external/session worktrees, independently owned
+native-facts siblings, releases, verification fixtures, backups, and review/audit
+history are not targets of this new policy. Links inside a reclaimed controller
+checkout are removed without following their external targets. This change does
+not establish that old-server residuals have one cause or that existing storage
+has been cleaned: per-attempt history, age, marker and reaper outcomes still need
+separate read-only correlation; no production storage deletion is implied.
 
 ## Credentials
 
@@ -246,19 +473,95 @@ retried. Do not delete stop records, claims or publication evidence to force a r
 For a code rollback or shared database/schema change, first stop the worker,
 then stop the control plane, retain the database and GJC state, and deploy a
 compatible build of both roles. Start the control plane first, then the worker.
-GJC remains the sole formal-review publisher; neither role merges pull requests.
+Parang's code-owned publisher is the sole external review writer; neither role merges pull requests.
 
-Before starting GJC, fresh PR metadata selects the publication instructions.
+Before starting analysis, fresh authenticated PR metadata selects the publication mode.
 A self-authored PR (`commentOnSelfReview = true`) or a PR with no current direct
 review request to the authenticated viewer uses a GitHub `COMMENT` review.
 A requested, non-self PR uses `APPROVE`/`REQUEST_CHANGES`. Missing request data
 fails closed; historical request events and the manual admission flag do not
-determine publication mode. Both modes share one review prompt with only the
-selected submission rules inserted, never conflicting appended instructions.
-GJC posts COMMENT reviews with a native `commit_id` and a Parang comment-review marker. Parang
-accepts only that authenticated, head-bound review as `COMMENTED` completion;
-ordinary discussion comments do not complete a job. Disabling the setting
-disables self-review publication, not review requests for other authors.
+determine publication mode. Both modes share the same strict analysis result contract
+and canonical host renderer. Model output never supplies publication commands, IDs,
+markers or a final body. The host validates exact source citations, binds the accepted
+analysis digest to the active job claim, persists the immutable body/digest and one
+v2 marker, revalidates authorization, then fences the deterministic native review POST.
+Blocking corrections take precedence within the shared renderer budget and are
+never silently omitted. Rendering fails closed if all blocking findings cannot
+fit; any truncation notice accounts only for omitted non-blocking findings.
+Full normalized PR prose stays in host-side freshness validation. Model stdin
+contains only PR metadata and the bounded title/body intent projection, including
+omitted-byte counts and its digests, not duplicate full descriptions.
+Serialized CI detail is limited to 64 KiB with explicit omitted-record/byte counts;
+authorization, source hashing and host rendering still use every observed check.
+Citation validation streams the admitted immutable Git blob and returns only the
+cited line range, rather than imposing a 1 MiB limit on the entire source file.
+The selected range remains bounded to 101 lines and 1 MiB; missing ranges, invalid
+quotes, range overflow, and reader failures fail closed before publication.
+Checkout-owned SDK customization is rejected before starting the coordinator or
+critics, including `.gjc` hooks/settings and `.agent/SYSTEM.md`, `.agents/SYSTEM.md`
+and `.gemini/system.md`. These files are preserved, not executed or deleted.
+The historical durable target token `pr_comment` now denotes native review event
+`COMMENT`, never an issue-comment endpoint. Its textual verdict remains independent
+of GitHub approval state. A post-fence failure is publication-only reconciliation;
+neither missing observations nor model output authorizes a second POST.
+Confirmation and matching reconciliation atomically persist the verified remote
+submission time in the completed-review snapshot alongside action/run settlement.
+Requests after that remote time remain eligible even if the local response arrives
+later; requests answered before it cannot reopen through a crash between writes.
+Each new fence also seals `publication_protocol = github_review_v1`; the target
+token alone is not fence evidence. During the schema-85 to schema-86 upgrade,
+retained `formal_review` actions with persisted `post_fenced_at` evidence are
+normalized to that same protocol: their review endpoint is unchanged, so existing
+GET-only reconciliation authority is preserved. Old `pr_comment` actions used the
+issue-comment endpoint; they and formal targets without persisted fence evidence
+keep a NULL protocol and require explicit operator recovery. Those unprovable
+actions are never queried through the review endpoint, relabeled, or declared
+absent by this runtime. There is no legacy issue-comment reader or publication
+fallback.
+The control plane claims bounded reconciliation work at startup and on its regular
+reconciliation interval, reads the sealed review target, and applies observations
+using the durable reconciliation token. An unreadable response is not absence;
+confirmed absence retains the existing repeated-observation safety requirements.
+Only unfenced actions may transfer to a live successor claim for the same job and
+immutable publication payload after the prior claim has ended.
+A same-epoch unfenced retry reuses that persisted body and source/analysis digests
+instead of rerunning GJC or rendering refreshed non-gating context into the old
+identity. Fresh authenticated head, request, policy, description and CI authority
+checks still precede the transfer and POST fence. New semantic epochs cannot reuse
+the earlier payload, and fenced actions remain reconciliation-only.
+Current epoch authority transactionally retires exact superseded, unfenced native
+intents/actions so stale deferrals cannot pin workspaces indefinitely. This never
+retires a possibly posted action or bypasses ordinary process-drain and worktree
+ownership checks.
+Transient target-observation failures keep unfenced publication retryable; a
+transport error is not evidence that head or authorization changed. Any failure
+after the POST fence remains ambiguous and reconciliation-only.
+
+The supervised analysis subprocess uses the supported GJC embedding API with an
+in-memory session and a critic-only spawn allowlist. Its parent shell accepts only
+approved git inspection prefixes. Supervised exit observation waits for an explicit
+native wait-worker readiness acknowledgment; a failed worker generation rejects
+its queued observations and cannot certify process drainage. The parent permits
+no shell chaining/substitution or arbitrary
+gh/curl commands; host-observed GitHub metadata supplies read-only context. No GitHub
+credential is injected into the model process. The host installs the bounded critic
+role before launch and removes only its own file after drain. Coordinator extension
+discovery, MCP autoload, LSP and PR test/build execution are disabled. This is an
+application tool boundary: checkout-owned `.gjc` customization outside role files
+is rejected before launch because critic children perform their own discovery.
+Such files are not executed or silently deleted. This is an
+application tool policy layered with Linux Bubblewrap filesystem confinement, not
+network isolation. Install `bubblewrap` and permit unprivileged user/mount namespaces
+under the actual worker service policy, including `NoNewPrivileges`; missing or
+unusable isolation fails closed. The filesystem view includes only the admitted
+checkout, selected trusted runtime/system paths, existing provider state and current
+checkpoint/socket surfaces, with private temporary storage. It preserves host PID,
+UID, process-group and `.gjc` custody identities rather than creating a PID namespace.
+Same-user binaries, provider state and SDK internals remain trusted. Control and worker must use identical source
+artifacts; their policy identity includes the renderer, validation, execution policy
+and publication implementation. Ordinary
+discussion comments do not complete jobs, and disabling self-review comments does
+not disable requests for other authors.
 
 ## Exact-head review-request authority rollout
 
@@ -365,16 +668,67 @@ sudo systemctl is-active parang.service
 sudo systemctl show parang.service -p MainPID -p ExecMainStatus -p NRestarts
 ```
 
-On any stop condition, stop the daemon, deploy the previous tested runtime, keep
-the database and private GJC state intact, restart one daemon, and verify that
-no stale job or publication intent became current during the failed interval:
+### Schema-aware stop and rollback
+
+On any stop condition, drain execution or obtain explicit interruption authority,
+then stop both roles. Keep the shared database, execution receipts and private GJC
+state intact:
 
 ```sh
-sudo systemctl stop parang.service
-# deploy the previous tested runtime
-sudo systemctl start parang.service
-sudo systemctl is-active parang.service
+sudo systemctl stop parang-review-worker.service &&
+  sudo systemctl stop parang.service
 ```
 
-After rollback, compare GitHub heads and direct assignments with durable request,
-job, and publication-intent rows before permitting another review execution.
+**Do not blindly deploy the pre-upgrade runtime against this retained database.**
+PR #44 upgrades schema 83 to 85. A v83 runtime, or the intermediate v84 runtime,
+rejects the retained v85 database before startup. There is no supported schema
+downgrade; never delete migration rows or execution receipts to force acceptance.
+
+Issue #47's unified native publication implementation advances the database to
+schema **86** with exact-claim native provenance guards. A schema-85 runtime cannot
+open that retained database. The schema-85 fallback qualification below applies
+only before this upgrade; after upgrading, retain the database and use a verified
+schema-86-compatible correction rather than selecting that older baseline.
+
+For a retained **schema 85** database, the tested schema-85 source baseline is
+`5dbf954c5e4839c0761cc170bab87dcc26da1434` (`SCHEMA_VERSION = 85`, including the
+subreaper and `NOT_STARTED` protocol). Its exact-head push/PR CI runs
+`39247949747` and `39248103111` passed Check/Test. This identifies a compatible
+source candidate, not an assertion that a corresponding installed release exists.
+Build/stage from that exact revision with its pinned lockfile and verify the
+artifact revision and schema support before selecting it for either role.
+This baseline is not a promise that reverting to it fixes an incident already
+present in that same runtime.
+
+Inspect the retained schema **read-only**, without constructing `ParangDatabase`
+or starting a candidate (either would run migrations). This system-service
+example is intentionally limited to schema 85; use the configured database path
+and service account for other installations:
+
+```sh
+sudo -u parang /usr/bin/bun -e 'import { Database } from "bun:sqlite"; const db = new Database(Bun.argv.at(-1), { readonly: true, strict: true }); try { const row = db.query("SELECT COUNT(*) AS count, MIN(version) AS first, MAX(version) AS version FROM schema_migrations").get(); if (row?.count !== 85 || row.first !== 1 || row.version !== 85) throw new Error("Retained schema is not the qualified schema-85 baseline; keep both roles stopped"); console.log(JSON.stringify({ schemaVersion: row.version, fallbackRevision: "5dbf954c5e4839c0761cc170bab87dcc26da1434" })); } finally { db.close(); }' /var/lib/parang/parang.sqlite
+```
+
+If no qualified schema-compatible artifact is available, or that baseline is
+itself failing, leave both roles stopped and roll forward with a tested
+schema-85-compatible correction. Do not substitute an older binary or restore
+a pre-upgrade snapshot as an automatic fallback: that can discard newer request,
+publication and custody/drain evidence. Database restoration requires a separate,
+explicitly authorized offline recovery plan with all execution quiesced; this
+runbook does not authorize it.
+
+Before permitting another review execution, compare GitHub heads and direct
+assignments with durable request, job, publication-intent and execution-receipt
+rows while both roles remain stopped. No old-epoch intent may become current.
+Only after these comparisons and compatible-artifact qualification through the
+normal release procedure, restart both roles and verify their health:
+
+```sh
+sudo systemctl start parang.service &&
+  sudo systemctl is-active parang.service &&
+  sudo systemctl start parang-review-worker.service &&
+  sudo systemctl is-active parang-review-worker.service
+```
+
+After rollback or roll-forward, verify that new claims and publications remain
+bound to those current heads and epochs; stop again on any mismatch.

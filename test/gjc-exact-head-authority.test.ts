@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import {
   createProductionReviewWorkerRuntime,
   resolveReviewRequestAuthority,
   reviewRequestEpochsConverge,
 } from "../src/runtime/production.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -64,7 +64,7 @@ test("latest exact-head review id wins over state and timestamp ordering", () =>
   ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "requested_after_current_head_review" });
 });
 
-test("an advanced-head publication consumes authority only on its published current head", () => {
+test("a remote advanced-head review never consumes the admitted old-head authority", () => {
   const reviews = [review(91, "APPROVED", otherHead, "2026-08-24T23:00:00Z")];
   expect(
     resolveReviewRequestAuthority({
@@ -77,8 +77,8 @@ test("an advanced-head publication consumes authority only on its published curr
       reviews,
     }),
   ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
-  // Session completion reconciles the old claimed job; global authority must
-  // not infer that an arbitrary different-head review answered that old head.
+  // Native session completion is host-owned and exact-head. A remote review
+  // on another head is not evidence that the admitted old-head job completed.
   expect(resolve(reviews)).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "no_current_head_review" });
 });
 

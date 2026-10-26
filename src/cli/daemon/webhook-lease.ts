@@ -44,5 +44,9 @@ export function webhookMatchesRepositoryHost(webhook: VerifiedGitHubWebhook, hos
   const repository = (webhook.payload as Record<string, unknown>).repository;
   if (repository === null || typeof repository !== "object" || Array.isArray(repository)) return false;
   const htmlUrl = (repository as Record<string, unknown>).html_url;
-  try { return typeof htmlUrl === "string" && new URL(htmlUrl).host === host; } catch { return false; }
+  try {
+    return typeof htmlUrl === "string" && new URL(htmlUrl).host === host;
+  } catch {
+    return false;
+  }
 }

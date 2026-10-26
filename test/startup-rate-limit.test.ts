@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { startDaemonLifecycle } from "../src/cli/main.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandResult } from "../src/github-user/types.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 

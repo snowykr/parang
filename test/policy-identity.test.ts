@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { canonicalizeJson, sha256Hex, type JsonValue } from "../src/contracts/canonical.js";
 import { seedRepositoryPolicies } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { ParangConfig } from "../src/config/types.js";
+import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import {
   GJC_REVIEW_PROMPT_DIGEST,
   gjcReviewPolicyBinding,
@@ -21,9 +21,12 @@ const repository = {
   enabled: true,
 };
 
-test("policy identity binds the exact single-turn prompt and protocol", () => {
+test("policy identity binds analysis protocol, renderer source and enforced tool policy", () => {
   const binding = gjcReviewPolicyBinding();
-  expect(binding).toEqual({ protocol: "gjc-single-turn-v1", promptDigest: GJC_REVIEW_PROMPT_DIGEST });
+  expect(binding.protocol).toBe("gjc-analysis-only-v2");
+  expect(binding.promptDigest).toBe(GJC_REVIEW_PROMPT_DIGEST);
+  expect(binding.executionPolicy.spawns).toBe("critic");
+  expect(binding.hostSourceDigest).toMatch(/^[0-9a-f]{64}$/);
   const expected = sha256Hex(
     canonicalizeJson({
       repository: {

@@ -15,17 +15,20 @@ import {
   type LegacyPublicationStaleLocalClassification,
   type LegacyPublicationStaleMigrationOutcome,
   type LegacyPublicationStaleRemoteDecision,
+  makeDescriptionSnapshotKey,
   type OutboxMessage,
+  PublicationIdentityConflictError,
   type PublicationIntentV2Identity,
   type PublicationReconciliationObservation,
   type PublicationReconciliationWorkItem,
+  type PublicationReviewResult,
   type PublicationTarget,
-  PublicationIdentityConflictError,
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationIdentityDigestV2,
   publicationMarkerV2,
   type ReviewGeneration,
+  ReviewIngressPayloadConflictError,
   type ReviewLaneState,
   type StartupReconciliation,
 } from "./repository-types.js";
@@ -34,6 +37,31 @@ import { RepositoryWork } from "./repository-work.js";
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 const LANE_DIAGNOSTIC_BYTES = 8_192;
+
+function verifiedPublicationReview(
+  review: PublicationReviewResult | undefined,
+  headSha: string,
+  target: PublicationTarget,
+  verdict: string,
+): PublicationReviewResult {
+  if (
+    !review ||
+    !Number.isSafeInteger(review.reviewId) ||
+    review.reviewId <= 0 ||
+    typeof review.reviewHeadSha !== "string" ||
+    review.reviewHeadSha.toLowerCase() !== headSha.toLowerCase() ||
+    review.reviewState !== (target === "pr_comment" ? "COMMENTED" : verdict) ||
+    typeof review.submittedAt !== "string" ||
+    !Number.isFinite(Date.parse(review.submittedAt))
+  )
+    throw new TypeError("Publication result does not match its sealed native review");
+  return {
+    reviewId: review.reviewId,
+    reviewHeadSha: review.reviewHeadSha.toLowerCase(),
+    reviewState: review.reviewState,
+    submittedAt: review.submittedAt,
+  };
+}
 
 function boundedLaneError(value: string): string {
   return value.length > 1_000 ? value.slice(0, 1_000) : value;
@@ -1288,8 +1316,7 @@ export class Repositories extends RepositoryWork {
         )
         .get(source, dedupeKey);
       if (existing) {
-        if (existing.payload_hash !== payloadHash)
-          throw new Error(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
+        if (existing.payload_hash !== payloadHash) throw new ReviewIngressPayloadConflictError(source, dedupeKey);
         return false;
       }
       this.database.sqlite
@@ -1310,14 +1337,23 @@ export class Repositories extends RepositoryWork {
     reopenTerminalDuplicate?: () => boolean,
   ): T | undefined {
     return this.database.transaction(() => {
-      if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) {
-        if (source !== "manual" || reopenTerminalDuplicate?.() !== true) return undefined;
+      // A manual key identifies a target/head, not an immutable delivery. Its
+      // authenticated payload can change between explicit requests. Decide
+      // retry eligibility before applying delivery-style payload validation;
+      // active/ineligible requests remain duplicates without rewriting history.
+      const manualReceipt =
+        source === "manual" &&
+        this.database.sqlite
+          .query<{ id: string }, [string, string]>("SELECT id FROM review_ingress WHERE source = ? AND dedupe_key = ?")
+          .get(source, dedupeKey);
+      if (manualReceipt) {
+        if (reopenTerminalDuplicate?.() !== true) return undefined;
         this.database.sqlite
           .query(
             "UPDATE review_ingress SET payload_hash = ?, session_id = NULL, received_at = ? WHERE source = ? AND dedupe_key = ?",
           )
           .run(payloadHash, now(), source, dedupeKey);
-      }
+      } else if (!this.acceptReviewIngress(source, dedupeKey, payloadHash)) return undefined;
       return admit();
     });
   }
@@ -1645,6 +1681,151 @@ export class Repositories extends RepositoryWork {
     });
   }
 
+  retireSupersededNativePublicationsV2(input: {
+    readonly jobId: string;
+    readonly jobEpoch: string;
+    readonly jobClaimToken: string;
+  }): number {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      // Epoch admission invalidates the old run before this boundary. Never infer
+      // supersession from age, or from a different job's otherwise similar payload.
+      const superseded = this.database.sqlite
+        .query<
+          { intent_id: string; action_id: string },
+          [string, string, string, string]
+        >(`SELECT i.id AS intent_id, a.id AS action_id
+        FROM review_jobs j JOIN repositories r ON r.id = j.repository_id
+        JOIN review_runs current ON current.id = j.claim_token AND current.job_id = j.id
+          AND current.evidence_epoch = j.evidence_epoch AND current.state = 'RUNNING'
+        JOIN action_reservations a ON a.owner_job_id = j.id
+        JOIN review_publication_intents i ON i.id = a.publication_intent_id
+        JOIN review_runs old ON old.id = a.owner_claim_token AND old.job_id = j.id
+          AND old.evidence_epoch = a.owner_job_epoch
+        WHERE j.id = ? AND j.evidence_epoch = ? AND j.claim_token = ?
+          AND j.state = 'RUNNING' AND j.lease_expires_at > ? AND r.enabled = 1
+          AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
+          AND (r.policy_digest IS NULL OR r.policy_digest = j.policy_digest)
+          AND old.state IN ('FAILED','CANCELLED','COMPLETED') AND old.id <> j.claim_token
+          AND a.owner_job_epoch <> j.evidence_epoch AND a.owner_job_epoch = i.evidence_epoch
+          AND i.repository_id = j.repository_id AND i.pull_request_number = j.pull_request_number
+          AND i.head_sha = j.head_sha AND i.base_sha = j.base_sha
+          AND a.repository_id = i.repository_id AND a.pull_request_number = i.pull_request_number
+          AND a.head_sha = i.head_sha AND a.identity_digest = i.identity_digest AND a.action_key = i.action_key
+          AND i.identity_version = 2 AND i.channel = 'review' AND i.source_tree_id IS NULL
+          AND length(i.source_snapshot_digest) = 64 AND i.source_snapshot_digest NOT GLOB '*[^0-9a-f]*'
+          AND length(i.accepted_synthesis_digest) = 64 AND i.accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*'
+          AND NOT EXISTS (SELECT 1 FROM review_publication_source_provenance_v1 p WHERE p.publication_intent_id = i.id)
+          AND NOT EXISTS (SELECT 1 FROM review_independent_publication_provenance_v1 p WHERE p.publication_intent_id = i.id)
+          AND i.state IN ('PENDING','DEFERRED','ACTIVE') AND a.state IN ('PENDING','DEFERRED','RESERVED')
+          AND a.publication_protocol IS NULL AND a.publication_target IS NULL
+          AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL`)
+        .all(input.jobId, input.jobEpoch, input.jobClaimToken, timestamp);
+      for (const row of superseded) {
+        const reason = "superseded_evidence_epoch";
+        const action = this.database.sqlite
+          .query(`UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ?,
+            claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ?`)
+          .run(timestamp, timestamp, reason, row.action_id);
+        const intent = this.database.sqlite
+          .query(`UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ?,
+            retry_not_before = NULL, last_error = ? WHERE id = ?`)
+          .run(timestamp, timestamp, reason, row.intent_id);
+        if (action.changes !== 1 || intent.changes !== 1)
+          throw new Error("superseded native publication retirement conflict");
+      }
+      return superseded.length;
+    });
+  }
+
+  readSealedNativePublicationV2(
+    input: Omit<PublicationIntentV2Identity, "verdict"> & {
+      readonly jobId: string;
+      readonly jobClaimToken: string;
+    },
+  ): {
+    readonly verdict: PublicationIntentV2Identity["verdict"];
+    readonly body: string;
+    readonly sourceSnapshotDigest: string;
+    readonly acceptedSynthesisDigest: string;
+  } | null {
+    if (input.channel !== "review" || input.descriptionSnapshotKey !== makeDescriptionSnapshotKey(input)) return null;
+    const rows = this.database.sqlite
+      .query<
+        {
+          verdict: PublicationIntentV2Identity["verdict"];
+          body: string;
+          body_digest: string;
+          marker: string;
+          action_key: string;
+          identity_digest: string;
+          source_snapshot_digest: string;
+          accepted_synthesis_digest: string;
+        },
+        (string | number | null)[]
+      >(`SELECT i.verdict, i.body, i.body_digest, i.marker, i.action_key,
+        i.identity_digest, i.source_snapshot_digest, i.accepted_synthesis_digest
+      FROM review_jobs j JOIN repositories r ON r.id = j.repository_id
+      JOIN review_publication_intents i ON i.repository_id = j.repository_id
+        AND i.pull_request_number = j.pull_request_number AND i.head_sha = j.head_sha AND i.base_sha = j.base_sha
+        AND i.evidence_epoch = j.evidence_epoch AND i.request_epoch IS j.request_epoch
+        AND i.ci_fingerprint IS j.ci_fingerprint AND i.review_config_id = j.review_config_id
+        AND i.policy_digest = j.policy_digest AND i.observed_description_digest = j.observed_description_digest
+        AND i.projection_digest = j.projection_digest
+      JOIN action_reservations a ON a.publication_intent_id = i.id
+      WHERE j.id = ? AND j.claim_token = ? AND j.state = 'RUNNING' AND j.lease_expires_at > ?
+        AND j.repository_id = ? AND j.pull_request_number = ? AND j.head_sha = ? AND j.base_sha = ?
+        AND j.evidence_epoch = ? AND j.request_epoch IS ? AND j.ci_fingerprint IS ?
+        AND j.review_config_id = ? AND j.policy_digest = ?
+        AND j.observed_description_digest = ? AND j.projection_digest = ? AND i.description_snapshot_key = ?
+        AND r.enabled = 1 AND (r.review_config_id IS NULL OR r.review_config_id = j.review_config_id)
+        AND (r.policy_digest IS NULL OR r.policy_digest = j.policy_digest)
+        AND i.identity_version = 2 AND i.channel = 'review' AND i.source_tree_id IS NULL
+        AND i.state IN ('PENDING','DEFERRED','RELEASED') AND a.state IN ('PENDING','DEFERRED','RELEASED')
+        AND a.identity_digest = i.identity_digest AND a.action_key = i.action_key
+        AND a.owner_job_id = j.id AND a.owner_job_epoch = j.evidence_epoch
+        AND a.owner_claim_token IS NOT NULL AND a.publication_protocol IS NULL
+        AND a.publication_target IS NULL AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
+        AND (a.owner_claim_token = j.claim_token OR NOT EXISTS (
+          SELECT 1 FROM review_jobs old WHERE old.id = a.owner_job_id AND old.claim_token = a.owner_claim_token
+            AND old.state = 'RUNNING' AND old.lease_expires_at > ?))`)
+      .all(
+        input.jobId,
+        input.jobClaimToken,
+        now(),
+        input.repositoryId,
+        input.pullRequestNumber,
+        input.headSha,
+        input.baseSha,
+        input.evidenceEpoch,
+        input.requestEpoch ?? null,
+        input.ciFingerprint ?? null,
+        input.reviewConfigId,
+        input.policyDigest,
+        input.observedDescriptionDigest,
+        input.projectionDigest,
+        input.descriptionSnapshotKey,
+        now(),
+      );
+    if (rows.length === 0) return null;
+    if (rows.length !== 1) throw new PublicationIdentityConflictError();
+    const row = rows[0]!;
+    const identity = { ...input, verdict: row.verdict };
+    assertPublicationPayloadV2(identity, row.action_key, row.marker, row.body, row.body_digest);
+    if (
+      row.identity_digest !== publicationIdentityDigestV2(identity) ||
+      !/^[0-9a-f]{64}$/.test(row.source_snapshot_digest) ||
+      !/^[0-9a-f]{64}$/.test(row.accepted_synthesis_digest)
+    )
+      throw new PublicationIdentityConflictError();
+    return {
+      verdict: row.verdict,
+      body: row.body,
+      sourceSnapshotDigest: row.source_snapshot_digest,
+      acceptedSynthesisDigest: row.accepted_synthesis_digest,
+    };
+  }
+
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
@@ -1652,6 +1833,13 @@ export class Repositories extends RepositoryWork {
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
       readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
+      readonly nativeAuthority?: {
+        readonly jobId: string;
+        readonly jobClaimToken: string;
+        readonly sourceSnapshotDigest: string;
+        readonly acceptedSynthesisDigest: string;
+        readonly bodyDigest: string;
+      };
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string; readonly body?: string } {
     const identityDigest = publicationIdentityDigestV2(input);
@@ -1660,10 +1848,79 @@ export class Repositories extends RepositoryWork {
     const bodyDigest = publicationBodyDigestV2(input.body);
     assertPublicationPayloadV2(input, actionKey, marker, input.body, bodyDigest);
     return this.database.transaction(() => {
+      if (input.nativeAuthority !== undefined) {
+        const authority = input.nativeAuthority;
+        if (
+          input.channel !== "review" ||
+          input.sourceTreeId !== undefined ||
+          input.sourceAuthority !== undefined ||
+          !authority.jobId ||
+          !authority.jobClaimToken ||
+          !/^[0-9a-f]{64}$/.test(authority.sourceSnapshotDigest) ||
+          !/^[0-9a-f]{64}$/.test(authority.acceptedSynthesisDigest) ||
+          authority.bodyDigest !== bodyDigest ||
+          (input.sourceSnapshotDigest !== undefined && input.sourceSnapshotDigest !== authority.sourceSnapshotDigest) ||
+          (input.acceptedSynthesisDigest !== undefined &&
+            input.acceptedSynthesisDigest !== authority.acceptedSynthesisDigest)
+        )
+          throw new TypeError("native publication requires complete exact source authority");
+        const owner = this.database.sqlite
+          .query<
+            { id: string },
+            [
+              string,
+              string,
+              string,
+              string,
+              number,
+              string,
+              string,
+              string,
+              string | null,
+              string | null,
+              string,
+              string,
+              string,
+              string,
+            ]
+          >(`SELECT jobs.id FROM review_jobs jobs
+          JOIN repositories ON repositories.id = jobs.repository_id
+          WHERE jobs.id = ? AND jobs.claim_token = ? AND jobs.state = 'RUNNING' AND jobs.lease_expires_at > ?
+            AND jobs.repository_id = ? AND jobs.pull_request_number = ? AND jobs.head_sha = ? AND jobs.base_sha = ?
+            AND jobs.evidence_epoch = ? AND jobs.request_epoch IS ? AND jobs.ci_fingerprint IS ?
+            AND jobs.review_config_id = ? AND jobs.policy_digest = ?
+            AND jobs.observed_description_digest = ? AND jobs.projection_digest = ?
+            AND repositories.enabled = 1
+            AND (repositories.review_config_id IS NULL OR repositories.review_config_id = jobs.review_config_id)
+            AND (repositories.policy_digest IS NULL OR repositories.policy_digest = jobs.policy_digest)`)
+          .get(
+            authority.jobId,
+            authority.jobClaimToken,
+            now(),
+            input.repositoryId,
+            input.pullRequestNumber,
+            input.headSha,
+            input.baseSha,
+            input.evidenceEpoch,
+            input.requestEpoch ?? null,
+            input.ciFingerprint ?? null,
+            input.reviewConfigId,
+            input.policyDigest,
+            input.observedDescriptionDigest,
+            input.projectionDigest,
+          );
+        if (owner == null || input.descriptionSnapshotKey !== makeDescriptionSnapshotKey(input))
+          throw new Error("native publication requires exact live job authority");
+        input = {
+          ...input,
+          sourceSnapshotDigest: authority.sourceSnapshotDigest,
+          acceptedSynthesisDigest: authority.acceptedSynthesisDigest,
+        };
+      }
       const reusable = this.database.sqlite
         .query<
           { intent_id: string; action_id: string; intent_state: string; action_state: string; body: string },
-          [string, string]
+          [string, string, number]
         >(`SELECT intent.id AS intent_id, action.id AS action_id, intent.state AS intent_state, action.state AS action_state, intent.body
           FROM review_publication_intents intent
           JOIN action_reservations action ON action.publication_intent_id = intent.id
@@ -1671,8 +1928,8 @@ export class Repositories extends RepositoryWork {
           WHERE intent.action_key = ? AND intent.identity_digest = ?
             AND provenance.publication_identity_digest = intent.identity_digest
             AND action.identity_digest = intent.identity_digest AND action.action_key = intent.action_key
-            AND action.publication_target IS NULL AND action.post_fenced_at IS NULL`)
-        .get(actionKey, identityDigest);
+            AND action.publication_target IS NULL AND action.post_fenced_at IS NULL AND ? = 0`)
+        .get(actionKey, identityDigest, input.nativeAuthority === undefined ? 0 : 1);
       if (reusable !== null && reusable !== undefined) {
         if (reusable.intent_state === "RELEASED" && reusable.action_state === "RELEASED") {
           const timestamp = now();
@@ -1691,12 +1948,13 @@ export class Repositories extends RepositoryWork {
       }
       const provenance = [input.sourceTreeId, input.sourceSnapshotDigest, input.acceptedSynthesisDigest];
       const provenanceCount = provenance.filter((value) => value !== undefined).length;
-      if (provenanceCount !== 0 && provenanceCount !== provenance.length) {
+      if (input.nativeAuthority === undefined && provenanceCount !== 0 && provenanceCount !== provenance.length) {
         throw new TypeError("publication tree provenance must be all present or all absent");
       }
       if (
-        (input.channel === "review" && provenanceCount !== provenance.length) ||
-        (input.channel === "ci_failure" && (provenanceCount !== 0 || input.sourceAuthority !== undefined))
+        (input.channel === "review" && input.nativeAuthority === undefined && provenanceCount !== provenance.length) ||
+        (input.channel === "ci_failure" &&
+          (provenanceCount !== 0 || input.sourceAuthority !== undefined || input.nativeAuthority !== undefined))
       ) {
         throw new TypeError("publication channel requires exact native provenance or no native provenance");
       }
@@ -1928,6 +2186,51 @@ export class Repositories extends RepositoryWork {
         )
         .get(intentId);
       const actionId = action?.id ?? randomUUID();
+      if (input.nativeAuthority !== undefined && action) {
+        const owner = this.database.sqlite
+          .query<
+            { owner_job_id: string | null; owner_job_epoch: string | null; owner_claim_token: string | null },
+            [string]
+          >("SELECT owner_job_id, owner_job_epoch, owner_claim_token FROM action_reservations WHERE id = ?")
+          .get(actionId);
+        if (
+          owner?.owner_job_id !== input.nativeAuthority.jobId ||
+          owner?.owner_job_epoch !== input.evidenceEpoch ||
+          owner?.owner_claim_token !== input.nativeAuthority.jobClaimToken
+        ) {
+          const timestamp = now();
+          const transferred = this.database.sqlite
+            .query(`UPDATE action_reservations SET owner_claim_token = ?,
+              state = CASE WHEN state = 'RELEASED' THEN 'PENDING' ELSE state END,
+              released_at = NULL, updated_at = ?
+              WHERE id = ? AND owner_job_id = ? AND owner_job_epoch = ? AND owner_claim_token IS ?
+                AND state IN ('PENDING','DEFERRED','RELEASED')
+                AND publication_target IS NULL AND post_fenced_at IS NULL AND confirmed_at IS NULL AND absent_at IS NULL
+                AND EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = publication_intent_id
+                  AND i.state IN ('PENDING','DEFERRED','RELEASED'))
+                AND NOT EXISTS (SELECT 1 FROM review_jobs old WHERE old.id = owner_job_id
+                  AND old.claim_token = owner_claim_token AND old.state = 'RUNNING' AND old.lease_expires_at > ?)`)
+            .run(
+              input.nativeAuthority.jobClaimToken,
+              timestamp,
+              actionId,
+              input.nativeAuthority.jobId,
+              input.evidenceEpoch,
+              owner?.owner_claim_token ?? null,
+              timestamp,
+            );
+          if (transferred.changes !== 1) throw new PublicationIdentityConflictError();
+          if (action.state === "RELEASED") {
+            const rearmed = this.database.sqlite
+              .query(
+                "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+              )
+              .run(timestamp, intentId);
+            if (rearmed.changes !== 1) throw new PublicationIdentityConflictError();
+            action.state = "PENDING";
+          }
+        }
+      }
       if (!action)
         this.database.sqlite
           .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key, state, created_at, updated_at)
@@ -1943,18 +2246,27 @@ export class Repositories extends RepositoryWork {
             now(),
             now(),
           );
+      if (!action && input.nativeAuthority !== undefined)
+        this.database.sqlite
+          .query(
+            `UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ? WHERE id = ?`,
+          )
+          .run(input.nativeAuthority.jobId, input.evidenceEpoch, input.nativeAuthority.jobClaimToken, actionId);
       if (
         action?.state === "RELEASED" &&
         action.publication_target === null &&
         action.post_fenced_at === null &&
-        input.sourceTreeId !== undefined
+        (input.sourceTreeId !== undefined || input.nativeAuthority !== undefined)
       ) {
-        const exactBinding = this.database.sqlite
-          .query<{ id: string }, [string, string, string]>(`SELECT binding.id FROM review_agent_trees_v2 tree
+        const exactBinding =
+          input.nativeAuthority !== undefined
+            ? { id: intentId }
+            : this.database.sqlite
+                .query<{ id: string }, [string, string, string]>(`SELECT binding.id FROM review_agent_trees_v2 tree
           JOIN review_tree_publication_intents_v2 binding ON binding.id = tree.publication_intent_id AND binding.tree_id = tree.id
           WHERE tree.id = ? AND tree.state = 'FINALIZING' AND binding.state = 'PENDING' AND binding.action_key = ?
             AND binding.evidence_epoch = ?`)
-          .get(input.sourceTreeId, actionKey, input.evidenceEpoch);
+                .get(input.sourceTreeId!, actionKey, input.evidenceEpoch);
         if (exactBinding == null) throw new PublicationIdentityConflictError();
         const timestamp = now();
         const rearmedAction = this.database.sqlite
@@ -2149,7 +2461,12 @@ export class Repositories extends RepositoryWork {
     if (independent?.current === 1) return true;
     const row = this.database.sqlite
       .query<{ current: number }, [string]>(`SELECT CASE
-      WHEN intent.source_tree_id IS NULL THEN CASE WHEN intent.channel = 'ci_failure' AND provenance.publication_intent_id IS NULL THEN 1 ELSE 0 END
+      WHEN intent.source_tree_id IS NULL THEN CASE WHEN provenance.publication_intent_id IS NULL AND (
+        (intent.channel = 'ci_failure' AND intent.source_snapshot_digest IS NULL AND intent.accepted_synthesis_digest IS NULL)
+        OR (intent.channel = 'review'
+          AND length(intent.source_snapshot_digest) = 64 AND intent.source_snapshot_digest NOT GLOB '*[^0-9a-f]*'
+          AND length(intent.accepted_synthesis_digest) = 64 AND intent.accepted_synthesis_digest NOT GLOB '*[^0-9a-f]*')
+      ) THEN 1 ELSE 0 END
       WHEN provenance.publication_intent_id IS NOT NULL
         AND provenance.publication_identity_digest = intent.identity_digest
         AND provenance.source_tree_id = intent.source_tree_id
@@ -2196,18 +2513,32 @@ export class Repositories extends RepositoryWork {
   ): ActionReservation | null {
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(intentId)) return null;
+      if (owner !== undefined && (!owner.jobId || !owner.jobEpoch || !owner.jobClaimToken)) return null;
+      const source = this.database.sqlite
+        .query<{ channel: string }, [string]>("SELECT channel FROM review_publication_intents WHERE id = ?")
+        .get(intentId);
+      if (source?.channel === "review" && owner === undefined) return null;
       const token = randomUUID();
       const timestamp = now();
       const updated = this.database.sqlite
         .query(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
         WHERE id = ? AND publication_intent_id = ? AND publication_target IS NULL AND state IN ('PENDING','DEFERRED')
-          AND EXISTS (SELECT 1 FROM review_publication_intents AS intents WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED'))
+          AND EXISTS (SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
+            WHERE intents.id = ? AND intents.state IN ('PENDING','DEFERRED')
+              AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
+              AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
+              AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
+                action_reservations.owner_job_id = ? AND action_reservations.owner_job_epoch = ? AND action_reservations.owner_claim_token = ?)))
           AND (? IS NULL OR EXISTS (
             SELECT 1 FROM review_jobs AS jobs JOIN review_publication_intents AS intents ON intents.id = ?
             WHERE jobs.id = ? AND jobs.evidence_epoch = ? AND jobs.claim_token = ? AND jobs.evidence_epoch = intents.evidence_epoch
               AND jobs.repository_id = intents.repository_id AND jobs.pull_request_number = intents.pull_request_number
               AND jobs.head_sha = intents.head_sha AND jobs.base_sha = intents.base_sha
               AND jobs.review_config_id = intents.review_config_id AND jobs.policy_digest = intents.policy_digest
+              AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
+                jobs.request_epoch IS intents.request_epoch AND jobs.ci_fingerprint IS intents.ci_fingerprint
+                AND jobs.observed_description_digest = intents.observed_description_digest
+                AND jobs.projection_digest = intents.projection_digest))
               AND jobs.state = 'RUNNING' AND jobs.claim_token IS NOT NULL AND jobs.lease_expires_at > ?
           ))`)
         .run(
@@ -2222,6 +2553,9 @@ export class Repositories extends RepositoryWork {
           actionId,
           intentId,
           intentId,
+          owner?.jobId ?? null,
+          owner?.jobEpoch ?? null,
+          owner?.jobClaimToken ?? null,
           owner?.jobId ?? null,
           intentId,
           owner?.jobId ?? null,
@@ -2266,12 +2600,14 @@ export class Repositories extends RepositoryWork {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       return (
         this.database.sqlite
-          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
+          .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = ?, publication_protocol = 'github_review_v1', post_fenced_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, detail_json = ?, updated_at = ?
       WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND action_key = ? AND state = 'RESERVED' AND publication_target IS NULL AND claim_token = ? AND lease_expires_at > ?
         AND EXISTS (
           SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
           WHERE intents.id = ? AND intents.identity_digest = ? AND intents.action_key = ? AND intents.body_digest = ?
             AND intents.state = 'ACTIVE' AND repositories.enabled = 1
+            AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
+            AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
             AND EXISTS (
               SELECT 1 FROM review_description_snapshots AS descriptions
               WHERE descriptions.repository_id = intents.repository_id AND descriptions.pull_request_number = intents.pull_request_number
@@ -2304,7 +2640,12 @@ export class Repositories extends RepositoryWork {
                   WHERE ci.repository_id = intents.repository_id AND ci.pull_request_number = intents.pull_request_number
                     AND ci.head_sha = intents.head_sha AND ci.running = 0 AND ci.status = 'FAILED'
                     AND ci.authorization_fingerprint = intents.ci_fingerprint
-                    AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid)
+                    AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
+                    AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
+                    AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
+                      WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid
+                        AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+                        AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
                 ))
               OR EXISTS (
                 SELECT 1 FROM review_jobs AS jobs
@@ -2315,6 +2656,8 @@ export class Repositories extends RepositoryWork {
                   AND jobs.repository_id = intents.repository_id AND jobs.pull_request_number = intents.pull_request_number
                   AND jobs.head_sha = intents.head_sha AND jobs.base_sha = intents.base_sha
                   AND jobs.review_config_id = intents.review_config_id AND jobs.policy_digest = intents.policy_digest
+                  AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
+                    jobs.request_epoch IS intents.request_epoch AND jobs.ci_fingerprint IS intents.ci_fingerprint))
                   AND jobs.observed_description_digest = intents.observed_description_digest
                   AND jobs.projection_digest = intents.projection_digest
                   AND jobs.state = 'RUNNING' AND jobs.claim_token IS NOT NULL AND jobs.lease_expires_at > ?
@@ -2325,7 +2668,12 @@ export class Repositories extends RepositoryWork {
                         AND ci.head_sha = intents.head_sha AND ci.running = 0
                         AND (repositories.require_passed_ci = 0 OR ci.status = 'PASSED')
                         AND (intents.ci_fingerprint IS NULL OR ci.authorization_fingerprint = intents.ci_fingerprint)
-                        AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid)
+                        AND (repositories.review_config_id IS NULL OR ci.review_config_id IS NULL OR ci.review_config_id = repositories.review_config_id)
+                        AND (repositories.policy_digest IS NULL OR ci.policy_digest IS NULL OR ci.policy_digest = repositories.policy_digest)
+                        AND NOT EXISTS (SELECT 1 FROM ci_snapshots AS newer
+                          WHERE newer.repository_id = ci.repository_id AND newer.pull_request_number = ci.pull_request_number AND newer.rowid > ci.rowid
+                            AND (repositories.review_config_id IS NULL OR newer.review_config_id IS NULL OR newer.review_config_id = repositories.review_config_id)
+                            AND (repositories.policy_digest IS NULL OR newer.policy_digest IS NULL OR newer.policy_digest = repositories.policy_digest))
                     )
                     AND EXISTS (
                       SELECT 1 FROM review_requests AS requests
@@ -2423,13 +2771,14 @@ export class Repositories extends RepositoryWork {
     readonly actionId: string;
     readonly identityDigest: string;
     readonly publicationTarget: PublicationTarget;
+    readonly review: PublicationReviewResult;
   }): boolean {
     const timestamp = now();
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
       const changed = this.database.sqlite
         .query(`UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ?, updated_at = ?, detail_json = ?
-        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ?`)
+        WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND state = 'POST_FENCED' AND publication_target = ? AND publication_protocol = 'github_review_v1'`)
         .run(
           timestamp,
           timestamp,
@@ -2453,15 +2802,29 @@ export class Repositories extends RepositoryWork {
             owner_claim_token: string | null;
             owner_job_epoch: string | null;
             verdict: "APPROVED" | "CHANGES_REQUESTED";
+            head_sha: string;
+            repository_id: string;
+            pull_request_number: number;
             source_tree_id: string | null;
+            channel: string;
           },
           [string, string]
-        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.source_tree_id
+        >(`SELECT action.owner_job_id, action.owner_claim_token, action.owner_job_epoch, publication.verdict, publication.head_sha, publication.repository_id, publication.pull_request_number, publication.source_tree_id, publication.channel
         FROM action_reservations action JOIN review_publication_intents publication ON publication.id = action.publication_intent_id
         WHERE action.id = ? AND publication.id = ? AND action.state = 'CONFIRMED' AND publication.state = 'CONFIRMED'
           AND action.identity_digest = publication.identity_digest AND action.action_key = publication.action_key`)
         .get(input.actionId, input.intentId);
       if (proof == null) throw new Error("confirmed publication lost its exact owner proof");
+      const review = verifiedPublicationReview(input.review, proof.head_sha, input.publicationTarget, proof.verdict);
+      this.database.sqlite.query("UPDATE action_reservations SET detail_json = ? WHERE id = ?").run(
+        canonicalizeJson({
+          event: "post-confirmed",
+          actionId: input.actionId,
+          target: input.publicationTarget,
+          ...review,
+        }),
+        input.actionId,
+      );
       if (proof.source_tree_id !== null) {
         const tree = this.readReviewAgentTreeV2(proof.source_tree_id);
         const independentBinding = this.database.sqlite
@@ -2478,7 +2841,8 @@ export class Repositories extends RepositoryWork {
           proof.owner_job_id !== null ||
           proof.owner_job_epoch !== null ||
           proof.owner_claim_token !== null ||
-          proof.source_tree_id !== null
+          proof.source_tree_id !== null ||
+          proof.channel === "review"
         )
           throw new Error("confirmed publication has a partial owner tuple");
         return true;
@@ -2488,6 +2852,7 @@ export class Repositories extends RepositoryWork {
         code: "publication_confirmed",
         actionId: input.actionId,
         intentId: input.intentId,
+        ...review,
       });
       const jobCompleted = this.database.sqlite
         .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
@@ -2507,6 +2872,17 @@ export class Repositories extends RepositoryWork {
           proof.owner_job_epoch,
         ).changes;
       if (runCompleted !== 1) throw new Error("confirmed publication did not complete its exact owner run");
+      if (proof.channel === "review")
+        this.recordCompletedReviewSnapshot({
+          repositoryId: proof.repository_id,
+          pullRequestNumber: proof.pull_request_number,
+          headSha: proof.head_sha,
+          answeredHeadSha: proof.head_sha,
+          status: "RESOLVED",
+          reviewState: review.reviewState,
+          verifiedCommentReview: review.reviewState === "COMMENTED",
+          submittedAt: review.submittedAt,
+        });
       return true;
     });
   }
@@ -2519,7 +2895,7 @@ export class Repositories extends RepositoryWork {
         .query<
           any,
           [string, string, number]
-        >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.owner_job_id, a.owner_job_epoch,
+        >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.publication_protocol, a.owner_job_id, a.owner_job_epoch,
       i.channel, i.repository_id, i.pull_request_number, i.head_sha, i.base_sha, i.verdict, i.action_key, i.marker, i.body, i.body_digest, i.evidence_epoch, i.request_epoch, i.ci_fingerprint, i.review_config_id, i.policy_digest, i.description_snapshot_key, i.observed_description_digest, i.projection_digest, i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
       FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id AND i.identity_digest = a.identity_digest AND i.action_key = a.action_key
       WHERE ((a.state = 'AMBIGUOUS' AND (json_extract(a.detail_json, '$.absenceObservedAt') IS NULL OR a.updated_at <= ?)) OR (a.state = 'RECONCILING' AND a.reconciliation_lease_expires_at <= ?))
@@ -2551,6 +2927,9 @@ export class Repositories extends RepositoryWork {
               intentId: row.intent_id,
               actionState: "RECONCILING",
               publicationTarget: row.publication_target,
+              ...(row.publication_protocol === "github_review_v1"
+                ? { publicationProtocol: "github_review_v1" as const }
+                : {}),
               identityDigest: row.identity_digest,
               channel: row.channel,
               repositoryId: row.repository_id,
@@ -2587,9 +2966,24 @@ export class Repositories extends RepositoryWork {
     input: Pick<
       PublicationReconciliationWorkItem,
       "reconciliationToken" | "actionId" | "intentId" | "identityDigest" | "publicationTarget"
-    > & { readonly observation: PublicationReconciliationObservation },
+    > & { readonly observation: PublicationReconciliationObservation; readonly review?: PublicationReviewResult },
   ): "confirmed" | "absent" | "inconclusive" | "conflict" {
     return this.database.transaction(() => {
+      if (input.observation !== "INCONCLUSIVE") {
+        const protocol = this.database.sqlite
+          .query<{ publication_protocol: string | null }, [string, string, string, string, string]>(
+            "SELECT publication_protocol FROM action_reservations WHERE id = ? AND publication_intent_id = ? AND identity_digest = ? AND publication_target = ? AND state = 'RECONCILING' AND reconciliation_token = ?",
+          )
+          .get(
+            input.actionId,
+            input.intentId,
+            input.identityDigest,
+            input.publicationTarget,
+            input.reconciliationToken,
+          );
+        if (protocol?.publication_protocol !== "github_review_v1") return "conflict";
+      }
+      if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return "conflict";
       const timestamp = now();
       if (input.observation === "NOT_OBSERVED") {
         const current = this.database.sqlite
@@ -2657,10 +3051,15 @@ export class Repositories extends RepositoryWork {
               tree_intent_id: string | null;
               tree_state: string | null;
               independent_state: string | null;
+              channel: string;
+              head_sha: string;
+              verdict: string;
+              repository_id: string;
+              pull_request_number: number;
             },
             [string, string, string, string]
           >(
-            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
+            `SELECT actions.owner_job_id, actions.owner_job_epoch, actions.owner_claim_token, intents.source_tree_id, intents.accepted_synthesis_digest, intents.channel, intents.head_sha, intents.verdict, intents.repository_id, intents.pull_request_number, tree_intents.id AS tree_intent_id, trees.state AS tree_state, independent.state AS independent_state
             FROM action_reservations AS actions
             JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
             LEFT JOIN review_agent_trees_v2 AS trees ON trees.id = intents.source_tree_id
@@ -2679,8 +3078,16 @@ export class Repositories extends RepositoryWork {
           )
           .get(input.actionId, input.intentId, input.identityDigest, input.publicationTarget);
         if (!authority) throw new Error("publication reconciliation action authority disappeared");
+        const review =
+          state === "CONFIRMED"
+            ? verifiedPublicationReview(input.review, authority.head_sha, input.publicationTarget, authority.verdict)
+            : undefined;
+        if (review)
+          this.database.sqlite
+            .query("UPDATE action_reservations SET detail_json = ? WHERE id = ?")
+            .run(canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }), input.actionId);
         if (
-          authority.source_tree_id !== null &&
+          (authority.source_tree_id !== null || authority.channel === "review") &&
           (authority.owner_job_id === null ||
             authority.owner_job_epoch === null ||
             authority.owner_claim_token === null)
@@ -2742,40 +3149,58 @@ export class Repositories extends RepositoryWork {
             throw new Error("native publication reconciliation tree is not terminal semantic authority");
         }
         if (
-          authority.source_tree_id !== null &&
+          (authority.source_tree_id !== null || authority.channel === "review") &&
           authority.owner_job_id !== null &&
           authority.owner_job_epoch !== null
         ) {
           if (authority.owner_claim_token === null)
             throw new Error("native publication reconciliation owner run is absent");
+          // The sealed run remains authoritative after re-admission replaces the
+          // mutable job epoch. Settle that run without touching its successor.
           if (state === "CONFIRMED") {
-            const job = this.database.sqlite
+            this.database.sqlite
               .query(
-                "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+                "UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?, error = NULL, completion_code = 'completed_publication', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
               )
-              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch).changes;
+              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token).changes;
             const run = this.database.sqlite
               .query(
-                "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+                "UPDATE review_runs SET state = 'COMPLETED', finished_at = ?, error = NULL, detail_json = ?, verdict = ?, outcome_kind = 'completed_publication', outcome_code = 'publication_reconciled', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
               )
-              .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (job !== 1 || run !== 1)
-              throw new Error("publication reconciliation did not complete its exact owner tuple");
+              .run(
+                timestamp,
+                canonicalizeJson({ phase: "publication", code: "publication_reconciled", ...review }),
+                authority.verdict,
+                authority.owner_claim_token,
+                authority.owner_job_id,
+                authority.owner_job_epoch,
+              ).changes;
+            if (run !== 1) throw new Error("publication reconciliation did not complete its exact owner tuple");
           } else {
-            const job = this.database.sqlite
+            this.database.sqlite
               .query(
-                "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
+                "UPDATE review_jobs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', completion_code = 'publication_absent', retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED') AND (state <> 'RUNNING' OR claim_token = ?)",
               )
-              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch).changes;
+              .run(timestamp, authority.owner_job_id, authority.owner_job_epoch, authority.owner_claim_token).changes;
             const run = this.database.sqlite
               .query(
                 "UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = 'publication_not_observed', outcome_kind = 'terminal_non_publication', outcome_code = 'publication_absent', phase = 'publication' WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND state IN ('RUNNING','FAILED','CANCELLED')",
               )
               .run(timestamp, authority.owner_claim_token, authority.owner_job_id, authority.owner_job_epoch).changes;
-            if (job !== 1 || run !== 1)
-              throw new Error("publication absence did not terminalize its exact owner tuple");
+            if (run !== 1) throw new Error("publication absence did not terminalize its exact owner tuple");
           }
         }
+        if (review && authority.channel === "review")
+          this.recordCompletedReviewSnapshot({
+            repositoryId: authority.repository_id,
+            pullRequestNumber: authority.pull_request_number,
+            headSha: authority.head_sha,
+            answeredHeadSha: authority.head_sha,
+            status: "RESOLVED",
+            reviewState: review.reviewState,
+            verifiedCommentReview: review.reviewState === "COMMENTED",
+            submittedAt: review.submittedAt,
+          });
       }
       return input.observation === "MATCH"
         ? "confirmed"

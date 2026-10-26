@@ -28,7 +28,7 @@ Parang keeps that operational state in SQLite. It checks GitHub publication evid
 | Capability | What it does |
 | :--- | :--- |
 | **Request to publication** | Observes review requests, PR heads, and CI, then queues eligible work. |
-| **Multi-perspective GJC review** | Subagents cover five review axes; GJC synthesizes and publishes one consolidated review. |
+| **Multi-perspective GJC review** | Critics cover five axes; GJC returns structured analysis, and Parang renders and publishes one consolidated review. |
 | **Commit-bound decisions** | Validates requests, policy, CI, and publication against the relevant head. Stale observations do not authorize new work. |
 | **Two independent processes** | The control plane handles the web interface and observation; the worker runs models. Restarting one does not require restarting the other. |
 | **Operator controls** | Stop, explicit Retry, priorities, concurrency adjustments, and hiding completed or stopped cards. |
@@ -61,6 +61,10 @@ Both processes share the database and configuration. Run one control plane and o
 
 The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes. These are coverage requirements, not finding quotas: the prompt asks for **real defects supported by evidence**, not a complaint for every category.
 
+The policy requires exactly five initial critics to submit independent analyses before exchanging conclusions; an axis is minimum responsibility, not a scope ceiling. The SDK host mechanically requires one initial batch with canonical IDs A1–A5 and explicit `inheritContext: none`, five distinct successful yielded submissions/completions, and no unfinished child work at final-message emission and handoff. Before initial success, another task batch or steering/resuming a critic invalidates the run; an initial failure requires a fresh host attempt. Factual followups may reuse critic context afterward. These checks establish dispatch and completion, not semantic independence, complete investigation or guaranteed defect detection. Reconciliation uses bounded factual followups and independent challenges of material conflicts or high-impact dismissals, not votes or duplicate active investigations. Relevant persistence changes require comparing base-produced state with head startup/recovery, including interruption windows and guard timing. Structured-result and immutable-citation validation remain code-enforced.
+
+Every lane uses the `critic` model role. Parang supplies a read-only [PR code-review critic contract](src/runtime/gjc-review-critic.txt) as `.gjc/agents/critic.md` in the disposable review checkout during execution, replacing GJC's bundled plan-critic contract through project-agent discovery. The file is removed when execution ends; shared provider state and preset mappings are unchanged. Existing critic files, any Markdown role declaring `name: critic`, or symlinked agent directories/Markdown files cause execution to fail without overwriting them. The role excludes mutating LSP tools and restricts shell access to read-only Git commands. Both the parent prompt and critic contract are bound into review policy identity.
+
 | Axis | What it examines |
 | :--- | :--- |
 | **Intent & Contract** | Change intent, policy, and API or data contracts |
@@ -78,7 +82,11 @@ The default [review prompt](src/runtime/gjc-review-prompt.txt) covers five axes.
 | Another author's PR without a current review request to the viewer | A `COMMENT` review with a textual verdict |
 | The viewer's own PR with `commentOnSelfReview = false` | Self-review publication is not allowed |
 
-Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary issue comment. GJC is the sole publisher; Parang does not post a separate fallback comment. If request metadata cannot be verified, the runtime does not guess a publication mode.
+Here, `COMMENT` means a **commit-bound native GitHub review**, not an ordinary issue comment or a formal approval. GJC and its critics only analyze. Parang validates their exact-head structured result and source citations, uses the same canonical renderer in both modes, adds exactly one host-owned v2 marker, and executes the deterministic `gh api` review POST behind a durable fence. Malformed output, changed authorization or missing evidence fails closed; an uncertain POST enters reconciliation, never an automatic second POST. If request metadata cannot be verified, the runtime does not guess a publication mode.
+
+The SDK restricts the coordinator to read/search, approved git inspection and critic delegation; critics have bounded read-only shell prefixes. GitHub context is supplied by the host, not a credential-bearing model shell. Generic shell commands, external publication tools, extensions and MCP autoload are not exposed to the coordinator. Linux Bubblewrap additionally confines the filesystem view inherited by the coordinator and every critic: other review checkouts and retained host analyses are unavailable, including through parent paths, symlinks or Git file operands. The admitted checkout, trusted runtime/system files, selected existing provider directory, private temporary files and this attempt's SDK checkpoint/socket remain available. Isolation failure rejects execution; there is no unsandboxed fallback. Network access remains available for providers, and trusted same-user binaries, provider state and SDK internals remain part of the trust boundary. Isolate the service account accordingly. The review runtime never runs PR code or tests.
+
+Private diagnostic artifacts under `PARANG_WORKSPACE_ROOT/.review-diagnostics` survive failed checkout cleanup. They retain bounded execution metadata and redacted, schema-valid final analysis when available, never intermediate reasoning, tool prose or provider state. SDK-generated text caches are private per attempt and raw SDK postmortem journals are unavailable in the review view; shared provider authentication/configuration and refresh persistence remain intact. Use a dedicated worker profile. Invalid output is represented only by rejection metadata/digests. See the [runbook](docs/rollout-runbook.md#retained-review-diagnostics) for retention and interpretation limits.
 
 ## Getting started
 
@@ -93,6 +101,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 - **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04.
 - **Bun 1.3.14** — the version pinned in CI.
 - **Git and GitHub CLI (`gh`)**
+- **Bubblewrap (`bwrap`)** with unprivileged user/mount namespaces permitted — install `bubblewrap` on Ubuntu. Missing or unusable isolation fails closed, including under the worker service's `NoNewPrivileges` setting.
 - A **GitHub user token** that can access the target repositories and publish reviews
 - A **dedicated GJC state directory** with provider credentials and the selected model preset configured
 
@@ -186,7 +195,7 @@ The address above is local to the Parang host. For remote access, use an authent
 
 ### 5. Add a repository and manage reviews in the browser
 
-1. Open **Repositories → Add repository** and enter one canonical public GitHub repository URL, for example `https://github.com/Yeachan-Heo/gajae-code`. The dashboard derives the local ID, external ID, owner, and repository name from the URL. **Default branch** defaults to `main`; change it when the repository uses a different default branch.
+1. Open **Settings → Add repository** and enter one canonical public GitHub repository URL, for example `https://github.com/Yeachan-Heo/gajae-code`. The dashboard derives the local ID, external ID, owner, and repository name from the URL. **Default branch** defaults to `main`; change it when the repository uses a different default branch.
 
    Keep **Enable pull request reviews** checked. **Require passed CI** and **Comment on self review** are enabled by default; choose the policy you need, then click **Add repository**.
 
@@ -235,7 +244,7 @@ Stop is durable PR-scoped state that blocks automatic execution. Restarts, new c
 The worker rereads `gjc.preset` when an execution starts. Queued jobs use the new value; running jobs keep the value captured at launch. Replace the configuration file atomically. This behavior is limited to the preset, not a hot reload of the entire configuration.
 
 **3. A heartbeat is not a progress report.**\
-Sessions have a default 30-minute execution limit. While a session runs, PR state and review publication are checked every minute by default. Closed or merged PRs are not retried. Timeouts and verified worker shutdowns have narrowly qualified retry paths; generic failures and uncertain publication are not blindly replayed. Actual termination time depends on cancellation handling and remote API responses.
+Each native review has its own default 60-minute host execution deadline, a safety ceiling rather than an investigation target. The worker has no aggregate execution deadline; the subordinate command uses `timeoutMs: null`, so the command runner's 10-minute default cannot truncate analysis. The SDK control prompt lease defaults to 60 minutes with a 6-hour maximum runtime; the native helper directly awaits `session.prompt`, not that control transport. Cleanup/drain is awaited separately and may extend total elapsed time beyond 60 minutes. On deadline, PR closure, claim revocation, or worker shutdown, cancellation aborts the review and drains its child processes before workspace cleanup; the supported system and user worker services allow 90 seconds on shutdown before forced cgroup termination. While analysis runs, PR closure is checked every minute by default; remote reviews do not substitute for a valid result or the host's publication fence. Closed or merged PRs are not retried. Timeouts and verified worker shutdowns have narrowly qualified retry paths; generic failures and uncertain publication are not blindly replayed. Actual termination time depends on cancellation handling and remote API responses.
 
 **4. The dashboard is an administrative interface.**\
 Use HTTPS and authentication when exposing it. `PARANG_DASHBOARD_TRUST_TAILNET=true` removes Basic authentication. In this mode, **restrict listener binding and network access yourself**. Review execution handles untrusted code and model inputs, so isolate the host and account accordingly.
@@ -276,12 +285,14 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 ## Development
 
 ```bash
-bun run check   # Biome lint + TypeScript
+bun run check   # Biome formatting, imports, lint + TypeScript
 bun test        # Full test suite
 bun run cli -- config validate config/parang.example.toml
 ```
 
-CI checks out and validates the PR's actual head SHA. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
+The `CI` workflow runs `Check` and `Test` on every branch push and on pull requests targeting any branch, including draft and stacked PRs. PR creation, updates, reopening, and edits (including target changes) trigger validation. Tag pushes do not trigger CI; manual runs remain available. A push to an open PR can produce both push and PR runs; cancellation is scoped to the event and PR/ref. `Check` also validates workflow syntax and shell scripts with checksum-pinned actionlint and ShellCheck.
+
+CI checks out and validates the PR's actual head SHA, not the simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
 
 ```text
 src/cli/             CLI, control plane, and worker entrypoints

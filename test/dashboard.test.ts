@@ -8,6 +8,7 @@ import {
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
+  ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
@@ -28,6 +29,7 @@ function handler(overrides: Partial<DashboardControl> = {}) {
           kind: "QUEUED",
           lane: "Queued",
           gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+          ciObservation: { status: "PENDING", running: false, requirePassedCi: true, policyCurrent: true },
           tag: "CI RUNNING",
           copy: "Waiting for CI checks to finish.",
           repositoryId: "repo",
@@ -74,6 +76,117 @@ test("dashboard requires Basic authentication for HTML and API", async () => {
   ).toBe(200);
 });
 
+test("dashboard starts with navigation and renders only metric titles and values", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  expect(page).toContain('<body><main>\n<nav class="tabs" aria-label="Dashboard sections">');
+  for (const removed of [
+    "<header",
+    ".topbar",
+    ".top-actions",
+    ".brand",
+    ".subhead",
+    "Parang control center",
+    "Review operations at a glance",
+    "running now",
+    "awaiting review",
+    "current-head reviews",
+    "inactive lane",
+  ]) {
+    expect(page).not.toContain(removed);
+  }
+  const titles: string[] = [];
+  const values: { id: string | null; text: string }[] = [];
+  let metricCount = 0;
+  let noteCount = 0;
+  const rewriter = new HTMLRewriter()
+    .on(".metrics > .metric", { element: () => void metricCount++ })
+    .on(".metrics .metric-label", {
+      text: (text) => {
+        if (text.text) titles.push(text.text);
+      },
+    })
+    .on(".metrics .metric-value", {
+      element: (element) => void values.push({ id: element.getAttribute("id"), text: "" }),
+      text: (text) => {
+        values[values.length - 1]!.text += text.text;
+      },
+    })
+    .on(".metrics .metric-note", { element: () => void noteCount++ });
+  await rewriter.transform(new Response(page)).text();
+  expect(metricCount).toBe(4);
+  expect(noteCount).toBe(0);
+  expect(titles).toEqual(["Active reviews", "Queued", "Completed", "Inactive"]);
+  expect(values).toEqual([
+    { id: "metric-active", text: "—" },
+    { id: "metric-queued", text: "—" },
+    { id: "metric-completed", text: "—" },
+    { id: "metric-inactive", text: "—" },
+  ]);
+  // Retry timestamps on review cards still use this shared style.
+  expect(page).toContain(".metric-note{color:var(--subtle);font-size:12px;margin-top:2px}");
+  expect(page).toContain("retryAt.className='metric-note'");
+});
+
+test("Settings retains the repositories panel, hash and navigation behavior", async () => {
+  const page = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const tabs = [...page.matchAll(/<button class="tab"[^>]*data-tab="([^"]+)"[^>]*>([^<]+)<\/button>/g)].map(
+    ([, name, label]) => ({
+      dataset: { tab: name },
+      label,
+      selected: "false",
+      onclick: () => {},
+      setAttribute(_name: string, value: string) {
+        this.selected = value;
+      },
+    }),
+  );
+  expect(tabs.map((tab) => [tab.dataset.tab, tab.label])).toEqual([
+    ["overview", "Overview"],
+    ["reviews", "Reviews"],
+    ["repositories", "Settings"],
+  ]);
+  const panels = ["overview", "reviews", "repositories"].map((name) => ({
+    dataset: { panel: name },
+    classList: { toggle: (_name: string, active: boolean) => activePanels.set(name, active) },
+  }));
+  const activePanels = new Map<string, boolean>();
+  const hashes: string[] = [];
+  const refreshed: string[] = [];
+  const script = page.split("<script>")[1]!.split("</script>")[0]!;
+  const selectTab = new Function(
+    "document",
+    "history",
+    "refreshRepositories",
+    "refreshSessions",
+    `${script.slice(script.indexOf("function selectTab("), script.indexOf("$('review-form').onsubmit"))};return selectTab;`,
+  )(
+    { querySelectorAll: (selector: string) => (selector === ".tab" ? tabs : panels) },
+    { replaceState: (_state: unknown, _unused: string, hash: string) => hashes.push(hash) },
+    () => refreshed.push("repositories"),
+    () => refreshed.push("reviews"),
+  ) as (name: string, persist?: boolean) => void;
+  tabs[2]!.onclick();
+  expect(tabs.map((tab) => tab.selected)).toEqual(["false", "false", "true"]);
+  expect([...activePanels.values()]).toEqual([false, false, true]);
+  expect(hashes).toEqual(["#repositories"]);
+  expect(refreshed).toEqual(["repositories"]);
+  tabs[1]!.onclick();
+  expect(tabs.map((tab) => tab.selected)).toEqual(["false", "true", "false"]);
+  expect([...activePanels.values()]).toEqual([false, true, false]);
+  tabs[0]!.onclick();
+  expect(tabs.map((tab) => tab.selected)).toEqual(["true", "false", "false"]);
+  expect([...activePanels.values()]).toEqual([true, false, false]);
+  expect(hashes).toEqual(["#repositories", "#reviews", "#overview"]);
+  expect(refreshed).toEqual(["repositories", "reviews"]);
+  selectTab("repositories", false);
+  expect(tabs[2]!.selected).toBe("true");
+  expect(hashes).toHaveLength(3);
+});
+
 test("trusted-network dashboard omits Basic authentication", async () => {
   const controls: DashboardControl = {
     status: () => ({
@@ -104,6 +217,7 @@ test("dashboard renders a request-awaiting-admission card in Queued", async () =
           lane: "Queued",
           tag: "REVIEW REQUESTED",
           copy: "Review requested · awaiting CI observation.",
+          ciRunning: false,
           repositoryId: "repo",
           pullRequestNumber: 7,
           pullRequestUrl: "https://github.com/acme/widget/pull/7",
@@ -383,7 +497,6 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   });
   const render = new Function(
     "document",
-    "redundantCardCopy",
     "call",
     "jsonOptions",
     "refresh",
@@ -394,7 +507,6 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
     `${html.slice(rendererStart, rendererEnd)};return renderTypedCard;`,
   )(
     { createElement: () => new FakeElement(), createElementNS: () => new FakeElement() },
-    new Set(),
     async (path: string, options: RequestInit) => {
       calls.push({ path, options });
       if (rejectDismissal) throw new Error("conflict");
@@ -508,6 +620,560 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   expect(merged.map((node) => node.title)).toEqual(["Dismiss merged review", "Open pull request"]);
   await merged[0]?.onclick?.();
   expect(dialogs).toEqual(["merged"]);
+});
+
+test("dashboard PR cards render four static queued status badges", async () => {
+  const html = await (
+    await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
+  ).text();
+  const rendererStart = html.indexOf("function renderTypedCard");
+  const rendererEnd = html.indexOf("function drawCards", rendererStart);
+  if (rendererStart < 0 || rendererEnd < 0) throw new Error("typed card renderer is missing");
+
+  class FakeElement {
+    constructor(readonly tagName: string) {}
+    className = "";
+    textContent = "";
+    title = "";
+    onclick?: () => unknown;
+    readonly childNodes: FakeElement[] = [];
+    readonly attributes = new Map<string, string>();
+    readonly classList = {
+      add: (...names: string[]) => {
+        const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+        names.forEach((name) => {
+          classes.add(name);
+        });
+        this.className = [...classes].join(" ");
+      },
+    };
+    append(...nodes: FakeElement[]): void {
+      this.childNodes.push(...nodes);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, value);
+    }
+  }
+  const render = new Function(
+    "document",
+    "call",
+    "jsonOptions",
+    "refresh",
+    "say",
+    "message",
+    "openStop",
+    "openDismiss",
+    `${html.slice(rendererStart, rendererEnd)};return renderTypedCard;`,
+  )(
+    {
+      createElement: (tagName: string) => new FakeElement(tagName.toUpperCase()),
+      createElementNS: (_namespace: string, tagName: string) => new FakeElement(tagName.toUpperCase()),
+    },
+    async () => {},
+    (body: unknown) => ({ method: "POST", body: JSON.stringify(body) }),
+    async () => {},
+    () => {},
+    {},
+    () => {},
+    () => {},
+  ) as (item: Record<string, unknown>) => FakeElement;
+  const base = {
+    repositoryId: "repo",
+    pullRequestNumber: 7,
+    pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    headSha: "a".repeat(40),
+    cancellable: false,
+  };
+  const cards = [
+    {
+      name: "unobserved requested review",
+      item: {
+        kind: "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        tag: "REVIEW REQUESTED",
+        copy: "Review requested · awaiting CI observation.",
+        ciRunning: false,
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "pending current-head CI",
+      item: {
+        kind: "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        tag: "REVIEW REQUESTED",
+        copy: "Review requested · awaiting CI observation.",
+        ciRunning: true,
+      },
+      label: "CI in progress",
+      className: "queued-ci-running",
+    },
+    {
+      name: "admission card missing CI evidence",
+      item: {
+        kind: "REQUESTED_AWAITING_ADMISSION",
+        lane: "Queued",
+        tag: "CI OBSERVED",
+        copy: "CI observed · awaiting admission.",
+        ciRunning: false,
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "failed but running current-head CI",
+      item: {
+        kind: "REQUESTED_AWAITING_ADMISSION",
+        lane: "Queued",
+        tag: "CI OBSERVED",
+        copy: "CI observed · awaiting admission.",
+        ciStatus: "FAILED",
+        ciRunning: true,
+      },
+      label: "CI in progress",
+      className: "queued-ci-running",
+    },
+    {
+      name: "failed CI when CI is optional",
+      item: {
+        kind: "REQUESTED_AWAITING_ADMISSION",
+        lane: "Queued",
+        tag: "CI OBSERVED",
+        copy: "CI observed · awaiting admission.",
+        ciStatus: "FAILED",
+        ciRunning: false,
+      },
+      label: "Ready",
+      className: "queued-ready",
+    },
+    {
+      name: "failed CI required by policy",
+      item: {
+        kind: "CI_BLOCKED",
+        lane: "Queued",
+        tag: "CI BLOCKED",
+        copy: "CI checks are not authorized for review.",
+        ciStatus: "FAILED",
+      },
+      label: "CI failed",
+      className: "queued-ci-failed",
+    },
+    {
+      name: "explicit manual admission bypass",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciBypass: true,
+      },
+      label: "Ready",
+      className: "queued-ready",
+    },
+    {
+      name: "manual queue awaiting current-policy re-admission",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "historical CI-running gate without a current observation",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "CI RUNNING",
+        copy: "Waiting for CI checks to finish.",
+        gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "fresh pending CI overrides a historical gate",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "CI RUNNING",
+        copy: "Waiting for CI checks to finish.",
+        gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+        ciObservation: { status: "PENDING", running: false, requirePassedCi: true, policyCurrent: true },
+      },
+      label: "CI in progress",
+      className: "queued-ci-running",
+    },
+    {
+      name: "fresh passed CI satisfies the gate",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true },
+      },
+      label: "Ready",
+      className: "queued-ready",
+    },
+    {
+      name: "fresh required CI failure overrides a NONE gate",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+      },
+      label: "CI failed",
+      className: "queued-ci-failed",
+    },
+    {
+      name: "fresh required CI cancellation overrides a NONE gate",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "CANCELLED", running: false, requirePassedCi: true, policyCurrent: true },
+      },
+      label: "CI failed",
+      className: "queued-ci-failed",
+    },
+    {
+      name: "optional failed CI remains Ready",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "FAILED", running: false, requirePassedCi: false, policyCurrent: true },
+      },
+      label: "Ready",
+      className: "queued-ready",
+    },
+    {
+      name: "optional cancelled CI remains Ready",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "CANCELLED", running: false, requirePassedCi: false, policyCurrent: true },
+      },
+      label: "Ready",
+      className: "queued-ready",
+    },
+    {
+      name: "passed CI from a stale policy is not Ready",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: false },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "optional CI still requires current observation policy",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "FAILED", running: false, requirePassedCi: false, policyCurrent: false },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "unbound pending status does not prove current-policy CI progress",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "PENDING", running: false, requirePassedCi: true, policyCurrent: false },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+    {
+      name: "actual running checks stay yellow even with stale policy context",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "QUEUED",
+        copy: "Queued for review.",
+        gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ciObservation: { status: "FAILED", running: true, requirePassedCi: true, policyCurrent: false },
+      },
+      label: "CI in progress",
+      className: "queued-ci-running",
+    },
+    {
+      name: "deferred review gate without rate-limit diagnosis",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "RATE LIMITED",
+        copy: "Retry deferred by the controller.",
+        gate: {
+          kind: "RATE_LIMITED",
+          tag: "RATE LIMITED",
+          copy: "Retry deferred by the controller.",
+          retryNotBefore: "2999-01-01T00:00:00.000Z",
+        },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+      retryAfter: "2999-01-01T00:00:00.000Z",
+    },
+    {
+      name: "declared publication retry gate",
+      item: {
+        kind: "QUEUED",
+        lane: "Queued",
+        tag: "PUBLICATION RETRY",
+        copy: "Publication retry is deferred.",
+        gate: {
+          kind: "PUBLICATION_RETRY",
+          tag: "PUBLICATION RETRY",
+          copy: "Publication retry is deferred.",
+        },
+      },
+      label: "Review requested",
+      className: "queued-review-requested",
+    },
+  ];
+  const allText = (element: FakeElement): string =>
+    [element.textContent, ...element.childNodes.map(allText)].filter(Boolean).join(" ");
+  const descendants = (element: FakeElement): FakeElement[] => [element, ...element.childNodes.flatMap(descendants)];
+  const badgeFor = (card: FakeElement): FakeElement | undefined =>
+    card.childNodes.find((node) => node.className === "card-meta")?.childNodes[0];
+  for (const cardCase of cards) {
+    const card = render({ ...base, ...cardCase.item });
+    const badge = badgeFor(card);
+    expect(badge?.tagName).toBe("SPAN");
+    expect(badge?.textContent).toBe(cardCase.label);
+    expect(badge?.className).toBe(`chip ${cardCase.className}`);
+    const meta = card.childNodes.find((node) => node.className === "card-meta");
+    for (const node of [card, meta, badge]) {
+      expect(node?.title).toBe("");
+      expect(node?.attributes.has("title")).toBeFalse();
+    }
+    expect(badge?.attributes.has("tabindex")).toBeFalse();
+    expect(badge?.onclick).toBeUndefined();
+    expect(descendants(card).some((node) => node.tagName === "DETAILS" || node.tagName === "SUMMARY")).toBeFalse();
+    expect(descendants(card).some((node) => node.className === "status-disclosure-detail")).toBeFalse();
+    expect(card.childNodes.filter((node) => node.className === "inline-message")).toHaveLength(0);
+    expect(allText(card)).not.toContain(String(cardCase.item.copy));
+    if ("retryAfter" in cardCase) {
+      expect(allText(card)).toContain(`Retry after ${cardCase.retryAfter}`);
+    }
+  }
+
+  const semanticColors: Array<[string, string, string, string]> = [
+    ["queued-review-requested", "#3b3d45", "#777985", "#f0f1f4"],
+    ["queued-ci-running", "#4a3916", "#a77b20", "#fff0b8"],
+    ["queued-ci-failed", "#4a1f2a", "#9f3149", "#ffd6df"],
+    ["queued-ready", "#153b2b", "#2f8d62", "#c9f7df"],
+  ];
+  for (const [className, background, border, color] of semanticColors) {
+    expect(html).toContain(`.chip.${className}{background:${background};border-color:${border};color:${color}}`);
+  }
+  expect(html).not.toContain("status-disclosure");
+
+  const cancelledBlocked = render({
+    ...base,
+    kind: "CI_BLOCKED",
+    lane: "Queued",
+    tag: "CI BLOCKED",
+    copy: "CI checks are not authorized for review.",
+    ciStatus: "CANCELLED",
+  });
+  const cancelledBlockedChip = badgeFor(cancelledBlocked);
+  expect(cancelledBlockedChip?.textContent).toBe("CI failed");
+  expect(cancelledBlockedChip?.title).toBe("");
+
+  for (const [tag, reason] of [
+    ["STOPPED", "Stopped by operator."],
+    ["FAILED", "FAILED"],
+    ["CANCELLED", "CANCELLED"],
+  ]) {
+    const lifecycle = render({
+      ...base,
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag,
+      reason,
+      error: "private raw error payload",
+      claimToken: "private claim token",
+    });
+    expect(badgeFor(lifecycle)?.tagName).toBe("SPAN");
+    expect(descendants(lifecycle).filter((node) => node.className.startsWith("inline-message"))).toHaveLength(0);
+    expect(allText(lifecycle)).not.toContain("private raw error payload");
+    expect(allText(lifecycle)).not.toContain("private claim token");
+  }
+
+  const failedStoppedPhrase = render({
+    ...base,
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    reason: "Stopped by operator.",
+  });
+  const failedStoppedDetail = descendants(failedStoppedPhrase).find(
+    (node) => node.textContent === "Stopped by operator.",
+  );
+  expect(failedStoppedDetail?.className).toBe("inline-message error");
+
+  const cancelledDiagnostic = render({
+    ...base,
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "CANCELLED",
+    reason: "CI checks were cancelled by the provider.",
+  });
+  const cancelledReason = descendants(cancelledDiagnostic).find(
+    (node) => node.textContent === "CI checks were cancelled by the provider.",
+  );
+  expect(cancelledReason?.className).toBe("inline-message");
+
+  const stoppedDiagnostic = render({
+    ...base,
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "STOPPED",
+    reason: "Stopped while waiting for review confirmation.",
+  });
+  const stoppedReason = descendants(stoppedDiagnostic).find(
+    (node) => node.textContent === "Stopped while waiting for review confirmation.",
+  );
+  expect(stoppedReason?.className).toBe("inline-message");
+
+  const ownerConfirmation = render({
+    ...base,
+    kind: "OWNER_CONFIRMATION",
+    lane: "Inactive",
+    tag: "OWNER CONFIRMATION REQUIRED",
+    copy: "Owner confirmation required; no formal verdict was published.",
+    reasonCode: "owner_confirmation_required",
+    treeId: "tree-1",
+    findingCount: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  expect(allText(ownerConfirmation)).toContain("No formal verdict was published.");
+  expect(allText(ownerConfirmation)).not.toContain("Owner confirmation required;");
+
+  const publishing = render({
+    ...base,
+    kind: "PUBLICATION_RETRYING",
+    lane: "In progress",
+    tag: "PUBLICATION RETRY",
+    copy: "Publication retry is deferred.",
+    retryNotBefore: "2999-01-02T00:00:00.000Z",
+  });
+  const publishingBadge = badgeFor(publishing);
+  expect(publishingBadge?.textContent).toBe("PUBLICATION RETRY");
+  expect(publishingBadge?.tagName).toBe("SPAN");
+  expect(allText(publishing)).toContain("Retry after 2999-01-02T00:00:00.000Z");
+  expect(allText(publishing)).not.toContain("Publication retry is deferred.");
+
+  const verifying = render({
+    ...base,
+    kind: "PUBLICATION_RECONCILING",
+    lane: "In progress",
+    tag: "PUBLICATION RECONCILIATION",
+    copy: "Publication requires reconciliation.",
+  });
+  const verifyingBadge = badgeFor(verifying);
+  expect(verifyingBadge?.textContent).toBe("PUBLICATION RECONCILIATION");
+  expect(verifyingBadge?.tagName).toBe("SPAN");
+  expect(allText(verifying)).not.toContain("Publication requires reconciliation.");
+
+  const queuedActions = render({
+    ...base,
+    kind: "QUEUED",
+    lane: "Queued",
+    tag: "QUEUED",
+    copy: "Queued for review.",
+    gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+    cancellable: true,
+    jobId: "queued-job",
+    priority: 50,
+  });
+  const queuedControls = queuedActions.childNodes[0]?.childNodes.find((node) => node.className === "card-top-actions");
+  expect(queuedControls?.childNodes.map((node) => node.title)).toEqual(["Stop review", "Open pull request"]);
+  expect(queuedActions.childNodes.some((node) => node.className === "card-actions")).toBeTrue();
+
+  const running = render({
+    ...base,
+    kind: "RUNNING",
+    lane: "In progress",
+    tag: "IN PROGRESS",
+    copy: "Review is running.",
+    claimEpoch: "epoch-1",
+    cancellable: true,
+    jobId: "running-job",
+  });
+  const runningChip = running.childNodes.find((node) => node.className === "card-meta")?.childNodes[0];
+  expect(runningChip?.tagName).toBe("SPAN");
+  expect(runningChip?.className.split(/\s+/)).toContain("verdict-ci");
+  expect(
+    running.childNodes[0]?.childNodes
+      .find((node) => node.className === "card-top-actions")
+      ?.childNodes.map((node) => node.title),
+  ).toEqual(["Stop review", "Open pull request"]);
+
+  const approved = render({
+    ...base,
+    kind: "COMPLETED",
+    lane: "Completed",
+    tag: "APPROVED",
+    copy: "Review completed.",
+    reviewState: "APPROVED",
+    submittedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const approvedChip = approved.childNodes.find((node) => node.className === "card-meta")?.childNodes[0];
+  expect(approvedChip?.tagName).toBe("SPAN");
+  expect(approvedChip?.className.split(/\s+/)).toContain("verdict-approved");
+  expect(
+    approved.childNodes[0]?.childNodes
+      .find((node) => node.className === "card-top-actions")
+      ?.childNodes.map((node) => node.title),
+  ).toEqual(["Hide completed card", "Open pull request"]);
+
+  const changesRequested = render({
+    ...base,
+    kind: "COMPLETED",
+    lane: "Completed",
+    tag: "CHANGES REQUESTED",
+    copy: "Review completed.",
+    reviewState: "CHANGES_REQUESTED",
+    submittedAt: "2026-01-01T00:00:00.000Z",
+  });
+  expect(
+    changesRequested.childNodes.find((node) => node.className === "card-meta")?.childNodes[0]?.className.split(/\s+/),
+  ).toContain("verdict-changes");
+  expect(html).toContain(".chip.verdict-changes{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}");
+  expect(html).toContain(".chip.verdict-approved{background:#153b2b;border-color:#2f8d62;color:#c9f7df}");
+  expect(html).toContain(".danger{background:transparent;border-color:#b83b4b;color:#fb7185}");
 });
 
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
@@ -942,7 +1608,8 @@ test("repository policy transition keeps live A visible until retirement and adm
     repositories.failReviewJob(claimed.id, claimed.claimToken, "policy superseded");
     expect(repositories.dashboardStatus().cards).toMatchObject([
       {
-        kind: "REQUESTED_AWAITING_ADMISSION",
+        kind: "REQUESTED_AWAITING_CI",
+        ciRunning: false,
         repositoryId: repository.id,
         pullRequestNumber: 9,
         headSha,
@@ -1306,14 +1973,10 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
     ).toBeTrue();
     expect(repositories.cancelDashboardJob(committed.id, "cancelled_by_dashboard")).toEqual({ outcome: "terminal" });
 
-    repositories.recordCiAndEnqueue(
-      repository.id,
-      8,
-      headSha,
-      "PASSED",
-      undefined,
-      reviewJobIdentity(baseSha, repository.reviewConfigId),
-    );
+    repositories.recordCiAndEnqueue(repository.id, 8, headSha, "PASSED", undefined, {
+      ...reviewJobIdentity(baseSha, repository.reviewConfigId),
+      policyDigest: repository.policyDigest,
+    });
     const cancelled = repositories.claimNextReviewJob();
     if (!cancelled?.claimToken) throw new Error("expected a second claimed review job");
     expect(repositories.cancelDashboardJob(cancelled.id, "cancelled_by_dashboard")).toMatchObject({
@@ -1459,7 +2122,6 @@ test("dashboard completed lane renders only the server-projected review evidence
     expect(page).toContain("verdict-ci");
     expect(page).toContain("verdict-merged");
     expect(page).toContain("item.gate.tag");
-    expect(page).toContain("item.gate.copy");
   } finally {
     database.close();
   }
@@ -1577,7 +2239,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain("linkSvg.append(linkPath)");
   expect(page).not.toContain("link.textContent='Open'");
   expect(page).toContain(".status-dot{display:none}");
-  expect(page).toContain(".brand-mark{display:none}");
+  expect(page).not.toContain(".brand-mark");
   expect(page).toContain("card-top-actions");
   expect(page).toContain("/dashboard/api/repositories/require-passed-ci");
   expect(page).not.toContain(
@@ -1599,11 +2261,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page).toContain(".toggle-switch input:checked::after");
   expect(page).toContain("input.disabled=true");
   expect(page).not.toContain("Promise.all([refreshRepositories(),refresh(true)])");
-  expect(page).toContain("item.gate.kind");
-  expect(page).toContain("redundantCardCopy");
-  expect(page).toContain("Review requested · awaiting CI observation.");
-  expect(page).toContain("CI observed · awaiting admission.");
-  expect(page).toContain("!redundantCardCopy.has(String(text))");
+  expect(page).toContain("item.ciBypass===true");
   expect(page).toContain("item.authorLogin");
   expect(page).toContain("'@'+String(item.authorLogin)");
   expect(page).toContain("item.kind==='COMPLETED'&&item.submittedAt");
@@ -1663,12 +2321,49 @@ test("dashboard exposes strict administration controls and renders the PR card U
     },
   ]);
   for (const body of [
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code/", defaultBranch: "main", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: " main", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "main ", enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "a".repeat(257), enabled: true, requirePassedCi: true, commentOnSelfReview: true },
-    { repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code", defaultBranch: "main", enabled: true, requirePassedCi: true, commentOnSelfReview: true, id: "legacy" },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code/",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: " main",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "main ",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "a".repeat(257),
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+    },
+    {
+      repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: true,
+      commentOnSelfReview: true,
+      id: "legacy",
+    },
   ]) {
     expect((await dashboard(request("/dashboard/api/repositories", "POST", body))).status).toBe(400);
   }
@@ -1676,10 +2371,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/sessions", "GET"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
-  expect(calls).toEqual([
-    "add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809",
-    "remove:repo",
-  ]);
+  expect(calls).toEqual(["add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809", "remove:repo"]);
 });
 
 test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {
@@ -1687,8 +2379,13 @@ test("dashboard repository creation never reports a derived ID for a conflicting
   try {
     const repositories = new Repositories(database);
     repositories.seedRepository({
-      id: "legacy-widget", provider: "github", externalId: "acme/widget",
-      owner: "acme", name: "widget", defaultBranch: "main", enabled: true,
+      id: "legacy-widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
     });
     const dashboard = handler({
       repositories: {
@@ -1698,14 +2395,18 @@ test("dashboard repository creation never reports a derived ID for a conflicting
         remove: (id) => repositories.removeRepository(id),
       },
     });
-    const request = (name: string) => new Request("http://localhost/dashboard/api/repositories", {
-      method: "POST",
-      headers: { authorization: auth, "content-type": "application/json" },
-      body: JSON.stringify({
-        repositoryUrl: `https://github.com/acme/${name}`,
-        defaultBranch: "develop", enabled: false, requirePassedCi: true, commentOnSelfReview: true,
-      }),
-    });
+    const request = (name: string) =>
+      new Request("http://localhost/dashboard/api/repositories", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          repositoryUrl: `https://github.com/acme/${name}`,
+          defaultBranch: "develop",
+          enabled: false,
+          requirePassedCi: true,
+          commentOnSelfReview: true,
+        }),
+      });
 
     const conflict = await dashboard(request("widget"));
     expect(conflict.status).toBe(422);
@@ -1716,7 +2417,7 @@ test("dashboard repository creation never reports a derived ID for a conflicting
 
     const created = await dashboard(request("other"));
     expect(created.status).toBe(201);
-    const response = await created.json() as { id: string; status: string };
+    const response = (await created.json()) as { id: string; status: string };
     expect(response.status).toBe("added");
     expect(repositories.listRepositories().find((row) => row.externalId === "acme/other")?.id).toBe(response.id);
     const repeated = await dashboard(request("other"));
@@ -1821,13 +2522,15 @@ test("dashboard repository form submits only the URL creation contract", async (
   let refreshes = 0;
   class FakeFormData {
     get(name: string): string | null {
-      return {
-        repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
-        defaultBranch: "release/2026.09",
-        enabled: null,
-        requirePassedCi: "on",
-        commentOnSelfReview: null,
-      }[name] ?? null;
+      return (
+        {
+          repositoryUrl: "https://github.com/Yeachan-Heo/gajae-code",
+          defaultBranch: "release/2026.09",
+          enabled: null,
+          requirePassedCi: "on",
+          commentOnSelfReview: null,
+        }[name] ?? null
+      );
     }
   }
   new Function("$", "FormData", "call", "jsonOptions", "say", "refreshRepositories", script.slice(start, end))(
@@ -2032,10 +2735,11 @@ test("dashboard refresh keeps concurrency controls compact while updating target
   expect(toolbar).toContain('id="save-concurrency" type="button">Save</button>');
 
   class FakeElement {
+    constructor(readonly tagName = "") {}
     className = "";
     textContent = "";
     value: string | number = "";
-    open = false;
+    readonly attributes = new Map<string, string>();
     readonly children: FakeElement[] = [];
     readonly classes = new Set<string>();
     readonly classList = {
@@ -2049,6 +2753,9 @@ test("dashboard refresh keeps concurrency controls compact while updating target
     }
     replaceChildren(...children: FakeElement[]): void {
       this.children.splice(0, this.children.length, ...children);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, value);
     }
   }
   const elements = new Map<string, FakeElement>();
@@ -2071,7 +2778,7 @@ test("dashboard refresh keeps concurrency controls compact while updating target
     `${script.slice(helpersStart, helpersEnd)};const message=$('message');${script.slice(drawStart, refreshEnd)};return refresh;`,
   )(
     $,
-    { createElement: () => new FakeElement() },
+    { createElement: (tagName: string) => new FakeElement(tagName.toUpperCase()) },
     { busy: 0, lastStatus: null, refreshPending: false, refreshSequence: 0, refreshInFlight: 0 },
     async (path: string, options: RequestInit) => {
       expect(path).toBe("/dashboard/api/status");
@@ -2494,6 +3201,39 @@ test("dashboard reports SQLite contention as retryable local storage failure wit
       code: "local_storage_busy",
       retryable: true,
     });
+  }
+});
+
+test("dashboard classifies stored ingress payload conflicts locally without leaking identity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.acceptReviewIngress("manual", "private-request-identity", "old-payload");
+    const dashboard = handler({
+      submitReview: () => {
+        // Exercise the real storage exception rather than a message heuristic.
+        repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload");
+        return "accepted";
+      },
+    });
+    expect(() => repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload")).toThrow(
+      ReviewIngressPayloadConflictError,
+    );
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/reviews", {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: "Review request conflicts with a stored ingress receipt.",
+      code: "review_ingress_conflict",
+      retryable: false,
+    });
+  } finally {
+    database.close();
   }
 });
 

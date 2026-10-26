@@ -3,6 +3,7 @@ import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
+
 const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
 const webhookBool = (value: boolean | undefined): number => (value === true ? 1 : 0);
 const ciChecks = (value: readonly string[] | undefined): string => canonicalizeJson([...(value ?? [])]);
@@ -211,7 +212,7 @@ export class RepositoryLifecycle {
   upsertRepository(input: RepositoryInput): void {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
-      const policyDigest = (input as RepositoryInput & { readonly policyDigest?: string }).policyDigest ?? null;
+      const policyDigest = input.policyDigest ?? null;
       const timestamp = now();
       this.database.sqlite
         .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
@@ -253,7 +254,7 @@ export class RepositoryLifecycle {
   seedRepository(input: RepositoryInput): void {
     this.database.transaction(() => {
       this.assertRepositoryIdentity(input);
-      const policyDigest = (input as RepositoryInput & { readonly policyDigest?: string }).policyDigest ?? null;
+      const policyDigest = input.policyDigest ?? null;
       const timestamp = now();
       this.database.sqlite
         .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, ci_source, require_passed_ci, required_ci_checks, comment_on_self_review, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at, created_at, updated_at)
@@ -305,7 +306,7 @@ export class RepositoryLifecycle {
         const intent = this.setUseWebhookIntent(input.id, nextWebhookIntent);
         if (intent === "not_found") throw new Error("Repository disappeared during policy update");
       }
-      this.reconcileRepositoryPolicy(input.id, nextReviewConfigId, input.commentOnSelfReview);
+      this.reconcileRepositoryPolicy(input.id, nextReviewConfigId, input.commentOnSelfReview, input.policyDigest);
       if (
         this.listRepositories().find((repository) => repository.id === input.id)?.reviewConfigId !== nextReviewConfigId
       )
@@ -314,44 +315,55 @@ export class RepositoryLifecycle {
     });
   }
   /** Revokes obsolete work without replaying its sealed admission authority. */
-  reconcileRepositoryPolicy(id: string, reviewConfigId: string, commentOnSelfReview = true): boolean {
+  reconcileRepositoryPolicy(
+    id: string,
+    reviewConfigId: string,
+    commentOnSelfReview = true,
+    policyDigest?: string,
+  ): boolean {
     return this.database.transaction(() => {
       const current = this.database.sqlite
         .query<
-          { review_config_id: string | null; updated_at: string; enabled: number; comment_on_self_review: number },
+          {
+            review_config_id: string | null;
+            policy_digest: string | null;
+            updated_at: string;
+            comment_on_self_review: number;
+          },
           [string]
-        >("SELECT review_config_id, updated_at, enabled, comment_on_self_review FROM repositories WHERE id = ?")
+        >("SELECT review_config_id, policy_digest, updated_at, comment_on_self_review FROM repositories WHERE id = ?")
         .get(id);
       if (current === null) return false;
-      if (current.review_config_id === reviewConfigId && current.comment_on_self_review === bool(commentOnSelfReview))
-        return false;
+      const reviewIdentityChanged =
+        current.review_config_id !== reviewConfigId || current.comment_on_self_review !== bool(commentOnSelfReview);
+      const policyDigestChanged = policyDigest !== undefined && current.policy_digest !== policyDigest;
+      if (!reviewIdentityChanged && !policyDigestChanged) return false;
       const timestamp = now();
-      const staleLive = this.database.sqlite
-        .query<
-          {
-            id: string;
-            review_config_id: string;
-          },
-          [string, string]
-        >(`SELECT jobs.id, jobs.review_config_id
-        FROM review_jobs AS jobs
-        WHERE jobs.repository_id = ? AND jobs.state IN ('QUEUED', 'RUNNING') AND jobs.review_config_id != ?`)
-        .all(id, reviewConfigId);
-      for (const stale of staleLive)
+      const staleLive = reviewIdentityChanged
+        ? this.database.sqlite
+            .query<{ id: string }, [string, string]>(
+              "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND review_config_id != ?",
+            )
+            .all(id, reviewConfigId)
+        : [];
+      for (const stale of staleLive) {
         this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
+      }
       return (
         this.database.sqlite
           .query(
-            "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ?",
+            "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ?",
           )
           .run(
             reviewConfigId,
             bool(commentOnSelfReview),
+            policyDigest ?? null,
             timestamp,
             id,
             current.review_config_id,
             current.comment_on_self_review,
             current.updated_at,
+            current.policy_digest,
           ).changes === 1
       );
     });

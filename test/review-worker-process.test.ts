@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -48,17 +50,19 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
   try {
     const configPath = join(directory, "config.toml");
     await writeFile(configPath, 'repositories = []\n[providers.github]\napiUrl = "https://api.github.com"\n');
-    repositories.upsertRepository({
+    const repository = {
       id: "process-repo",
-      provider: "github",
+      provider: "github" as const,
       externalId: "acme/widget",
       owner: "acme",
       name: "widget",
       defaultBranch: "main",
       enabled: true,
       useWebhook: false,
-      reviewConfigId: "c".repeat(64),
-    });
+    };
+    const reviewConfigId = policyReviewConfigId(repository, { github: { apiUrl: "https://api.github.com" } });
+    const policyDigest = gjcReviewPolicyDigest();
+    repositories.upsertRepository({ ...repository, reviewConfigId, policyDigest });
     const description = createDescriptionObservationV1({ title: "Process fixture", body: "Exact claim isolation" });
     const enqueue = (number: number) => {
       const reviewConfigId = repositories.getEnabledRepository("process-repo")?.reviewConfigId;
@@ -66,6 +70,7 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
       const job = repositories.recordCiAndEnqueue("process-repo", number, "a".repeat(40), "PASSED", undefined, {
         baseSha: "b".repeat(40),
         reviewConfigId,
+        policyDigest,
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
       });

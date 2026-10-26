@@ -1,12 +1,13 @@
+import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
 import {
+  type CiStatus,
   descriptionIdentityIsCurrent,
   makeDescriptionSnapshotKey,
-  type CiStatus,
   type Repositories,
   type ReviewIdentity,
   type ReviewJob,
 } from "../storage/repositories.js";
-import type { PullRequestIntentProjectionV1 } from "../github-user/pr-intent.js";
+import type { CiCancelledReviewClaim } from "../storage/repository-work.js";
 
 export interface CiCheckFailure {
   readonly name: string;
@@ -46,89 +47,74 @@ export interface CiObservation {
   readonly failedChecks?: readonly CiCheckFailure[];
 }
 
-/** Persists CI first, then atomically queues a review when repository policy allows the exact observation. */
-export function processCiObservation(repositories: Repositories, observation: CiObservation): ReviewJob | null {
-  if (observation.status !== "CANCELLED") {
-    const request = repositories
-      .listOpenReviewRequests(observation.repositoryId)
-      .find(
-        (candidate) =>
-          candidate.pullRequestNumber === observation.pullRequestNumber &&
-          candidate.headSha.toLowerCase() === observation.headSha.toLowerCase(),
-      );
-    const requestEpoch = observation.reviewRequestAt ?? request?.requestEpoch ?? request?.requestedAt;
-    if (
-      repositories.hasEffectiveFormalReview(
-        observation.repositoryId,
-        observation.pullRequestNumber,
-        observation.headSha,
-        requestEpoch,
-      )
-    ) {
-      repositories.recordCiSnapshot(
-        observation.repositoryId,
-        observation.pullRequestNumber,
-        observation.headSha,
-        observation.status,
-        observation.sourceUrl,
-        observation.running,
-        observation.ciFingerprint,
-      );
-      return null;
-    }
-    const carriesDescriptionIdentity =
-      observation.snapshotKey !== undefined ||
-      observation.observedDescriptionDigest !== undefined ||
-      observation.projectionDigest !== undefined ||
-      observation.intentProjection !== undefined;
-    if (
-      carriesDescriptionIdentity &&
-      (observation.baseSha === undefined ||
-        observation.reviewConfigId === undefined ||
-        (observation.policyDigest !== undefined && !/^[0-9a-f]{64}$/i.test(observation.policyDigest)) ||
-        observation.snapshotKey === undefined ||
-        observation.observedDescriptionDigest === undefined ||
-        observation.projectionDigest === undefined ||
-        observation.intentProjection === undefined ||
-        observation.ciFingerprint === undefined ||
-        !/^[0-9a-f]{64}$/i.test(observation.ciFingerprint) ||
-        typeof requestEpoch !== "string" ||
-        requestEpoch.length === 0 ||
-        !descriptionIdentityIsCurrent({
-          observedDescriptionDigest: observation.observedDescriptionDigest,
-          projectionDigest: observation.projectionDigest,
-        }))
-    ) {
-      throw new TypeError("CI admission requires complete sealed identity and request/CI epochs");
-    }
-    if (carriesDescriptionIdentity) {
-      const expectedSnapshotKey = makeDescriptionSnapshotKey({
-        repositoryId: observation.repositoryId,
-        pullRequestNumber: observation.pullRequestNumber,
-        headSha: observation.headSha,
-        baseSha: observation.baseSha!,
-        observedDescriptionDigest: observation.observedDescriptionDigest!,
-      });
-      if (observation.snapshotKey !== expectedSnapshotKey)
-        throw new TypeError("CI admission snapshot key does not match its exact-head identity");
-    }
-  }
+/** Retains captured evidence without asserting that it belongs to current policy. */
+function persistCiObservationSnapshot(repositories: Repositories, observation: CiObservation): void {
+  repositories.recordCiSnapshot(
+    observation.repositoryId,
+    observation.pullRequestNumber,
+    observation.headSha,
+    observation.status,
+    observation.sourceUrl,
+    observation.running === true,
+    observation.ciFingerprint,
+    observation,
+  );
+}
+
+export interface CiObservationProcessingOutcome {
+  readonly job: ReviewJob | null;
+  readonly cancelledClaims: readonly CiCancelledReviewClaim[];
+}
+
+/** Commits captured CI and optional description identity under the current policy transaction. */
+export function processCiObservation(
+  repositories: Repositories,
+  observation: CiObservation,
+): CiObservationProcessingOutcome {
+  const carriesDescriptionIdentity =
+    observation.snapshotKey !== undefined ||
+    observation.observedDescriptionDigest !== undefined ||
+    observation.projectionDigest !== undefined ||
+    observation.intentProjection !== undefined;
   if (
     observation.baseSha !== undefined &&
-    observation.observedDescriptionDigest !== undefined &&
-    observation.projectionDigest !== undefined &&
-    observation.intentProjection !== undefined
+    observation.reviewConfigId !== undefined &&
+    (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(observation.baseSha) ||
+      !/^[0-9a-f]{64}$/i.test(observation.reviewConfigId))
+  )
+    throw new TypeError("current base SHA and review policy identity are required");
+
+  if (
+    observation.status !== "CANCELLED" &&
+    carriesDescriptionIdentity &&
+    (observation.baseSha === undefined ||
+      observation.reviewConfigId === undefined ||
+      observation.snapshotKey === undefined ||
+      observation.observedDescriptionDigest === undefined ||
+      observation.projectionDigest === undefined ||
+      observation.intentProjection === undefined ||
+      observation.ciFingerprint === undefined ||
+      !/^[0-9a-f]{64}$/i.test(observation.ciFingerprint) ||
+      (observation.reviewRequestAt !== undefined && observation.reviewRequestAt.length === 0) ||
+      !descriptionIdentityIsCurrent({
+        observedDescriptionDigest: observation.observedDescriptionDigest,
+        projectionDigest: observation.projectionDigest,
+      }))
   ) {
-    repositories.insertOrGetReviewDescriptionSnapshot({
+    throw new TypeError("CI admission requires complete sealed identity and request/CI epochs");
+  }
+  if (observation.status !== "CANCELLED" && carriesDescriptionIdentity) {
+    const expectedSnapshotKey = makeDescriptionSnapshotKey({
       repositoryId: observation.repositoryId,
       pullRequestNumber: observation.pullRequestNumber,
       headSha: observation.headSha,
-      baseSha: observation.baseSha,
-      observedDescriptionDigest: observation.observedDescriptionDigest,
-      projectionDigest: observation.projectionDigest,
-      projection: observation.intentProjection,
+      baseSha: observation.baseSha!,
+      observedDescriptionDigest: observation.observedDescriptionDigest!,
     });
+    if (observation.snapshotKey !== expectedSnapshotKey)
+      throw new TypeError("CI admission snapshot key does not match its exact-head identity");
   }
+
   const identity: ReviewIdentity | undefined =
     observation.baseSha === undefined || observation.reviewConfigId === undefined
       ? undefined
@@ -143,16 +129,57 @@ export function processCiObservation(repositories: Repositories, observation: Ci
             : { observedDescriptionDigest: observation.observedDescriptionDigest }),
           ...(observation.projectionDigest === undefined ? {} : { projectionDigest: observation.projectionDigest }),
         };
-  return repositories.recordCiAndEnqueue(
-    observation.repositoryId,
-    observation.pullRequestNumber,
-    observation.headSha,
-    observation.status,
-    observation.sourceUrl,
-    identity,
-    observation.running === true,
-    false,
-    0,
-    observation.ciFingerprint,
-  );
+  let requestEpoch = observation.reviewRequestAt;
+  if (observation.status !== "CANCELLED") {
+    const request = repositories
+      .listOpenReviewRequests(observation.repositoryId)
+      .find(
+        (candidate) =>
+          candidate.pullRequestNumber === observation.pullRequestNumber &&
+          candidate.headSha.toLowerCase() === observation.headSha.toLowerCase(),
+      );
+    requestEpoch ??= request?.requestEpoch ?? request?.requestedAt;
+    if (
+      repositories.hasEffectiveFormalReview(
+        observation.repositoryId,
+        observation.pullRequestNumber,
+        observation.headSha,
+        requestEpoch,
+      )
+    ) {
+      persistCiObservationSnapshot(repositories, observation);
+      return { job: null, cancelledClaims: [] };
+    }
+    if (carriesDescriptionIdentity && (typeof requestEpoch !== "string" || requestEpoch.length === 0))
+      throw new TypeError("CI admission requires complete sealed identity and request/CI epochs");
+  }
+
+  const descriptionSnapshot =
+    observation.baseSha !== undefined &&
+    observation.intentProjection !== undefined &&
+    observation.observedDescriptionDigest !== undefined &&
+    observation.projectionDigest !== undefined
+      ? {
+          repositoryId: observation.repositoryId,
+          pullRequestNumber: observation.pullRequestNumber,
+          headSha: observation.headSha,
+          baseSha: observation.baseSha,
+          observedDescriptionDigest: observation.observedDescriptionDigest,
+          projectionDigest: observation.projectionDigest,
+          projection: observation.intentProjection,
+        }
+      : undefined;
+  const result = repositories.recordCiObservationWithAuthority({
+    repositoryId: observation.repositoryId,
+    pullRequestNumber: observation.pullRequestNumber,
+    headSha: observation.headSha,
+    status: observation.status,
+    ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+    ...(identity === undefined ? {} : { identity }),
+    running: observation.running === true,
+    ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+    observationPolicy: observation,
+    ...(descriptionSnapshot === undefined ? {} : { descriptionSnapshot }),
+  });
+  return { job: result.job, cancelledClaims: result.cancelledClaims };
 }
