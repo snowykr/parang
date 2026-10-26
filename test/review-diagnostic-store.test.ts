@@ -36,17 +36,21 @@ import {
 import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
 let root: string;
+let pendingTestWork: Promise<void> | undefined;
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "parang-retained-evidence-"));
 });
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
+  const ownedRoot = root;
+  const pending = pendingTestWork;
+  await pending;
+  await rm(ownedRoot, { recursive: true, force: true });
 });
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
-function create(attemptId = "claim", environment = {}) {
+function create(attemptId = "claim", environment = {}, workspaceRoot = root) {
   return createReviewDiagnosticStore({
-    workspaceRoot: root,
+    workspaceRoot,
     checkoutName: `acme-widget-pr7-a${attemptId}`,
     jobId: "job",
     attemptId,
@@ -945,63 +949,74 @@ test.each([
   "before_marker_unlink",
   "after_marker_unlink",
 ] as const)("persisted %s producer cleanup boundaries remain recoverable across fresh admissions", async (boundary) => {
-  for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES + 4; index += 1) {
-    const attempt = `${boundary}-${index}`;
-    const evidence = create(attempt);
-    const producer = dirname(evidence.executionPath);
-    const temporary = `${evidence.executionPath}.tmp`;
-    await writeFile(temporary, "interrupted SDK update", { mode: 0o600 });
-    const metadata = fs.lstatSync(producer);
-    const originalUnlink = fs.unlinkSync;
-    const originalSync = fs.fsyncSync;
-    const failure = new Error(`fixture crash ${boundary}`);
-    let temporaryRemovalSynced = false;
-    let reached = false;
-    const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
-      const target = fs.fstatSync(fd);
-      if (target.dev === metadata.dev && target.ino === metadata.ino) {
-        expect(fs.existsSync(temporary)).toBeFalse();
-        if (!fs.existsSync(evidence.executionPath) && boundary === "after_marker_unlink") {
-          expect(temporaryRemovalSynced).toBeTrue();
-          reached = true;
-          throw failure;
+  const testRoot = root;
+  const work = (async () => {
+    for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES + 4; index += 1) {
+      const attempt = `${boundary}-${index}`;
+      const evidence = create(attempt, {}, testRoot);
+      const producer = dirname(evidence.executionPath);
+      const temporary = `${evidence.executionPath}.tmp`;
+      await writeFile(temporary, "interrupted SDK update", { mode: 0o600 });
+      const metadata = fs.lstatSync(producer);
+      const originalUnlink = fs.unlinkSync;
+      const originalSync = fs.fsyncSync;
+      const failure = new Error(`fixture crash ${boundary}`);
+      let temporaryRemovalSynced = false;
+      let reached = false;
+      const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+        const target = fs.fstatSync(fd);
+        if (target.dev === metadata.dev && target.ino === metadata.ino) {
+          expect(fs.existsSync(temporary)).toBeFalse();
+          if (!fs.existsSync(evidence.executionPath) && boundary === "after_marker_unlink") {
+            expect(temporaryRemovalSynced).toBeTrue();
+            reached = true;
+            throw failure;
+          }
+          originalSync(fd);
+          temporaryRemovalSynced = true;
+          return;
         }
         originalSync(fd);
-        temporaryRemovalSynced = true;
-        return;
-      }
-      originalSync(fd);
-    });
-    const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
-      if (path === evidence.executionPath) {
-        expect(temporaryRemovalSynced).toBeTrue();
-        expect(fs.existsSync(temporary)).toBeFalse();
-        if (boundary === "before_marker_unlink") {
-          reached = true;
-          throw failure;
+      });
+      const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+        if (path === evidence.executionPath) {
+          expect(temporaryRemovalSynced).toBeTrue();
+          expect(fs.existsSync(temporary)).toBeFalse();
+          if (boundary === "before_marker_unlink") {
+            reached = true;
+            throw failure;
+          }
         }
+        originalUnlink(path);
+      });
+      try {
+        expect(() => evidence.finish("failed")).toThrow(failure.message);
+      } finally {
+        unlink.mockRestore();
+        sync.mockRestore();
       }
-      originalUnlink(path);
-    });
-    try {
-      expect(() => evidence.finish("failed")).toThrow(failure.message);
-    } finally {
-      unlink.mockRestore();
-      sync.mockRestore();
+      expect(reached).toBeTrue();
+      expect(fs.existsSync(temporary)).toBeFalse();
+      expect(fs.existsSync(evidence.executionPath)).toBe(boundary === "before_marker_unlink");
+      // A fresh cleanup owner sees only disk state, never the old store object.
+      finalizeReviewDiagnosticsForCleanup(testRoot, `acme-widget-pr7-a${attempt}`);
+      if (boundary === "before_marker_unlink") expect(fs.existsSync(producer)).toBeFalse();
+      else expect(await readdir(producer)).toEqual([]);
+      pruneReviewDiagnostics(root);
     }
-    expect(reached).toBeTrue();
-    expect(fs.existsSync(temporary)).toBeFalse();
-    expect(fs.existsSync(evidence.executionPath)).toBe(boundary === "before_marker_unlink");
-    // A fresh cleanup owner sees only disk state, never the old store object.
-    finalizeReviewDiagnosticsForCleanup(root, `acme-widget-pr7-a${attempt}`);
-    if (boundary === "before_marker_unlink") expect(fs.existsSync(producer)).toBeFalse();
-    else expect(await readdir(producer)).toEqual([]);
-    pruneReviewDiagnostics(root);
+    const fresh = create(`fresh-after-${boundary}`, {}, testRoot);
+    fresh.finish("completed");
+    expect(JSON.parse(await readFile(fresh.path, "utf8")).outcome).toBe("completed");
+    expect((await readdir(join(testRoot, ".review-diagnostics"))).length).toBeLessThanOrEqual(
+      REVIEW_DIAGNOSTIC_MAX_FILES,
+    );
+  })();
+  pendingTestWork = work;
+  try {
+    await work;
+  } finally {
+    if (pendingTestWork === work) pendingTestWork = undefined;
   }
-  const fresh = create(`fresh-after-${boundary}`);
-  fresh.finish("completed");
-  expect(JSON.parse(await readFile(fresh.path, "utf8")).outcome).toBe("completed");
-  expect((await readdir(join(root, ".review-diagnostics"))).length).toBeLessThanOrEqual(REVIEW_DIAGNOSTIC_MAX_FILES);
 });
 
 test.each([
