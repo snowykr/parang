@@ -1,10 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   ControlError,
-  controlOperations,
-  controlPath,
   type ControlErrorCode,
   type ControlService,
+  controlOperations,
+  controlPath,
 } from "../control/protocol.js";
 
 const defaultMaxBodyBytes = 64 * 1024;

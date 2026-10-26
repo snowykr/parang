@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { ParangDatabase } from "../src/storage/database.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { runOneReview } from "../src/workers/scheduler.js";
 import {
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);

@@ -1,7 +1,7 @@
-import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions } from "./handler.js";
-import { dashboardSecurityHeaders } from "./dashboard.js";
-import type { PrometheusMetrics } from "../observability/metrics.js";
 import { controlPath } from "../control/protocol.js";
+import type { PrometheusMetrics } from "../observability/metrics.js";
+import { dashboardSecurityHeaders } from "./dashboard.js";
+import { createWebhookHandler, defaultMaxBodyBytes, type WebhookHandlerOptions } from "./handler.js";
 
 export interface WebhookServerOptions extends Omit<WebhookHandlerOptions, "secret" | "dispatch"> {
   /** Optional: omit both secret and dispatch to run polling/dashboard-only. */

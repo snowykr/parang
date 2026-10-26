@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { createControlService } from "../src/control/service.js";
+import type { RepositoryCliApi } from "../src/cli/repository-api.js";
+import type { RepositoryConfig } from "../src/config/types.js";
 import type {
   ControlError,
   ControlOperation,
@@ -7,8 +8,7 @@ import type {
   ControlReviewJob,
   ControlReviewReader,
 } from "../src/control/protocol.js";
-import type { RepositoryConfig } from "../src/config/types.js";
-import type { RepositoryCliApi } from "../src/cli/repository-api.js";
+import { createControlService } from "../src/control/service.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 

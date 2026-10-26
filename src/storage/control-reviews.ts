@@ -1,6 +1,6 @@
 import type { ControlReviewJob, ControlReviewReader } from "../control/protocol.js";
-import type { JobState } from "./repository-types.js";
 import type { ParangDatabase } from "./database.js";
+import type { JobState } from "./repository-types.js";
 
 interface ControlReviewRow {
   readonly id: string;

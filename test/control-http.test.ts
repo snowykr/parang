@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ControlError, controlPath, type ControlOperation, type ControlService } from "../src/control/protocol.js";
+import { ControlError, type ControlOperation, type ControlService, controlPath } from "../src/control/protocol.js";
 import { createControlHandler } from "../src/http/control.js";
 import { startWebhookServer } from "../src/http/server.js";
 
