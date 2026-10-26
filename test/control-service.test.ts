@@ -186,6 +186,32 @@ test("status and manual review request return dashboard projections without clai
   await expectControlError("status", { unexpected: true }, "USAGE", service);
 });
 
+test("status omits raw worker diagnostics while retaining safe completion codes", async () => {
+  const diagnostic = "Authorization: Bearer provider-secret-123";
+  const failed = job({ state: "FAILED", error: diagnostic, completionCode: "runtime_failure" });
+  const inactive: DashboardCard = {
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    pullRequestUrl,
+    headSha: "a".repeat(40),
+    cancellable: false,
+    reason: diagnostic,
+    error: diagnostic,
+  };
+  const { service } = fixture({ status: status([failed], [inactive]) });
+
+  const result = await service.execute("status", {});
+  const serialized = JSON.stringify(result);
+  expect(serialized).not.toContain(diagnostic);
+  expect(result).toMatchObject({
+    jobs: [{ id: failed.id, state: "FAILED", completionCode: "runtime_failure" }],
+    cards: [{ kind: "INACTIVE", tag: "FAILED", reason: "FAILED" }],
+  });
+});
+
 test("manual review response uses repository and pull-request identity, not raw URL spelling", async () => {
   const completed = job({ id: "job-done", state: "COMPLETED", pullRequestUrl });
   const { service } = fixture({

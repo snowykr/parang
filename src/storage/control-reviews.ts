@@ -103,6 +103,10 @@ const safeCompletionCodes = new Set([
   "superseded_live_job",
 ]);
 
+export function isSafeControlCompletionCode(value: string): boolean {
+  return safeCompletionCodes.has(value);
+}
+
 function mapRow(row: ControlReviewRow): ControlReviewJob {
   let cancellation: ControlReviewJob["cancellation"] = null;
   if (row.publication_fenced === 0) {
@@ -136,7 +140,7 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     requestedAt: row.requested_at,
     ...(row.started_at === null ? {} : { startedAt: row.started_at }),
     ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
-    ...(row.completion_code === null || !safeCompletionCodes.has(row.completion_code)
+    ...(row.completion_code === null || !isSafeControlCompletionCode(row.completion_code)
       ? {}
       : { completionCode: row.completion_code }),
     ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }),

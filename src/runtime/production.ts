@@ -1392,9 +1392,6 @@ async function createProductionRoleRuntime(
             const authenticated = await gateway.verifyUser(credential.login);
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-            const configured = liveConfig.repositories.find(
-              (candidate) => candidate.id === repository.id && candidate.enabled,
-            );
             const liveRepository = options.repositories.getEnabledRepository(repository.id);
             const reject = (code: NonNullable<typeof disposition>): false => {
               disposition = code;
@@ -1402,11 +1399,8 @@ async function createProductionRoleRuntime(
             };
             if (authenticated.login.toLowerCase() !== viewer.login.toLowerCase()) return reject("request_not_active");
             if (
-              !configured ||
               !liveRepository ||
               liveRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(configured, liveConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers) ||
               policyReviewConfigId(liveRepository, liveConfig.providers) !==
                 policyReviewConfigId(repository, options.config.providers)
             )
@@ -1455,11 +1449,7 @@ async function createProductionRoleRuntime(
                   )
                 ? undefined
                 : "not_requested";
-            if (
-              currentSelf &&
-              (liveRepository.commentOnSelfReview === false || configured.commentOnSelfReview === false)
-            )
-              return reject("self_review_unpublishable");
+            if (currentSelf && liveRepository.commentOnSelfReview === false) return reject("self_review_unpublishable");
             if (
               currentReason !== commentReason ||
               latest.pullRequest.authorLogin.toLowerCase() !== coherent.pullRequest.authorLogin.toLowerCase()
@@ -1491,16 +1481,10 @@ async function createProductionRoleRuntime(
               return reject("ci_not_authorized");
             const finalConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
-            const finalConfigured = finalConfig.repositories.find(
-              (candidate) => candidate.id === repository.id && candidate.enabled,
-            );
             const finalRepository = options.repositories.getEnabledRepository(repository.id);
             if (
-              !finalConfigured ||
               !finalRepository ||
               finalRepository.reviewConfigId !== job.reviewConfigId ||
-              policyReviewConfigId(finalConfigured, finalConfig.providers) !==
-                policyReviewConfigId(repository, options.config.providers) ||
               policyReviewConfigId(finalRepository, finalConfig.providers) !==
                 policyReviewConfigId(repository, options.config.providers)
             )
@@ -1762,16 +1746,8 @@ async function createProductionRoleRuntime(
           continue;
         }
         const repository = options.repositories.getEnabledRepository(work.repositoryId);
-        const configured = options.config.repositories.find((candidate) => candidate.id === work.repositoryId);
         // Disabled or removed authority cannot authorize even a recovery read.
-        if (
-          startupGate.isBlocked() ||
-          !repository ||
-          !configured?.enabled ||
-          repository.provider !== "github" ||
-          configured.owner !== repository.owner ||
-          configured.name !== repository.name
-        ) {
+        if (startupGate.isBlocked() || !repository || repository.provider !== "github") {
           options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
           continue;
         }

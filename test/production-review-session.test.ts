@@ -5,6 +5,7 @@ import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -22,7 +23,7 @@ import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { Repositories, type ReviewJob } from "../src/storage/repositories.js";
+import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 
@@ -67,20 +68,23 @@ const pullRequest = {
   mergeable: "MERGEABLE" as const,
 };
 
-function reviewJob(description: ReturnType<typeof createDescriptionObservationV1>): ReviewJob {
+function reviewJob(
+  description: ReturnType<typeof createDescriptionObservationV1>,
+  configured: RepositoryInput = repository,
+): ReviewJob {
   return {
     id: "job-1",
     repositoryId: repository.id,
     pullRequestNumber: 7,
     headSha,
     baseSha,
-    reviewConfigId,
+    reviewConfigId: configured.reviewConfigId ?? reviewConfigId,
     state: "RUNNING",
     priority: 0,
     requestedAt: "2026-09-03T00:00:00.000Z",
     evidenceEpoch: "e".repeat(64),
     requestEpoch: "2026-09-03T00:00:00.000Z",
-    policyDigest: gjcReviewPolicyDigest(),
+    policyDigest: configured.policyDigest ?? gjcReviewPolicyDigest(),
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
     requestAuthority: "manual",
@@ -130,7 +134,7 @@ function nativeGateway(gateway: GhGateway): GhGateway {
 
 function admitNativeJob(
   repositories: Repositories,
-  configured = repository,
+  configured: RepositoryInput = repository,
   requestEpoch = new Date().toISOString(),
   claim = true,
   description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
@@ -150,7 +154,7 @@ function admitNativeJob(
     configured.id,
     7,
     headSha,
-    { ...reviewJob(description), requestEpoch },
+    { ...reviewJob(description, configured), requestEpoch },
     undefined,
     true,
     0,
@@ -649,6 +653,8 @@ for (const scenario of [
   "author_drift",
   "identity_drift",
   "policy_drift",
+  "registered_only",
+  "durable_policy_update",
   "uncertain",
 ] as const) {
   test(`native structured publication: ${scenario}`, async () => {
@@ -656,7 +662,40 @@ for (const scenario of [
     try {
       const repositories = new Repositories(database);
       const configured = { ...repository, commentOnSelfReview: scenario !== "disabled" };
-      const job = admitNativeJob(repositories, configured);
+      let durableRepository: RepositoryInput = configured;
+      if (scenario === "registered_only") {
+        const onboarding = createProductionRepositoryCliApi({
+          config: { providers: { github: {} }, repositories: [] },
+          repositories,
+          gateway: {
+            run: async () => ({
+              exitCode: 0,
+              stdout: JSON.stringify({ full_name: "Acme/Widget", default_branch: "main" }),
+              stderr: "",
+            }),
+            preflightRepository: async () => ({ login: "reviewer", defaultBranch: "main", requiredChecks: [] }),
+          } as unknown as GhGateway,
+          webhookUrl: "https://parang.example/webhook",
+          webhookSecret: "webhook-secret",
+        });
+        await onboarding.addFromSlug!("acme/widget", configured.id);
+        durableRepository = repositories.getEnabledRepository(configured.id)!;
+        expect(durableRepository.policyDigest).toBe(gjcReviewPolicyDigest());
+      }
+      if (scenario === "durable_policy_update") {
+        repositories.upsertRepository(configured);
+        const administration = createProductionRepositoryCliApi({
+          config: { providers: { github: {} }, repositories: [configured] },
+          repositories,
+          gateway: {} as GhGateway,
+          webhookUrl: "",
+          webhookSecret: "",
+        });
+        await administration.update!(configured.id, { requiredCiChecks: ["Current durable check"] });
+        durableRepository = repositories.getEnabledRepository(configured.id)!;
+        expect(durableRepository.requiredCiChecks).toEqual(["Current durable check"]);
+      }
+      const job = admitNativeJob(repositories, durableRepository);
       let analyzed = false;
       let posts = 0;
       let identities = 0;
@@ -700,7 +739,10 @@ for (const scenario of [
         },
       } as unknown as GhGateway);
       const runtime = await createProductionReviewWorkerRuntime({
-        config: { providers: { github: {} }, repositories: [configured] },
+        config: {
+          providers: { github: {} },
+          repositories: scenario === "registered_only" ? [] : [configured],
+        },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "secret",
@@ -796,7 +838,9 @@ for (const scenario of [
           expect(postedArgs).toContain(
             scenario === "self" || scenario === "not_requested" ? "event=COMMENT" : "event=APPROVE",
           );
-          expect(postedArgs[1]).toBe("repos/acme/widget/pulls/7/reviews");
+          expect(postedArgs[1]).toBe(
+            scenario === "registered_only" ? "repos/Acme/Widget/pulls/7/reviews" : "repos/acme/widget/pulls/7/reviews",
+          );
           expect(postedArgs.find((arg) => arg.startsWith("body="))).toContain("<!-- parang:pub.v2:");
           expect(identities).toBeGreaterThan(1);
         }
@@ -814,6 +858,7 @@ for (const scenario of [
   "inconclusive",
   "rate_limited",
   "disabled",
+  "registered_only",
   "historical_protocol",
 ] as const) {
   test(`control plane reconciles ambiguous native publication without POST replay: ${scenario}`, async () => {
@@ -880,7 +925,10 @@ for (const scenario of [
         },
       } as unknown as GhGateway);
       const options = {
-        config: { providers: { github: {} }, repositories: [repository] },
+        config: {
+          providers: { github: {} },
+          repositories: scenario === "registered_only" ? [] : [repository],
+        },
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "token",
@@ -918,7 +966,8 @@ for (const scenario of [
       if (scenario === "inconclusive" || scenario === "rate_limited" || scenario === "historical_protocol")
         await expect(control.reconcilePublications!()).rejects.toThrow();
       else await control.reconcilePublications!();
-      if (scenario === "match")
+      const reconciled = scenario === "match" || scenario === "registered_only";
+      if (reconciled)
         expect(repositories.dashboardReviewExecutions()).toMatchObject([
           {
             jobId: job.id,
@@ -935,15 +984,15 @@ for (const scenario of [
           .query("SELECT state, owner_job_id, owner_job_epoch, owner_claim_token FROM action_reservations")
           .get();
       expect(action()).toMatchObject({
-        state: scenario === "match" ? "CONFIRMED" : "AMBIGUOUS",
+        state: reconciled ? "CONFIRMED" : "AMBIGUOUS",
         owner_job_id: job.id,
         owner_job_epoch: job.evidenceEpoch,
         owner_claim_token: job.claimToken,
       });
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
-        state: scenario === "match" ? "COMPLETED" : "CANCELLED",
+        state: reconciled ? "COMPLETED" : "CANCELLED",
       });
-      if (scenario === "match")
+      if (reconciled)
         expect(
           database.sqlite
             .query("SELECT state, outcome_code FROM review_runs WHERE id = ? AND job_id = ? AND evidence_epoch = ?")

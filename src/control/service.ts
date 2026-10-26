@@ -1,7 +1,8 @@
 import type { RepositoryCliApi } from "../cli/repository-api.js";
 import type { RepositoryConfig } from "../config/types.js";
-import type { DashboardControl } from "../http/dashboard.js";
+import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
 import { parseGitHubPullRequestUrl } from "../ingress/github.js";
+import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
 import type { JobState } from "../storage/repository-types.js";
 import {
   ControlError,
@@ -97,6 +98,30 @@ async function repositories(lifecycle: RepositoryCliApi): Promise<readonly Repos
   return await lifecycle.list();
 }
 
+function safeControlStatus(status: DashboardStatus): DashboardStatus {
+  return {
+    ...status,
+    cards: status.cards.map((card) => {
+      if (card.kind === "QUEUED") {
+        const { error: _error, ...safeCard } = card;
+        return safeCard;
+      }
+      if (card.kind === "INACTIVE") {
+        const { error: _error, ...safeCard } = card;
+        return { ...safeCard, reason: card.tag };
+      }
+      return card;
+    }),
+    jobs: status.jobs.map((job) => {
+      const { error: _error, completionCode, ...safeJob } = job;
+      return {
+        ...safeJob,
+        ...(completionCode === undefined || !isSafeControlCompletionCode(completionCode) ? {} : { completionCode }),
+      };
+    }),
+  };
+}
+
 function inputRecord(input: unknown): Readonly<Record<string, unknown>> {
   if (!isRecord(input)) usage("Input must be an object");
   return input;
@@ -113,7 +138,7 @@ async function executeOperation(
   switch (operation) {
     case "status": {
       if (!exactKeys(input, [])) usage("status does not accept arguments");
-      return controls.status();
+      return safeControlStatus(controls.status());
     }
     case "review.request": {
       if (!exactKeys(input, ["url"]) || !validText(input.url, 2_048)) usage("url must be a pull request URL");

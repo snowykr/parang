@@ -433,6 +433,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       const normalized = {
         ...parsed,
         reviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+        policyDigest: gjcReviewPolicyDigest(),
         ...(githubHost === undefined ? {} : { githubHost }),
       };
       try {

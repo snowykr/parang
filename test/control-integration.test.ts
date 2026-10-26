@@ -85,6 +85,69 @@ test("manual request URL spelling resolves a durable job that stays queryable af
   }
 });
 
+test("authenticated status redacts credential-bearing worker errors", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = {
+      id: "acme/widget",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
+    };
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
+    const job = repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, {
+      baseSha: "b".repeat(40),
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("Expected queued review");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("Expected claimed review");
+    const diagnostic = "Authorization: Bearer provider-secret-456";
+    repositories.failReviewJob(claimed.id, claimed.claimToken, diagnostic);
+
+    const runtime = { refreshCi: async () => undefined };
+    const lifecycle = {
+      add: () => undefined,
+      remove: () => true,
+      list: () => [repository],
+      status: () => ({}),
+    };
+    const controls = createDashboardControls(
+      repositories,
+      runtime,
+      3,
+      lifecycle,
+      createReviewIngress(repositories, runtime),
+    );
+    expect(JSON.stringify(controls.status())).toContain(diagnostic);
+    const handler = createControlHandler({
+      token: "integration-token",
+      service: createControlService(controls, lifecycle, createControlReviewReader(database)),
+    });
+    const response = await handler(
+      new Request("http://localhost/control/v1", {
+        method: "POST",
+        headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+        body: JSON.stringify({ operation: "status", input: {} }),
+      }),
+    );
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(body).not.toContain(diagnostic);
+    expect(body).toContain('"state":"FAILED"');
+  } finally {
+    database.close();
+  }
+});
+
 test("authenticated HTTP controls preserve queue/attempt identity and durable concurrency", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);

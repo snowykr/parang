@@ -6,6 +6,7 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
 import { durableGitHubTargets, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -38,6 +39,7 @@ test("canonical onboarding identity admits manual reviews without changing URL s
       owner: "Acme",
       name: "Widget",
       githubHost: "github.com",
+      policyDigest: gjcReviewPolicyDigest(),
     });
 
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
