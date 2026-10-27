@@ -227,7 +227,8 @@ export interface PublicationStoreV2 {
     input: PublicationIntentV2Identity & {
       readonly body: string;
       readonly publisherLogin?: string;
-      readonly publisherHost?: string;
+      readonly publisherHost: string;
+      readonly publisherUserId: string;
       readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
@@ -255,6 +256,8 @@ export interface PublicationStoreV2 {
     readonly bodyDigest: string;
     readonly claimToken: string;
     readonly target: PublicationTarget;
+    readonly publisherUserId: string;
+    readonly publisherHost: string;
   }): boolean;
   deferPublicationReservationV2(
     intentId: string,
@@ -390,6 +393,28 @@ export interface LegacyPublicationPublisherAttestationV1 extends LegacyPublicati
   readonly createdAt: string;
 }
 
+export interface LegacyPublicationPublisherAttestationCandidateV2
+  extends Omit<LegacyPublicationPublisherAttestationCandidateV1, "publisherAttestationReceiptId"> {
+  readonly marker: string;
+  readonly postFencedAt: string;
+  readonly legacyReceiptId: string | null;
+  readonly prePostReceiptId: string | null;
+  readonly publisherAttestationReceiptId: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationRequestV2 extends LegacyPublicationPublisherAttestationRequestV1 {
+  readonly publisherUserId: string;
+  readonly marker: string;
+  readonly postFencedAt: string;
+  readonly legacyReceiptId?: string | null;
+  readonly prePostReceiptId?: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationV2 extends LegacyPublicationPublisherAttestationRequestV2 {
+  readonly repositoryId: string;
+  readonly createdAt: string;
+}
+
 export interface PublicationReconciliationWorkItem {
   readonly reconciliationToken: string;
   readonly actionId: string;
@@ -418,6 +443,7 @@ export interface PublicationReconciliationWorkItem {
   readonly projectionDigest: string;
   readonly publisherLogin?: string;
   readonly publisherHost?: string;
+  readonly publisherUserId?: string;
   readonly publisherAttestationReceiptId?: string;
   readonly ownerJobId?: string;
   readonly ownerJobEpoch?: string;

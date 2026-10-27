@@ -21,6 +21,7 @@ const repository = {
   owner: "acme",
   name: "widget",
   defaultBranch: "main",
+  githubHost: "github.com",
 };
 const head = "a".repeat(40);
 const reviewIdentity = {
@@ -378,6 +379,7 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     const action = repositories.materializePublicationIntentV2({
       ...identity,
       body,
+      publisherUserId: "12345",
       publisherLogin: "parang-reviewer",
       publisherHost: "github.com",
     });

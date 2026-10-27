@@ -385,6 +385,9 @@ test("stale CI policy observations remain evidence without mutating current-poli
     const intent = repositories.materializePublicationIntentV2({
       ...publication,
       body: publicationMarkerV2(publication),
+      publisherUserId: "12345",
+      publisherLogin: "reviewer",
+      publisherHost: repository.githubHost,
     });
     const reservation = repositories.reservePublicationIntentV2(intent.intentId, intent.actionId, {
       jobId: claimed.id,
@@ -842,7 +845,13 @@ test("same-config stale digest edits cannot replace current job or publication a
       descriptionSnapshotKey: current.snapshotKey!,
     };
     const body = `review\n${publicationMarkerV2(publication)}`;
-    const intent = repositories.materializePublicationIntentV2({ ...publication, body });
+    const intent = repositories.materializePublicationIntentV2({
+      ...publication,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "reviewer",
+      publisherHost: repository.githubHost,
+    });
     const reservation = repositories.reservePublicationIntentV2(intent.intentId, intent.actionId, {
       jobId: claimed.id,
       jobEpoch: claimed.evidenceEpoch,

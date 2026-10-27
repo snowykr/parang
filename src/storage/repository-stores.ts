@@ -12,8 +12,11 @@ import {
   type LaneResumeRequest,
   type LaneRetryPermit,
   type LegacyPublicationPublisherAttestationCandidateV1,
+  type LegacyPublicationPublisherAttestationCandidateV2,
   type LegacyPublicationPublisherAttestationRequestV1,
+  type LegacyPublicationPublisherAttestationRequestV2,
   type LegacyPublicationPublisherAttestationV1,
+  type LegacyPublicationPublisherAttestationV2,
   type LegacyPublicationStaleCandidate,
   type LegacyPublicationStaleLocalClassification,
   type LegacyPublicationStaleMigrationOutcome,
@@ -42,6 +45,31 @@ import { RepositoryWork } from "./repository-work.js";
 const REVIEW_LANES = new Set(["A1", "A2", "A3", "A4", "A5"]);
 const DASHBOARD_SESSION_LIMIT = 200;
 const LANE_DIAGNOSTIC_BYTES = 8_192;
+
+function assertPublisherIdHost(userId: string, publisherHost: string): void {
+  if (typeof userId !== "string" || !/^[1-9][0-9]*$/.test(userId) || userId.trim() !== userId)
+    throw new TypeError("publisher user ID must be a canonical positive decimal string");
+  try {
+    const host = new URL(`https://${publisherHost}`);
+    if (
+      typeof publisherHost !== "string" ||
+      publisherHost.length > 255 ||
+      host.host !== publisherHost ||
+      host.username !== "" ||
+      host.password !== "" ||
+      host.pathname !== "/" ||
+      host.search !== "" ||
+      host.hash !== "" ||
+      host.hostname.endsWith(".") ||
+      host.hostname === "api.github.com" ||
+      (!host.hostname.startsWith("[") &&
+        host.hostname.split(".").some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))
+    )
+      throw new Error("invalid host");
+  } catch {
+    throw new TypeError("publisher requires a canonical HTTPS GitHub host");
+  }
+}
 
 function verifiedPublicationReview(
   review: PublicationReviewResult | undefined,
@@ -2007,7 +2035,8 @@ export class Repositories extends RepositoryWork {
     input: PublicationIntentV2Identity & {
       readonly body: string;
       readonly publisherLogin?: string;
-      readonly publisherHost?: string;
+      readonly publisherHost: string;
+      readonly publisherUserId: string;
       readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
@@ -2021,6 +2050,7 @@ export class Repositories extends RepositoryWork {
       };
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string; readonly body?: string } {
+    assertPublisherIdHost(input.publisherUserId, input.publisherHost);
     if (
       input.publisherLogin !== undefined &&
       (input.publisherLogin.length === 0 ||
@@ -2041,6 +2071,13 @@ export class Repositories extends RepositoryWork {
     const bodyDigest = publicationBodyDigestV2(input.body);
     assertPublicationPayloadV2(input, actionKey, marker, input.body, bodyDigest);
     return this.database.transaction(() => {
+      const publisherRepository = this.database.sqlite
+        .query<{ provider: string; github_host: string | null }, [string]>(
+          "SELECT provider, github_host FROM repositories WHERE id = ?",
+        )
+        .get(input.repositoryId);
+      if (publisherRepository?.provider !== "github" || publisherRepository.github_host !== input.publisherHost)
+        throw new PublicationIdentityConflictError();
       if (input.nativeAuthority !== undefined) {
         const authority = input.nativeAuthority;
         if (
@@ -2315,6 +2352,7 @@ export class Repositories extends RepositoryWork {
             description_snapshot_key: string;
             publisher_login: string | null;
             publisher_host: string | null;
+            publisher_user_id: string | null;
             body_digest: string;
             source_tree_id: string | null;
             source_snapshot_digest: string | null;
@@ -2322,7 +2360,7 @@ export class Repositories extends RepositoryWork {
           },
           [string]
         >(
-          "SELECT id, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, publisher_login, publisher_host, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents WHERE identity_digest = ?",
+          "SELECT id, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, publisher_login, publisher_host, publisher_user_id, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents WHERE identity_digest = ?",
         )
         .get(identityDigest);
       const intentId = existing?.id ?? randomUUID();
@@ -2343,7 +2381,8 @@ export class Repositories extends RepositoryWork {
         throw new PublicationIdentityConflictError();
       if (
         existing &&
-        (existing.publisher_login !== (input.publisherLogin ?? null) ||
+        (existing.publisher_user_id !== input.publisherUserId ||
+          existing.publisher_login !== (input.publisherLogin ?? null) ||
           existing.publisher_host !== (input.publisherHost ?? null))
       ) {
         const canonicalPublisherLogin = input.publisherLogin?.toLowerCase();
@@ -2361,6 +2400,30 @@ export class Repositories extends RepositoryWork {
             AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
           JOIN repositories r ON r.id = i.repository_id WHERE i.id = ?`)
           .get(intentId);
+        const prior = this.database.sqlite
+          .query<any, [string]>("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = ?")
+          .get(intentId);
+        const receiptFields = {
+          intent_id: intentId,
+          action_id: row?.action_id,
+          repository_id: input.repositoryId,
+          identity_digest: identityDigest,
+          action_key: actionKey,
+          body_digest: bodyDigest,
+          marker,
+          publisher_login: canonicalPublisherLogin,
+          publisher_host: input.publisherHost,
+          reason: "runtime_pre_post_binding",
+          evidence: "authenticated_publisher_exact_unfenced_intent",
+        };
+        const stablePublisherId = existing.publisher_user_id !== null;
+        if (
+          prior &&
+          Object.entries(receiptFields).some(
+            ([key, value]) => !(stablePublisherId && key === "publisher_login") && prior[key] !== value,
+          )
+        )
+          throw new PublicationIdentityConflictError();
         let canonicalHost = false;
         try {
           const host = new URL(`https://${input.publisherHost}`);
@@ -2376,12 +2439,26 @@ export class Repositories extends RepositoryWork {
             (host.hostname.startsWith("[") ||
               host.hostname.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)));
         } catch {}
+        const publisherIdentityMatches = stablePublisherId
+          ? existing.publisher_user_id === input.publisherUserId &&
+            (existing.publisher_host === input.publisherHost ||
+              (existing.publisher_login === null &&
+                existing.publisher_host === null &&
+                prior?.publisher_host === input.publisherHost))
+          : (existing.publisher_login === null && existing.publisher_host === null) ||
+            (existing.publisher_login === (input.publisherLogin ?? null) &&
+              existing.publisher_host === input.publisherHost);
+        const ownerTransferEligible =
+          input.nativeAuthority !== undefined &&
+          row?.owner_job_id === input.nativeAuthority.jobId &&
+          row.owner_job_epoch === input.evidenceEpoch &&
+          ["PENDING", "DEFERRED", "RELEASED"].includes(row.action_state);
         if (
           !row ||
-          existing.publisher_login !== null ||
-          existing.publisher_host !== null ||
-          !canonicalPublisherLogin ||
-          !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(canonicalPublisherLogin) ||
+          !publisherIdentityMatches ||
+          (!stablePublisherId && existing.publisher_host === null && !canonicalPublisherLogin) ||
+          (canonicalPublisherLogin !== undefined &&
+            !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(canonicalPublisherLogin)) ||
           !canonicalHost ||
           row.provider !== "github" ||
           row.github_host !== input.publisherHost ||
@@ -2397,42 +2474,25 @@ export class Repositories extends RepositoryWork {
           row.marker !== marker ||
           row.body !== input.body ||
           row.body_digest !== bodyDigest ||
-          !["PENDING", "DEFERRED", "ACTIVE"].includes(row.state) ||
-          !["PENDING", "DEFERRED", "RESERVED"].includes(row.action_state) ||
-          row.publication_target !== null ||
-          row.publication_protocol !== null ||
-          row.post_fenced_at !== null ||
-          row.confirmed_at !== null ||
-          row.absent_at !== null ||
-          row.released_at !== null ||
-          row.action_confirmed_at !== null ||
-          row.action_absent_at !== null ||
-          row.action_released_at !== null ||
+          (!stablePublisherId &&
+            (!["PENDING", "DEFERRED", "ACTIVE"].includes(row.state) ||
+              !["PENDING", "DEFERRED", "RESERVED"].includes(row.action_state) ||
+              row.publication_target !== null ||
+              row.publication_protocol !== null ||
+              row.post_fenced_at !== null ||
+              row.confirmed_at !== null ||
+              row.absent_at !== null ||
+              row.released_at !== null ||
+              row.action_confirmed_at !== null ||
+              row.action_absent_at !== null ||
+              row.action_released_at !== null)) ||
           (input.nativeAuthority !== undefined &&
             (row.owner_job_id !== input.nativeAuthority.jobId ||
               row.owner_job_epoch !== input.evidenceEpoch ||
-              row.owner_claim_token !== input.nativeAuthority.jobClaimToken))
+              (row.owner_claim_token !== input.nativeAuthority.jobClaimToken && !ownerTransferEligible)))
         )
           throw new PublicationIdentityConflictError();
-        const receipt = this.database.sqlite
-          .query<any, [string]>("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = ?")
-          .get(intentId);
-        const fields = {
-          intent_id: intentId,
-          action_id: row.action_id,
-          repository_id: input.repositoryId,
-          identity_digest: identityDigest,
-          action_key: actionKey,
-          body_digest: bodyDigest,
-          marker,
-          publisher_login: canonicalPublisherLogin,
-          publisher_host: input.publisherHost,
-          reason: "runtime_pre_post_binding",
-          evidence: "authenticated_publisher_exact_unfenced_intent",
-        };
-        if (receipt && Object.entries(fields).some(([key, value]) => receipt[key] !== value))
-          throw new PublicationIdentityConflictError();
-        if (!receipt)
+        if (!stablePublisherId && existing.publisher_login === null && existing.publisher_host === null && !prior)
           this.database.sqlite
             .query(`INSERT INTO publication_pre_post_publishers_v1
             (receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
@@ -2447,18 +2507,23 @@ export class Repositories extends RepositoryWork {
               actionKey,
               bodyDigest,
               marker,
-              canonicalPublisherLogin,
-              input.publisherHost!,
-              fields.reason,
-              fields.evidence,
+              canonicalPublisherLogin!,
+              input.publisherHost,
+              receiptFields.reason,
+              receiptFields.evidence,
               now(),
             );
-        return { intentId, actionId: row.action_id, identityDigest, body: input.body };
+        if (!stablePublisherId) {
+          this.database.sqlite
+            .query(`UPDATE review_publication_intents SET publisher_user_id = ? WHERE id = ?`)
+            .run(input.publisherUserId, intentId);
+          return { intentId, actionId: row.action_id, identityDigest, body: input.body };
+        }
       }
       if (!existing)
         this.database.sqlite
-          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, publisher_login, publisher_host, action_key, marker, body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state, created_at, updated_at)
-        VALUES (?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
+          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, publisher_login, publisher_host, publisher_user_id, action_key, marker, body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state, created_at, updated_at)
+        VALUES (?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
           .run(
             intentId,
             identityDigest,
@@ -2478,6 +2543,7 @@ export class Repositories extends RepositoryWork {
             input.descriptionSnapshotKey,
             input.publisherLogin ?? null,
             input.publisherHost ?? null,
+            input.publisherUserId,
             actionKey,
             marker,
             input.body,
@@ -2826,11 +2892,38 @@ export class Repositories extends RepositoryWork {
       if (!this.publicationSourceProvenanceCurrentV1(intentId)) return null;
       if (owner !== undefined && (!owner.jobId || !owner.jobEpoch || !owner.jobClaimToken)) return null;
       const source = this.database.sqlite
-        .query<{ channel: string }, [string]>("SELECT channel FROM review_publication_intents WHERE id = ?")
+        .query<{ channel: string; source_tree_id: string | null }, [string]>(
+          "SELECT channel, source_tree_id FROM review_publication_intents WHERE id = ?",
+        )
         .get(intentId);
       if (source?.channel === "review" && owner === undefined) return null;
-      const token = randomUUID();
       const timestamp = now();
+      if (source?.channel === "review" && source.source_tree_id === null && owner !== undefined) {
+        this.database.sqlite
+          .query(`UPDATE action_reservations SET owner_claim_token = ?
+            WHERE id = ? AND publication_intent_id = ? AND state IN ('PENDING','DEFERRED','RELEASED')
+              AND publication_target IS NULL AND owner_job_id = ? AND owner_job_epoch = ?
+              AND owner_claim_token IS NOT ?
+              AND EXISTS (SELECT 1 FROM review_jobs job JOIN review_runs run
+                ON run.id = ? AND run.job_id = job.id AND run.evidence_epoch = ?
+                WHERE job.id = ? AND job.evidence_epoch = ? AND job.claim_token = ?
+                  AND job.state = 'RUNNING' AND run.state = 'RUNNING' AND job.lease_expires_at > ?)`)
+          .run(
+            owner.jobClaimToken,
+            actionId,
+            intentId,
+            owner.jobId,
+            owner.jobEpoch,
+            owner.jobClaimToken,
+            owner.jobClaimToken,
+            owner.jobEpoch,
+            owner.jobId,
+            owner.jobEpoch,
+            owner.jobClaimToken,
+            timestamp,
+          );
+      }
+      const token = randomUUID();
       const updated = this.database.sqlite
         .query(`UPDATE action_reservations SET state = 'RESERVED', claim_token = ?, reserved_at = ?, heartbeat_at = ?, lease_expires_at = ?, owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ?, updated_at = ?
         WHERE id = ? AND publication_intent_id = ? AND publication_target IS NULL AND state IN ('PENDING','DEFERRED')
@@ -2839,7 +2932,8 @@ export class Repositories extends RepositoryWork {
               AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
               AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
               AND (intents.channel <> 'review' OR intents.source_tree_id IS NOT NULL OR (
-                action_reservations.owner_job_id = ? AND action_reservations.owner_job_epoch = ? AND action_reservations.owner_claim_token = ?)))
+                action_reservations.owner_job_id = ? AND action_reservations.owner_job_epoch = ?
+                AND action_reservations.owner_claim_token = ?)))
           AND (? IS NULL OR EXISTS (
             SELECT 1 FROM review_jobs AS jobs JOIN review_publication_intents AS intents ON intents.id = ?
             WHERE jobs.id = ? AND jobs.evidence_epoch = ? AND jobs.claim_token = ? AND jobs.evidence_epoch = intents.evidence_epoch
@@ -2905,7 +2999,10 @@ export class Repositories extends RepositoryWork {
     readonly bodyDigest: string;
     readonly claimToken: string;
     readonly target: PublicationTarget;
+    readonly publisherUserId: string;
+    readonly publisherHost: string;
   }): boolean {
+    assertPublisherIdHost(input.publisherUserId, input.publisherHost);
     const timestamp = now();
     return this.database.transaction(() => {
       if (!this.publicationSourceProvenanceCurrentV1(input.intentId)) return false;
@@ -2916,6 +3013,15 @@ export class Repositories extends RepositoryWork {
         AND EXISTS (
           SELECT 1 FROM review_publication_intents AS intents JOIN repositories ON repositories.id = intents.repository_id
           WHERE intents.id = ? AND intents.identity_digest = ? AND intents.action_key = ? AND intents.body_digest = ?
+            AND intents.publisher_user_id = ? AND repositories.github_host = ?
+            AND (intents.publisher_host = repositories.github_host OR (
+              intents.publisher_login IS NULL AND intents.publisher_host IS NULL AND EXISTS (
+                SELECT 1 FROM publication_pre_post_publishers_v1 b
+                WHERE b.intent_id = intents.id AND b.action_id = action_reservations.id
+                  AND b.repository_id = intents.repository_id AND b.identity_digest = intents.identity_digest
+                  AND b.action_key = intents.action_key AND b.body_digest = intents.body_digest AND b.marker = intents.marker
+                  AND b.publisher_host = repositories.github_host)))
+            AND repositories.provider = 'github'
             AND intents.state = 'ACTIVE' AND repositories.enabled = 1
             AND (repositories.review_config_id IS NULL OR intents.review_config_id = repositories.review_config_id)
             AND (repositories.policy_digest IS NULL OR intents.policy_digest = repositories.policy_digest)
@@ -3011,6 +3117,8 @@ export class Repositories extends RepositoryWork {
             input.identityDigest,
             input.actionKey,
             input.bodyDigest,
+            input.publisherUserId,
+            input.publisherHost,
             timestamp,
           ).changes === 1
       );
@@ -3419,6 +3527,199 @@ export class Repositories extends RepositoryWork {
     });
   }
 
+  listLegacyPublicationPublisherAttestationCandidatesV2(
+    limit = 100,
+  ): readonly LegacyPublicationPublisherAttestationCandidateV2[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
+      throw new TypeError("legacy publisher inspection limit must be an integer from 1 to 200");
+    return this.database.sqlite
+      .query<LegacyPublicationPublisherAttestationCandidateV2, [number]>(`SELECT
+      i.id AS intentId, a.id AS actionId, i.repository_id AS repositoryId,
+      i.pull_request_number AS pullRequestNumber, i.head_sha AS headSha, i.verdict,
+      i.identity_digest AS identityDigest, i.action_key AS actionKey, i.body_digest AS bodyDigest,
+      i.marker, a.publication_target AS publicationTarget, a.publication_protocol AS publicationProtocol,
+      a.post_fenced_at AS postFencedAt, r.github_host AS repositoryHost,
+      COALESCE(i.publisher_login, p.publisher_login, b.publisher_login) AS publisherLogin,
+      COALESCE(i.publisher_host, p.publisher_host, b.publisher_host) AS publisherHost, a.state AS actionState,
+      p.request_receipt_id AS legacyReceiptId, b.receipt_id AS prePostReceiptId,
+      v.request_receipt_id AS publisherAttestationReceiptId
+      FROM review_publication_intents i
+      JOIN action_reservations a ON a.publication_intent_id = i.id AND a.identity_digest = i.identity_digest
+        AND a.action_key = i.action_key AND a.repository_id = i.repository_id
+        AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+      JOIN repositories r ON r.id = i.repository_id
+      LEFT JOIN legacy_publication_publishers_v1 p ON p.intent_id = i.id OR p.action_id = a.id
+      LEFT JOIN publication_pre_post_publishers_v1 b ON b.intent_id = i.id OR b.action_id = a.id
+      LEFT JOIN legacy_publication_publishers_v2 v ON v.intent_id = i.id AND v.action_id = a.id
+      WHERE i.identity_version = 2 AND i.publisher_user_id IS NULL AND i.state = 'ACTIVE'
+        AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+        AND r.provider = 'github' AND r.github_host IS NOT NULL
+        AND a.post_fenced_at IS NOT NULL AND a.publication_target IN ('formal_review','pr_comment')
+        AND a.publication_protocol = 'github_review_v1'
+        AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND i.released_at IS NULL
+        AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+      ORDER BY i.created_at, a.id LIMIT ?`)
+      .all(limit);
+  }
+
+  /** A v2 receipt maps retained evidence to an account ID; it never changes the fence. */
+  attestLegacyPublicationPublisherV2(
+    input: LegacyPublicationPublisherAttestationRequestV2,
+  ): LegacyPublicationPublisherAttestationV2 {
+    assertPublisherIdHost(input.publisherUserId, input.publisherHost);
+    const bounded = (value: unknown, limit: number): value is string =>
+      typeof value === "string" &&
+      value.length > 0 &&
+      value.trim() === value &&
+      Buffer.byteLength(value) <= limit &&
+      !/[\u0000-\u001f\u007f]/.test(value);
+    if (
+      !bounded(input.intentId, 256) ||
+      !bounded(input.actionId, 256) ||
+      !bounded(input.actionKey, 256) ||
+      !/^[0-9a-f]{64}$/.test(input.identityDigest) ||
+      !/^[0-9a-f]{64}$/.test(input.bodyDigest) ||
+      !bounded(input.marker, 256) ||
+      !bounded(input.postFencedAt, 256) ||
+      !Number.isFinite(Date.parse(input.postFencedAt)) ||
+      !bounded(input.requestReceiptId, 256) ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(input.requestReceiptId) ||
+      !bounded(input.publisherLogin, 256) ||
+      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(input.publisherLogin) ||
+      !bounded(input.operator, 256) ||
+      !bounded(input.reason, 2_000) ||
+      !bounded(input.evidenceReference, 2_000) ||
+      (input.legacyReceiptId != null && !bounded(input.legacyReceiptId, 256)) ||
+      (input.prePostReceiptId != null && !bounded(input.prePostReceiptId, 256)) ||
+      input.publicationProtocol !== "github_review_v1" ||
+      (input.publicationTarget !== "formal_review" && input.publicationTarget !== "pr_comment")
+    )
+      throw new TypeError("Publisher ID attestation requires exact fence and bounded audit evidence");
+    return this.database.transaction(() => {
+      const row = this.database.sqlite
+        .query<any, [string, string]>(`SELECT i.*,
+        a.state AS action_state, a.publication_target, a.publication_protocol, a.post_fenced_at,
+        a.confirmed_at AS action_confirmed_at, a.absent_at AS action_absent_at, a.released_at AS action_released_at,
+        r.github_host, r.provider FROM review_publication_intents i
+        JOIN action_reservations a ON a.publication_intent_id = i.id AND a.identity_digest = i.identity_digest
+          AND a.action_key = i.action_key AND a.repository_id = i.repository_id
+          AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+        JOIN repositories r ON r.id = i.repository_id WHERE i.id = ? AND a.id = ?`)
+        .get(input.intentId, input.actionId);
+      if (
+        !row ||
+        row.publisher_user_id !== null ||
+        row.identity_digest !== input.identityDigest ||
+        row.action_key !== input.actionKey ||
+        row.body_digest !== input.bodyDigest ||
+        row.marker !== input.marker ||
+        row.publication_target !== input.publicationTarget ||
+        row.publication_protocol !== input.publicationProtocol ||
+        row.post_fenced_at !== input.postFencedAt ||
+        row.github_host !== input.publisherHost ||
+        row.provider !== "github" ||
+        (row.publisher_host !== null && row.publisher_host !== input.publisherHost) ||
+        (row.publisher_login !== null && row.publisher_login !== input.publisherLogin) ||
+        row.state !== "ACTIVE" ||
+        !["POST_FENCED", "AMBIGUOUS", "RECONCILING"].includes(row.action_state) ||
+        row.confirmed_at !== null ||
+        row.absent_at !== null ||
+        row.released_at !== null ||
+        row.action_confirmed_at !== null ||
+        row.action_absent_at !== null ||
+        row.action_released_at !== null
+      )
+        throw new Error("Publisher ID attestation requires an exact unresolved fenced publication");
+      const identity: PublicationIntentV2Identity = {
+        channel: row.channel,
+        repositoryId: row.repository_id,
+        pullRequestNumber: row.pull_request_number,
+        headSha: row.head_sha,
+        baseSha: row.base_sha,
+        verdict: row.verdict,
+        evidenceEpoch: row.evidence_epoch,
+        reviewConfigId: row.review_config_id,
+        policyDigest: row.policy_digest,
+        observedDescriptionDigest: row.observed_description_digest,
+        projectionDigest: row.projection_digest,
+        descriptionSnapshotKey: row.description_snapshot_key,
+      };
+      assertPublicationPayloadV2(identity, row.action_key, row.marker, row.body, row.body_digest);
+      if (publicationIdentityDigestV2(identity) !== input.identityDigest)
+        throw new Error("Publisher ID attestation identity digest mismatch");
+      const fields = {
+        request_receipt_id: input.requestReceiptId,
+        intent_id: input.intentId,
+        action_id: input.actionId,
+        repository_id: row.repository_id,
+        identity_digest: input.identityDigest,
+        action_key: input.actionKey,
+        body_digest: input.bodyDigest,
+        marker: input.marker,
+        publication_target: input.publicationTarget,
+        publication_protocol: input.publicationProtocol,
+        post_fenced_at: input.postFencedAt,
+        publisher_user_id: input.publisherUserId,
+        publisher_host: input.publisherHost,
+        publisher_login: input.publisherLogin,
+        legacy_receipt_id: input.legacyReceiptId ?? null,
+        pre_post_receipt_id: input.prePostReceiptId ?? null,
+        operator: input.operator,
+        reason: input.reason,
+        evidence_reference: input.evidenceReference,
+      };
+      for (const [table, receiptColumn, expected] of [
+        ["legacy_publication_publishers_v1", "request_receipt_id", input.legacyReceiptId ?? null],
+        ["publication_pre_post_publishers_v1", "receipt_id", input.prePostReceiptId ?? null],
+      ] as const) {
+        const evidence = this.database.sqlite
+          .query<any, [string, string]>(`SELECT * FROM ${table} WHERE intent_id = ? OR action_id = ?`)
+          .all(input.intentId, input.actionId);
+        if (
+          evidence.length !== (expected === null ? 0 : 1) ||
+          evidence.some(
+            (receipt) =>
+              receipt[receiptColumn] !== expected ||
+              [
+                "intent_id",
+                "action_id",
+                "repository_id",
+                "identity_digest",
+                "action_key",
+                "body_digest",
+                "marker",
+                "publisher_login",
+                "publisher_host",
+              ].some((key) => receipt[key] !== fields[key as keyof typeof fields]) ||
+              (table === "legacy_publication_publishers_v1" &&
+                (receipt.publication_target !== input.publicationTarget ||
+                  receipt.publication_protocol !== input.publicationProtocol)),
+          )
+        )
+          throw new Error("Publisher ID attestation conflicts with retained v1 evidence");
+      }
+      const previous = this.database.sqlite
+        .query<any, [string, string, string]>(
+          "SELECT * FROM legacy_publication_publishers_v2 WHERE request_receipt_id = ? OR intent_id = ? OR action_id = ?",
+        )
+        .all(input.requestReceiptId, input.intentId, input.actionId);
+      if (previous.length > 0) {
+        if (previous.length !== 1 || Object.entries(fields).some(([key, value]) => previous[0][key] !== value))
+          throw new Error("Publisher ID attestation conflicts with prior provenance");
+        return { ...input, repositoryId: row.repository_id, createdAt: previous[0].created_at };
+      }
+      const createdAt = now();
+      this.database.sqlite
+        .query(`INSERT INTO legacy_publication_publishers_v2
+        (request_receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+          marker, publication_target, publication_protocol, post_fenced_at, publisher_user_id, publisher_host, publisher_login,
+          legacy_receipt_id, pre_post_receipt_id, operator, reason, evidence_reference, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(...Object.values(fields), createdAt);
+      return { ...input, repositoryId: row.repository_id, createdAt };
+    });
+  }
+
   claimPublicationReconciliationWork(limit: number): readonly PublicationReconciliationWorkItem[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("reconciliation limit must be positive");
     const reconciliationQuiescentAt = new Date(Date.now() - 900_000).toISOString();
@@ -3429,11 +3730,55 @@ export class Repositories extends RepositoryWork {
           [string, string, number]
         >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.publication_protocol, a.owner_job_id, a.owner_job_epoch,
       i.channel, i.repository_id, i.pull_request_number, i.head_sha, i.base_sha, i.verdict, i.action_key, i.marker, i.body, i.body_digest, i.evidence_epoch, i.request_epoch, i.ci_fingerprint, i.review_config_id, i.policy_digest, i.description_snapshot_key, i.observed_description_digest, i.projection_digest,
-      CASE WHEN i.publisher_login IS NULL AND i.publisher_host IS NULL THEN COALESCE(p.publisher_login, b.publisher_login) ELSE i.publisher_login END AS publisher_login,
-      CASE WHEN i.publisher_login IS NULL AND i.publisher_host IS NULL THEN COALESCE(p.publisher_host, b.publisher_host) ELSE i.publisher_host END AS publisher_host,
-      p.request_receipt_id AS publisher_attestation_receipt_id,
+      CASE WHEN i.publisher_login IS NULL AND i.publisher_host IS NULL THEN COALESCE(v.publisher_login, p.publisher_login, b.publisher_login) ELSE i.publisher_login END AS publisher_login,
+      CASE WHEN i.publisher_login IS NULL AND i.publisher_host IS NULL THEN COALESCE(v.publisher_host, p.publisher_host, b.publisher_host) ELSE i.publisher_host END AS publisher_host,
+      CASE WHEN i.publisher_user_id IS NOT NULL AND EXISTS (SELECT 1 FROM repositories r
+        WHERE r.id = i.repository_id AND r.provider = 'github' AND r.github_host = COALESCE(i.publisher_host, b.publisher_host))
+        AND a.post_fenced_at IS NOT NULL AND a.publication_protocol = 'github_review_v1'
+        AND a.repository_id = i.repository_id AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+        AND i.state = 'ACTIVE' AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND i.released_at IS NULL
+        AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v2 x WHERE x.intent_id = i.id OR x.action_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 x WHERE (x.intent_id = i.id OR x.action_id = a.id)
+          AND (x.intent_id <> i.id OR x.action_id <> a.id OR x.repository_id <> i.repository_id
+            OR x.identity_digest <> i.identity_digest OR x.action_key <> i.action_key OR x.body_digest <> i.body_digest
+            OR x.marker <> i.marker OR x.publication_target <> a.publication_target OR x.publication_protocol <> a.publication_protocol
+            OR x.publisher_host IS NOT COALESCE(i.publisher_host, b.publisher_host)
+            OR x.publisher_login IS NOT COALESCE(i.publisher_login, b.publisher_login)))
+        AND NOT EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 x WHERE (x.intent_id = i.id OR x.action_id = a.id)
+          AND (x.intent_id <> i.id OR x.action_id <> a.id OR x.repository_id <> i.repository_id
+            OR x.identity_digest <> i.identity_digest OR x.action_key <> i.action_key OR x.body_digest <> i.body_digest
+            OR x.marker <> i.marker OR x.publisher_host IS NOT COALESCE(i.publisher_host, b.publisher_host)
+            OR x.publisher_login IS NOT COALESCE(i.publisher_login, b.publisher_login)))
+        THEN i.publisher_user_id ELSE v.publisher_user_id END AS publisher_user_id,
+      COALESCE(v.request_receipt_id, p.request_receipt_id) AS publisher_attestation_receipt_id,
       i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
       FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id AND i.identity_digest = a.identity_digest AND i.action_key = a.action_key
+      LEFT JOIN legacy_publication_publishers_v2 v ON i.publisher_user_id IS NULL
+        AND v.intent_id = i.id AND v.action_id = a.id AND v.repository_id = i.repository_id
+        AND v.identity_digest = i.identity_digest AND v.action_key = i.action_key
+        AND v.body_digest = i.body_digest AND v.marker = i.marker
+        AND v.publication_target = a.publication_target AND v.publication_protocol = a.publication_protocol
+        AND v.post_fenced_at = a.post_fenced_at
+        AND a.repository_id = i.repository_id AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+        AND i.state = 'ACTIVE' AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND i.released_at IS NULL
+        AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+        AND (i.publisher_host IS NULL OR i.publisher_host = v.publisher_host)
+        AND (i.publisher_login IS NULL OR i.publisher_login = v.publisher_login)
+        AND EXISTS (SELECT 1 FROM repositories r WHERE r.id = i.repository_id AND r.provider = 'github' AND r.github_host = v.publisher_host)
+        AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 x WHERE (x.intent_id = i.id OR x.action_id = a.id)
+          AND (x.request_receipt_id IS NOT v.legacy_receipt_id OR x.intent_id <> i.id OR x.action_id <> a.id
+            OR x.repository_id <> i.repository_id OR x.identity_digest <> i.identity_digest OR x.action_key <> i.action_key
+            OR x.body_digest <> i.body_digest OR x.marker <> i.marker OR x.publication_target <> a.publication_target
+            OR x.publication_protocol <> a.publication_protocol OR x.publisher_host <> v.publisher_host OR x.publisher_login <> v.publisher_login))
+        AND (v.legacy_receipt_id IS NULL OR EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 x
+          WHERE x.request_receipt_id = v.legacy_receipt_id AND x.intent_id = i.id AND x.action_id = a.id))
+        AND NOT EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 x WHERE (x.intent_id = i.id OR x.action_id = a.id)
+          AND (x.receipt_id IS NOT v.pre_post_receipt_id OR x.intent_id <> i.id OR x.action_id <> a.id
+            OR x.repository_id <> i.repository_id OR x.identity_digest <> i.identity_digest OR x.action_key <> i.action_key
+            OR x.body_digest <> i.body_digest OR x.marker <> i.marker OR x.publisher_host <> v.publisher_host OR x.publisher_login <> v.publisher_login))
+        AND (v.pre_post_receipt_id IS NULL OR EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 x
+          WHERE x.receipt_id = v.pre_post_receipt_id AND x.intent_id = i.id AND x.action_id = a.id))
       LEFT JOIN legacy_publication_publishers_v1 p ON i.publisher_login IS NULL AND i.publisher_host IS NULL
         AND p.intent_id = i.id AND p.action_id = a.id AND p.identity_digest = i.identity_digest
         AND p.repository_id = i.repository_id AND p.action_key = i.action_key AND p.body_digest = i.body_digest
@@ -3499,6 +3844,7 @@ export class Repositories extends RepositoryWork {
               projectionDigest: row.projection_digest,
               ...(row.publisher_login === null ? {} : { publisherLogin: row.publisher_login }),
               ...(row.publisher_host === null ? {} : { publisherHost: row.publisher_host }),
+              ...(row.publisher_user_id === null ? {} : { publisherUserId: row.publisher_user_id }),
               ...(row.publisher_attestation_receipt_id === null
                 ? {}
                 : {

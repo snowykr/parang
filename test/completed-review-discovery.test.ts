@@ -70,7 +70,7 @@ function gatewayFor(
     baseSha: pull.baseRefOid,
   }));
   return {
-    verifyUser: async () => ({ login: "reviewer" }),
+    verifyUser: async () => ({ id: "123", login: "reviewer" }),
     listReviewRequestedPullRequests: async () => requested,
     listReviewedByMePullRequests: async () => [],
     getPullRequest: async (pr) => {

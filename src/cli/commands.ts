@@ -92,9 +92,9 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
     if (command === "bind-host") return await bindRepositoryHost(rest, api, io);
     if (command === "recovery-list") {
       if (rest.length !== 0) throw new CliUsageError("repo recovery-list accepts no arguments");
-      if (!api.listLegacyPublicationPublisherAttestationCandidatesV1)
+      if (!api.listLegacyPublicationPublisherAttestationCandidatesV2)
         return fail(io, "UNAVAILABLE", "Legacy publisher inspection is not configured", 1);
-      io.writeStdout(json({ candidates: await api.listLegacyPublicationPublisherAttestationCandidatesV1() }));
+      io.writeStdout(json({ candidates: await api.listLegacyPublicationPublisherAttestationCandidatesV2() }));
       return 0;
     }
     if (command === "attest-publication") return await attestPublication(rest, api, io);
@@ -140,6 +140,9 @@ async function attestPublication(
     "body-digest",
     "target",
     "protocol",
+    "marker",
+    "post-fenced-at",
+    "publisher-user-id",
     "publisher-login",
     "publisher-host",
     "operator",
@@ -147,11 +150,15 @@ async function attestPublication(
     "evidence-reference",
     "receipt-id",
   ];
-  for (const key of Object.keys(values)) if (!allowed.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
-  for (const key of allowed) {
-    const value = required(values, key);
+  const optional = ["legacy-receipt-id", "pre-post-receipt-id"];
+  for (const key of Object.keys(values))
+    if (!allowed.includes(key) && !optional.includes(key)) throw new CliUsageError(`Unknown option --${key}`);
+  for (const key of [...allowed, ...optional]) {
+    const value = optional.includes(key) ? values[key] : required(values, key);
+    if (value === undefined) continue;
     const limit = key === "reason" || key === "evidence-reference" ? 2_000 : key === "publisher-host" ? 255 : 256;
     if (
+      value.length === 0 ||
       value.trim() !== value ||
       value.startsWith("--") ||
       /[\u0000-\u001f\u007f]/.test(value) ||
@@ -166,13 +173,15 @@ async function attestPublication(
   if (values.target !== "formal_review" && values.target !== "pr_comment")
     throw new CliUsageError("--target must be formal_review or pr_comment");
   if (values.protocol !== "github_review_v1") throw new CliUsageError("--protocol must be github_review_v1");
+  if (!/^[1-9][0-9]*$/.test(values["publisher-user-id"]!))
+    throw new CliUsageError("--publisher-user-id must be a canonical positive decimal account ID");
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(values["publisher-login"]!))
     throw new CliUsageError("--publisher-login must be a canonical lowercase GitHub login");
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(values["receipt-id"]!))
     throw new CliUsageError("--receipt-id must be an audit receipt identifier");
-  if (!api.attestLegacyPublicationPublisherV1)
+  if (!api.attestLegacyPublicationPublisherV2)
     return fail(io, "UNAVAILABLE", "Legacy publisher attestation is not configured", 1);
-  const attestation = await api.attestLegacyPublicationPublisherV1({
+  const attestation = await api.attestLegacyPublicationPublisherV2({
     intentId: values["intent-id"]!,
     actionId: values["action-id"]!,
     identityDigest: values["identity-digest"]!,
@@ -180,6 +189,11 @@ async function attestPublication(
     bodyDigest: values["body-digest"]!,
     publicationTarget: values.target,
     publicationProtocol: values.protocol,
+    marker: values.marker!,
+    postFencedAt: values["post-fenced-at"]!,
+    publisherUserId: values["publisher-user-id"]!,
+    ...(values["legacy-receipt-id"] === undefined ? {} : { legacyReceiptId: values["legacy-receipt-id"] }),
+    ...(values["pre-post-receipt-id"] === undefined ? {} : { prePostReceiptId: values["pre-post-receipt-id"] }),
     publisherLogin: values["publisher-login"]!,
     publisherHost: values["publisher-host"]!,
     operator: values.operator!,

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 91;
+export const SCHEMA_VERSION = 92;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -3034,6 +3034,155 @@ CREATE TRIGGER publication_pre_post_publishers_v1_no_replace BEFORE INSERT ON pu
 WHEN EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 p
   WHERE p.receipt_id = NEW.receipt_id OR p.intent_id = NEW.intent_id OR p.action_id = NEW.action_id)
 BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt is append-only'); END;
+`,
+  },
+  {
+    version: 92,
+    sql: `
+ALTER TABLE review_publication_intents ADD COLUMN publisher_user_id TEXT
+  CHECK (publisher_user_id IS NULL OR (typeof(publisher_user_id) = 'text'
+    AND publisher_user_id GLOB '[1-9]*' AND publisher_user_id NOT GLOB '*[^0-9]*'));
+CREATE TRIGGER review_publication_intents_publisher_insert_v92 BEFORE INSERT ON review_publication_intents
+WHEN NEW.publisher_user_id IS NULL OR NEW.publisher_host IS NULL OR NOT EXISTS (
+  SELECT 1 FROM repositories r WHERE r.id = NEW.repository_id AND r.provider = 'github'
+    AND r.github_host = NEW.publisher_host
+    AND NEW.publisher_host = lower(NEW.publisher_host) AND length(NEW.publisher_host) BETWEEN 1 AND 255
+)
+BEGIN SELECT RAISE(ABORT, 'publication requires canonical host-scoped publisher ID'); END;
+CREATE TRIGGER review_publication_intents_publisher_no_replace_v92 BEFORE INSERT ON review_publication_intents
+WHEN EXISTS (SELECT 1 FROM review_publication_intents i WHERE i.id = NEW.id
+  OR i.identity_digest = NEW.identity_digest OR i.action_key = NEW.action_key)
+BEGIN SELECT RAISE(ABORT, 'publication publisher identity cannot be replaced'); END;
+CREATE TRIGGER review_publication_intents_publisher_seal_v92
+BEFORE UPDATE OF publisher_user_id ON review_publication_intents
+WHEN NEW.publisher_user_id IS NOT OLD.publisher_user_id AND NOT COALESCE((
+  OLD.publisher_user_id IS NULL AND NEW.publisher_user_id IS NOT NULL
+  AND NEW.publisher_login IS OLD.publisher_login AND NEW.publisher_host IS OLD.publisher_host
+  AND NEW.id = OLD.id AND NEW.identity_digest = OLD.identity_digest AND NEW.action_key = OLD.action_key
+  AND NEW.repository_id = OLD.repository_id AND NEW.body_digest = OLD.body_digest AND NEW.body = OLD.body
+  AND NEW.marker = OLD.marker AND NEW.state = OLD.state AND NEW.identity_version = 2
+  AND OLD.state IN ('PENDING','DEFERRED','ACTIVE')
+  AND OLD.confirmed_at IS NULL AND OLD.absent_at IS NULL AND OLD.released_at IS NULL
+  AND NEW.confirmed_at IS NULL AND NEW.absent_at IS NULL AND NEW.released_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 p WHERE p.intent_id = OLD.id
+    OR p.action_id IN (SELECT id FROM action_reservations WHERE publication_intent_id = OLD.id))
+  AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v2 p WHERE p.intent_id = OLD.id
+    OR p.action_id IN (SELECT id FROM action_reservations WHERE publication_intent_id = OLD.id))
+  AND EXISTS (SELECT 1 FROM action_reservations a JOIN repositories r ON r.id = OLD.repository_id
+    WHERE a.publication_intent_id = OLD.id AND a.identity_digest = OLD.identity_digest
+      AND a.action_key = OLD.action_key AND a.repository_id = OLD.repository_id
+      AND a.pull_request_number = OLD.pull_request_number AND a.head_sha = OLD.head_sha
+      AND a.state IN ('PENDING','DEFERRED','RESERVED') AND a.publication_target IS NULL
+      AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL
+      AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+      AND r.provider = 'github' AND (r.github_host = OLD.publisher_host OR (
+        OLD.publisher_login IS NULL AND OLD.publisher_host IS NULL AND EXISTS (
+          SELECT 1 FROM publication_pre_post_publishers_v1 b WHERE b.intent_id = OLD.id AND b.action_id = a.id
+            AND b.repository_id = OLD.repository_id AND b.identity_digest = OLD.identity_digest
+            AND b.action_key = OLD.action_key AND b.body_digest = OLD.body_digest AND b.marker = OLD.marker
+            AND b.publisher_host = r.github_host))))
+), 0)
+BEGIN SELECT RAISE(ABORT, 'publisher ID may only be sealed on an exact unfenced intent'); END;
+CREATE TRIGGER action_reservations_publisher_fence_v92 BEFORE UPDATE OF state ON action_reservations
+WHEN NEW.state = 'POST_FENCED' AND OLD.state <> 'POST_FENCED' AND NOT EXISTS (
+  SELECT 1 FROM review_publication_intents i JOIN repositories r ON r.id = i.repository_id
+  WHERE i.id = NEW.publication_intent_id AND i.identity_digest = NEW.identity_digest
+    AND i.action_key = NEW.action_key AND i.repository_id = NEW.repository_id
+    AND i.pull_request_number = NEW.pull_request_number AND i.head_sha = NEW.head_sha
+    AND i.publisher_user_id IS NOT NULL AND r.provider = 'github'
+    AND (i.publisher_host = r.github_host OR (i.publisher_login IS NULL AND i.publisher_host IS NULL AND EXISTS (
+      SELECT 1 FROM publication_pre_post_publishers_v1 b WHERE b.intent_id = i.id AND b.action_id = NEW.id
+        AND b.repository_id = i.repository_id AND b.identity_digest = i.identity_digest
+        AND b.action_key = i.action_key AND b.body_digest = i.body_digest AND b.marker = i.marker
+        AND b.publisher_host = r.github_host)))
+)
+BEGIN SELECT RAISE(ABORT, 'POST_FENCED requires sealed publisher ID'); END;
+CREATE TRIGGER action_reservations_publisher_insert_fence_v92 BEFORE INSERT ON action_reservations
+WHEN NEW.state = 'POST_FENCED' AND NOT EXISTS (
+  SELECT 1 FROM review_publication_intents i JOIN repositories r ON r.id = i.repository_id
+  WHERE i.id = NEW.publication_intent_id AND i.identity_digest = NEW.identity_digest
+    AND i.action_key = NEW.action_key AND i.repository_id = NEW.repository_id
+    AND i.pull_request_number = NEW.pull_request_number AND i.head_sha = NEW.head_sha
+    AND i.publisher_user_id IS NOT NULL AND r.provider = 'github'
+    AND (i.publisher_host = r.github_host OR (i.publisher_login IS NULL AND i.publisher_host IS NULL AND EXISTS (
+      SELECT 1 FROM publication_pre_post_publishers_v1 b WHERE b.intent_id = i.id AND b.action_id = NEW.id
+        AND b.repository_id = i.repository_id AND b.identity_digest = i.identity_digest
+        AND b.action_key = i.action_key AND b.body_digest = i.body_digest AND b.marker = i.marker
+        AND b.publisher_host = r.github_host)))
+)
+BEGIN SELECT RAISE(ABORT, 'POST_FENCED requires sealed publisher ID'); END;
+CREATE TABLE legacy_publication_publishers_v2 (
+  request_receipt_id TEXT PRIMARY KEY NOT NULL CHECK (length(request_receipt_id) BETWEEN 1 AND 256
+    AND request_receipt_id NOT GLOB '*[^A-Za-z0-9._:-]*' AND substr(request_receipt_id, 1, 1) GLOB '[A-Za-z0-9]'),
+  intent_id TEXT NOT NULL UNIQUE REFERENCES review_publication_intents(id) ON DELETE RESTRICT,
+  action_id TEXT NOT NULL UNIQUE REFERENCES action_reservations(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  identity_digest TEXT NOT NULL,
+  action_key TEXT NOT NULL,
+  body_digest TEXT NOT NULL,
+  marker TEXT NOT NULL,
+  publication_target TEXT NOT NULL CHECK (publication_target IN ('formal_review','pr_comment')),
+  publication_protocol TEXT NOT NULL CHECK (publication_protocol = 'github_review_v1'),
+  post_fenced_at TEXT NOT NULL,
+  publisher_user_id TEXT NOT NULL CHECK (typeof(publisher_user_id) = 'text' AND publisher_user_id GLOB '[1-9]*'
+    AND publisher_user_id NOT GLOB '*[^0-9]*'),
+  publisher_login TEXT NOT NULL CHECK (length(publisher_login) BETWEEN 1 AND 256),
+  publisher_host TEXT NOT NULL CHECK (length(publisher_host) BETWEEN 1 AND 255
+    AND publisher_host = lower(publisher_host)),
+  legacy_receipt_id TEXT REFERENCES legacy_publication_publishers_v1(request_receipt_id) ON DELETE RESTRICT,
+  pre_post_receipt_id TEXT REFERENCES publication_pre_post_publishers_v1(receipt_id) ON DELETE RESTRICT,
+  operator TEXT NOT NULL CHECK (length(CAST(operator AS BLOB)) BETWEEN 1 AND 256),
+  reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 2000),
+  evidence_reference TEXT NOT NULL CHECK (length(CAST(evidence_reference AS BLOB)) BETWEEN 1 AND 2000),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER legacy_publication_publishers_v2_exact_fence BEFORE INSERT ON legacy_publication_publishers_v2
+WHEN NOT EXISTS (
+  SELECT 1 FROM review_publication_intents i
+  JOIN action_reservations a ON a.publication_intent_id = i.id AND a.identity_digest = i.identity_digest
+    AND a.action_key = i.action_key AND a.repository_id = i.repository_id
+    AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+  JOIN repositories r ON r.id = i.repository_id
+  WHERE i.id = NEW.intent_id AND a.id = NEW.action_id AND i.repository_id = NEW.repository_id
+    AND i.identity_version = 2 AND i.identity_digest = NEW.identity_digest AND i.action_key = NEW.action_key
+    AND i.body_digest = NEW.body_digest AND i.marker = NEW.marker AND i.publisher_user_id IS NULL
+    AND r.provider = 'github' AND r.github_host = NEW.publisher_host
+    AND (i.publisher_host IS NULL OR i.publisher_host = NEW.publisher_host)
+    AND (i.publisher_login IS NULL OR i.publisher_login = NEW.publisher_login)
+    AND i.state = 'ACTIVE' AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+    AND a.publication_target = NEW.publication_target AND a.publication_protocol = NEW.publication_protocol
+    AND a.post_fenced_at = NEW.post_fenced_at
+    AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND i.released_at IS NULL
+    AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 p WHERE (p.intent_id = i.id OR p.action_id = a.id)
+      AND (p.request_receipt_id IS NOT NEW.legacy_receipt_id OR p.intent_id <> i.id OR p.action_id <> a.id
+        OR p.repository_id <> i.repository_id OR p.identity_digest <> i.identity_digest OR p.action_key <> i.action_key
+        OR p.body_digest <> i.body_digest OR p.marker <> i.marker OR p.publication_target <> a.publication_target
+        OR p.publication_protocol <> a.publication_protocol OR p.publisher_host <> NEW.publisher_host
+        OR p.publisher_login <> NEW.publisher_login
+        OR (i.publisher_login IS NOT NULL AND i.publisher_login <> p.publisher_login)))
+    AND (NEW.legacy_receipt_id IS NULL OR EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 p
+      WHERE p.request_receipt_id = NEW.legacy_receipt_id AND p.intent_id = i.id AND p.action_id = a.id))
+    AND NOT EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 b WHERE (b.intent_id = i.id OR b.action_id = a.id)
+      AND (b.receipt_id IS NOT NEW.pre_post_receipt_id OR b.intent_id <> i.id OR b.action_id <> a.id
+        OR b.repository_id <> i.repository_id OR b.identity_digest <> i.identity_digest OR b.action_key <> i.action_key
+        OR b.body_digest <> i.body_digest OR b.marker <> i.marker OR b.publisher_host <> NEW.publisher_host
+        OR b.publisher_login <> NEW.publisher_login
+        OR (i.publisher_login IS NOT NULL AND i.publisher_login <> b.publisher_login)))
+    AND (NEW.pre_post_receipt_id IS NULL OR EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 b
+      WHERE b.receipt_id = NEW.pre_post_receipt_id AND b.intent_id = i.id AND b.action_id = a.id))
+    AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 p JOIN publication_pre_post_publishers_v1 b
+      ON b.intent_id = p.intent_id WHERE p.intent_id = i.id AND p.publisher_login <> b.publisher_login)
+)
+BEGIN SELECT RAISE(ABORT, 'publisher ID attestation requires exact unresolved fence'); END;
+CREATE TRIGGER legacy_publication_publishers_v2_no_update BEFORE UPDATE ON legacy_publication_publishers_v2
+BEGIN SELECT RAISE(ABORT, 'publisher ID audit is append-only'); END;
+CREATE TRIGGER legacy_publication_publishers_v2_no_delete BEFORE DELETE ON legacy_publication_publishers_v2
+BEGIN SELECT RAISE(ABORT, 'publisher ID audit is append-only'); END;
+CREATE TRIGGER legacy_publication_publishers_v2_no_replace BEFORE INSERT ON legacy_publication_publishers_v2
+WHEN EXISTS (SELECT 1 FROM legacy_publication_publishers_v2 p WHERE p.request_receipt_id = NEW.request_receipt_id
+  OR p.intent_id = NEW.intent_id OR p.action_id = NEW.action_id)
+BEGIN SELECT RAISE(ABORT, 'publisher ID audit is append-only'); END;
 `,
   },
 ];

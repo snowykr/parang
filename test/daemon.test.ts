@@ -1304,7 +1304,13 @@ test.each(
       }),
     };
     const body = `original owner publication\n${publicationMarkerV2(publication)}`;
-    const action = owner.materializePublicationIntentV2({ ...publication, body });
+    const action = owner.materializePublicationIntentV2({
+      ...publication,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "reviewer",
+      publisherHost: repository.githubHost,
+    });
     const reservation = owner.reservePublicationIntentV2(action.intentId, action.actionId, {
       jobId: old.id,
       jobEpoch: old.evidenceEpoch,
@@ -1315,6 +1321,8 @@ test.each(
       ...action,
       actionKey: publicationActionKeyV2(publication),
       bodyDigest: publicationBodyDigestV2(body),
+      publisherUserId: "12345",
+      publisherHost: repository.githubHost,
       claimToken: reservation.claimToken,
       target: "formal_review" as const,
     };
@@ -4436,7 +4444,7 @@ test("production refresh persists a closed exact head without querying checks", 
         PARANG_GJC_AGENT_DIR: "/tmp/parang-gjc-agent",
       },
       runner: async ({ args }: { readonly args: readonly string[] }) => {
-        if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+        if (args[1] === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
         if (args[1] === "checks") {
           checkQueries += 1;
           throw new Error("closed pull request must not query checks");

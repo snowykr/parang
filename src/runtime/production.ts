@@ -329,7 +329,7 @@ async function createProductionRoleRuntime(
   };
   const startupGate = gateway.rateLimitGate ?? new RateLimitGate();
   const identityHost = host ?? "github.com";
-  let viewer: { readonly login: string };
+  let viewer: { readonly id?: string; readonly login: string };
   try {
     viewer = await gateway.verifyUser(credential.login);
     options.repositories.recordGitHubIdentity(identityHost, viewer.login);
@@ -360,6 +360,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     requestedList: readonly OpenPullRequest[],
     headSha?: string,
+    authenticatedLogin = viewer.login,
   ): Promise<ReviewRequestAuthorityDecision> => {
     if (!gateway.getPullRequestReviews || !gateway.getPullRequestReviewRequests)
       throw new Error("Authenticated GitHub review-request evidence is unavailable");
@@ -376,7 +377,7 @@ async function createProductionRoleRuntime(
     ]);
     const decision = resolveReviewRequestAuthority({
       repositoryIdentity: `${repository.owner}/${repository.name}`,
-      viewerLogin: viewer.login,
+      viewerLogin: authenticatedLogin,
       pullRequestNumber,
       headSha: headSha ?? requested.headSha,
       requestedPullRequests: requestedList,
@@ -407,6 +408,7 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "owner" | "name">,
     pullRequestNumber: number,
     headSha?: string,
+    authenticatedLogin = viewer.login,
   ): Promise<ReviewRequestAuthorityDecision> => {
     if (!gateway.listReviewRequestedPullRequests)
       throw new Error("Authenticated GitHub review-request discovery is unavailable");
@@ -414,7 +416,7 @@ async function createProductionRoleRuntime(
       owner: repository.owner,
       repo: repository.name,
     });
-    return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha);
+    return reviewRequestDecision(repository, pullRequestNumber, requestedList, headSha, authenticatedLogin);
   };
   const durableRequestEpoch = (
     repositoryId: string,
@@ -435,8 +437,9 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     expectedRequestEpoch?: string,
+    authenticatedLogin = viewer.login,
   ): Promise<boolean> => {
-    const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha);
+    const live = await freshReviewRequestAuthority(repository, pullRequestNumber, headSha, authenticatedLogin);
     if (live.kind !== "requested") {
       options.repositories.appendAudit(
         repository.id,
@@ -1415,9 +1418,10 @@ async function createProductionRoleRuntime(
               disposition = code;
               return false;
             };
-            if (authenticated.login.toLowerCase() !== viewer.login.toLowerCase()) return reject("request_not_active");
+            if (viewer.id === undefined || authenticated.id !== viewer.id) return reject("request_not_active");
             if (
               !liveRepository ||
+              liveHost !== identityHost ||
               liveRepository.githubHost !== liveHost ||
               liveRepository.reviewConfigId !== job.reviewConfigId ||
               policyReviewConfigId(liveRepository, liveConfig.providers) !==
@@ -1481,6 +1485,7 @@ async function createProductionRoleRuntime(
                 job.pullRequestNumber,
                 job.headSha,
                 job.requestEpoch,
+                authenticated.login,
               ))
             )
               return reject("request_not_active");
@@ -1519,7 +1524,9 @@ async function createProductionRoleRuntime(
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway: publicationGateway,
+            ...(viewer.id === undefined ? {} : { publisherUserId: viewer.id }),
             publisherLogin: viewer.login,
+            ...(credential.login === undefined ? {} : { publisherLoginPin: credential.login }),
             publisherHost: host ?? "github.com",
             pr: { ...reviewRef, headSha: job.headSha },
             body,
@@ -1768,8 +1775,7 @@ async function createProductionRoleRuntime(
           continue;
         }
         if (
-          work.publisherLogin === undefined ||
-          work.publisherLogin.toLowerCase() !== viewer.login.toLowerCase() ||
+          work.publisherUserId === undefined ||
           work.publisherHost === undefined ||
           work.publisherHost !== expectedHost ||
           repository.githubHost !== expectedHost
@@ -1796,7 +1802,7 @@ async function createProductionRoleRuntime(
           work.verdict,
           { owner: repository.owner, repo: repository.name, number: work.pullRequestNumber, headSha: work.headSha },
           work.body,
-          work.publisherLogin,
+          work.publisherUserId,
         );
         options.repositories.applyPublicationReconciliationObservation({
           ...work,

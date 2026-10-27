@@ -22,6 +22,7 @@ const repository = {
   name: "widget",
   defaultBranch: "main",
   enabled: true,
+  githubHost: "github.com",
   requirePassedCi: false,
   reviewConfigId: "c".repeat(64),
   policyDigest: "d".repeat(64),
@@ -533,7 +534,13 @@ test("publication action barriers defer lifecycle cleanup until released", async
       }),
     };
     const body = `cleanup publication barrier\n${publicationMarkerV2(identity)}`;
-    const action = fixture.repositories.materializePublicationIntentV2({ ...identity, body });
+    const action = fixture.repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "reviewer",
+      publisherHost: repository.githubHost,
+    });
     const reservation = fixture.repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
       jobId: job.id,
       jobEpoch: job.evidenceEpoch,

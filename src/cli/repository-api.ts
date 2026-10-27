@@ -19,9 +19,9 @@ import { bunCommandRunner } from "../runtime/production.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import type {
-  LegacyPublicationPublisherAttestationCandidateV1,
-  LegacyPublicationPublisherAttestationRequestV1,
-  LegacyPublicationPublisherAttestationV1,
+  LegacyPublicationPublisherAttestationCandidateV2,
+  LegacyPublicationPublisherAttestationRequestV2,
+  LegacyPublicationPublisherAttestationV2,
   LegacyRepositoryHostBindingRequestV1,
   LegacyRepositoryHostBindingV1,
   RetryReviewOutcome,
@@ -29,12 +29,12 @@ import type {
 import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryHostBindingCliApi {
-  listLegacyPublicationPublisherAttestationCandidatesV1?():
-    | Promise<readonly LegacyPublicationPublisherAttestationCandidateV1[]>
-    | readonly LegacyPublicationPublisherAttestationCandidateV1[];
-  attestLegacyPublicationPublisherV1?(
-    request: LegacyPublicationPublisherAttestationRequestV1,
-  ): Promise<LegacyPublicationPublisherAttestationV1> | LegacyPublicationPublisherAttestationV1;
+  listLegacyPublicationPublisherAttestationCandidatesV2?():
+    | Promise<readonly LegacyPublicationPublisherAttestationCandidateV2[]>
+    | readonly LegacyPublicationPublisherAttestationCandidateV2[];
+  attestLegacyPublicationPublisherV2?(
+    request: LegacyPublicationPublisherAttestationRequestV2,
+  ): Promise<LegacyPublicationPublisherAttestationV2> | LegacyPublicationPublisherAttestationV2;
   bindLegacyRepositoryHostV1?(
     request: LegacyRepositoryHostBindingRequestV1,
   ): Promise<LegacyRepositoryHostBindingV1> | LegacyRepositoryHostBindingV1;
@@ -108,13 +108,13 @@ export function createRepositoryHostBindingCliApi(
 ): RepositoryHostBindingCliApi {
   const githubHost = configuredGitHubHost(config) ?? "github.com";
   return {
-    listLegacyPublicationPublisherAttestationCandidatesV1() {
-      return repositories.listLegacyPublicationPublisherAttestationCandidatesV1();
+    listLegacyPublicationPublisherAttestationCandidatesV2() {
+      return repositories.listLegacyPublicationPublisherAttestationCandidatesV2();
     },
-    attestLegacyPublicationPublisherV1(request) {
+    attestLegacyPublicationPublisherV2(request) {
       if (request.publisherHost !== githubHost)
         throw new ConfigError(`--publisher-host must exactly match configured GitHub host ${githubHost}`);
-      return repositories.attestLegacyPublicationPublisherV1(request);
+      return repositories.attestLegacyPublicationPublisherV2(request);
     },
     bindLegacyRepositoryHostV1(request) {
       if (request.toHost !== githubHost)

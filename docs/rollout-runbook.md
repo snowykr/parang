@@ -395,18 +395,28 @@ remain unchanged. Binding the host does not attest publisher identity or settle
 the POST. Without an unresolved fence, the command retains its ordinary
 active-work safeguards.
 
-`parang repo recovery-list` shows bounded identifiers and digests for unresolved
-fenced legacy publications that have no stored publisher provenance. After
-independently verifying the historical publisher from retained operator
-evidence, `parang repo attest-publication` records an immutable assertion for
-one exact intent/action. Supply the listed intent, action, identity/action/body
-digests and target, plus the canonical publisher login/host, operator, reason,
-evidence reference and unique receipt ID. Neither recovery command reads
-GitHub, posts a review, infers absence, or retries a publication. Ordinary
-reconciliation still requires the current authenticated publisher and exact
-host to match the receipt before reading GitHub; unknown identity or protocol
-remains inconclusive. Never attest based only on the current configured login
-or an empty GitHub review list.
+`parang repo recovery-list` shows bounded exact candidates for unresolved
+fenced publications missing a stable publisher account ID, including rows with
+a historical login or v1 receipt. It exposes the marker, `postFencedAt`, host,
+login and original v1 receipt references; it neither inspects GitHub nor infers
+publisher identity. Independently verify historical account ID evidence before
+using `parang repo attest-publication`. The account ID is a canonical positive
+decimal string scoped to the exact publisher host, not a login or token identity.
+Do not infer it from a current login/token or an empty GitHub review list.
+
+Supply the exact listed intent/action, identity digest, action key, body digest,
+target and protocol, plus `--marker`, `--post-fenced-at`, `--publisher-user-id`,
+historical `--publisher-login`, exact `--publisher-host`, `--operator`, `--reason`,
+`--evidence-reference` and a unique `--receipt-id`. Copy `--legacy-receipt-id`
+and `--pre-post-receipt-id` exactly when their listed references are non-NULL;
+omit them when NULL. Do not normalize the listed fence timestamp. The append-only
+v2 receipt references v1 evidence without changing or backfilling historical rows.
+It changes no fence/action/job state and authorizes read-only reconciliation only.
+Neither recovery command posts a review, infers absence, or retries publication.
+Ordinary reconciliation still requires the current authenticated stable account ID
+and exact host to match; unknown IDs or protocol remain inconclusive. An explicit
+`PARANG_GITHUB_USER_LOGIN` pin remains an admission guard: update it after an account
+rename, even though the stable account ID is unchanged.
 
 저장소 호스트 바인딩이 없는 기존 데이터베이스를 업그레이드할 때는 일반
 저장소 관리 명령 전에 명시적으로 `parang repo bind-host`를 실행합니다.
@@ -416,13 +426,26 @@ GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 
 추가하고 게시 펜스, 작업 상태 및 정책은 그대로 보존합니다. 호스트 바인딩은
 게시자 신원을 확인하거나 POST 결과를 확정하지 않습니다.
 
-`parang repo recovery-list`는 게시자 출처가 누락된 미해결 펜스의 제한된 식별자와
-다이제스트만 표시합니다. 보존된 운영 증거로 과거 게시자를 별도로 검증한 후에만
-`parang repo attest-publication`으로 정확한 intent/action에 불변 확인 기록을
-남깁니다. 이 두 명령은 GitHub를 조회하거나 리뷰를 게시/재시도하지 않습니다.
-일반 복구는 현재 인증된 게시자와 호스트가 기록과 일치할 때만 GitHub를 읽으며,
-출처가 불명확하면 계속 inconclusive 상태로 둡니다. 현재 설정된 로그인이나 빈
-리뷰 목록만으로 과거 게시자를 확인하지 마십시오.
+`parang repo recovery-list`는 안정적인 게시자 계정 ID가 없는 미해결 펜스의
+정확한 후보를 표시하며, 과거 로그인 또는 v1 기록이 있는 행도 포함합니다.
+marker, `postFencedAt`, 호스트, 로그인 및 원래 v1 기록 참조를 표시할 뿐
+GitHub를 조회하거나 게시자 신원을 추론하지 않습니다. 보존된 증거로 과거
+계정 ID를 독립적으로 검증한 후에만 `parang repo attest-publication`을 사용합니다.
+계정 ID는 정확한 게시자 호스트 범위의 정규 양의 십진수 문자열입니다.
+현재 로그인/토큰 또는 빈 리뷰 목록으로 과거 ID를 추론하지 마십시오.
+
+목록의 정확한 intent/action, identity digest, action key, body digest, target,
+protocol과 함께 `--marker`, `--post-fenced-at`, `--publisher-user-id`, 과거
+`--publisher-login`, 정확한 `--publisher-host`, `--operator`, `--reason`,
+`--evidence-reference`, 고유한 `--receipt-id`를 지정합니다. NULL이 아닌
+v1 참조는 `--legacy-receipt-id`, `--pre-post-receipt-id`로 정확히 복사하고,
+NULL이면 생략합니다. 펜스 시각을 정규화하지 마십시오. 추가 전용 v2 기록은
+v1 증거를 참조하며 과거 행을 변경하거나 ID를 역으로 채우지 않습니다.
+펜스/action/job 상태를 바꾸지 않고 읽기 전용 조정만 허용합니다. 두 명령은
+리뷰를 게시/재시도하거나 부재를 추론하지 않습니다. 일반 복구는 현재 인증된
+안정적 계정 ID와 정확한 호스트가 일치할 때만 GitHub를 읽으며, ID나 protocol이
+불명확하면 inconclusive 상태를 유지합니다. 명시적인 `PARANG_GITHUB_USER_LOGIN`
+핀은 계속 admission guard이므로 계정 이름 변경 후에는 ID가 같아도 핀을 갱신합니다.
 
 ```sh
 parang repo add --id example-owner-example-repository --provider github \

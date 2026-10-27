@@ -81,7 +81,7 @@ test("successful startup persists the non-secret GitHub login for a future rate-
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const gateway: GhGateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
+      verifyUser: async () => ({ id: "123", login: "reviewer" }),
       getPullRequest: async () => {
         throw new Error("not called");
       },
@@ -110,7 +110,7 @@ test("control closure durably revokes manual claims without operator-stop author
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
+      verifyUser: async () => ({ id: "123", login: "reviewer" }),
     } as unknown as GhGateway;
     const runtime = await createProductionControlRuntime(runtimeOptions(repositories, gateway));
     const ci = repositories.recordCiSnapshot(repository.id, 7, "b".repeat(40), "PASSED");

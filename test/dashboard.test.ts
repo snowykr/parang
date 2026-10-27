@@ -1912,6 +1912,7 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       enabled: true,
       reviewConfigId: "c".repeat(64),
       policyDigest: "f".repeat(64),
+      githubHost: "github.com",
     };
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -1966,7 +1967,13 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
       descriptionSnapshotKey,
     };
     const body = `review\n${publicationMarkerV2(identity)}`;
-    const publication = repositories.materializePublicationIntentV2({ ...identity, body });
+    const publication = repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    });
     const reservation = repositories.reservePublicationIntentV2(publication.intentId, publication.actionId, {
       jobId: committed.id,
       jobEpoch: committed.evidenceEpoch!,
@@ -1978,6 +1985,8 @@ test("dashboard cancellation cannot cross a v2 publication fence", () => {
         ...publication,
         actionKey: publicationActionKeyV2(identity),
         bodyDigest: publicationBodyDigestV2(body),
+        publisherUserId: "12345",
+        publisherHost: "github.com",
         claimToken: reservation.claimToken,
         target: "formal_review",
       }),

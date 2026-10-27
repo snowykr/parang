@@ -1,12 +1,72 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { parseGitHubUserJson } from "../src/github-user/gh-gateway-json.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRequest } from "../src/github-user/types.js";
 import { verifyGitHubWebhook } from "../src/github-user/webhooks.js";
 import { resolveReviewRequestAuthority } from "../src/runtime/production.js";
 
 const HEAD_SHA = "a".repeat(40);
+
+test("GitHub account IDs retain adjacent unsafe integers without changing review IDs", async () => {
+  expect(
+    parseGitHubUserJson(
+      '[[{"id":555,"user":{"id":9007199254740992,"login":"owner"}},{"id":556,"user":{"login":"owner","id":9007199254740993}}]]',
+    ),
+  ).toEqual([
+    [
+      { id: 555, user: { id: "9007199254740992", login: "owner" } },
+      { id: 556, user: { login: "owner", id: "9007199254740993" } },
+    ],
+  ]);
+  for (const id of ["9007199254740992", "9007199254740993"]) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout: `{"id":${id},"login":"Owner"}`,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser("owner")).resolves.toEqual({ id, login: "Owner" });
+    await expect(gateway.verifyUser("different-user")).rejects.toThrow("different login");
+  }
+});
+
+test("GitHub account IDs require canonical positive decimal numeric source tokens", async () => {
+  for (const token of [
+    '"123"',
+    '"9007199254740993"',
+    "null",
+    "true",
+    "{}",
+    "[]",
+    "0",
+    "-0",
+    "-1",
+    "1.5",
+    "1.0",
+    "1e3",
+    "1e309",
+    "01",
+  ]) {
+    const stdout = `{"login":"owner","id":${token}}`;
+    expect(() => parseGitHubUserJson(stdout)).toThrow();
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser()).rejects.toThrow();
+  }
+  for (const stdout of ['{"login":"owner"}', '{"id":123}', '{"id":123,"login":""}']) {
+    const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+    }));
+    await expect(gateway.verifyUser()).rejects.toThrow();
+  }
+  expect(parseGitHubUserJson('{"id":555,"node_id":"unrelated"}')).toEqual({ id: 555, node_id: "unrelated" });
+});
 
 function rollupResponse(
   contexts: readonly Record<string, unknown>[] | null,
@@ -1066,7 +1126,7 @@ test("review request history limit counts authority events rather than unrelated
 test("preflight accepts ruleset-only required checks when classic protection is absent", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
-    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
     if (endpoint === "repos/acme/widget")
       return {
         exitCode: 0,
@@ -1100,7 +1160,7 @@ test("preflight accepts ruleset-only required checks when classic protection is 
 test("preflight permits no merge method only for review-only repositories", async () => {
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (request) => {
     const endpoint = request.args[1];
-    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "owner" }), stderr: "" };
+    if (endpoint === "user") return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "owner" }), stderr: "" };
     if (endpoint === "repos/acme/widget")
       return {
         exitCode: 0,

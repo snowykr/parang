@@ -10,6 +10,7 @@ const repository = {
   owner: "acme",
   name: "widget",
   defaultBranch: "main",
+  githubHost: "github.com",
   enabled: true,
   reviewConfigId: "c".repeat(64),
 };
@@ -131,8 +132,9 @@ function addPublicationIntent(
       `INSERT INTO review_publication_intents
        (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
         verdict, evidence_epoch, review_config_id, policy_digest, observed_description_digest, projection_digest,
-        description_snapshot_key, action_key, marker, body, body_digest, state, created_at, updated_at)
-       VALUES (?, 2, ?, 'ci_failure', ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, 'test', ?, ?, ?, ?)`,
+        description_snapshot_key, publisher_login, publisher_host, publisher_user_id,
+        action_key, marker, body, body_digest, state, created_at, updated_at)
+       VALUES (?, 2, ?, 'ci_failure', ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, 'reviewer', 'github.com', '12345', ?, ?, 'test', ?, ?, ?, ?)`,
     )
     .run(
       intentId,

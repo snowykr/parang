@@ -35,6 +35,7 @@ const repository = {
   owner: "acme",
   name: "outcomes",
   defaultBranch: "main",
+  githubHost: "github.com",
   enabled: true,
   requirePassedCi: true,
   reviewConfigId,
@@ -70,7 +71,14 @@ function nativePublication(repositories: Repositories) {
     bodyDigest: publicationBodyDigestV2(body),
   };
   return {
-    input: { ...identity, body, nativeAuthority },
+    input: {
+      ...identity,
+      body,
+      nativeAuthority,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    },
     owner: { jobId: job.id, jobEpoch: job.evidenceEpoch!, jobClaimToken: job.claimToken! },
   };
 }
@@ -143,6 +151,8 @@ for (const state of ["PENDING", "DEFERRED", "RESERVED"] as const) {
             ...action,
             actionKey: publicationActionKeyV2(input),
             bodyDigest: input.nativeAuthority.bodyDigest,
+            publisherUserId: input.publisherUserId,
+            publisherHost: input.publisherHost,
             claimToken: reservation.claimToken,
             target: "formal_review",
           }),
@@ -184,6 +194,8 @@ test("a native post fence wins before epoch invalidation and remains reconciliat
         ...action,
         actionKey: publicationActionKeyV2(input),
         bodyDigest: input.nativeAuthority.bodyDigest,
+        publisherUserId: input.publisherUserId,
+        publisherHost: input.publisherHost,
         claimToken: reservation.claimToken,
         target: "formal_review",
       }),
@@ -250,6 +262,8 @@ for (const [reconcile, target] of [
           ...action,
           actionKey: publicationActionKeyV2(input),
           bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
           claimToken: reservation.claimToken,
           target,
         }),
@@ -348,6 +362,8 @@ for (const reconcile of [false, true]) {
           ...action,
           actionKey: publicationActionKeyV2(input),
           bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
           claimToken: reservation.claimToken,
           target: "formal_review",
         }),
@@ -419,6 +435,8 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
           ...action,
           actionKey: publicationActionKeyV2(input),
           bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
           claimToken: reservation.claimToken,
           target: "formal_review",
         }),
@@ -923,6 +941,8 @@ for (const state of ["PENDING", "DEFERRED", "RELEASED"] as const) {
           ...action,
           actionKey: publicationActionKeyV2(input),
           bodyDigest: input.nativeAuthority.bodyDigest,
+          publisherUserId: input.publisherUserId,
+          publisherHost: input.publisherHost,
           claimToken: reservation.claimToken,
           target: "formal_review",
         }),
@@ -1316,6 +1336,9 @@ test("same canonical identity rejects auxiliary or body drift while a new eviden
     const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1361,6 +1384,9 @@ test("v2 fence seals one endpoint and rejects all same-identity rearm or target 
     const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1386,6 +1412,8 @@ test("v2 fence seals one endpoint and rejects all same-identity rearm or target 
       identityDigest: action.identityDigest,
       actionKey: publicationActionKeyV2(identity),
       bodyDigest: publicationBodyDigestV2(body),
+      publisherUserId: identity.publisherUserId,
+      publisherHost: identity.publisherHost,
       claimToken: reservation.claimToken,
     };
     const staleFingerprint = sha256Hex(
@@ -1419,6 +1447,9 @@ test("a current digest change blocks an older reserved job and intent despite co
     const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1458,6 +1489,8 @@ test("a current digest change blocks an older reserved job and intent despite co
         identityDigest: action.identityDigest,
         actionKey: publicationActionKeyV2(identity),
         bodyDigest: publicationBodyDigestV2(body),
+        publisherUserId: identity.publisherUserId,
+        publisherHost: identity.publisherHost,
         claimToken: reservation.claimToken,
         target: "formal_review",
       }),
@@ -1491,6 +1524,9 @@ test("current-policy failure, compatible wrong-head, and unknown CI observations
       const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
       const identity = {
         channel: "ci_failure" as const,
+        publisherUserId: "12345",
+        publisherLogin: "parang-reviewer",
+        publisherHost: "github.com",
         repositoryId: repository.id,
         pullRequestNumber: 7,
         headSha,
@@ -1539,6 +1575,8 @@ test("current-policy failure, compatible wrong-head, and unknown CI observations
           bodyDigest: publicationBodyDigestV2(body),
           claimToken: reservation.claimToken,
           target: "formal_review",
+          publisherUserId: identity.publisherUserId,
+          publisherHost: identity.publisherHost,
         }),
       ).toBeFalse();
     } finally {
@@ -1561,6 +1599,9 @@ test("ownerless v2 CI-failure fence ignores a later foreign-policy observation",
     });
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1599,6 +1640,8 @@ test("ownerless v2 CI-failure fence ignores a later foreign-policy observation",
         bodyDigest: publicationBodyDigestV2(body),
         claimToken: reservation.claimToken,
         target: "formal_review",
+        publisherUserId: identity.publisherUserId,
+        publisherHost: identity.publisherHost,
       }),
     ).toBeTrue();
   } finally {
@@ -1613,6 +1656,9 @@ test("pre-fence recovery does not replay a failed review or revive its publicati
     const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1647,6 +1693,8 @@ test("pre-fence recovery does not replay a failed review or revive its publicati
         bodyDigest: publicationBodyDigestV2(body),
         claimToken: oldReservation.claimToken,
         target: "formal_review",
+        publisherUserId: identity.publisherUserId,
+        publisherHost: identity.publisherHost,
       }),
     ).toBeFalse();
   } finally {
@@ -1661,6 +1709,9 @@ test("transiently deferred owner reservation accepts only the still-current exac
     const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1701,6 +1752,8 @@ test("transiently deferred owner reservation accepts only the still-current exac
         bodyDigest: publicationBodyDigestV2(body),
         claimToken: first.claimToken,
         target: "formal_review",
+        publisherUserId: identity.publisherUserId,
+        publisherHost: identity.publisherHost,
       }),
     ).toBeFalse();
     expect(
@@ -1712,6 +1765,8 @@ test("transiently deferred owner reservation accepts only the still-current exac
         bodyDigest: publicationBodyDigestV2(body),
         claimToken: second.claimToken,
         target: "formal_review",
+        publisherUserId: identity.publisherUserId,
+        publisherHost: identity.publisherHost,
       }),
     ).toBeTrue();
   } finally {
@@ -1726,6 +1781,9 @@ test("expired reconciliation claims are reclaimed by token CAS without reopening
     const { job, descriptionSnapshotKey } = setupPublicationAuthority(repositories);
     const identity = {
       channel: "ci_failure" as const,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
       repositoryId: repository.id,
       pullRequestNumber: 7,
       headSha,
@@ -1755,6 +1813,8 @@ test("expired reconciliation claims are reclaimed by token CAS without reopening
         bodyDigest: publicationBodyDigestV2(body),
         claimToken: reservation.claimToken,
         target: "formal_review",
+        publisherUserId: identity.publisherUserId,
+        publisherHost: identity.publisherHost,
       }),
     ).toBeTrue();
     expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "formal_review")).toBeTrue();

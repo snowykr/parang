@@ -230,7 +230,8 @@ test("review admission rejects durable epoch divergence before creating a worktr
       } as never,
       runner: async ({ args }) => {
         const target = args[1] ?? "";
-        if (target === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "snowykr" }), stderr: "" };
+        if (target === "user")
+          return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "snowykr" }), stderr: "" };
         if (target.includes("pulls?state=open"))
           return {
             exitCode: 0,

@@ -1,4 +1,4 @@
-import { object, parseJson, string } from "./gh-gateway-json.js";
+import { object, parseGitHubUserJson, parseJson, string } from "./gh-gateway-json.js";
 import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 import {
   type CoherentPullRequestObservation,
@@ -29,6 +29,7 @@ import {
 } from "./types.js";
 
 export interface GitHubUserIdentity {
+  readonly id: string;
   readonly login: string;
 }
 export interface PullRequestData {
@@ -209,10 +210,13 @@ export function createGhGateway(
     run,
     rateLimitGate: gate,
     async verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity> {
-      const login = string(object(parseJson((await run(["api", "user", "--method", "GET"])).stdout)).login, "login");
+      const account = object(parseGitHubUserJson((await run(["api", "user", "--method", "GET"])).stdout));
+      const login = string(account.login, "login");
+      const id = string(account.id, "id");
+      if (!login || !/^[1-9][0-9]*$/.test(id)) throw new Error("GitHub USER identity is incomplete");
       if (expectedLogin !== undefined && login.toLowerCase() !== expectedLogin.toLowerCase())
         throw new Error("Configured GitHub USER credential belongs to a different login");
-      return { login };
+      return { id, login };
     },
     getPullRequest: (pr) => getPullRequest(run, pr),
     async getCoherentPullRequestObservation(

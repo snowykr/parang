@@ -20,6 +20,7 @@ try {
     try {
       const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
       const repositories = new Repositories(database);
+      // Exact-fence operator commands use local storage only, before policy seeding or token admission.
       if (
         argv[0] === "repo" &&
         (argv[1] === "bind-host" || argv[1] === "recovery-list" || argv[1] === "attest-publication")

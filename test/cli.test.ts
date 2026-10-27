@@ -20,7 +20,7 @@ import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
-  type LegacyPublicationPublisherAttestationRequestV1,
+  type LegacyPublicationPublisherAttestationRequestV2,
   type LegacyRepositoryHostBindingRequestV1,
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
@@ -278,7 +278,7 @@ test("bin bind-host bypasses policy seeding while ordinary repo and review comma
   }
 });
 
-const publisherAttestation: LegacyPublicationPublisherAttestationRequestV1 = {
+const publisherAttestation: LegacyPublicationPublisherAttestationRequestV2 = {
   intentId: "legacy-intent",
   actionId: "legacy-action",
   identityDigest: "a".repeat(64),
@@ -286,6 +286,9 @@ const publisherAttestation: LegacyPublicationPublisherAttestationRequestV1 = {
   bodyDigest: "b".repeat(64),
   publicationTarget: "formal_review",
   publicationProtocol: "github_review_v1",
+  marker: "<!-- parang:exact-marker -->",
+  postFencedAt: "2026-10-26",
+  publisherUserId: "900719925474099312345",
   publisherLogin: "publisher[bot]",
   publisherHost: "github.com",
   operator: "oncall@example.test",
@@ -312,6 +315,12 @@ function attestPublicationArguments(input = publisherAttestation): string[] {
     input.publicationTarget,
     "--protocol",
     input.publicationProtocol,
+    "--marker",
+    input.marker,
+    "--post-fenced-at",
+    input.postFencedAt,
+    "--publisher-user-id",
+    input.publisherUserId,
     "--publisher-login",
     input.publisherLogin,
     "--publisher-host",
@@ -324,11 +333,13 @@ function attestPublicationArguments(input = publisherAttestation): string[] {
     input.evidenceReference,
     "--receipt-id",
     input.requestReceiptId,
+    ...(input.legacyReceiptId == null ? [] : ["--legacy-receipt-id", input.legacyReceiptId]),
+    ...(input.prePostReceiptId == null ? [] : ["--pre-post-receipt-id", input.prePostReceiptId]),
   ];
 }
 
 test("CLI recovery inspection and attestation validate exact arguments and emit storage receipts", async () => {
-  const requests: LegacyPublicationPublisherAttestationRequestV1[] = [];
+  const requests: LegacyPublicationPublisherAttestationRequestV2[] = [];
   let inspections = 0;
   const receipt = {
     ...publisherAttestation,
@@ -337,11 +348,11 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     createdAt: "2026-10-27",
   };
   const api = {
-    listLegacyPublicationPublisherAttestationCandidatesV1() {
+    listLegacyPublicationPublisherAttestationCandidatesV2() {
       inspections++;
       return [];
     },
-    attestLegacyPublicationPublisherV1(input: LegacyPublicationPublisherAttestationRequestV1) {
+    attestLegacyPublicationPublisherV2(input: LegacyPublicationPublisherAttestationRequestV2) {
       requests.push(input);
       return receipt;
     },
@@ -373,6 +384,7 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     { bodyDigest: "z".repeat(64) },
     { publisherLogin: "Publisher" },
     { publisherLogin: "-invalid" },
+    ...["0", "00", "01", "-1", "+1", "1.0", "1e3", "１２", "NaN"].map((publisherUserId) => ({ publisherUserId })),
     { requestReceiptId: "unsafe receipt" },
   ])
     malformed.push(attestPublicationArguments({ ...publisherAttestation, ...change }));
@@ -396,7 +408,7 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
 
 test("storage-only publisher adapter requires the exact configured canonical host", async () => {
   for (const apiUrl of [undefined, "https://api.github.com", "https://github.enterprise.example:8443"]) {
-    const requests: LegacyPublicationPublisherAttestationRequestV1[] = [];
+    const requests: LegacyPublicationPublisherAttestationRequestV2[] = [];
     const host = apiUrl?.includes("enterprise") ? "github.enterprise.example:8443" : "github.com";
     const api = createRepositoryHostBindingCliApi(
       {
@@ -404,7 +416,7 @@ test("storage-only publisher adapter requires the exact configured canonical hos
         repositories: [],
       },
       {
-        attestLegacyPublicationPublisherV1(input: LegacyPublicationPublisherAttestationRequestV1) {
+        attestLegacyPublicationPublisherV2(input: LegacyPublicationPublisherAttestationRequestV2) {
           requests.push(input);
           return { ...input, repositoryId: repository.id, marker: "exact-marker", createdAt: "2026-10-27" };
         },
@@ -438,19 +450,81 @@ test("storage-only publisher adapter requires the exact configured canonical hos
   }
 });
 
+test("CLI passes exact v1 evidence references and fence spelling to the v2 storage API", async () => {
+  const input = {
+    ...publisherAttestation,
+    publisherUserId: "1",
+    postFencedAt: "2026-10-26T12:34:56.123+00:00",
+    legacyReceiptId: "historical-v1-receipt",
+    prePostReceiptId: "runtime/pre-post-receipt",
+  };
+  const requests: LegacyPublicationPublisherAttestationRequestV2[] = [];
+  const api = createRepositoryHostBindingCliApi({ providers: {}, repositories: [] }, {
+    listLegacyPublicationPublisherAttestationCandidatesV2: () => [],
+    attestLegacyPublicationPublisherV2(request: LegacyPublicationPublisherAttestationRequestV2) {
+      requests.push(request);
+      return { ...request, repositoryId: repository.id, createdAt: "2026-10-27" };
+    },
+  } as unknown as Repositories);
+  const output = fakeIo();
+  expect(await runCli(["repo", "recovery-list"], { repositories: api, io: output.io })).toBe(0);
+  expect(await runCli(attestPublicationArguments(input), { repositories: api, io: output.io })).toBe(0);
+  expect(requests).toEqual([input]);
+  expect(output.stderr).toEqual([]);
+  for (const flag of ["--legacy-receipt-id", "--pre-post-receipt-id"]) {
+    for (const value of ["", " padded ", "bad\nreference", "a".repeat(257)]) {
+      const args = attestPublicationArguments(input);
+      args[args.indexOf(flag) + 1] = value;
+      const rejected = fakeIo();
+      expect(await runCli(args, { repositories: api, io: rejected.io })).toBe(2);
+      expect(rejected.stdout).toEqual([]);
+    }
+  }
+  expect(requests).toEqual([input]);
+});
+
+test("runbook documents stable account evidence and configured login admission boundary", async () => {
+  const runbook = await Bun.file(new URL("../docs/rollout-runbook.md", import.meta.url)).text();
+  for (const text of [
+    "--publisher-user-id",
+    "--post-fenced-at",
+    "--legacy-receipt-id",
+    "--pre-post-receipt-id",
+    "canonical positive",
+    "decimal string scoped to the exact publisher host",
+    "historical account ID evidence",
+    "read-only reconciliation only",
+    "unknown IDs or protocol remain inconclusive",
+    "PARANG_GITHUB_USER_LOGIN",
+    "pin remains an admission guard: update it after an account",
+    "rename",
+    "계정 이름 변경",
+    "현재 로그인/토큰",
+  ])
+    expect(runbook).toContain(text);
+});
+
 test("bin Enterprise host binding and recovery are tokenless, pre-seed and preserve fenced publication state", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-cli-recovery-"));
   const databasePath = join(root, "state.sqlite");
   const configPath = join(root, "config.json");
   try {
     const database = new ParangDatabase(databasePath);
-    let input: LegacyPublicationPublisherAttestationRequestV1;
+    let input: LegacyPublicationPublisherAttestationRequestV2;
     let before: unknown[][];
-    const tables = ["repositories", "review_publication_intents", "action_reservations", "review_jobs"];
+    const tables = [
+      "repositories",
+      "review_publication_intents",
+      "action_reservations",
+      "review_jobs",
+      "legacy_publication_publishers_v1",
+      "publication_pre_post_publishers_v1",
+    ];
     try {
       const repositories = new Repositories(database);
       repositories.upsertRepository({
         ...repository,
+        githubHost: hostBinding.toHost,
         reviewConfigId: "legacy-review-config",
         policyDigest: "4".repeat(64),
       });
@@ -501,7 +575,29 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
         descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
       };
       const body = `Private legacy review\n${publicationMarkerV2(identity)}`;
-      const intent = repositories.materializePublicationIntentV2({ ...identity, body });
+      // Model a pre-v92 fence, then restore every current admission guard.
+      const historicalGuards = [
+        "review_publication_intents_publisher_insert_v92",
+        "review_publication_intents_publisher_seal_v92",
+        "action_reservations_publisher_fence_v92",
+      ].map((name) => {
+        const trigger = database.sqlite
+          .query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+          .get(name)!;
+        database.sqlite.exec(`DROP TRIGGER ${name}`);
+        return trigger.sql;
+      });
+      const intent = repositories.materializePublicationIntentV2({
+        ...identity,
+        body,
+        publisherUserId: publisherAttestation.publisherUserId,
+        publisherLogin: publisherAttestation.publisherLogin,
+        publisherHost: hostBinding.toHost,
+      });
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_user_id = NULL WHERE id = ?")
+        .run(intent.intentId);
+      database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(repository.id);
       database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(intent.intentId);
       database.sqlite
         .query(`UPDATE action_reservations SET state = 'RESERVED', owner_job_id = ?, owner_job_epoch = ?,
@@ -511,13 +607,41 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
         .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review',
         publication_protocol = 'github_review_v1', post_fenced_at = '2026-10-26' WHERE id = ?`)
         .run(intent.actionId);
+      for (const sql of historicalGuards) database.sqlite.exec(sql);
       input = {
         ...publisherAttestation,
         ...intent,
+        marker: publicationMarkerV2(identity),
         publisherHost: hostBinding.toHost,
+        legacyReceiptId: "historical-publisher-receipt",
         actionKey: publicationActionKeyV2(identity),
         bodyDigest: publicationBodyDigestV2(body),
       };
+      // Historical data-only evidence, never the retired v1 attestation write API.
+      database.sqlite
+        .query(`INSERT INTO legacy_publication_publishers_v1 (
+        request_receipt_id, intent_id, action_id, repository_id, identity_digest, action_key,
+        body_digest, marker, publication_target, publication_protocol, publisher_login,
+        publisher_host, operator, reason, evidence_reference, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          input.legacyReceiptId!,
+          input.intentId,
+          input.actionId,
+          repository.id,
+          input.identityDigest,
+          input.actionKey,
+          input.bodyDigest,
+          input.marker,
+          input.publicationTarget,
+          input.publicationProtocol,
+          input.publisherLogin,
+          input.publisherHost,
+          input.operator,
+          input.reason,
+          input.evidenceReference,
+          "2026-10-26",
+        );
       before = tables.map((table) => database.sqlite.query(`SELECT * FROM ${table}`).all());
     } finally {
       database.close();
@@ -574,25 +698,59 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
       expect.objectContaining({
         intentId: input.intentId,
         actionId: input.actionId,
-        publisherLogin: null,
-        publisherHost: null,
+        publisherLogin: input.publisherLogin,
+        publisherHost: input.publisherHost,
         actionState: "POST_FENCED",
         publisherAttestationReceiptId: null,
+        marker: input.marker,
+        postFencedAt: input.postFencedAt,
+        legacyReceiptId: input.legacyReceiptId,
+        prePostReceiptId: null,
       }),
     ]);
     expect(listed.stdout).not.toContain("Private legacy review");
+    for (const change of [
+      { intentId: "wrong-intent" },
+      { actionId: "wrong-action" },
+      { identityDigest: "c".repeat(64) },
+      { actionKey: "wrong-key" },
+      { bodyDigest: "d".repeat(64) },
+      { marker: "<!-- parang:wrong-marker -->" },
+      { postFencedAt: "2026-10-26T00:00:00.000Z" },
+      { publicationTarget: "pr_comment" as const },
+      { publisherLogin: "wrong-publisher" },
+      { legacyReceiptId: "wrong-v1-receipt" },
+      { legacyReceiptId: null },
+      { prePostReceiptId: "unexpected-pre-post-receipt" },
+    ]) {
+      const rejected = await invoke(attestPublicationArguments({ ...input, ...change }));
+      expect(rejected.exitCode).not.toBe(0);
+      expect(rejected.stdout).toBe("");
+    }
     const attested = await invoke(attestPublicationArguments(input));
     expect(attested.exitCode).toBe(0);
     expect(attested.stderr).toBe("");
     expect(JSON.parse(attested.stdout).attestation).toMatchObject(input);
     const repeated = await invoke(attestPublicationArguments(input));
     expect(repeated).toEqual(attested);
+    for (const change of [
+      { publisherUserId: "2" },
+      { operator: "different-operator" },
+      { reason: "different evidence claim" },
+      { evidenceReference: "audit://different-evidence" },
+      { requestReceiptId: "different-receipt" },
+    ]) {
+      const rejected = await invoke(attestPublicationArguments({ ...input, ...change }));
+      expect(rejected.exitCode).not.toBe(0);
+      expect(rejected.stdout).toBe("");
+    }
     const inspected = await invoke(["repo", "recovery-list"]);
     expect(JSON.parse(inspected.stdout).candidates[0].publisherAttestationReceiptId).toBe(input.requestReceiptId);
     const unchanged = new ParangDatabase(databasePath);
     try {
       expect(tables.map((table) => unchanged.sqlite.query(`SELECT * FROM ${table}`).all())).toEqual(before);
       expect(unchanged.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toHaveLength(1);
+      expect(unchanged.sqlite.query("SELECT * FROM legacy_publication_publishers_v2").all()).toHaveLength(1);
     } finally {
       unchanged.close();
     }
@@ -1107,6 +1265,9 @@ test("production CLI request persists running CI independently of manual admissi
     const pendingPublication = fixture.repositories.materializePublicationIntentV2({
       ...automaticPublication,
       body: `Automatic CI publication\n${publicationMarkerV2(automaticPublication)}`,
+      publisherUserId: publisherAttestation.publisherUserId,
+      publisherLogin: publisherAttestation.publisherLogin,
+      publisherHost: "github.com",
     });
     expect(
       fixture.database.sqlite

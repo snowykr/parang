@@ -30,6 +30,7 @@ function repository(id: string, owner: string, name: string) {
     name,
     defaultBranch: "main",
     enabled: true,
+    githubHost: "github.com",
     reviewConfigId,
     policyDigest,
     requirePassedCi: false,
@@ -135,7 +136,13 @@ function requestPublication(
     descriptionSnapshotKey,
   };
   const body = `Review\n${publicationMarkerV2(identity)}`;
-  const action = repositories.materializePublicationIntentV2({ ...identity, body });
+  const action = repositories.materializePublicationIntentV2({
+    ...identity,
+    body,
+    publisherUserId: "12345",
+    publisherLogin: "reviewer",
+    publisherHost: configured.githubHost,
+  });
   const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
     jobId: job.id,
     jobEpoch: job.evidenceEpoch,
@@ -150,6 +157,8 @@ function requestPublication(
       identityDigest: action.identityDigest,
       actionKey: publicationActionKeyV2(identity),
       bodyDigest: publicationBodyDigestV2(body),
+      publisherUserId: "12345",
+      publisherHost: configured.githubHost,
       claimToken: reservation.claimToken,
       target: "formal_review",
     })

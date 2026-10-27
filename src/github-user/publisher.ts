@@ -1,5 +1,6 @@
 import type { PublicationReviewResult } from "../storage/repository-types.js";
 import type { GhGateway } from "./gh-gateway.js";
+import { parseGitHubUserJson } from "./gh-gateway-json.js";
 import { assertHeadSha, assertPullRequestRef, type HeadPullRequestRef, repositorySlug, type Verdict } from "./types.js";
 
 export interface PublishedVerdict extends PublicationReviewResult {
@@ -60,7 +61,7 @@ function matchingReview(
   target: PublicationTarget,
   marker: PublicationMarker,
   body: string,
-  login: string,
+  publisherUserId: string,
   verdict: Verdict,
   headSha: string,
 ): boolean {
@@ -74,7 +75,7 @@ function matchingReview(
     Array.isArray(user)
   )
     return false;
-  if (String((user as Record<string, unknown>).login).toLowerCase() !== login.toLowerCase()) return false;
+  if ((user as Record<string, unknown>).id !== publisherUserId) return false;
   const event =
     target === "pr_comment" ? "COMMENTED" : verdict === "CHANGES_REQUESTED" ? "CHANGES_REQUESTED" : "APPROVED";
   return (
@@ -108,7 +109,10 @@ export type PublicationReconciliation =
   | { readonly kind: "NOT_OBSERVED" }
   | { readonly kind: "INCONCLUSIVE"; readonly error: unknown };
 
-async function publicationRecords(gateway: GhGateway, endpoint: string): Promise<Record<string, unknown>[]> {
+async function publicationRecords(
+  gateway: GhGateway,
+  endpoint: string,
+): Promise<{ records: Record<string, unknown>[]; unknownActor: boolean }> {
   let result: Awaited<ReturnType<GhGateway["run"]>>;
   try {
     result = await gateway.run(["api", endpoint, "--method", "GET", "--paginate", "--slurp"]);
@@ -119,13 +123,14 @@ async function publicationRecords(gateway: GhGateway, endpoint: string): Promise
   }
   let pages: unknown;
   try {
-    pages = JSON.parse(result.stdout) as unknown;
+    pages = parseGitHubUserJson(result.stdout, "unknown");
   } catch {
     throw new PublicationFailure("preflight", "GitHub publication reconciliation returned invalid JSON");
   }
   if (!Array.isArray(pages) || pages.length === 0 || pages.some((page) => !Array.isArray(page)))
     throw new PublicationFailure("preflight", "GitHub publication reconciliation returned incomplete review pages");
   const records: Record<string, unknown>[] = [];
+  let unknownActor = false;
   for (const page of pages) {
     for (const value of page) {
       if (value === null || typeof value !== "object" || Array.isArray(value))
@@ -135,11 +140,6 @@ async function publicationRecords(gateway: GhGateway, endpoint: string): Promise
       const pending = record.state === "PENDING";
       if (
         (record.body !== null && typeof record.body !== "string") ||
-        (user !== null &&
-          (typeof user !== "object" ||
-            Array.isArray(user) ||
-            typeof (user as Record<string, unknown>).login !== "string" ||
-            !(user as Record<string, unknown>).login)) ||
         !["PENDING", "COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(String(record.state)) ||
         (!(pending && record.commit_id === null) &&
           (typeof record.commit_id !== "string" || !/^[a-f0-9]{40}$/i.test(record.commit_id))) ||
@@ -147,10 +147,22 @@ async function publicationRecords(gateway: GhGateway, endpoint: string): Promise
           (typeof record.submitted_at !== "string" || !Number.isFinite(Date.parse(record.submitted_at))))
       )
         throw new PublicationFailure("preflight", "GitHub publication reconciliation returned an incomplete review");
+      if (
+        user === null ||
+        typeof user !== "object" ||
+        Array.isArray(user) ||
+        typeof (user as Record<string, unknown>).login !== "string" ||
+        !(user as Record<string, unknown>).login ||
+        typeof (user as Record<string, unknown>).id !== "string" ||
+        !/^[1-9][0-9]*$/.test((user as Record<string, unknown>).id as string)
+      ) {
+        unknownActor = true;
+        continue;
+      }
       records.push(record);
     }
   }
-  return records;
+  return { records, unknownActor };
 }
 
 /**
@@ -164,7 +176,7 @@ export async function reconcilePublishedVerdict(
   verdict: Verdict,
   pr: HeadPullRequestRef,
   body: string,
-  expectedPublisherLogin: string,
+  expectedPublisherUserId: string,
 ): Promise<PublicationReconciliation> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
@@ -175,20 +187,35 @@ export async function reconcilePublishedVerdict(
     };
   const marker = publicationMarker(body);
   try {
-    const identity = await gateway.verifyUser(expectedPublisherLogin);
-    if (identity.login.toLowerCase() !== expectedPublisherLogin.toLowerCase())
+    const identity = await gateway.verifyUser();
+    if (
+      typeof expectedPublisherUserId !== "string" ||
+      !/^[1-9][0-9]*$/.test(expectedPublisherUserId) ||
+      !identity ||
+      identity.id !== expectedPublisherUserId ||
+      typeof identity.login !== "string" ||
+      !identity.login
+    )
       throw new Error("GitHub USER identity does not match the sealed publication publisher");
     const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
-    const records = await publicationRecords(gateway, endpoint);
+    const { records, unknownActor } = await publicationRecords(gateway, endpoint);
     const match = records.find((record) =>
-      matchingReview(record, target, marker, body, identity.login, verdict, pr.headSha),
+      matchingReview(record, target, marker, body, expectedPublisherUserId, verdict, pr.headSha),
     );
     return match
       ? {
           kind: "MATCH",
           publication: { verdict, body, publication: target, ...reviewResult(match, target, verdict, pr.headSha) },
         }
-      : { kind: "NOT_OBSERVED" };
+      : unknownActor
+        ? {
+            kind: "INCONCLUSIVE",
+            error: new PublicationFailure(
+              "preflight",
+              "GitHub publication reconciliation returned an unknown review actor",
+            ),
+          }
+        : { kind: "NOT_OBSERVED" };
   } catch (error) {
     return { kind: "INCONCLUSIVE", error };
   }

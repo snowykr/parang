@@ -5,6 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import {
+  type PublicationIntentV2Identity,
+  publicationActionKeyV2,
+  publicationBodyDigestV2,
+  publicationIdentityDigestV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 
 const repositoryId = "v37-repo";
@@ -12,6 +19,153 @@ const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
+
+test("v92 preserves every v91 publisher shape and fence without backfilling account IDs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v92-publisher-migration-"));
+  const path = join(root, "parang.sqlite");
+  const tables = [
+    "action_reservations",
+    "review_jobs",
+    "review_runs",
+    "legacy_publication_publishers_v1",
+    "publication_pre_post_publishers_v1",
+  ];
+  let before: unknown[][] = [];
+  let intents: Record<string, unknown>[] = [];
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((candidate) => candidate.version <= 91)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch,
+        github_host, created_at, updated_at) VALUES (?, 'github', 'acme/v92', 'acme', 'v92', 'main', 'github.com', ?, ?)`)
+        .run(repositoryId, timestamp, timestamp);
+      legacy
+        .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha,
+        review_config_id, state, requested_at, claim_token, evidence_epoch)
+        VALUES ('v92-owner', ?, 7, ?, ?, ?, 'RUNNING', ?, 'v92-claim', ?)`)
+        .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp, "f".repeat(64));
+      legacy
+        .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch)
+        VALUES ('v92-claim', 'v92-owner', 1, 'RUNNING', ?, ?)`)
+        .run(timestamp, "f".repeat(64));
+      for (const [index, shape] of ["login", "attested", "prepost", "unfenced"].entries()) {
+        const identity: PublicationIntentV2Identity = {
+          channel: "ci_failure",
+          repositoryId,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          verdict: "APPROVED",
+          evidenceEpoch: String(index + 1).repeat(64),
+          reviewConfigId,
+          policyDigest: "d".repeat(64),
+          observedDescriptionDigest: "e".repeat(64),
+          projectionDigest: "f".repeat(64),
+          descriptionSnapshotKey: "historical-description",
+        };
+        const digest = publicationIdentityDigestV2(identity);
+        const key = publicationActionKeyV2(identity);
+        const marker = publicationMarkerV2(identity);
+        const body = `historical ${shape}\n${marker}`;
+        const bodyDigest = publicationBodyDigestV2(body);
+        legacy
+          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel,
+          repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, review_config_id,
+          policy_digest, observed_description_digest, projection_digest, description_snapshot_key, action_key,
+          marker, body, body_digest, publisher_login, publisher_host, state, created_at, updated_at)
+          VALUES (?, 2, ?, 'ci_failure', ?, 7, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`)
+          .run(
+            shape,
+            digest,
+            repositoryId,
+            headSha,
+            baseSha,
+            identity.evidenceEpoch,
+            reviewConfigId,
+            identity.policyDigest,
+            identity.observedDescriptionDigest,
+            identity.projectionDigest,
+            identity.descriptionSnapshotKey,
+            key,
+            marker,
+            body,
+            bodyDigest,
+            shape === "login" ? "publisher" : null,
+            shape === "login" ? "github.com" : null,
+            timestamp,
+            timestamp,
+          );
+        legacy
+          .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id,
+          pull_request_number, head_sha, action_key, state, owner_job_id, owner_job_epoch, owner_claim_token,
+          created_at, updated_at) VALUES (?, ?, ?, ?, 7, ?, ?, 'RESERVED', 'v92-owner', ?, 'v92-claim', ?, ?)`)
+          .run(shape, shape, digest, repositoryId, headSha, key, "f".repeat(64), timestamp, timestamp);
+        if (shape === "prepost")
+          legacy
+            .query(`INSERT INTO publication_pre_post_publishers_v1
+          (receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest, marker,
+            publisher_login, publisher_host, reason, evidence, created_at)
+          VALUES ('prepost-v1', ?, ?, ?, ?, ?, ?, ?, 'publisher', 'github.com',
+            'runtime_pre_post_binding', 'authenticated_publisher_exact_unfenced_intent', ?)`)
+            .run(shape, shape, repositoryId, digest, key, bodyDigest, marker, timestamp);
+        if (shape !== "unfenced")
+          legacy
+            .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+          publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
+            .run(timestamp, shape);
+        if (shape === "attested")
+          legacy
+            .query(`INSERT INTO legacy_publication_publishers_v1
+          (request_receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+            marker, publication_target, publication_protocol, publisher_login, publisher_host, operator,
+            reason, evidence_reference, created_at) VALUES ('legacy-v1', ?, ?, ?, ?, ?, ?, ?,
+            'formal_review', 'github_review_v1', 'publisher', 'github.com', 'operator', 'retained', 'audit://v1', ?)`)
+            .run(shape, shape, repositoryId, digest, key, bodyDigest, marker, timestamp);
+      }
+      before = tables.map((table) => legacy.query(`SELECT * FROM ${table} ORDER BY rowid`).all());
+      intents = legacy.query<Record<string, unknown>, []>("SELECT * FROM review_publication_intents ORDER BY id").all();
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(tables.map((table) => migrated.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all())).toEqual(
+        before,
+      );
+      const after = migrated.sqlite
+        .query<Record<string, unknown>, []>("SELECT * FROM review_publication_intents ORDER BY id")
+        .all();
+      expect(
+        after.map(({ publisher_user_id, ...row }) => {
+          expect(publisher_user_id).toBeNull();
+          return row;
+        }),
+      ).toEqual(intents);
+      expect(migrated.sqlite.query("SELECT * FROM legacy_publication_publishers_v2").all()).toEqual([]);
+      expect(
+        new Repositories(migrated)
+          .listLegacyPublicationPublisherAttestationCandidatesV2()
+          .map((row) => row.intentId)
+          .sort(),
+      ).toEqual(["attested", "login", "prepost"]);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("v85 preserves OPEN and DRAINED receipts while adding exact NOT_STARTED proof", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v85-execution-migration-"));

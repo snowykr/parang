@@ -115,6 +115,12 @@ function nativeGateway(gateway: GhGateway): GhGateway {
     (async () => ({ exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" }));
   return {
     ...gateway,
+    verifyUser: async (expectedLogin) => {
+      const identity = await gateway.verifyUser(expectedLogin);
+      if (expectedLogin !== undefined && identity.login.toLowerCase() !== expectedLogin.toLowerCase())
+        throw new Error("Authenticated GitHub login does not match configured login");
+      return { ...identity, id: identity.id ?? "101" };
+    },
     run: async (args, stdin) => {
       const response = await run(args, stdin);
       if (!args.includes("POST")) return response;
@@ -678,10 +684,9 @@ test("scheduler retries a safe-mode deferral with the original sealed native pay
     const claims: string[] = [];
     const epochs: (string | undefined)[] = [];
     const initialCustody = repositories.nativeTreeCustodyStatusV2();
-    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => ({
-      ...initialCustody,
-      stranded: blocked ? 1 : 0,
-    }));
+    custodyStatus = spyOn(repositories, "nativeTreeCustodyStatusV2").mockImplementation(() => {
+      return { ...initialCustody, stranded: blocked ? 1 : 0 };
+    });
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -801,7 +806,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
       seams: {
         gateway: nativeGateway({
           verifyUser: async () => {
-            if (blocked && launches > 0 && ++publicationObservations > 1)
+            if (blocked && launches > 0 && ++publicationObservations > 2)
               throw new Error("temporary reviewer observation failure");
             return { login: "reviewer" };
           },
@@ -962,6 +967,8 @@ for (const scenario of [
   "mode_drift",
   "author_drift",
   "identity_drift",
+  "identity_renamed",
+  "configured_login_renamed",
   "policy_drift",
   "registered_only",
   "durable_policy_update",
@@ -1006,6 +1013,17 @@ for (const scenario of [
         expect(durableRepository.requiredCiChecks).toEqual(["Current durable check"]);
       }
       const job = admitNativeJob(repositories, durableRepository);
+      const materialize = spyOn(repositories, "materializePublicationIntentV2");
+      const originalFence = repositories.fencePublicationV2.bind(repositories);
+      const fence = spyOn(repositories, "fencePublicationV2").mockImplementation((input) => {
+        expect(input.publisherUserId).toBe("101");
+        expect(
+          database.sqlite
+            .query("SELECT publisher_user_id FROM review_publication_intents WHERE id = ?")
+            .get(input.intentId),
+        ).toMatchObject({ publisher_user_id: "101" });
+        return originalFence(input);
+      });
       let analyzed = false;
       let posts = 0;
       let identities = 0;
@@ -1015,10 +1033,18 @@ for (const scenario of [
       const initial = {
         ...pullRequest,
         authorLogin: scenario === "self" || scenario === "disabled" ? "reviewer" : "contributor",
-        requestedReviewers: scenario === "not_requested" ? [] : ["reviewer"],
+        requestedReviewers:
+          scenario === "not_requested"
+            ? []
+            : analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+              ? ["renamed-reviewer"]
+              : ["reviewer"],
       };
       const current = () => ({
         ...initial,
+        ...(analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+          ? { requestedReviewers: ["renamed-reviewer"] }
+          : {}),
         ...(analyzed && scenario === "head_drift" ? { headRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "base_drift" ? { baseRefOid: "d".repeat(40) } : {}),
         ...(analyzed && scenario === "description_drift" ? { body: "Changed description" } : {}),
@@ -1028,7 +1054,13 @@ for (const scenario of [
       const gateway = nativeGateway({
         verifyUser: async () => {
           identities += 1;
-          return { login: analyzed && scenario === "identity_drift" ? "other" : "reviewer" };
+          return {
+            id: analyzed && scenario === "identity_drift" ? "102" : "101",
+            login:
+              analyzed && (scenario === "identity_renamed" || scenario === "configured_login_renamed")
+                ? "renamed-reviewer"
+                : "reviewer",
+          };
         },
         getPullRequest: async () => current(),
         getCoherentPullRequestObservation: async () => {
@@ -1044,6 +1076,14 @@ for (const scenario of [
         },
         run: async (args: readonly string[], stdin?: string | Uint8Array) => {
           posts += 1;
+          expect(database.sqlite.query("SELECT publisher_user_id FROM review_publication_intents").get()).toMatchObject(
+            {
+              publisher_user_id: "101",
+            },
+          );
+          expect(database.sqlite.query("SELECT state FROM action_reservations").get()).toMatchObject({
+            state: "POST_FENCED",
+          });
           postedArgs = args;
           postedPayload = JSON.parse(String(stdin));
           if (scenario === "uncertain") throw new Error("connection lost after POST");
@@ -1058,6 +1098,7 @@ for (const scenario of [
         repositories,
         environment: {
           PARANG_GITHUB_USER_TOKEN: "secret",
+          ...(scenario === "configured_login_renamed" ? { PARANG_GITHUB_USER_LOGIN: "reviewer" } : {}),
           GH_TOKEN: "secret",
           PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
           PARANG_GJC_AGENT_DIR: "/agent",
@@ -1117,6 +1158,7 @@ for (const scenario of [
           "mode_drift",
           "author_drift",
           "identity_drift",
+          "configured_login_renamed",
           "policy_drift",
         ].includes(scenario);
         expect(posts).toBe(rejected ? 0 : 1);
@@ -1129,9 +1171,15 @@ for (const scenario of [
             mode_drift: "request_not_active",
             author_drift: "request_not_active",
             identity_drift: "request_not_active",
+            configured_login_renamed: "publication_prepost_transient",
             policy_drift: "controller_policy_changed",
           };
-          expect(execution.completion).toMatchObject({ code: codes[scenario], retry: "none" });
+          expect(execution.completion).toMatchObject({
+            code: codes[scenario],
+            retry: scenario === "configured_login_renamed" ? "defer" : "none",
+          });
+          expect(materialize).not.toHaveBeenCalled();
+          expect(fence).not.toHaveBeenCalled();
         } else if (scenario === "uncertain")
           expect(execution.completion).toMatchObject({
             kind: "publication_reconciliation",
@@ -1156,6 +1204,16 @@ for (const scenario of [
           expect(postedPayload?.body).toContain("<!-- parang:pub.v2:");
           expect(identities).toBeGreaterThan(1);
         }
+        if (posts > 0) {
+          expect(materialize).toHaveBeenCalledWith(
+            expect.objectContaining({
+              publisherUserId: "101",
+              publisherLogin: scenario === "identity_renamed" ? "renamed-reviewer" : "reviewer",
+              publisherHost: "github.com",
+            }),
+          );
+          expect(fence).toHaveBeenCalledWith(expect.objectContaining({ publisherUserId: "101" }));
+        }
       }
       expect(cleaned).toBe(scenario !== "disabled");
     } finally {
@@ -1173,6 +1231,7 @@ for (const scenario of [
   "registered_only",
   "historical_protocol",
   "publisher_changed",
+  "publisher_renamed",
   "publisher_missing",
   "host_changed",
 ] as const) {
@@ -1187,7 +1246,8 @@ for (const scenario of [
       let recovering = false;
       const gateway = nativeGateway({
         verifyUser: async () => ({
-          login: recovering && scenario === "publisher_changed" ? "changed-reviewer" : "reviewer",
+          id: recovering && scenario === "publisher_changed" ? "102" : "101",
+          login: recovering && scenario === "publisher_renamed" ? "renamed-reviewer" : "reviewer",
         }),
         getPullRequest: async () => {
           if (recovering) throw new Error("reconciliation must not re-derive the sealed head or target");
@@ -1230,7 +1290,10 @@ for (const scenario of [
                           {
                             id: 456,
                             body,
-                            user: { login: "reviewer" },
+                            user: {
+                              id: 101,
+                              login: scenario === "publisher_renamed" ? "renamed-reviewer" : "reviewer",
+                            },
                             state: "APPROVED",
                             commit_id: headSha,
                             submitted_at: "2026-09-05T09:00:00.000Z",
@@ -1271,11 +1334,6 @@ for (const scenario of [
       const cachedControl =
         scenario === "publisher_changed" ? await createProductionControlRuntime(options) : undefined;
       recovering = true;
-      if (scenario === "publisher_missing") {
-        // A v87 row was created before publisher provenance columns existed.
-        database.sqlite.exec("DROP TRIGGER review_publication_intents_publisher_immutable_v88");
-        database.sqlite.exec("UPDATE review_publication_intents SET publisher_login = NULL, publisher_host = NULL");
-      }
       const recoveryOptions =
         scenario === "host_changed"
           ? {
@@ -1288,12 +1346,13 @@ for (const scenario of [
           : options;
       const control = cachedControl ?? (await createProductionControlRuntime(recoveryOptions));
       if (scenario === "disabled") repositories.upsertRepository({ ...repository, enabled: false });
-      if (scenario === "historical_protocol") {
+      if (scenario === "historical_protocol" || scenario === "publisher_missing") {
         const claim = repositories.claimPublicationReconciliationWork.bind(repositories);
         repositories.claimPublicationReconciliationWork = (limit) =>
           claim(limit).map((work) => {
             const historical = { ...work };
-            delete historical.publicationProtocol;
+            if (scenario === "historical_protocol") delete historical.publicationProtocol;
+            else delete historical.publisherUserId;
             return historical;
           });
       }
@@ -1307,7 +1366,7 @@ for (const scenario of [
       )
         await expect(control.reconcilePublications!()).rejects.toThrow();
       else await control.reconcilePublications!();
-      const reconciled = scenario === "match" || scenario === "registered_only";
+      const reconciled = scenario === "match" || scenario === "registered_only" || scenario === "publisher_renamed";
       if (reconciled)
         expect(repositories.dashboardReviewExecutions()).toMatchObject([
           {
