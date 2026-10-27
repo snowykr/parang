@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./cli": "./src/cli/main.ts"
@@ -25,9 +28,9 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@gajae-code/agent-core": "0.18.12",
-    "@gajae-code/ai": "0.18.12",
-    "@gajae-code/coding-agent": "0.18.12",
-    "@gajae-code/utils": "0.18.12"
+    "@gajae-code/agent-core": "0.19.0",
+    "@gajae-code/ai": "0.19.0",
+    "@gajae-code/coding-agent": "0.19.0",
+    "@gajae-code/utils": "0.19.0"
   }
 }

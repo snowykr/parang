@@ -68,7 +68,7 @@ describe("CI workflow contracts", () => {
       const source = `\${{ github.event.pull_request.head.sha || github.sha }}`;
       expect(job.env.CI_SOURCE_SHA).toBe(source);
       expect(checkout?.with).toEqual({ ref: source, "persist-credentials": false });
-      expect(setup?.with?.["bun-version"]).toBe("1.3.14");
+      expect(setup?.with?.["bun-version"]).toBe("1.4.2");
       const runs = job.steps.flatMap((step) => (step.run === undefined ? [] : [step.run]));
       expect(runs).toContain("bun install --frozen-lockfile --ignore-scripts");
       const verify = job.steps.find((step) => step.name === "Verify checked-out source head");
