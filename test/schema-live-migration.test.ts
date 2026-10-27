@@ -31,6 +31,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
     "review_independent_trees_v1",
     "review_tree_publication_intents_v2",
     "review_independent_publication_provenance_v1",
+    "review_wrapup_artifacts_v1",
     "review_engine_bindings_v1",
     "review_description_snapshots",
     "review_jobs",
@@ -65,7 +66,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch)
         VALUES ('v92-claim', 'v92-owner', 1, 'RUNNING', ?, ?)`)
         .run(timestamp, "f".repeat(64));
-      for (const [index, shape] of ["login", "attested", "prepost", "unfenced"].entries()) {
+      for (const [index, shape] of ["login", "attested", "prepost", "unfenced", "released-ci"].entries()) {
         const identity: PublicationIntentV2Identity = {
           channel: "ci_failure",
           repositoryId,
@@ -107,8 +108,8 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
             marker,
             body,
             bodyDigest,
-            shape === "login" ? "LegacyOwner" : null,
-            shape === "login" ? "github.com" : null,
+            shape === "login" || shape === "released-ci" ? "LegacyOwner" : null,
+            shape === "login" || shape === "released-ci" ? "github.com" : null,
             timestamp,
             timestamp,
           );
@@ -125,7 +126,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
           VALUES ('prepost-v1', ?, ?, ?, ?, ?, ?, ?, 'publisher', 'github.com',
             'runtime_pre_post_binding', 'authenticated_publisher_exact_unfenced_intent', ?)`)
             .run(shape, shape, repositoryId, digest, key, bodyDigest, marker, timestamp);
-        if (shape !== "unfenced")
+        if (shape !== "unfenced" && shape !== "released-ci")
           legacy
             .query(`UPDATE action_reservations SET state = 'POST_FENCED',
           publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
@@ -138,6 +139,14 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
             reason, evidence_reference, created_at) VALUES ('legacy-v1', ?, ?, ?, ?, ?, ?, ?,
             'formal_review', 'github_review_v1', 'publisher', 'github.com', 'operator', 'retained', 'audit://v1', ?)`)
             .run(shape, shape, repositoryId, digest, key, bodyDigest, marker, timestamp);
+        if (shape === "released-ci") {
+          legacy
+            .query("UPDATE action_reservations SET state = 'RELEASED', released_at = ? WHERE id = ?")
+            .run(timestamp, shape);
+          legacy
+            .query("UPDATE review_publication_intents SET state = 'RELEASED', released_at = ? WHERE id = ?")
+            .run(timestamp, shape);
+        }
       }
       const independentTreeId = "v92-independent-tree";
       const independentBindingId = "v92-independent-binding";
@@ -148,7 +157,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
       const independentIdentity: PublicationIntentV2Identity = {
         channel: "review",
         repositoryId,
-        pullRequestNumber: 7,
+        pullRequestNumber: 8,
         headSha,
         baseSha,
         verdict: "APPROVED",
@@ -158,7 +167,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         policyDigest: "6".repeat(64),
         observedDescriptionDigest: "7".repeat(64),
         projectionDigest: "8".repeat(64),
-        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"7".repeat(64)}`,
+        descriptionSnapshotKey: `${repositoryId}:8:${headSha}:${baseSha}:${"7".repeat(64)}`,
       };
       const independentIdentityDigest = publicationIdentityDigestV2(independentIdentity);
       const independentActionKey = publicationActionKeyV2(independentIdentity);
@@ -177,7 +186,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         .query(`INSERT INTO review_agent_trees_v2
           (id, authority_digest, repository_id, pull_request_number, head_sha, base_sha, preset_id,
             review_config_id, policy_digest, snapshot_digest, state, engine_digest, created_at, updated_at)
-          VALUES (?, ?, ?, 7, ?, ?, 'review-luna', ?, ?, ?, 'ADMITTED', ?, ?, ?)`)
+          VALUES (?, ?, ?, 8, ?, ?, 'review-luna', ?, ?, ?, 'ADMITTED', ?, ?, ?)`)
         .run(
           independentTreeId,
           independentAuthorityDigest,
@@ -226,7 +235,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
             projection_digest, description_snapshot_key, publisher_login, publisher_host, action_key, marker,
             body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state,
             created_at, updated_at)
-          VALUES ('independent-intent', 2, ?, 'review', ?, 7, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?,
+          VALUES ('independent-intent', 2, ?, 'review', ?, 8, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?,
             NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
         .run(
           independentIdentityDigest,
@@ -254,7 +263,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         .query(`INSERT INTO action_reservations
           (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key,
             state, created_at, updated_at)
-          VALUES ('independent-action', 'independent-intent', ?, ?, 7, ?, ?, 'PENDING', ?, ?)`)
+          VALUES ('independent-action', 'independent-intent', ?, ?, 8, ?, ?, 'PENDING', ?, ?)`)
         .run(independentIdentityDigest, repositoryId, headSha, independentActionKey, timestamp, timestamp);
       legacy
         .query(`INSERT INTO review_independent_publication_provenance_v1
@@ -273,6 +282,54 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
           "c".repeat(64),
           "d".repeat(64),
           independentSynthesisDigest,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO review_wrapup_artifacts_v1
+          (artifact_digest, tree_id, phase, attempt, attempt_id, input_set_digest, canonical_json, created_at)
+          VALUES (?, ?, 'NORMALIZE', 1, 'v92-normalize', ?, ?, ?)`)
+        .run(
+          independentSynthesisDigest,
+          independentTreeId,
+          "1".repeat(64),
+          canonicalizeJson({
+            rawEvidenceDigest: "9".repeat(64),
+            receiptLedgerDigest: "a".repeat(64),
+            laneSetDigest: "b".repeat(64),
+            summaryDigest: "c".repeat(64),
+            finalEvidenceDigest: "d".repeat(64),
+          }),
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha,
+          review_config_id, state, requested_at, claim_token, evidence_epoch, request_epoch, lease_expires_at,
+          policy_digest, observed_description_digest, projection_digest, request_authority)
+          VALUES ('v92-independent-owner', ?, 8, ?, ?, ?, 'RUNNING', ?, 'v92-independent-claim', ?, ?, ?, ?, ?, ?, 'manual')`)
+        .run(
+          repositoryId,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          timestamp,
+          independentIdentity.evidenceEpoch,
+          timestamp,
+          new Date(Date.now() + 600_000).toISOString(),
+          independentIdentity.policyDigest,
+          independentIdentity.observedDescriptionDigest,
+          independentIdentity.projectionDigest,
+        );
+      legacy
+        .query(`INSERT INTO review_description_snapshots
+          (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest,
+            projection_digest, projection_json, observed_at)
+          VALUES (?, 8, ?, ?, ?, ?, '{}', ?)`)
+        .run(
+          repositoryId,
+          headSha,
+          baseSha,
+          independentIdentity.observedDescriptionDigest,
+          independentIdentity.projectionDigest,
           timestamp,
         );
       const nativeIdentity: PublicationIntentV2Identity = {
@@ -390,6 +447,49 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
       ).toEqual(intents);
       expect(migrated.sqlite.query("SELECT * FROM legacy_publication_publishers_v2").all()).toEqual([]);
       const repositories = new Repositories(migrated);
+      const releasedCiIdentity: PublicationIntentV2Identity = {
+        channel: "ci_failure",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "5".repeat(64),
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: "historical-description",
+      };
+      const releasedCiBefore = migrated.sqlite
+        .query(`SELECT i.*, a.state AS action_state, a.released_at AS action_released_at
+          FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+          WHERE i.id = 'released-ci'`)
+        .get();
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...releasedCiIdentity,
+          body: `historical released-ci\n${publicationMarkerV2(releasedCiIdentity)}`,
+          publisherUserId: "12345",
+          publisherLogin: "LegacyOwner",
+          publisherHost: "github.com",
+        }),
+      ).toThrow();
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.*, a.state AS action_state, a.released_at AS action_released_at
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = 'released-ci'`)
+          .get(),
+      ).toEqual(releasedCiBefore);
+      expect(() =>
+        migrated.sqlite
+          .query("UPDATE review_publication_intents SET publisher_user_id = '12345' WHERE id = 'released-ci'")
+          .run(),
+      ).toThrow();
+      expect(
+        migrated.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = 'released-ci'").all(),
+      ).toEqual([]);
       const candidates = repositories.listLegacyPublicationPublisherAttestationCandidatesV2();
       expect(candidates.map((row) => row.intentId).sort()).toEqual(["attested", "login", "prepost"]);
       const legacyLogin = candidates.find((candidate) => candidate.intentId === "login");
@@ -436,7 +536,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
       const reusableIdentity: PublicationIntentV2Identity = {
         channel: "review",
         repositoryId,
-        pullRequestNumber: 7,
+        pullRequestNumber: 8,
         headSha,
         baseSha,
         verdict: "APPROVED",
@@ -446,7 +546,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         policyDigest: "6".repeat(64),
         observedDescriptionDigest: "7".repeat(64),
         projectionDigest: "8".repeat(64),
-        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"7".repeat(64)}`,
+        descriptionSnapshotKey: `${repositoryId}:8:${headSha}:${baseSha}:${"7".repeat(64)}`,
       };
       const reusableMarker = publicationMarkerV2(reusableIdentity);
       const reused = repositories.materializePublicationIntentV2({
@@ -497,6 +597,37 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         publisher_host: "github.com",
         reason: "runtime_pre_post_binding",
         evidence: "authenticated_publisher_exact_unfenced_intent",
+      });
+      const independentReservation = repositories.reservePublicationIntentV2(reused.intentId, reused.actionId, {
+        jobId: "v92-independent-owner",
+        jobEpoch: reusableIdentity.evidenceEpoch,
+        jobClaimToken: "v92-independent-claim",
+      });
+      if (!independentReservation) throw new Error("expected migrated independent retry reservation");
+      expect(
+        repositories.fencePublicationV2({
+          intentId: reused.intentId,
+          actionId: reused.actionId,
+          identityDigest: reused.identityDigest,
+          actionKey: publicationActionKeyV2(reusableIdentity),
+          bodyDigest: publicationBodyDigestV2(`legacy independent synthesis\n${reusableMarker}`),
+          publisherUserId: "12345",
+          publisherHost: "github.com",
+          claimToken: independentReservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.body, i.publisher_user_id, a.state, a.publication_target
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = 'independent-intent'`)
+          .get(),
+      ).toEqual({
+        body: `legacy independent synthesis\n${reusableMarker}`,
+        publisher_user_id: "12345",
+        state: "POST_FENCED",
+        publication_target: "formal_review",
       });
       const nativeIdentity: PublicationIntentV2Identity = {
         channel: "review",

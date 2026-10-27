@@ -3054,7 +3054,7 @@ WHEN NOT EXISTS (
     AND r.provider = 'github' AND r.github_host = NEW.publisher_host
     AND ((i.state IN ('PENDING','DEFERRED','ACTIVE') AND a.state IN ('PENDING','DEFERRED','RESERVED')
         AND i.released_at IS NULL AND a.released_at IS NULL)
-      OR (i.state = 'RELEASED' AND a.state = 'RELEASED'
+      OR (i.state = 'RELEASED' AND i.channel = 'review' AND a.state = 'RELEASED'
         AND i.released_at IS NOT NULL AND a.released_at IS NOT NULL))
     AND a.publication_target IS NULL AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL
     AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
@@ -3094,7 +3094,7 @@ WHEN NEW.publisher_user_id IS NOT OLD.publisher_user_id AND NOT COALESCE((
       AND a.pull_request_number = OLD.pull_request_number AND a.head_sha = OLD.head_sha
       AND ((OLD.state IN ('PENDING','DEFERRED','ACTIVE') AND OLD.released_at IS NULL
           AND NEW.released_at IS NULL AND a.state IN ('PENDING','DEFERRED','RESERVED') AND a.released_at IS NULL)
-        OR (OLD.state = 'RELEASED' AND OLD.released_at IS NOT NULL AND NEW.released_at IS OLD.released_at
+        OR (OLD.state = 'RELEASED' AND OLD.channel = 'review' AND OLD.released_at IS NOT NULL AND NEW.released_at IS OLD.released_at
           AND a.state = 'RELEASED' AND a.released_at IS NOT NULL))
       AND a.publication_target IS NULL
       AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL

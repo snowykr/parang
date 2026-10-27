@@ -2458,6 +2458,7 @@ export class Repositories extends RepositoryWork {
         )
         .get(identityDigest);
       const intentId = existing?.id ?? randomUUID();
+      let sealedReleasedPublisher = false;
       if (
         existing &&
         (existing.request_epoch !== (input.requestEpoch ?? null) ||
@@ -2555,7 +2556,8 @@ export class Repositories extends RepositoryWork {
           (row?.state === "RELEASED" &&
             row?.action_state === "RELEASED" &&
             row?.released_at !== null &&
-            row?.action_released_at !== null);
+            row?.action_released_at !== null &&
+            (input.sourceTreeId !== undefined || input.nativeAuthority !== undefined));
         if (
           !row ||
           !publisherIdentityMatches ||
@@ -2617,6 +2619,7 @@ export class Repositories extends RepositoryWork {
           this.database.sqlite
             .query(`UPDATE review_publication_intents SET publisher_user_id = ? WHERE id = ?`)
             .run(input.publisherUserId, intentId);
+          sealedReleasedPublisher = row.state === "RELEASED";
         }
       }
       if (!existing)
@@ -2757,6 +2760,15 @@ export class Repositories extends RepositoryWork {
           .run(timestamp, intentId);
         if (rearmedAction.changes !== 1 || rearmedIntent.changes !== 1)
           throw new Error("unfenced publication action rearm CAS failed");
+      }
+      if (sealedReleasedPublisher) {
+        const rearmed = this.database.sqlite
+          .query<{ state: string; action_state: string }, [string]>(`SELECT i.state, a.state AS action_state
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = ?`)
+          .get(intentId);
+        if (rearmed?.state !== "PENDING" || rearmed.action_state !== "PENDING")
+          throw new PublicationIdentityConflictError();
       }
       if (input.sourceAuthority !== undefined) {
         this.insertReviewPublicationSourceProvenanceV1({
