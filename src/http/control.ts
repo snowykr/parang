@@ -1,13 +1,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   ControlError,
-  controlOperations,
-  controlPath,
   type ControlErrorCode,
   type ControlService,
+  controlOperations,
+  controlPath,
 } from "../control/protocol.js";
 
 const defaultMaxBodyBytes = 64 * 1024;
+const minimumControlTokenLength = 32;
 const bearerPrefix = /^Bearer ([^\s]+)$/i;
 const operationSet: ReadonlySet<string> = new Set(controlOperations);
 
@@ -101,7 +102,20 @@ async function readBoundedBody(request: Request, maximum: number): Promise<Uint8
 
 function diagnose(options: ControlHandlerOptions, error: unknown): void {
   try {
-    options.diagnose?.("control-service", error);
+    const message =
+      error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected control failure";
+    const redact = (value: string): string =>
+      value
+        .split(options.token)
+        .join("[redacted]")
+        .replace(/\b(Bearer|Basic)\s+[^\s,;]+/gi, "$1 [redacted]")
+        .replace(
+          /\b([a-z0-9_.-]*(?:token|secret|password|api[_-]?key)[a-z0-9_.-]*)(["']?\s*[:=]\s*)(?:"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|[^\s"'&,;}]+)/gi,
+          "$1$2[redacted]",
+        );
+    const safeError = new Error(redact(message));
+    if (error instanceof Error) safeError.name = redact(error.name);
+    options.diagnose?.("control-service", safeError);
   } catch {
     // Diagnostics must not alter the control response.
   }
@@ -116,6 +130,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function validateControlToken(token: string): void {
   if (token.length === 0) throw new TypeError("Control API token must not be empty");
   if (!/^[\x21-\x7e]+$/.test(token)) throw new TypeError("Control API token must be a valid bearer token");
+  if (token.length < minimumControlTokenLength) {
+    throw new TypeError(`Control API token must be at least ${minimumControlTokenLength} printable ASCII characters`);
+  }
 }
 
 /** Creates the authenticated, machine-only control API handler. */

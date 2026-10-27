@@ -1,16 +1,1212 @@
-import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli/commands.js";
+import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
+import { canonicalizeJson } from "../src/contracts/canonical.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { migrations } from "../src/storage/schema.js";
+import { Repositories } from "../src/storage/repositories.js";
+import {
+  type AcceptedReviewTreePublicationAuthorityV1,
+  type PublicationIntentV2Identity,
+  publicationActionKeyV2,
+  publicationBodyDigestV2,
+  publicationIdentityDigestV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
+import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 
 const repositoryId = "v37-repo";
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const timestamp = "2026-08-21T00:00:00.000Z";
+
+test("v92 preserves every v91 publisher shape and fence without backfilling account IDs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v92-publisher-migration-"));
+  const path = join(root, "parang.sqlite");
+  const tables = [
+    "action_reservations",
+    "review_agent_trees_v2",
+    "review_independent_trees_v1",
+    "review_tree_publication_intents_v2",
+    "review_independent_publication_provenance_v1",
+    "review_wrapup_artifacts_v1",
+    "review_engine_bindings_v1",
+    "review_description_snapshots",
+    "review_jobs",
+    "review_runs",
+    "legacy_publication_publishers_v1",
+    "publication_pre_post_publishers_v1",
+  ];
+  let before: unknown[][] = [];
+  let intents: Record<string, unknown>[] = [];
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((candidate) => candidate.version <= 91)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch,
+        github_host, created_at, updated_at) VALUES (?, 'github', 'acme/v92', 'acme', 'v92', 'main', 'github.com', ?, ?)`)
+        .run(repositoryId, timestamp, timestamp);
+      legacy
+        .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha,
+        review_config_id, state, requested_at, claim_token, evidence_epoch)
+        VALUES ('v92-owner', ?, 7, ?, ?, ?, 'RUNNING', ?, 'v92-claim', ?)`)
+        .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp, "f".repeat(64));
+      legacy
+        .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at, evidence_epoch)
+        VALUES ('v92-claim', 'v92-owner', 1, 'RUNNING', ?, ?)`)
+        .run(timestamp, "f".repeat(64));
+      for (const [index, shape] of [
+        "login",
+        "attested",
+        "prepost",
+        "unfenced",
+        "released-ci",
+        "released-ci-null",
+      ].entries()) {
+        const identity: PublicationIntentV2Identity = {
+          channel: "ci_failure",
+          repositoryId,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          verdict: "APPROVED",
+          evidenceEpoch: String(index + 1).repeat(64),
+          reviewConfigId,
+          policyDigest: "d".repeat(64),
+          observedDescriptionDigest: "e".repeat(64),
+          projectionDigest: "f".repeat(64),
+          descriptionSnapshotKey: "historical-description",
+        };
+        const digest = publicationIdentityDigestV2(identity);
+        const key = publicationActionKeyV2(identity);
+        const marker = publicationMarkerV2(identity);
+        const body = `historical ${shape}\n${marker}`;
+        const bodyDigest = publicationBodyDigestV2(body);
+        legacy
+          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel,
+          repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, review_config_id,
+          policy_digest, observed_description_digest, projection_digest, description_snapshot_key, action_key,
+          marker, body, body_digest, publisher_login, publisher_host, state, created_at, updated_at)
+          VALUES (?, 2, ?, 'ci_failure', ?, 7, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`)
+          .run(
+            shape,
+            digest,
+            repositoryId,
+            headSha,
+            baseSha,
+            identity.evidenceEpoch,
+            reviewConfigId,
+            identity.policyDigest,
+            identity.observedDescriptionDigest,
+            identity.projectionDigest,
+            identity.descriptionSnapshotKey,
+            key,
+            marker,
+            body,
+            bodyDigest,
+            shape === "login" || shape === "released-ci" ? "LegacyOwner" : null,
+            shape === "login" || shape === "released-ci" ? "github.com" : null,
+            timestamp,
+            timestamp,
+          );
+        legacy
+          .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest, repository_id,
+          pull_request_number, head_sha, action_key, state, owner_job_id, owner_job_epoch, owner_claim_token,
+          created_at, updated_at) VALUES (?, ?, ?, ?, 7, ?, ?, 'RESERVED', 'v92-owner', ?, 'v92-claim', ?, ?)`)
+          .run(shape, shape, digest, repositoryId, headSha, key, "f".repeat(64), timestamp, timestamp);
+        if (shape === "prepost")
+          legacy
+            .query(`INSERT INTO publication_pre_post_publishers_v1
+          (receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest, marker,
+            publisher_login, publisher_host, reason, evidence, created_at)
+          VALUES ('prepost-v1', ?, ?, ?, ?, ?, ?, ?, 'publisher', 'github.com',
+            'runtime_pre_post_binding', 'authenticated_publisher_exact_unfenced_intent', ?)`)
+            .run(shape, shape, repositoryId, digest, key, bodyDigest, marker, timestamp);
+        if (shape !== "unfenced" && shape !== "released-ci" && shape !== "released-ci-null")
+          legacy
+            .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+          publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
+            .run(timestamp, shape);
+        if (shape === "attested")
+          legacy
+            .query(`INSERT INTO legacy_publication_publishers_v1
+          (request_receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+            marker, publication_target, publication_protocol, publisher_login, publisher_host, operator,
+            reason, evidence_reference, created_at) VALUES ('legacy-v1', ?, ?, ?, ?, ?, ?, ?,
+            'formal_review', 'github_review_v1', 'publisher', 'github.com', 'operator', 'retained', 'audit://v1', ?)`)
+            .run(shape, shape, repositoryId, digest, key, bodyDigest, marker, timestamp);
+        if (shape === "released-ci" || shape === "released-ci-null") {
+          legacy
+            .query("UPDATE action_reservations SET state = 'RELEASED', released_at = ? WHERE id = ?")
+            .run(timestamp, shape);
+          legacy
+            .query("UPDATE review_publication_intents SET state = 'RELEASED', released_at = ? WHERE id = ?")
+            .run(timestamp, shape);
+        }
+      }
+      for (let index = 0; index < 205; index++) {
+        const id = `000-page-${String(index).padStart(3, "0")}`;
+        const identity: PublicationIntentV2Identity = {
+          channel: "ci_failure",
+          repositoryId,
+          pullRequestNumber: 7,
+          headSha,
+          baseSha,
+          verdict: "APPROVED",
+          evidenceEpoch: (index + 1000).toString(16).padStart(64, "0"),
+          reviewConfigId,
+          policyDigest: "d".repeat(64),
+          observedDescriptionDigest: "e".repeat(64),
+          projectionDigest: "f".repeat(64),
+          descriptionSnapshotKey: "historical-description",
+        };
+        const digest = publicationIdentityDigestV2(identity);
+        const key = publicationActionKeyV2(identity);
+        const marker = publicationMarkerV2(identity);
+        const body = `pagination ${id}\n${marker}`;
+        legacy
+          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel,
+          repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, review_config_id,
+          policy_digest, observed_description_digest, projection_digest, description_snapshot_key, action_key,
+          marker, body, body_digest, publisher_login, publisher_host, state, created_at, updated_at)
+          VALUES (?, 2, ?, 'ci_failure', ?, 7, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`)
+          .run(
+            id,
+            digest,
+            repositoryId,
+            headSha,
+            baseSha,
+            identity.evidenceEpoch,
+            reviewConfigId,
+            identity.policyDigest,
+            identity.observedDescriptionDigest,
+            identity.projectionDigest,
+            identity.descriptionSnapshotKey,
+            key,
+            marker,
+            body,
+            publicationBodyDigestV2(body),
+            index === 0 ? "publisher" : null,
+            index === 0 ? "github.com" : null,
+            timestamp,
+            timestamp,
+          );
+        legacy
+          .query(`INSERT INTO action_reservations (id, publication_intent_id, identity_digest,
+          repository_id, pull_request_number, head_sha, action_key, state, owner_job_id, owner_job_epoch,
+          owner_claim_token, created_at, updated_at) VALUES (?, ?, ?, ?, 7, ?, ?, 'RESERVED',
+          'v92-owner', ?, 'v92-claim', ?, ?)`)
+          .run(id, id, digest, repositoryId, headSha, key, "f".repeat(64), timestamp, timestamp);
+        legacy
+          .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+          publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
+          .run(timestamp, id);
+      }
+      const independentTreeId = "v92-independent-tree";
+      const independentBindingId = "v92-independent-binding";
+      const independentAuthorityDigest = "1".repeat(64);
+      const independentSourceSnapshot = "2".repeat(64);
+      const independentSynthesisDigest = "3".repeat(64);
+      const independentEngineDigest = "4".repeat(64);
+      const independentIdentity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 8,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "5".repeat(64),
+        requestEpoch: timestamp,
+        reviewConfigId,
+        policyDigest: "6".repeat(64),
+        observedDescriptionDigest: "7".repeat(64),
+        projectionDigest: "8".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:8:${headSha}:${baseSha}:${"7".repeat(64)}`,
+      };
+      const independentIdentityDigest = publicationIdentityDigestV2(independentIdentity);
+      const independentActionKey = publicationActionKeyV2(independentIdentity);
+      const independentMarker = publicationMarkerV2(independentIdentity);
+      const independentBody = `legacy independent synthesis\n${independentMarker}`;
+      const independentBodyDigest = publicationBodyDigestV2(independentBody);
+      const descriptionIdentityJson = canonicalizeJson({
+        observedDescriptionDigest: independentIdentity.observedDescriptionDigest,
+        projectionDigest: independentIdentity.projectionDigest,
+        descriptionSnapshotKey: independentIdentity.descriptionSnapshotKey,
+      });
+      legacy
+        .query("INSERT INTO review_engine_bindings_v1 (digest, binding_json, created_at) VALUES (?, '{}', ?)")
+        .run(independentEngineDigest, timestamp);
+      legacy
+        .query(`INSERT INTO review_agent_trees_v2
+          (id, authority_digest, repository_id, pull_request_number, head_sha, base_sha, preset_id,
+            review_config_id, policy_digest, snapshot_digest, state, engine_digest, created_at, updated_at)
+          VALUES (?, ?, ?, 8, ?, ?, 'review-luna', ?, ?, ?, 'ADMITTED', ?, ?, ?)`)
+        .run(
+          independentTreeId,
+          independentAuthorityDigest,
+          repositoryId,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          independentIdentity.policyDigest,
+          independentSourceSnapshot,
+          independentEngineDigest,
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(
+          "INSERT INTO review_independent_trees_v1 (tree_id, state, created_at, updated_at) VALUES (?, 'PUBLICATION_READY', ?, ?)",
+        )
+        .run(independentTreeId, timestamp, timestamp);
+      legacy
+        .query(`INSERT INTO review_tree_publication_intents_v2
+          (id, tree_id, authority_digest, snapshot_digest, accepted_synthesis_digest, evidence_epoch,
+            request_epoch, ci_fingerprint, description_identity_json, action_key, state, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING', ?, ?)`)
+        .run(
+          independentBindingId,
+          independentTreeId,
+          independentAuthorityDigest,
+          independentSourceSnapshot,
+          independentSynthesisDigest,
+          independentIdentity.evidenceEpoch,
+          timestamp,
+          descriptionIdentityJson,
+          independentActionKey,
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`UPDATE review_agent_trees_v2
+          SET state = 'FINALIZING', master_session_id = 'v92-session', state_path = '/v92/state',
+            accepted_synthesis_digest = ?, publication_intent_id = ?, updated_at = ? WHERE id = ?`)
+        .run(independentSynthesisDigest, independentBindingId, timestamp, independentTreeId);
+      legacy
+        .query(`INSERT INTO review_publication_intents
+          (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
+            verdict, evidence_epoch, request_epoch, review_config_id, policy_digest, observed_description_digest,
+            projection_digest, description_snapshot_key, publisher_login, publisher_host, action_key, marker,
+            body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state,
+            created_at, updated_at)
+          VALUES ('independent-intent', 2, ?, 'review', ?, 8, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?,
+            NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
+        .run(
+          independentIdentityDigest,
+          repositoryId,
+          headSha,
+          baseSha,
+          independentIdentity.evidenceEpoch,
+          timestamp,
+          reviewConfigId,
+          independentIdentity.policyDigest,
+          independentIdentity.observedDescriptionDigest,
+          independentIdentity.projectionDigest,
+          independentIdentity.descriptionSnapshotKey,
+          independentActionKey,
+          independentMarker,
+          independentBody,
+          independentBodyDigest,
+          independentTreeId,
+          independentSourceSnapshot,
+          independentSynthesisDigest,
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO action_reservations
+          (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key,
+            state, created_at, updated_at)
+          VALUES ('independent-action', 'independent-intent', ?, ?, 8, ?, ?, 'PENDING', ?, ?)`)
+        .run(independentIdentityDigest, repositoryId, headSha, independentActionKey, timestamp, timestamp);
+      legacy
+        .query(`INSERT INTO review_independent_publication_provenance_v1
+          (publication_intent_id, publication_identity_digest, source_tree_id, source_snapshot_digest,
+            engine_binding_digest, raw_evidence_digest, receipt_ledger_digest, validated_findings_digest,
+            accepted_adjudication_digest, final_evidence_digest, accepted_synthesis_digest, provenance_json, created_at)
+          VALUES ('independent-intent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`)
+        .run(
+          independentIdentityDigest,
+          independentTreeId,
+          independentSourceSnapshot,
+          independentEngineDigest,
+          "9".repeat(64),
+          "a".repeat(64),
+          "b".repeat(64),
+          "c".repeat(64),
+          "d".repeat(64),
+          independentSynthesisDigest,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO review_wrapup_artifacts_v1
+          (artifact_digest, tree_id, phase, attempt, attempt_id, input_set_digest, canonical_json, created_at)
+          VALUES (?, ?, 'NORMALIZE', 1, 'v92-normalize', ?, ?, ?)`)
+        .run(
+          independentSynthesisDigest,
+          independentTreeId,
+          "1".repeat(64),
+          canonicalizeJson({
+            rawEvidenceDigest: "9".repeat(64),
+            receiptLedgerDigest: "a".repeat(64),
+            laneSetDigest: "b".repeat(64),
+            summaryDigest: "c".repeat(64),
+            finalEvidenceDigest: "d".repeat(64),
+          }),
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha,
+          review_config_id, state, requested_at, claim_token, evidence_epoch, request_epoch, lease_expires_at,
+          policy_digest, observed_description_digest, projection_digest, request_authority)
+          VALUES ('v92-independent-owner', ?, 8, ?, ?, ?, 'RUNNING', ?, 'v92-independent-claim', ?, ?, ?, ?, ?, ?, 'manual')`)
+        .run(
+          repositoryId,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          timestamp,
+          independentIdentity.evidenceEpoch,
+          timestamp,
+          new Date(Date.now() + 600_000).toISOString(),
+          independentIdentity.policyDigest,
+          independentIdentity.observedDescriptionDigest,
+          independentIdentity.projectionDigest,
+        );
+      legacy
+        .query(`INSERT INTO review_description_snapshots
+          (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest,
+            projection_digest, projection_json, observed_at)
+          VALUES (?, 8, ?, ?, ?, ?, '{}', ?)`)
+        .run(
+          repositoryId,
+          headSha,
+          baseSha,
+          independentIdentity.observedDescriptionDigest,
+          independentIdentity.projectionDigest,
+          timestamp,
+        );
+      const nativeIdentity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "f".repeat(64),
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"e".repeat(64)}`,
+      };
+      const nativeActionKey = publicationActionKeyV2(nativeIdentity);
+      const nativeMarker = publicationMarkerV2(nativeIdentity);
+      const nativeBody = `legacy released native synthesis\n${nativeMarker}`;
+      const nativeBodyDigest = publicationBodyDigestV2(nativeBody);
+      const nativeSourceSnapshot = "2".repeat(64);
+      const nativeAcceptedSynthesis = "3".repeat(64);
+      const nativeLeaseExpiresAt = new Date(Date.now() + 600_000).toISOString();
+      legacy
+        .query(`UPDATE review_jobs SET lease_expires_at = ?, policy_digest = ?, observed_description_digest = ?,
+          projection_digest = ?, request_authority = 'manual' WHERE id = 'v92-owner'`)
+        .run(
+          nativeLeaseExpiresAt,
+          nativeIdentity.policyDigest,
+          nativeIdentity.observedDescriptionDigest,
+          nativeIdentity.projectionDigest,
+        );
+      legacy
+        .query(`INSERT INTO review_description_snapshots
+          (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest,
+            projection_digest, projection_json, observed_at)
+          VALUES (?, 7, ?, ?, ?, ?, '{}', ?)`)
+        .run(
+          repositoryId,
+          headSha,
+          baseSha,
+          nativeIdentity.observedDescriptionDigest,
+          nativeIdentity.projectionDigest,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO review_publication_intents
+          (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
+            verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest,
+            observed_description_digest, projection_digest, description_snapshot_key, publisher_login,
+            publisher_host, action_key, marker, body, body_digest, source_snapshot_digest,
+            accepted_synthesis_digest, state, released_at, created_at, updated_at)
+          VALUES ('native-released-intent', 2, ?, 'review', ?, 7, ?, ?, 'APPROVED', ?, NULL, NULL, ?, ?, ?, ?, ?,
+            NULL, NULL, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?)`)
+        .run(
+          publicationIdentityDigestV2(nativeIdentity),
+          repositoryId,
+          headSha,
+          baseSha,
+          nativeIdentity.evidenceEpoch,
+          reviewConfigId,
+          nativeIdentity.policyDigest,
+          nativeIdentity.observedDescriptionDigest,
+          nativeIdentity.projectionDigest,
+          nativeIdentity.descriptionSnapshotKey,
+          nativeActionKey,
+          nativeMarker,
+          nativeBody,
+          nativeBodyDigest,
+          nativeSourceSnapshot,
+          nativeAcceptedSynthesis,
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO action_reservations
+          (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key,
+            state, created_at, updated_at)
+          VALUES ('native-released-action', 'native-released-intent', ?, ?, 7, ?, ?, 'PENDING', ?, ?) `)
+        .run(publicationIdentityDigestV2(nativeIdentity), repositoryId, headSha, nativeActionKey, timestamp, timestamp);
+      legacy
+        .query(`UPDATE action_reservations
+          SET owner_job_id = 'v92-owner', owner_job_epoch = ?, owner_claim_token = 'v92-claim'
+          WHERE id = 'native-released-action'`)
+        .run(nativeIdentity.evidenceEpoch);
+      const fencedIdentity: PublicationIntentV2Identity = { ...nativeIdentity, verdict: "CHANGES_REQUESTED" };
+      const fencedBody = `legacy fenced native synthesis\n${publicationMarkerV2(fencedIdentity)}`;
+      legacy
+        .query(`INSERT INTO review_publication_intents
+        (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
+          verdict, evidence_epoch, review_config_id, policy_digest, observed_description_digest, projection_digest,
+          description_snapshot_key, action_key, marker, body, body_digest, source_snapshot_digest,
+          accepted_synthesis_digest, state, created_at, updated_at)
+        VALUES ('native-fenced-intent', 2, ?, 'review', ?, 7, ?, ?, 'CHANGES_REQUESTED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
+        .run(
+          publicationIdentityDigestV2(fencedIdentity),
+          repositoryId,
+          headSha,
+          baseSha,
+          fencedIdentity.evidenceEpoch,
+          reviewConfigId,
+          fencedIdentity.policyDigest,
+          fencedIdentity.observedDescriptionDigest,
+          fencedIdentity.projectionDigest,
+          fencedIdentity.descriptionSnapshotKey,
+          publicationActionKeyV2(fencedIdentity),
+          publicationMarkerV2(fencedIdentity),
+          fencedBody,
+          publicationBodyDigestV2(fencedBody),
+          nativeSourceSnapshot,
+          nativeAcceptedSynthesis,
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO action_reservations
+        (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key, state, created_at, updated_at)
+        VALUES ('native-fenced-action', 'native-fenced-intent', ?, ?, 7, ?, ?, 'PENDING', ?, ?)`)
+        .run(
+          publicationIdentityDigestV2(fencedIdentity),
+          repositoryId,
+          headSha,
+          publicationActionKeyV2(fencedIdentity),
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`UPDATE action_reservations SET owner_job_id = 'v92-owner', owner_job_epoch = ?, owner_claim_token = 'v92-claim'
+        WHERE id = 'native-fenced-action'`)
+        .run(fencedIdentity.evidenceEpoch);
+      legacy.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = 'native-fenced-action'").run();
+      legacy
+        .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review',
+        publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = 'native-fenced-action'`)
+        .run(timestamp);
+      legacy
+        .query(
+          "UPDATE review_publication_intents SET state = 'RELEASED', released_at = ? WHERE id = 'native-fenced-intent'",
+        )
+        .run(timestamp);
+      legacy
+        .query(
+          "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = 'native-released-action'",
+        )
+        .run(timestamp, timestamp);
+      legacy
+        .query(
+          "UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = 'native-released-intent'",
+        )
+        .run(timestamp, timestamp);
+      before = tables.map((table) => legacy.query(`SELECT * FROM ${table} ORDER BY rowid`).all());
+      intents = legacy.query<Record<string, unknown>, []>("SELECT * FROM review_publication_intents ORDER BY id").all();
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(tables.map((table) => migrated.sqlite.query(`SELECT * FROM ${table} ORDER BY rowid`).all())).toEqual(
+        before,
+      );
+      const after = migrated.sqlite
+        .query<Record<string, unknown>, []>("SELECT * FROM review_publication_intents ORDER BY id")
+        .all();
+      expect(
+        after.map(({ publisher_user_id, ...row }) => {
+          expect(publisher_user_id).toBeNull();
+          return row;
+        }),
+      ).toEqual(intents);
+      expect(migrated.sqlite.query("SELECT * FROM legacy_publication_publishers_v2").all()).toEqual([]);
+      const repositories = new Repositories(migrated);
+      const releasedCiIdentity: PublicationIntentV2Identity = {
+        channel: "ci_failure",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "5".repeat(64),
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: "historical-description",
+      };
+      const releasedCiBefore = migrated.sqlite
+        .query(`SELECT i.*, a.state AS action_state, a.released_at AS action_released_at
+          FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+          WHERE i.id = 'released-ci'`)
+        .get();
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...releasedCiIdentity,
+          body: `historical released-ci\n${publicationMarkerV2(releasedCiIdentity)}`,
+          publisherUserId: "12345",
+          publisherLogin: "LegacyOwner",
+          publisherHost: "github.com",
+        }),
+      ).toThrow();
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.*, a.state AS action_state, a.released_at AS action_released_at
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = 'released-ci'`)
+          .get(),
+      ).toEqual(releasedCiBefore);
+      expect(() =>
+        migrated.sqlite
+          .query("UPDATE review_publication_intents SET publisher_user_id = '12345' WHERE id = 'released-ci'")
+          .run(),
+      ).toThrow();
+      expect(
+        migrated.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = 'released-ci'").all(),
+      ).toEqual([]);
+      const releasedNullIdentity = { ...releasedCiIdentity, evidenceEpoch: "6".repeat(64) };
+      const releasedNullBefore = migrated.sqlite
+        .query(`SELECT i.*, a.state AS action_state, a.released_at AS action_released_at
+        FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+        WHERE i.id = 'released-ci-null'`)
+        .get();
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...releasedNullIdentity,
+          body: `historical released-ci-null\n${publicationMarkerV2(releasedNullIdentity)}`,
+          publisherUserId: "12345",
+          publisherLogin: "FreshOwner",
+          publisherHost: "github.com",
+        }),
+      ).toThrow();
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.*, a.state AS action_state, a.released_at AS action_released_at
+        FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+        WHERE i.id = 'released-ci-null'`)
+          .get(),
+      ).toEqual(releasedNullBefore);
+      expect(
+        migrated.sqlite
+          .query("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = 'released-ci-null'")
+          .all(),
+      ).toEqual([]);
+      const candidates = repositories.listLegacyPublicationPublisherAttestationCandidatesV2(100, "000-page-204");
+      expect(candidates.map((row) => row.intentId).sort()).toEqual(["attested", "login", "prepost"]);
+      const legacyLogin = candidates.find((candidate) => candidate.intentId === "login");
+      if (!legacyLogin || !legacyLogin.publisherLogin || !legacyLogin.postFencedAt)
+        throw new Error("expected mixed-case legacy publisher candidate");
+      expect(legacyLogin.publisherLogin).toBe("LegacyOwner");
+      const publisherUserId = "900719925474099312345";
+      const attestation = repositories.attestLegacyPublicationPublisherV2({
+        intentId: legacyLogin.intentId,
+        actionId: legacyLogin.actionId,
+        identityDigest: legacyLogin.identityDigest,
+        actionKey: legacyLogin.actionKey,
+        bodyDigest: legacyLogin.bodyDigest,
+        publicationTarget: legacyLogin.publicationTarget,
+        publicationProtocol: legacyLogin.publicationProtocol,
+        marker: legacyLogin.marker,
+        postFencedAt: legacyLogin.postFencedAt,
+        publisherUserId,
+        publisherLogin: legacyLogin.publisherLogin,
+        publisherHost: legacyLogin.repositoryHost,
+        operator: "operator",
+        reason: "Verified historical account identity",
+        evidenceReference: "audit://v92/mixed-case-publisher",
+        requestReceiptId: "v2-mixed-case-publisher",
+      });
+      expect(attestation.publisherLogin).toBe("LegacyOwner");
+      expect(
+        migrated.sqlite.query("SELECT publisher_user_id FROM review_publication_intents WHERE id = 'login'").get(),
+      ).toEqual({ publisher_user_id: null });
+      expect(
+        repositories.markPublicationPostAmbiguousV2(legacyLogin.intentId, legacyLogin.actionId, "formal_review"),
+      ).toBeTrue();
+      migrated.sqlite
+        .query("UPDATE action_reservations SET updated_at = ? WHERE id = ?")
+        .run("2000-01-01T00:00:00.000Z", legacyLogin.actionId);
+      expect(
+        repositories.claimPublicationReconciliationWork(20).find((work) => work.intentId === "login"),
+      ).toMatchObject({
+        publisherUserId,
+        publisherLogin: "LegacyOwner",
+        publisherHost: "github.com",
+        publisherAttestationReceiptId: "v2-mixed-case-publisher",
+      });
+      const reusableIdentity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 8,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "5".repeat(64),
+        requestEpoch: timestamp,
+        reviewConfigId,
+        policyDigest: "6".repeat(64),
+        observedDescriptionDigest: "7".repeat(64),
+        projectionDigest: "8".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:8:${headSha}:${baseSha}:${"7".repeat(64)}`,
+      };
+      const reusableMarker = publicationMarkerV2(reusableIdentity);
+      const reused = repositories.materializePublicationIntentV2({
+        ...reusableIdentity,
+        body: `new attempt body\n${reusableMarker}`,
+        publisherUserId: "12345",
+        publisherLogin: "FreshOwner",
+        publisherHost: "github.com",
+        sourceTreeId: "v92-independent-tree",
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+        sourceAuthority: {
+          schemaVersion: 1,
+          treeId: "v92-independent-tree",
+          engineBindingDigest: "4".repeat(64),
+          rawEvidenceDigest: "9".repeat(64),
+          receiptLedgerDigest: "a".repeat(64),
+          validatedFindingsDigest: "b".repeat(64),
+          acceptedAdjudicationDigest: "c".repeat(64),
+          finalEvidenceDigest: "d".repeat(64),
+          acceptedSynthesisDigest: "3".repeat(64),
+          verdict: "APPROVED",
+          finalFindings: [],
+          limitations: [],
+          coverage: { A1: "covered", A2: "covered", A3: "covered", A4: "covered", A5: "covered" },
+        } satisfies AcceptedReviewTreePublicationAuthorityV1,
+      });
+      expect(reused).toMatchObject({
+        intentId: "independent-intent",
+        actionId: "independent-action",
+        body: `legacy independent synthesis\n${reusableMarker}`,
+      });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT publisher_user_id, publisher_login, publisher_host FROM review_publication_intents WHERE id = 'independent-intent'",
+          )
+          .get(),
+      ).toEqual({ publisher_user_id: "12345", publisher_login: null, publisher_host: null });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT publisher_login, publisher_host, reason, evidence FROM publication_pre_post_publishers_v1 WHERE intent_id = 'independent-intent'",
+          )
+          .get(),
+      ).toEqual({
+        publisher_login: "freshowner",
+        publisher_host: "github.com",
+        reason: "runtime_pre_post_binding",
+        evidence: "authenticated_publisher_exact_unfenced_intent",
+      });
+      const independentReservation = repositories.reservePublicationIntentV2(reused.intentId, reused.actionId, {
+        jobId: "v92-independent-owner",
+        jobEpoch: reusableIdentity.evidenceEpoch,
+        jobClaimToken: "v92-independent-claim",
+      });
+      if (!independentReservation) throw new Error("expected migrated independent retry reservation");
+      expect(
+        repositories.fencePublicationV2({
+          intentId: reused.intentId,
+          actionId: reused.actionId,
+          identityDigest: reused.identityDigest,
+          actionKey: publicationActionKeyV2(reusableIdentity),
+          bodyDigest: publicationBodyDigestV2(`legacy independent synthesis\n${reusableMarker}`),
+          publisherUserId: "12345",
+          publisherHost: "github.com",
+          claimToken: independentReservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.body, i.publisher_user_id, a.state, a.publication_target
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = 'independent-intent'`)
+          .get(),
+      ).toEqual({
+        body: `legacy independent synthesis\n${reusableMarker}`,
+        publisher_user_id: "12345",
+        state: "POST_FENCED",
+        publication_target: "formal_review",
+      });
+      const nativeIdentity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "f".repeat(64),
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"e".repeat(64)}`,
+      };
+      const nativePublisher = { jobId: "v92-owner", jobClaimToken: "v92-claim" };
+      const nativeActionKey = publicationActionKeyV2(nativeIdentity);
+      const nativeMarker = publicationMarkerV2(nativeIdentity);
+      const nativeBody = `legacy released native synthesis\n${nativeMarker}`;
+      const nativeBodyDigest = publicationBodyDigestV2(nativeBody);
+      expect(repositories.readSealedNativePublicationV2({ ...nativeIdentity, ...nativePublisher })).toMatchObject({
+        verdict: "APPROVED",
+        body: nativeBody,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+      });
+      const nativeAuthority = {
+        ...nativePublisher,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+        bodyDigest: nativeBodyDigest,
+      };
+      const snapshotNative = (id: string) => ({
+        intent: migrated.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(id),
+        action: migrated.sqlite.query("SELECT * FROM action_reservations WHERE publication_intent_id = ?").get(id),
+        receipts: migrated.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1 WHERE intent_id = ?").all(id),
+      });
+      const retryNative = (authority: typeof nativeAuthority) =>
+        repositories.materializePublicationIntentV2({
+          ...nativeIdentity,
+          body: nativeBody,
+          publisherUserId: "67890",
+          publisherLogin: "LegacyOwner",
+          publisherHost: "github.com",
+          sourceSnapshotDigest: authority.sourceSnapshotDigest,
+          acceptedSynthesisDigest: authority.acceptedSynthesisDigest,
+          nativeAuthority: authority,
+        });
+      expect(() =>
+        migrated.transaction(() => {
+          migrated.sqlite
+            .query("UPDATE review_jobs SET claim_token = 'successor-without-run' WHERE id = 'v92-owner'")
+            .run();
+          const beforeTransfer = snapshotNative("native-released-intent");
+          expect(() => retryNative({ ...nativeAuthority, jobClaimToken: "successor-without-run" })).toThrow(
+            "native publication requires exact durable owner",
+          );
+          expect(snapshotNative("native-released-intent")).toEqual(beforeTransfer);
+          expect(beforeTransfer.receipts).toEqual([]);
+          throw new Error("restore transfer fixture");
+        }),
+      ).toThrow("restore transfer fixture");
+
+      expect(() =>
+        migrated.transaction(() => {
+          migrated.sqlite
+            .query(
+              "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL WHERE id = 'native-released-intent'",
+            )
+            .run();
+          const beforeMismatch = snapshotNative("native-released-intent");
+          expect(() => retryNative(nativeAuthority)).toThrow();
+          expect(snapshotNative("native-released-intent")).toEqual(beforeMismatch);
+          expect(beforeMismatch.receipts).toEqual([]);
+          throw new Error("restore mismatch fixture");
+        }),
+      ).toThrow("restore mismatch fixture");
+
+      const fencedIdentity: PublicationIntentV2Identity = { ...nativeIdentity, verdict: "CHANGES_REQUESTED" };
+      const fencedBody = `legacy fenced native synthesis\n${publicationMarkerV2(fencedIdentity)}`;
+      const beforeFence = snapshotNative("native-fenced-intent");
+      expect(() =>
+        repositories.materializePublicationIntentV2({
+          ...fencedIdentity,
+          body: fencedBody,
+          publisherUserId: "67890",
+          publisherLogin: "LegacyOwner",
+          publisherHost: "github.com",
+          sourceSnapshotDigest: nativeAuthority.sourceSnapshotDigest,
+          acceptedSynthesisDigest: nativeAuthority.acceptedSynthesisDigest,
+          nativeAuthority: { ...nativeAuthority, bodyDigest: publicationBodyDigestV2(fencedBody) },
+        }),
+      ).toThrow();
+      expect(snapshotNative("native-fenced-intent")).toEqual(beforeFence);
+      expect(beforeFence.receipts).toEqual([]);
+      const nativeReused = repositories.materializePublicationIntentV2({
+        ...nativeIdentity,
+        body: nativeBody,
+        publisherUserId: "67890",
+        publisherLogin: "LegacyOwner",
+        publisherHost: "github.com",
+        sourceSnapshotDigest: nativeAuthority.sourceSnapshotDigest,
+        acceptedSynthesisDigest: nativeAuthority.acceptedSynthesisDigest,
+        nativeAuthority,
+      });
+      expect(nativeReused).toMatchObject({
+        intentId: "native-released-intent",
+        actionId: "native-released-action",
+      });
+      expect(repositories.readSealedNativePublicationV2({ ...nativeIdentity, ...nativePublisher })).toMatchObject({
+        verdict: "APPROVED",
+        body: nativeBody,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+      });
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.publisher_user_id, i.publisher_login, i.publisher_host, i.state, i.released_at,
+            a.state AS action_state, a.publication_target, a.publication_protocol, a.post_fenced_at, a.released_at AS action_released_at
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = 'native-released-intent'`)
+          .get(),
+      ).toEqual({
+        publisher_user_id: "67890",
+        publisher_login: null,
+        publisher_host: null,
+        state: "PENDING",
+        released_at: null,
+        action_state: "PENDING",
+        publication_target: null,
+        publication_protocol: null,
+        post_fenced_at: null,
+        action_released_at: null,
+      });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT publisher_login, publisher_host, reason, evidence FROM publication_pre_post_publishers_v1 WHERE intent_id = 'native-released-intent'",
+          )
+          .get(),
+      ).toEqual({
+        publisher_login: "legacyowner",
+        publisher_host: "github.com",
+        reason: "runtime_pre_post_binding",
+        evidence: "authenticated_publisher_exact_unfenced_intent",
+      });
+      const nativeReservation = repositories.reservePublicationIntentV2(nativeReused.intentId, nativeReused.actionId, {
+        jobId: nativePublisher.jobId,
+        jobEpoch: nativeIdentity.evidenceEpoch,
+        jobClaimToken: nativePublisher.jobClaimToken,
+      });
+      if (!nativeReservation) throw new Error("expected migrated native retry reservation");
+      expect(
+        repositories.fencePublicationV2({
+          intentId: nativeReused.intentId,
+          actionId: nativeReused.actionId,
+          identityDigest: nativeReused.identityDigest,
+          actionKey: nativeActionKey,
+          bodyDigest: nativeBodyDigest,
+          publisherUserId: "67890",
+          publisherHost: "github.com",
+          claimToken: nativeReservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      const first = repositories.listLegacyPublicationPublisherAttestationCandidatesV2()[0]!;
+      repositories.attestLegacyPublicationPublisherV2({
+        intentId: first.intentId,
+        actionId: first.actionId,
+        identityDigest: first.identityDigest,
+        actionKey: first.actionKey,
+        bodyDigest: first.bodyDigest,
+        publicationTarget: first.publicationTarget,
+        publicationProtocol: first.publicationProtocol,
+        marker: first.marker,
+        postFencedAt: first.postFencedAt,
+        publisherUserId: "12345",
+        publisherLogin: "publisher",
+        publisherHost: "github.com",
+        operator: "operator",
+        reason: "verified",
+        evidenceReference: "audit://pagination",
+        requestReceiptId: "pagination-receipt",
+      });
+      const api = createRepositoryHostBindingCliApi({ providers: {}, repositories: [] } as never, repositories);
+      const invoke = async (args: string[]) => {
+        const stdout: string[] = [];
+        const stderr: string[] = [];
+        const code = await runCli(args, {
+          repositories: api,
+          io: {
+            writeStdout: (value) => stdout.push(value),
+            writeStderr: (value) => stderr.push(value),
+          },
+        });
+        return { code, stdout, stderr };
+      };
+      const firstPage = await invoke(["repo", "recovery-list"]);
+      expect(firstPage.code).toBe(0);
+      const page1 = JSON.parse(firstPage.stdout[0]!);
+      expect(page1.candidates).toHaveLength(100);
+      expect(page1.candidates[0].publisherAttestationReceiptId).toBe("pagination-receipt");
+      expect(page1.candidates[1].publisherLogin).toBeNull();
+      expect(page1.nextCursor).toBeTruthy();
+      const anchor = page1.candidates[99].actionId;
+      migrated.sqlite
+        .query("UPDATE action_reservations SET state = 'CONFIRMED', confirmed_at = ? WHERE id = ?")
+        .run(timestamp, anchor);
+      const seen = page1.candidates.map((candidate: { actionId: string }) => candidate.actionId);
+      let cursor = page1.nextCursor as string | null;
+      while (cursor !== null) {
+        const response = await invoke(["repo", "recovery-list", "--cursor", cursor]);
+        expect(response.code).toBe(0);
+        const page = JSON.parse(response.stdout[0]!);
+        expect(page.candidates.length).toBeLessThanOrEqual(100);
+        seen.push(...page.candidates.map((candidate: { actionId: string }) => candidate.actionId));
+        cursor = page.nextCursor;
+      }
+      expect(new Set(seen).size).toBe(seen.length);
+      for (let index = 0; index < 205; index++) expect(seen).toContain(`000-page-${String(index).padStart(3, "0")}`);
+      for (const args of [
+        ["--cursor", ""],
+        ["--cursor", "!"],
+        ["--cursor", "v1.a"],
+        ["--cursor", "v1.YQ=="],
+        ["--cursor", "v1.YQ", "--cursor", "v1.Yg"],
+        ["--unknown", "x"],
+      ]) {
+        const response = await invoke(["repo", "recovery-list", ...args]);
+        expect(response.code).toBe(2);
+        expect(JSON.parse(response.stderr[0]!).error.code).toBe("USAGE");
+      }
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v85 preserves OPEN and DRAINED receipts while adding exact NOT_STARTED proof", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v85-execution-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((candidate) => candidate.version < 85)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, created_at, updated_at) VALUES (?, 'github', 'acme/v85', 'acme', 'v85', 'main', ?, ?)",
+        )
+        .run(repositoryId, timestamp, timestamp);
+      legacy
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('old-job', ?, 7, ?, ?, ?, 'FAILED', ?)",
+        )
+        .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp);
+      legacy
+        .query(
+          "INSERT INTO controller_worktree_custody_v1 (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, state, created_at, updated_at, marker_digest, claim_token, execution_protocol) VALUES ('/workspaces', 'checkout', 'old-job', ?, 7, ?, ?, 'MATERIALIZED', ?, ?, ?, 'old-claim', 1)",
+        )
+        .run(repositoryId, headSha, baseSha, timestamp, timestamp, "d".repeat(64));
+      legacy.exec(
+        "INSERT INTO controller_worktree_executions_v1 VALUES ('open', '/workspaces', 'checkout', 'old-claim', 'OPEN'), ('drained', '/workspaces', 'checkout', 'old-claim', 'DRAINED'); COMMIT",
+      );
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const custody = new Repositories(migrated).controllerWorktrees;
+      expect(
+        migrated.sqlite.query("SELECT id, state FROM controller_worktree_executions_v1 ORDER BY id").all(),
+      ).toEqual([
+        { id: "drained", state: "DRAINED" },
+        { id: "open", state: "OPEN" },
+      ]);
+      expect(custody.hasExecutionDrainProof("/workspaces", "checkout")).toBe(false);
+      expect(
+        custody.recordExecutionNotStarted(
+          { workspaceRoot: "/workspaces", checkoutName: "checkout", claimToken: "wrong" },
+          "open",
+        ),
+      ).toBe(false);
+      expect(
+        custody.recordExecutionNotStarted(
+          { workspaceRoot: "/workspaces", checkoutName: "checkout", claimToken: "old-claim" },
+          "open",
+        ),
+      ).toBe(true);
+      expect(custody.hasExecutionDrainProof("/workspaces", "checkout")).toBe(true);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v84 preserves old checkout custody without inventing execution drain proof", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v84-execution-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    try {
+      legacy.exec("BEGIN IMMEDIATE");
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+      for (const migration of migrations.filter((candidate) => candidate.version < 84)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, created_at, updated_at) VALUES (?, 'github', 'acme/v84', 'acme', 'v84', 'main', ?, ?)",
+        )
+        .run(repositoryId, timestamp, timestamp);
+      legacy
+        .query(
+          "INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, requested_at) VALUES ('old-job', ?, 7, ?, ?, ?, 'FAILED', ?)",
+        )
+        .run(repositoryId, headSha, baseSha, reviewConfigId, timestamp);
+      for (const state of ["MATERIALIZED", "REAPING"] as const) {
+        legacy
+          .query(
+            "INSERT INTO controller_worktree_custody_v1 (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha, state, quarantine_name, created_at, updated_at, marker_digest, claim_token) VALUES ('/workspaces', ?, 'old-job', ?, 7, ?, ?, ?, ?, ?, ?, ?, 'old-claim')",
+          )
+          .run(
+            `old-${state}`,
+            repositoryId,
+            headSha,
+            baseSha,
+            state,
+            state === "REAPING" ? ".reaping-old" : null,
+            timestamp,
+            timestamp,
+            "d".repeat(64),
+          );
+      }
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const custody = new Repositories(migrated).controllerWorktrees;
+      expect(custody.hasExecutionDrainProof("/workspaces", "old-MATERIALIZED")).toBe(false);
+      expect(custody.claimTerminalCleanup("/workspaces", "old-MATERIALIZED")).toBeUndefined();
+      expect(custody.claimReapingCleanup("/workspaces", "old-REAPING")).toBeUndefined();
+      expect(custody.listReapingCleanup("/workspaces")).toEqual([]);
+      expect(
+        migrated.sqlite
+          .query("SELECT state, execution_protocol FROM controller_worktree_custody_v1 ORDER BY state")
+          .all(),
+      ).toEqual([
+        { state: "MATERIALIZED", execution_protocol: 0 },
+        { state: "REAPING", execution_protocol: 0 },
+      ]);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v83 preserves legacy CI evidence without attributing the current repository policy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-v83-ci-policy-migration-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const legacy = new Database(path, { create: true, strict: true });
+    let snapshotBefore: unknown;
+    try {
+      legacy.exec("BEGIN IMMEDIATE");
+      legacy.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version < 83)) {
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = ON");
+        legacy.exec(migration.sql);
+        if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table = OFF");
+        legacy
+          .query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          .run(migration.version, timestamp);
+      }
+      legacy
+        .query(
+          "INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, require_passed_ci, review_config_id, policy_digest, created_at, updated_at) VALUES (?, 'github', 'acme/v83', 'acme', 'v83', 'main', 1, 1, ?, ?, ?, ?)",
+        )
+        .run(repositoryId, reviewConfigId, "f".repeat(64), timestamp, timestamp);
+      legacy
+        .query(
+          "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, running, authorization_fingerprint) VALUES ('legacy-ci', ?, 7, ?, 'PASSED', ?, 0, ?)",
+        )
+        .run(repositoryId, headSha, timestamp, "d".repeat(64));
+      snapshotBefore = legacy.query("SELECT * FROM ci_snapshots WHERE id = 'legacy-ci'").get();
+      legacy.exec("COMMIT");
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT * FROM ci_snapshots WHERE id = 'legacy-ci'").get()).toEqual({
+        ...(snapshotBefore as Record<string, unknown>),
+        review_config_id: null,
+        policy_digest: null,
+      });
+      const repositories = new Repositories(migrated);
+      repositories.upsertReviewRequest({ repositoryId, pullRequestNumber: 7, headSha, source: "poll" });
+      expect(repositories.dashboardStatus().cards).toMatchObject([
+        { kind: "REQUESTED_AWAITING_CI", ciRunning: false, headSha },
+      ]);
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("v37 reconciles duplicate live jobs with linked controller state before indexing PR liveness", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-v37-live-migration-"));
@@ -219,7 +1415,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: 82,
+          version: SCHEMA_VERSION,
         });
         migrated.sqlite
           .query(

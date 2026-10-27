@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
 
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { publishReview, type PublicationDependencies } from "../src/workers/publication.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
-import { Repositories } from "../src/storage/repositories.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
-import { runOneReview } from "../src/workers/scheduler.js";
+import { Repositories } from "../src/storage/repositories.js";
 import { makeDescriptionSnapshotKey } from "../src/storage/repository-types.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
+import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -80,7 +80,7 @@ test("an incomplete v2 identity fails closed before GitHub mutation", async () =
     appendAudit: () => repositoryCalls.push("audit"),
   } as unknown as Repositories;
   const gateway: GhGateway = {
-    verifyUser: async () => ({ login: "owner" }),
+    verifyUser: async () => ({ id: "123", login: "owner" }),
     getPullRequest: async () => {
       throw new Error("must not read PR");
     },
@@ -118,7 +118,7 @@ test("publication rejects a missing v2 target verifier before any currentness re
     markActionAmbiguous: () => calls.push("ambiguous"),
   } as unknown as Repositories;
   const gateway: GhGateway = {
-    verifyUser: async () => ({ login: "owner" }),
+    verifyUser: async () => ({ id: "123", login: "owner" }),
     getPullRequest: async () => {
       throw new Error("must not read PR");
     },
@@ -156,11 +156,11 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
       defaultBranch: "main",
     });
 
-    expect(processCiObservation(repositories, sealedObservation(repositories, "PENDING"))).toBeNull();
+    expect(processCiObservation(repositories, sealedObservation(repositories, "PENDING")).job).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
-    const scheduled = processCiObservation(repositories, sealedObservation(repositories, "PASSED"));
+    const scheduled = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job;
     expect(scheduled).toMatchObject({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, state: "QUEUED" });
-    expect(processCiObservation(repositories, sealedObservation(repositories, "PASSED"))?.id).toBe(scheduled?.id);
+    expect(processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job?.id).toBe(scheduled?.id);
   } finally {
     database.close();
   }
@@ -177,7 +177,7 @@ test("an unposted owner-confirmation verdict fails its durable job for explicit 
       name: "widget",
       defaultBranch: "main",
     });
-    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
 
     expect(
       await runOneReview(repositories, async () => ({
@@ -207,7 +207,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
       name: "widget",
       defaultBranch: "main",
     });
-    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     const failureMessage = `transient review failure\n${"x".repeat(2_000)}`;
     const fail = async () => {
       throw new Error(failureMessage);
@@ -231,7 +231,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
         .get()?.count,
     ).toBe(0);
     expect(await runOneReview(repositories, fail)).toBeFalse();
-    expect(processCiObservation(repositories, sealedObservation(repositories, "PASSED"))?.state).toBe("FAILED");
+    expect(processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job?.state).toBe("FAILED");
     expect(
       database.sqlite
         .query<{ count: number }, []>(
@@ -262,7 +262,7 @@ test("a submitted GJC review completes the job without inventing a verdict", asy
       defaultBranch: "main",
       requirePassedCi: false,
     });
-    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     const completion = {
       kind: "review_submitted",
       code: "gjc_formal_review_submitted",
@@ -294,7 +294,7 @@ test("a submitted GJC review completes the job without inventing a verdict", asy
       const next = processCiObservation(repositories, {
         ...sealedObservation(repositories, status),
         ciFingerprint: "f".repeat(64),
-      });
+      }).job;
       expect(next?.state).toBe("COMPLETED");
       expect(repositories.claimNextReviewJob()).toBeNull();
     }
@@ -315,7 +315,7 @@ test("aborted review generation becomes terminally cancelled without retry", asy
       name: "widget",
       defaultBranch: "main",
     });
-    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     await expect(
       runOneReview(repositories, async () => {
         throw new DOMException("cancelled", "AbortError");
@@ -344,7 +344,7 @@ test("only an exact-head formal review can settle queued work", () => {
       defaultBranch: "main",
       requirePassedCi: false,
     });
-    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED"))!;
+    const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
     for (const review of [
       { headSha: "f".repeat(40), reviewState: "APPROVED" as const },
       { headSha, reviewState: "COMMENTED" as const },
@@ -382,7 +382,7 @@ test("CI observations retain the exact-head source artifact before scheduling", 
       defaultBranch: "main",
     });
     const sourceUrl = "https://ci.example.test/runs/42";
-    processCiObservation(repositories, sealedObservation(repositories, "PASSED", sourceUrl));
+    processCiObservation(repositories, sealedObservation(repositories, "PASSED", sourceUrl)).job;
 
     expect(
       database.sqlite

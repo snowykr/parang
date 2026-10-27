@@ -6,6 +6,38 @@ export function parseJson(output: string): unknown {
   }
 }
 
+/**
+ * REST account IDs must come from their exact integer token, never a rounded number.
+ * History reads may retain invalid accounts as unknown actors, never as usable identities.
+ */
+export function parseGitHubUserJson(output: string, invalidAccount: "reject" | "unknown" = "reject"): unknown {
+  return JSON.parse(
+    output,
+    function (
+      this: Record<string, unknown>,
+      key: string,
+      value: unknown,
+      context?: { readonly source?: string },
+    ): unknown {
+      if (key === "id" && Object.hasOwn(this, "login")) {
+        if (typeof value !== "number" || !context?.source || !/^[1-9][0-9]*$/.test(context.source)) {
+          if (invalidAccount === "unknown") return undefined;
+          throw new TypeError("GitHub account ID must be a positive decimal integer source token");
+        }
+        return context.source;
+      }
+      if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "login")) {
+        const account = value as Record<string, unknown>;
+        if (typeof account.id !== "string" || !/^[1-9][0-9]*$/.test(account.id)) {
+          if (invalidAccount === "unknown") return null;
+          throw new TypeError("GitHub account ID is missing or malformed");
+        }
+      }
+      return value;
+    },
+  ) as unknown;
+}
+
 export function object(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("gh returned an unexpected JSON shape");
@@ -24,7 +56,8 @@ export function boolean(value: unknown, field: string): boolean {
 }
 
 export function number(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`gh JSON field ${field} must be an integer`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value))
+    throw new Error(`gh JSON field ${field} must be an integer`);
   return value;
 }
 

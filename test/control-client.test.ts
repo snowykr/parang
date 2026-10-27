@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import type { RequestListener } from "node:http";
 import { createServer } from "node:https";
-import { testTls, testCertificatePath } from "./fixtures/tls.js";
-import { ControlError } from "../src/control/protocol.js";
 import { createControlClient } from "../src/cli/control-client.js";
+import { ControlError } from "../src/control/protocol.js";
+import { testCertificatePath, testTls } from "./fixtures/tls.js";
 
 const endpoint = "https://control.example.com";
 const token = "test-bearer-token";

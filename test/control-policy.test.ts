@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { ControlError } from "../src/control/protocol.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { githubRepositoryId } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import { ControlError } from "../src/control/protocol.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -82,12 +83,13 @@ test("repository onboarding reads canonical GitHub metadata and applies parseRep
   try {
     const repositories = new Repositories(database);
     const api = apiFor(repositories);
+    expect(githubRepositoryId("acme/widget")).toBe(githubRepositoryId("Acme/Widget"));
     const result = await api.addFromSlug!("acme/widget");
 
     expect(result).toMatchObject({
       outcome: "added",
       repository: {
-        id: "acme/widget",
+        id: githubRepositoryId("Acme/Widget"),
         provider: "github",
         externalId: "Acme/Widget",
         owner: "Acme",
@@ -250,7 +252,7 @@ test("policy updates reject unknown and malformed fields without changing durabl
   }
 });
 
-test("seeding preserves durable repository mutations and reconciles identity with provider settings", () => {
+test("seeding preserves durable repository mutations and rejects provider host rebinding", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -264,7 +266,7 @@ test("seeding preserves durable repository mutations and reconciles identity wit
       commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup" as const,
     };
-    repositories.upsertRepository({ ...mutated, reviewConfigId: "stale" });
+    repositories.upsertRepository({ ...mutated, githubHost: "github.com", reviewConfigId: "stale" });
 
     seedRepositoryPolicies(config, repositories);
     const first = repositories.listRepositories()[0]!;
@@ -281,17 +283,53 @@ test("seeding preserves durable repository mutations and reconciles identity wit
       ...config,
       providers: { github: { apiUrl: "https://github.enterprise.example" } },
     };
-    seedRepositoryPolicies(providerConfig, repositories);
-    const restarted = repositories.listRepositories()[0]!;
-    expect(restarted).toMatchObject({
-      useWebhook: true,
-      requirePassedCi: false,
-      requiredCiChecks: ["Durable CI"],
-      commentOnSelfReview: false,
-      ciSource: "graphql_status_check_rollup",
+    expect(() => seedRepositoryPolicies(providerConfig, repositories)).toThrow(
+      /durably bound to GitHub host github\.com/,
+    );
+    expect(repositories.listRepositories()[0]).toMatchObject({
+      githubHost: "github.com",
+      reviewConfigId: first.reviewConfigId,
     });
-    expect(restarted.reviewConfigId).toBe(policyReviewConfigId(restarted, providerConfig.providers));
-    expect(restarted.reviewConfigId).not.toBe(first.reviewConfigId);
+  } finally {
+    database.close();
+  }
+});
+
+test("seeding refuses an unbound durable-only repository on a non-default host", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(baseRepository);
+    expect(() =>
+      seedRepositoryPolicies(
+        { providers: { github: { apiUrl: "https://github.enterprise.example" } }, repositories: [] },
+        repositories,
+      ),
+    ).toThrow(/has no durable GitHub host identity/);
+  } finally {
+    database.close();
+  }
+});
+
+test("seeding does not overwrite durable enabled state when the TOML bootstrap default changes", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const initiallyEnabled: ParangConfig = { providers: {}, repositories: [baseRepository] };
+    repositories.upsertRepository({
+      ...baseRepository,
+      githubHost: "github.com",
+      reviewConfigId: policyReviewConfigId(baseRepository),
+    });
+
+    seedRepositoryPolicies(
+      { ...initiallyEnabled, repositories: [{ ...baseRepository, enabled: false }] },
+      repositories,
+    );
+
+    const persisted = repositories.listRepositories()[0]!;
+    expect(persisted.enabled).toBe(true);
+    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted));
   } finally {
     database.close();
   }
@@ -311,6 +349,7 @@ test("seeding revokes stale work without replaying sealed authority and permits 
     };
     repositories.upsertRepository({
       ...durableRepository,
+      githubHost: "github.com",
       reviewConfigId: "stale-cli-generation",
     });
     const headSha = "a".repeat(40);
@@ -327,7 +366,7 @@ test("seeding revokes stale work without replaying sealed authority and permits 
     );
     if (staleJob === null) throw new Error("expected a queued CLI-only repository review");
     const changedConfig: ParangConfig = {
-      providers: { github: { apiUrl: "https://github.enterprise.example" } },
+      providers: {},
       repositories: [],
     };
 
@@ -668,7 +707,7 @@ test("policy A B A cancels queued jobs without replay and fresh authenticated re
     const repositories = new Repositories(database);
     const initial = { ...baseRepository, requirePassedCi: false, commentOnSelfReview: true };
     const identityA = policyReviewConfigId(initial);
-    repositories.upsertRepository({ ...initial, reviewConfigId: identityA });
+    repositories.upsertRepository({ ...initial, reviewConfigId: identityA, githubHost: "github.com" });
     const api = apiFor(repositories, reviewGateway());
     expect(await api.requestReview!("https://github.com/acme/widget/pull/7")).toMatchObject({ review: "accepted" });
     const jobs = () =>

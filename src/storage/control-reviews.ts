@@ -1,6 +1,6 @@
 import type { ControlReviewJob, ControlReviewReader } from "../control/protocol.js";
-import type { JobState } from "./repository-types.js";
 import type { ParangDatabase } from "./database.js";
+import type { JobState } from "./repository-types.js";
 
 interface ControlReviewRow {
   readonly id: string;
@@ -118,6 +118,10 @@ const safeCompletionCodes = new Set([
   "superseded_live_job",
 ]);
 
+export function isSafeControlCompletionCode(value: string): boolean {
+  return safeCompletionCodes.has(value);
+}
+
 function mapRow(row: ControlReviewRow): ControlReviewJob {
   let cancellation: ControlReviewJob["cancellation"] = null;
   if (row.publication_fenced === 0) {
@@ -143,7 +147,10 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     id: row.id,
     repositoryId: row.repository_id,
     pullRequestNumber: row.pull_request_number,
-    pullRequestUrl: `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
+    pullRequestUrl:
+      row.github_host === null
+        ? null
+        : `https://${row.github_host}/${row.owner}/${row.name}/pull/${row.pull_request_number}`,
     headSha: row.head_sha,
     baseSha: row.base_sha,
     state: row.state,
@@ -151,7 +158,7 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
     requestedAt: row.requested_at,
     ...(row.started_at === null ? {} : { startedAt: row.started_at }),
     ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
-    ...(row.completion_code === null || !safeCompletionCodes.has(row.completion_code)
+    ...(row.completion_code === null || !isSafeControlCompletionCode(row.completion_code)
       ? {}
       : { completionCode: row.completion_code }),
     ...(row.retry_not_before === null ? {} : { retryNotBefore: row.retry_not_before }),
@@ -190,7 +197,7 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
       return database.sqlite
         .query<{ id: string; owner: string; name: string }, [string, string, string]>(`
         SELECT id, owner, name FROM repositories
-        WHERE COALESCE(github_host, 'github.com') = ? COLLATE NOCASE
+        WHERE github_host = ?
           AND owner = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
         ORDER BY id LIMIT 1
       `)

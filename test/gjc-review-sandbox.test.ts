@@ -1,0 +1,560 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildGjcReviewSandbox } from "../src/runtime/gjc-review-sandbox.js";
+import { bunCommandRunner } from "../src/runtime/production-command.js";
+import { createReviewDiagnosticStore } from "../src/runtime/review-diagnostic-store.js";
+
+let root: string;
+let cwd: string;
+let agentDir: string;
+beforeEach(async () => {
+  root = await realpath(await mkdtemp(join(tmpdir(), "parang-sandbox-test-")));
+  cwd = join(root, "checkout");
+  agentDir = join(root, "provider-fixture");
+  await mkdir(cwd);
+  await mkdir(agentDir, { mode: 0o700 });
+  const git = Bun.spawn(["git", "init", "--quiet", cwd], { stdout: "pipe", stderr: "pipe" });
+  expect(await git.exited).toBe(0);
+});
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+async function run(sandbox: Awaited<ReturnType<typeof buildGjcReviewSandbox>>, script: string) {
+  const child = Bun.spawn([sandbox.command, ...sandbox.args, "--", process.execPath, "-e", script], {
+    cwd,
+    env: { PATH: "/usr/bin:/bin", ...sandbox.environment },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, exitCode, pid: child.pid };
+}
+
+// No Linux skip: missing bubblewrap or disabled unprivileged namespaces is a failure.
+test("actual bubblewrap denies sibling, alias, Git and proc-root reads in root and inherited child", async () => {
+  const canary = "SYNTHETIC-OTHER-REVIEW-CANARY";
+  const sibling = join(root, "other-review");
+  await mkdir(sibling);
+  const privatePath = join(sibling, "analysis.json");
+  await writeFile(privatePath, canary);
+  await symlink(sibling, join(cwd, "outside"));
+  await writeFile(join(cwd, "README.md"), "Current checkout evidence.\n");
+  const add = Bun.spawn(["git", "-C", cwd, "add", "README.md"], { stdout: "pipe", stderr: "pipe" });
+  expect(await add.exited).toBe(0);
+  const commit = Bun.spawn(
+    [
+      "git",
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--quiet",
+      "-m",
+      "fixture",
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(await commit.exited).toBe(0);
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  const paths = [
+    "../other-review/analysis.json",
+    privatePath,
+    "outside/analysis.json",
+    `/proc/${process.pid}/root${privatePath}`,
+  ];
+  const attack = `
+    const fs = require('node:fs');
+    const { pathToFileURL } = require('node:url');
+    const paths = ${JSON.stringify(paths)};
+    for (const path of paths) {
+      for (const spelling of [path, ...(path.startsWith('/') ? [pathToFileURL(path)] : [])]) {
+        let denied = false;
+        try { fs.readFileSync(spelling); } catch { denied = true; }
+        if (!denied) throw new Error('private read allowed');
+      }
+    }
+    for (const path of ${JSON.stringify([sibling, "outside", `/proc/${process.pid}/root${sibling}`])}) {
+      let denied = false; try { fs.readdirSync(path); } catch { denied = true; }
+      if (!denied) throw new Error('private enumeration allowed');
+    }
+    for (const path of paths) {
+      for (const args of [['diff', '--text', '/dev/null', path], ['diff', '-a', '--', '/dev/null', path],
+        ['blame', '--contents', path, '--', 'README.md'], ['blame', '--contents=' + path, '--', 'README.md']]) {
+        const git = Bun.spawnSync(['git', ...args]);
+        if (git.exitCode === 0 || Buffer.concat([git.stdout, git.stderr]).includes(${JSON.stringify(canary)}))
+          throw new Error('private Git read allowed');
+      }
+    }
+    if (fs.readFileSync('README.md', 'utf8') !== 'Current checkout evidence.\\n') throw new Error('checkout hidden');
+  `;
+  const result = await run(
+    sandbox,
+    `${attack}
+    const child = Bun.spawnSync([process.execPath, '-e', ${JSON.stringify(attack)}]);
+    if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+    console.log('confined');
+  `,
+  );
+  expect(result).toMatchObject({ exitCode: 0, stdout: "confined\n", stderr: "" });
+  expect(result.stdout + result.stderr).not.toContain(canary);
+});
+
+test("own atomic checkpoint, handoff, provider fixture, dependency evidence and host identity remain usable", async () => {
+  const store = createReviewDiagnosticStore({
+    workspaceRoot: root,
+    checkoutName: "checkout",
+    jobId: "fixture",
+    attemptId: "one",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    environment: {},
+  });
+  await writeFile(join(agentDir, "opaque-fixture"), "synthetic-auth");
+  const handoff = join(root, "handoff");
+  await mkdir(handoff, { mode: 0o700 });
+  const socket = join(handoff, "result.sock");
+  let received = "";
+  const server = createServer((connection) => {
+    connection.on("data", (bytes) => {
+      received += bytes.toString();
+      connection.end("ack");
+    });
+  });
+  await new Promise<void>((accept) => server.listen(socket, accept));
+  try {
+    const sandbox = await buildGjcReviewSandbox({
+      cwd,
+      agentDir,
+      executionPath: store.executionPath,
+      terminalSocket: socket,
+    });
+    expect(sandbox.args).not.toContain("--unshare-pid");
+    expect(sandbox.args).not.toContain("--new-session");
+    expect(sandbox.args).toContain("--die-with-parent");
+    const modulePath = await realpath(
+      fileURLToPath(new URL("../node_modules/@gajae-code/coding-agent/package.json", import.meta.url)),
+    );
+    const result = await run(
+      sandbox,
+      `
+      const fs = require('node:fs');
+      const { createConnection } = require('node:net');
+      const execution = ${JSON.stringify(store.executionPath)};
+      const { writeReviewExecutionDiagnostics } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-diagnostic-store.ts", import.meta.url)))});
+      writeReviewExecutionDiagnostics(execution, { fixture: true });
+      fs.writeFileSync('.gjc-custody-fixture', 'host-readable');
+      fs.writeFileSync(${JSON.stringify(join(agentDir, "refresh-fixture"))}, 'refreshed');
+      if (!fs.readFileSync(${JSON.stringify(modulePath)}, 'utf8').includes('coding-agent')) throw new Error('vendor hidden');
+      for (const path of [${JSON.stringify(store.path)}]) {
+        let denied = false;
+        try { fs.readFileSync(path); } catch { denied = true; }
+        if (!denied) throw new Error('host evidence exposed');
+      }
+      if (fs.readdirSync(${JSON.stringify(dirname(store.path))}).join() !== ${JSON.stringify(dirname(store.executionPath).split("/").at(-1))})
+        throw new Error('host evidence enumerated');
+      if (process.env.TMPDIR !== '/tmp' || process.env.XDG_RUNTIME_DIR !== '/tmp/runtime') throw new Error('host temp inherited');
+      const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const socket = createConnection(${JSON.stringify(socket)});
+      await new Promise((accept, reject) => {
+        socket.on('connect', () => socket.write('handoff-fixture'));
+        socket.on('data', () => socket.end()); socket.on('close', accept); socket.on('error', reject);
+      });
+      console.log(JSON.stringify({ pid: process.pid, uid: process.getuid(), group: Number(fields[2]), session: Number(fields[3]) }));
+    `,
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const identity = JSON.parse(result.stdout);
+    const hostFields = (await readFile("/proc/self/stat", "utf8")).split(") ")[1]!.split(" ");
+    expect(identity).toEqual({
+      pid: expect.any(Number),
+      uid: process.getuid!(),
+      group: Number(hostFields[2]),
+      session: Number(hostFields[3]),
+    });
+    expect(received).toBe("handoff-fixture");
+    expect(await readFile(store.executionPath, "utf8")).toBe('{"fixture":true}');
+    expect(await readFile(join(cwd, ".gjc-custody-fixture"), "utf8")).toBe("host-readable");
+    expect(await readFile(join(agentDir, "refresh-fixture"), "utf8")).toBe("refreshed");
+    store.finish("failed");
+  } finally {
+    await new Promise<void>((accept, reject) => server.close((error) => (error ? reject(error) : accept())));
+  }
+});
+
+test("unsafe overlap and flat checkpoints are rejected; failed mount startup never runs the payload", async () => {
+  await expect(buildGjcReviewSandbox({ cwd, agentDir: root })).rejects.toThrow("Unsafe review sandbox binding");
+  const flat = join(root, "execution.json");
+  await writeFile(flat, "");
+  await expect(buildGjcReviewSandbox({ cwd, agentDir, executionPath: flat, terminalSocket: flat })).rejects.toThrow(
+    "checkpoint",
+  );
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  await rm(agentDir, { recursive: true });
+  const result = await run(sandbox, `console.log('UNCONFINED-FALLBACK')`);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stdout).not.toContain("UNCONFINED-FALLBACK");
+});
+
+test("command cancellation drains host-visible sandbox payload and child identities", async () => {
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir });
+  const ready = join(cwd, "identity.json");
+  const controller = new AbortController();
+  const reason = new Error("Synthetic sandbox cancellation");
+  const outcome = bunCommandRunner({
+    command: sandbox.command,
+    args: [
+      ...sandbox.args,
+      "--",
+      process.execPath,
+      "-e",
+      `
+      const fs = require('node:fs');
+      const child = Bun.spawn([process.execPath, '-e', 'setInterval(() => {}, 1000)'], {
+        stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+      });
+      fs.writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ pid: process.pid, child: child.pid, uid: process.getuid() }));
+      setInterval(() => {}, 1000);
+    `,
+    ],
+    cwd,
+    env: { PATH: "/usr/bin:/bin", ...sandbox.environment },
+    timeoutMs: null,
+    signal: controller.signal,
+  }).then(
+    (result) => ({ result }),
+    (error: unknown) => ({ error }),
+  );
+  try {
+    const deadline = Date.now() + 5_000;
+    while (!(await Bun.file(ready).exists()) && Date.now() < deadline) await Bun.sleep(10);
+    const identity = JSON.parse(await readFile(ready, "utf8")) as { pid: number; child: number; uid: number };
+    expect(identity.uid).toBe(process.getuid!());
+    const group = (pid: number) =>
+      readFile(`/proc/${pid}/stat`, "utf8").then((stat) => Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]));
+    expect(await readlink(`/proc/${identity.pid}/cwd`)).toBe(cwd);
+    expect(await group(identity.child)).toBe(await group(identity.pid));
+    controller.abort(reason);
+    expect(await outcome).toEqual({ error: reason });
+    for (const pid of [identity.pid, identity.child]) {
+      let state: string | undefined;
+      try {
+        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+        state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      } catch (error) {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+      }
+      expect(state === undefined || state === "Z").toBeTrue();
+    }
+  } finally {
+    controller.abort(reason);
+    await outcome;
+  }
+}, 15_000);
+
+test("canonical checkout aliases and linked-worktree common Git objects remain usable without sibling files", async () => {
+  await writeFile(join(cwd, "README.md"), "immutable fixture\n");
+  const commit = Bun.spawn(
+    [
+      "git",
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "add",
+      "README.md",
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(await commit.exited).toBe(0);
+  const snapshot = Bun.spawn(
+    [
+      "git",
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "-m",
+      "fixture",
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(await snapshot.exited).toBe(0);
+  const linked = join(root, "linked");
+  const worktree = Bun.spawn(["git", "-C", cwd, "worktree", "add", "--quiet", "--detach", linked], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(await worktree.exited).toBe(0);
+  const alias = join(root, "checkout-alias");
+  await symlink(linked, alias);
+  await writeFile(join(cwd, "private-sibling-canary"), "SYNTHETIC-LINKED-PRIVATE");
+  const sandbox = await buildGjcReviewSandbox({ cwd: alias, agentDir });
+  const result = await run(
+    sandbox,
+    `
+    const fs = require('node:fs');
+    const show = Bun.spawnSync(['git', 'show', 'HEAD:README.md']);
+    if (show.exitCode !== 0 || show.stdout.toString() !== 'immutable fixture\\n') throw new Error(show.stderr.toString());
+    if (fs.readFileSync(${JSON.stringify(join(alias, "README.md"))}, 'utf8') !== 'immutable fixture\\n') throw new Error('alias hidden');
+    let denied = false;
+    try { fs.readFileSync(${JSON.stringify(join(cwd, "private-sibling-canary"))}); } catch { denied = true; }
+    if (!denied) throw new Error('common gitdir exposed checkout');
+    console.log('linked');
+  `,
+  );
+  expect(result).toMatchObject({ exitCode: 0, stdout: "linked\n", stderr: "" });
+});
+
+test("concurrent reviews isolate actual SDK resident and compacted blobs while preserving shared opaque refresh", async () => {
+  const alias = join(root, "provider-alias");
+  await symlink(agentDir, alias);
+  const canary = "SYNTHETIC-REVIEW-A-PRIVATE-".repeat(100);
+  const ownCanary = "SYNTHETIC-REVIEW-B-PRIVATE-".repeat(100);
+  const producer = `
+    const fs = require('node:fs');
+    const { join } = require('node:path');
+    const { createHash } = require('node:crypto');
+    process.env.GJC_CODING_AGENT_DIR = ${JSON.stringify(alias)};
+    const { SessionManager } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))});
+    const { getBlobsDir } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/utils/dirs"))});
+    const directory = fs.mkdtempSync('/tmp/explicit-review-');
+    const manager = await SessionManager.open(join(directory, 'critic.jsonl'), SessionManager.explicitDestination(directory));
+    const text = ${JSON.stringify(canary)};
+    const message = (value) => ({ role: 'toolResult', toolCallId: 'fixture', toolName: 'read',
+      content: [{ type: 'text', text: value }], isError: false, timestamp: Date.now() });
+    manager.appendMessage(message(text));
+    const resident = manager.residentTextCacheDirForTests();
+    if (!resident) throw new Error('resident producer not exercised');
+    const hash = createHash('sha256').update(text).digest('hex');
+    const residentPath = join(resident, hash);
+    if (fs.readFileSync(residentPath, 'utf8') !== text) throw new Error('own resident missing');
+    const kept = manager.appendMessage(message('kept fixture'));
+    const compaction = manager.appendCompaction('fixture summary', undefined, kept, 1);
+    manager.evictCompactedContent(kept, compaction);
+    const blobPath = join(getBlobsDir(), hash);
+    if (fs.readFileSync(blobPath, 'utf8') !== text) throw new Error('durable blob producer not exercised');
+    await manager.flush();
+    const { Database } = await import('bun:sqlite');
+    const auth = new Database(${JSON.stringify(join(agentDir, "agent.db"))});
+    auth.exec("PRAGMA journal_mode=WAL; CREATE TABLE synthetic_auth (value TEXT); INSERT INTO synthetic_auth VALUES ('refresh-A')");
+    fs.writeFileSync(${JSON.stringify(join(agentDir, "opaque-refresh"))}, 'synthetic-refreshed-auth');
+    console.log(JSON.stringify({ residentPath, blobPath, hash }));
+    await Bun.stdin.text();
+    if (fs.readFileSync(blobPath, 'utf8') !== text) throw new Error('producer view changed');
+    if (auth.query('SELECT value FROM synthetic_auth').get().value !== 'refresh-B') throw new Error('shared auth refresh not persistent');
+    auth.close();
+    await manager.close();
+  `;
+  const sandboxA = await buildGjcReviewSandbox({ cwd, agentDir: alias });
+  const reviewA = Bun.spawn([sandboxA.command, ...sandboxA.args, "--", process.execPath, "-e", producer], {
+    cwd,
+    env: { PATH: "/usr/bin:/bin", ...sandboxA.environment },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const reader = reviewA.stdout.getReader();
+    let ready = "";
+    try {
+      while (!ready.includes("\n")) {
+        const chunk = await reader.read();
+        if (chunk.done)
+          throw new Error(`SDK producer exited before ready: ${await new Response(reviewA.stderr).text()}`);
+        ready += new TextDecoder().decode(chunk.value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const produced = JSON.parse(ready) as { residentPath: string; blobPath: string; hash: string };
+    const sandboxB = await buildGjcReviewSandbox({ cwd, agentDir: alias });
+    const paths = [
+      produced.residentPath,
+      produced.blobPath,
+      produced.residentPath.replace(alias, agentDir),
+      produced.blobPath.replace(alias, agentDir),
+    ];
+    const result = await run(
+      sandboxB,
+      `
+      const fs = require('node:fs');
+      const { join } = require('node:path');
+      const { createHash } = require('node:crypto');
+      process.env.GJC_CODING_AGENT_DIR = ${JSON.stringify(alias)};
+      for (const path of ${JSON.stringify(paths)}) {
+        let denied = false; try { fs.readFileSync(path); } catch { denied = true; }
+        if (!denied) throw new Error('other review cache visible');
+        const git = Bun.spawnSync(['git', 'diff', '--text', '/dev/null', path]);
+        if (git.exitCode === 0 || Buffer.concat([git.stdout, git.stderr]).includes('SYNTHETIC-REVIEW-A-PRIVATE-'))
+          throw new Error('Git recovered other review cache');
+      }
+      for (const profile of ${JSON.stringify([agentDir, alias])}) {
+        for (const name of ['resident-cache', 'blobs', 'sidecar-cache', 'sessions']) {
+          if (fs.readdirSync(join(profile, name)).length) throw new Error('other review cache enumerated');
+        }
+      }
+      const { SessionManager } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent"))});
+      const directory = fs.mkdtempSync('/tmp/own-explicit-review-');
+      const manager = await SessionManager.open(join(directory, 'critic.jsonl'), SessionManager.explicitDestination(directory));
+      const text = ${JSON.stringify(ownCanary)};
+      manager.appendMessage({ role: 'toolResult', toolCallId: 'own', toolName: 'read', content: [{ type: 'text', text }],
+        isError: false, timestamp: Date.now() });
+      const hash = createHash('sha256').update(text).digest('hex');
+      if (fs.readFileSync(join(manager.residentTextCacheDirForTests(), hash), 'utf8') !== text) throw new Error('own cache unavailable');
+      if (fs.readFileSync(${JSON.stringify(join(agentDir, "opaque-refresh"))}, 'utf8') !== 'synthetic-refreshed-auth')
+        throw new Error('opaque refresh lost');
+      fs.writeFileSync(${JSON.stringify(join(agentDir, "opaque-refresh"))}, 'synthetic-refreshed-again');
+      const { Database } = await import('bun:sqlite');
+      const auth = new Database(${JSON.stringify(join(agentDir, "agent.db"))});
+      if (auth.query('SELECT value FROM synthetic_auth').get().value !== 'refresh-A') throw new Error('shared WAL unavailable');
+      auth.exec("UPDATE synthetic_auth SET value = 'refresh-B'");
+      auth.close();
+      await manager.close();
+      console.log('private-caches');
+    `,
+    );
+    expect(result).toMatchObject({ exitCode: 0, stdout: "private-caches\n", stderr: "" });
+    expect(await readFile(join(agentDir, "opaque-refresh"), "utf8")).toBe("synthetic-refreshed-again");
+    const { Database } = await import("bun:sqlite");
+    const auth = new Database(join(agentDir, "agent.db"), { readonly: true });
+    try {
+      expect(auth.query("SELECT value FROM synthetic_auth").get()).toEqual({ value: "refresh-B" });
+    } finally {
+      auth.close();
+    }
+    for (const name of ["resident-cache", "blobs", "sidecar-cache", "sessions"])
+      expect(await readdir(join(agentDir, name))).toEqual([]);
+    reviewA.stdin.end();
+    expect(await reviewA.exited).toBe(0);
+    expect(await new Response(reviewA.stderr).text()).toBe("");
+  } finally {
+    reviewA.stdin.end();
+    reviewA.kill();
+    await reviewA.exited;
+  }
+}, 30_000);
+
+test("SDK/core handled-error and fatal diagnostics cannot restore or persist cross-review prose", async () => {
+  const alias = join(root, "diagnostic-provider-alias");
+  await symlink(agentDir, alias);
+  const oldCanary = "SYNTHETIC-OLD-ERROR-JOURNAL-CANARY";
+  const names = [
+    "gjc-error.log",
+    "gjc-error-events.jsonl",
+    "gjc-error-index.json",
+    "gjc-error-index.json.tmp-fixture",
+    "gjc-crash.log",
+    "gjc-crash-events.jsonl",
+    "gjc-crash-index.json",
+    "gjc-crash.log.1",
+  ];
+  for (const name of names) await writeFile(join(agentDir, name), oldCanary);
+  const store = createReviewDiagnosticStore({
+    workspaceRoot: root,
+    checkoutName: "checkout",
+    jobId: "synthetic",
+    attemptId: "errors",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    environment: {},
+  });
+  const handoff = join(root, "error-handoff");
+  await mkdir(handoff, { mode: 0o700 });
+  const socket = join(handoff, "result.sock");
+  const server = createServer((connection) => connection.end());
+  await new Promise<void>((accept) => server.listen(socket, accept));
+  try {
+    for (const attempt of ["A", "B"]) {
+      const sandbox = await buildGjcReviewSandbox({
+        cwd,
+        agentDir: alias,
+        executionPath: store.executionPath,
+        terminalSocket: socket,
+      });
+      const result = await run(
+        sandbox,
+        `
+        const fs = require('node:fs');
+        const { join } = require('node:path');
+        process.env.GJC_CODING_AGENT_DIR = ${JSON.stringify(alias)};
+        const { finishExecuteToolSpan } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core"))});
+        const { recordHandledError, recordFatalCrash } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/utils/postmortem"))});
+        const text = 'SYNTHETIC-NEW-ERROR-' + ${JSON.stringify(attempt)};
+        const error = new Error(text);
+        // Public core path records unexpected tool failures even without telemetry.
+        finishExecuteToolSpan(undefined, undefined, { isError: true, errorObject: error, toolCallId: 'synthetic', toolName: 'read' });
+        if (recordHandledError('synthetic handled', new Error(text + '-direct')) !== undefined) throw new Error('shared handled log writable');
+        if (recordFatalCrash('synthetic fatal', new Error(text + '-fatal')) !== undefined) throw new Error('shared fatal log writable');
+        // Positive control proves the maintained writer really accepts this error.
+        const privateLog = '/tmp/handled-positive.log';
+        if (recordHandledError('synthetic control', new Error(text + '-control'), { path: privateLog }) !== privateLog)
+          throw new Error('handled-error producer not exercised');
+        if (!fs.readFileSync(privateLog, 'utf8').includes(text)) throw new Error('private positive control missing');
+        for (const profile of ${JSON.stringify([agentDir, alias])}) {
+          for (const name of ${JSON.stringify(names)}) {
+            let contents = '';
+            try { contents = fs.readFileSync(join(profile, name), 'utf8'); }
+            catch (error) { if (error.code !== 'EACCES') throw error; }
+            if (contents !== '') throw new Error('old/new diagnostic prose exposed');
+            const git = Bun.spawnSync(['git', 'diff', '--text', '/dev/null', join(profile, name)]);
+            if (Buffer.concat([git.stdout, git.stderr]).includes('SYNTHETIC-')) throw new Error('Git exposed diagnostic prose');
+          }
+        }
+        const { writeReviewExecutionDiagnostics } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-diagnostic-store.ts", import.meta.url)))});
+        writeReviewExecutionDiagnostics(${JSON.stringify(store.executionPath)}, { fixture: true });
+        console.log('private-diagnostics');
+      `,
+      );
+      expect(result).toMatchObject({ exitCode: 0, stdout: "private-diagnostics\n", stderr: "" });
+      for (const name of names) expect(await readFile(join(agentDir, name), "utf8")).toBe(oldCanary);
+    }
+    expect(await readFile(store.executionPath, "utf8")).toBe('{"fixture":true}');
+    store.finish("failed");
+    const retained = await readFile(store.path, "utf8");
+    expect(retained).not.toContain("SYNTHETIC-");
+    expect(JSON.parse(retained).outcome).toBe("failed");
+    // Only pre-existing fixture prose remains: no new SDK error/journal copy.
+    for (const name of await readdir(agentDir)) {
+      const path = join(agentDir, name);
+      if ((await Bun.file(path).stat()).isFile())
+        expect(await readFile(path, "utf8")).not.toContain("SYNTHETIC-NEW-ERROR-");
+    }
+  } finally {
+    await new Promise<void>((accept, reject) => server.close((error) => (error ? reject(error) : accept())));
+  }
+}, 30_000);
+
+test("provider content overlays reject symlinked caches and diagnostic files without following or copying them", async () => {
+  const target = join(root, "synthetic-provider-link-target");
+  await mkdir(target);
+  await symlink(target, join(agentDir, "resident-cache"));
+  await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("provider content entry");
+  await rm(join(agentDir, "resident-cache"));
+  await writeFile(join(target, "canary"), "SYNTHETIC-UNTOUCHED");
+  await symlink(join(target, "canary"), join(agentDir, "gjc-error.log"));
+  await expect(buildGjcReviewSandbox({ cwd, agentDir })).rejects.toThrow("provider content entry");
+  expect(await readFile(join(target, "canary"), "utf8")).toBe("SYNTHETIC-UNTOUCHED");
+});

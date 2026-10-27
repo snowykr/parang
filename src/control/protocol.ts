@@ -38,7 +38,8 @@ export type ControlResponse =
 export interface ControlService {
   execute(operation: ControlOperation, input: Readonly<Record<string, unknown>>): Promise<unknown>;
 }
-export type ControlReviewJob = DashboardJob & {
+export type ControlReviewJob = Omit<DashboardJob, "pullRequestUrl"> & {
+  readonly pullRequestUrl: string | null;
   readonly cancellation: DashboardCancellationTarget | null;
   readonly latestAttempt?: { readonly number: number; readonly state: string; readonly verdict: string | null };
   readonly publication?: {

@@ -3,16 +3,19 @@ import { existsSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from "node
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
-import { createControlHandler } from "../src/http/control.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { createControlHandler } from "../src/http/control.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { testTls } from "./fixtures/tls.js";
+
+const controlToken = "fixture-control-token-0123456789abcdef";
 
 async function capture(command: string[], cwd: string, env: Record<string, string>) {
   const child = Bun.spawn(command, { cwd, env, stdout: "pipe", stderr: "pipe" });
@@ -96,6 +99,7 @@ test("isolated user-prefix executable supports every command outside the checkou
       headSha: "a".repeat(40),
       baseSha: "b".repeat(40),
       reviewConfigId: repositories.listRepositories()[0]!.reviewConfigId!,
+      policyDigest: gjcReviewPolicyDigest(),
       status: "PASSED" as const,
       running: false,
       observedDescriptionDigest: description.observedDescriptionDigest,
@@ -120,20 +124,20 @@ test("isolated user-prefix executable supports every command outside the checkou
       observationRuntime,
       3,
       lifecycle,
-      createReviewIngress(repositories, observationRuntime),
+      createReviewIngress(repositories, observationRuntime, gjcReviewPolicyDigest()),
     );
     return Bun.serve({
       tls: testTls,
       port: 0,
       hostname: "127.0.0.1",
       fetch: createControlHandler({
-        token: "fixture-token",
+        token: controlToken,
         service: createControlService(controls, lifecycle, createControlReviewReader(database)),
       }),
     });
   };
   let server = makeServer();
-  const run = (args: string[], token = "fixture-token", endpoint = server.url.origin) =>
+  const run = (args: string[], token = controlToken, endpoint = server.url.origin) =>
     capture([executable, ...args], outside, { ...env, PARANG_CONTROL_URL: endpoint, PARANG_CONTROL_TOKEN: token });
   const json = async (args: string[]) => {
     const result = await run([...args, "--json"]);

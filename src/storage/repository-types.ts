@@ -1,9 +1,36 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 
 export type Provider = "github";
+export interface LegacyRepositoryHostBindingRequestV1 {
+  readonly repositoryId: string;
+  readonly expectedIdentity: {
+    readonly id: string;
+    readonly provider: Provider;
+    readonly externalId: string;
+  };
+  readonly fromHost: null;
+  readonly toHost: string;
+  /** Operator identity attesting that the legacy repository belongs to this host. */
+  readonly operator: string;
+  readonly reason: string;
+  readonly requestReceiptId: string;
+}
+
+export interface LegacyRepositoryHostBindingV1 extends LegacyRepositoryHostBindingRequestV1 {
+  readonly schemaVersion: 1;
+  readonly createdAt: string;
+}
+
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
+
+export interface PublicationReviewResult {
+  readonly reviewId: number;
+  readonly reviewHeadSha: string;
+  readonly reviewState: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+  readonly submittedAt: string;
+}
 
 /**
  * Stable evidence used to decide whether a requested exact-head review may
@@ -180,13 +207,39 @@ export class PublicationIdentityConflictError extends Error {
 
 /** Minimal durable storage boundary required by the v2 publication worker. */
 export interface PublicationStoreV2 {
+  retireSupersededNativePublicationsV2(input: {
+    readonly jobId: string;
+    readonly jobEpoch: string;
+    readonly jobClaimToken: string;
+  }): number;
+  readSealedNativePublicationV2(
+    input: Omit<PublicationIntentV2Identity, "verdict"> & {
+      readonly jobId: string;
+      readonly jobClaimToken: string;
+    },
+  ): {
+    readonly verdict: PublicationIntentV2Identity["verdict"];
+    readonly body: string;
+    readonly sourceSnapshotDigest: string;
+    readonly acceptedSynthesisDigest: string;
+  } | null;
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
+      readonly publisherLogin?: string;
+      readonly publisherHost: string;
+      readonly publisherUserId: string;
       readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
       readonly sourceAuthority?: AcceptedReviewTreePublicationAuthorityV1;
+      readonly nativeAuthority?: {
+        readonly jobId: string;
+        readonly jobClaimToken: string;
+        readonly sourceSnapshotDigest: string;
+        readonly acceptedSynthesisDigest: string;
+        readonly bodyDigest: string;
+      };
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string };
   reservePublicationIntentV2(
@@ -203,6 +256,8 @@ export interface PublicationStoreV2 {
     readonly bodyDigest: string;
     readonly claimToken: string;
     readonly target: PublicationTarget;
+    readonly publisherUserId: string;
+    readonly publisherHost: string;
   }): boolean;
   deferPublicationReservationV2(
     intentId: string,
@@ -217,6 +272,7 @@ export interface PublicationStoreV2 {
     readonly actionId: string;
     readonly identityDigest: string;
     readonly publicationTarget: PublicationTarget;
+    readonly review: PublicationReviewResult;
   }): boolean;
   markPublicationPostAmbiguousV2(
     intentId: string,
@@ -295,12 +351,77 @@ export function assertPublicationPayloadV2(
     throw new TypeError("publication v2 body must contain exactly its marker");
 }
 
+/** Redacted local inspection only; this is not a claim or permission to publish. */
+export interface LegacyPublicationPublisherAttestationCandidateV1 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol: "github_review_v1";
+  readonly repositoryHost: string;
+  readonly publisherLogin: string | null;
+  readonly publisherHost: string | null;
+  readonly actionState: "POST_FENCED" | "AMBIGUOUS" | "RECONCILING";
+  readonly publisherAttestationReceiptId: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationRequestV1 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol: "github_review_v1";
+  readonly publisherLogin: string;
+  readonly publisherHost: string;
+  readonly operator: string;
+  readonly reason: string;
+  readonly evidenceReference: string;
+  readonly requestReceiptId: string;
+}
+
+export interface LegacyPublicationPublisherAttestationV1 extends LegacyPublicationPublisherAttestationRequestV1 {
+  readonly repositoryId: string;
+  readonly marker: string;
+  readonly createdAt: string;
+}
+
+export interface LegacyPublicationPublisherAttestationCandidateV2
+  extends Omit<LegacyPublicationPublisherAttestationCandidateV1, "publisherAttestationReceiptId"> {
+  readonly marker: string;
+  readonly postFencedAt: string;
+  readonly legacyReceiptId: string | null;
+  readonly prePostReceiptId: string | null;
+  readonly publisherAttestationReceiptId: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationRequestV2 extends LegacyPublicationPublisherAttestationRequestV1 {
+  readonly publisherUserId: string;
+  readonly marker: string;
+  readonly postFencedAt: string;
+  readonly legacyReceiptId?: string | null;
+  readonly prePostReceiptId?: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationV2 extends LegacyPublicationPublisherAttestationRequestV2 {
+  readonly repositoryId: string;
+  readonly createdAt: string;
+}
+
 export interface PublicationReconciliationWorkItem {
   readonly reconciliationToken: string;
   readonly actionId: string;
   readonly intentId: string;
   readonly actionState: "RECONCILING";
   readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol?: "github_review_v1";
   readonly identityDigest: string;
   readonly channel: "review" | "ci_failure";
   readonly repositoryId: string;
@@ -320,6 +441,10 @@ export interface PublicationReconciliationWorkItem {
   readonly descriptionSnapshotKey: string;
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
+  readonly publisherLogin?: string;
+  readonly publisherHost?: string;
+  readonly publisherUserId?: string;
+  readonly publisherAttestationReceiptId?: string;
   readonly ownerJobId?: string;
   readonly ownerJobEpoch?: string;
   readonly sourceTreeId?: string;
@@ -445,6 +570,7 @@ export interface RepositoryInput {
   readonly commentOnSelfReview?: boolean;
 
   readonly reviewConfigId?: string;
+  /** Current controller policy identity; omitted only by legacy fixtures. */
   readonly policyDigest?: string;
   readonly githubHost?: string;
   readonly webhookUrl?: string;
@@ -573,6 +699,8 @@ export type DashboardCancellationTarget =
 
 export interface DashboardCardBase {
   readonly repositoryId: string;
+  /** Display-only owner/name from repository metadata, preserving casing; absent when unavailable or invalid. */
+  readonly repositoryLabel?: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;
@@ -596,6 +724,8 @@ export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
   readonly lane: "Queued";
   readonly tag: "REVIEW REQUESTED";
   readonly copy: "Review requested · awaiting CI observation.";
+  /** Whether current-head CI is pending or running; stale request metadata is not evidence. */
+  readonly ciRunning: boolean;
   readonly ciStatus?: CiStatus;
 }
 
@@ -604,6 +734,8 @@ export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBa
   readonly lane: "Queued";
   readonly tag: "CI OBSERVED";
   readonly copy: "CI observed · awaiting admission.";
+  /** Whether current-head CI is still running, independent of its terminal status. */
+  readonly ciRunning: boolean;
   readonly ciStatus: CiStatus;
 }
 
@@ -651,6 +783,17 @@ export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
   readonly lane: "Queued";
   readonly gate: DashboardQueuedGate;
+  /** Explicit admission bypass for a known manual queue, never inferred from missing CI evidence. */
+  readonly ciBypass?: true;
+  /** Latest exact-head CI evidence; eligibility is never inferred from job history. */
+  readonly ciObservation?: {
+    readonly status: CiStatus;
+    readonly running: boolean;
+    /** Effective requirement for this request authority, including manual admission bypass. */
+    readonly requirePassedCi: boolean;
+    /** Current-policy evidence or an explicit manual CI-policy bypass. */
+    readonly policyCurrent: boolean;
+  };
   readonly tag: DashboardQueuedGate["tag"];
   readonly copy: DashboardQueuedGate["copy"];
   readonly retryNotBefore?: string;
@@ -795,6 +938,8 @@ export interface CompletedReviewSnapshot {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Exact sealed request epoch answered by this publication, when proven. */
+  readonly requestEpoch?: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
@@ -809,6 +954,8 @@ export interface CompletedReviewObservation {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+  /** Exact sealed request epoch answered by this publication, when proven. */
+  readonly requestEpoch?: string;
   /** The exact review request answered when publication was bound to a newer current head. */
   readonly answeredHeadSha?: string;
   /** Authenticated reviewer, authorized COMMENT mode, native commit ID and marker were verified. */
@@ -2121,6 +2268,13 @@ export class DeliverySecurityError extends Error {
   constructor(deliveryId: string) {
     super(`Webhook delivery ${deliveryId} was replayed with a different payload hash`);
     this.name = "DeliverySecurityError";
+  }
+}
+
+export class ReviewIngressPayloadConflictError extends Error {
+  constructor(source: string, dedupeKey: string) {
+    super(`Review ingress ${source}:${dedupeKey} was replayed with a different payload hash`);
+    this.name = "ReviewIngressPayloadConflictError";
   }
 }
 

@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import {
   createProductionReviewWorkerRuntime,
   resolveReviewRequestAuthority,
   reviewRequestEpochsConverge,
 } from "../src/runtime/production.js";
-import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -49,22 +49,22 @@ test("exact-head authority ignores old-head reviews and handles H-G-H history by
   ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "current_head_review_dismissed" });
 });
 
-test("latest exact-head review id wins over state and timestamp ordering", () => {
+test("latest exact-head review state does not consume a request by timestamp", () => {
   expect(
     resolve([
       review(1, "DISMISSED", head, "2026-08-24T23:00:00Z"),
       review(2, "APPROVED", head, "2026-08-24T22:30:00Z"),
     ]),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
+  ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "current_head_review_unmatched" });
   expect(
     resolve([
       review(10, "DISMISSED", head, "2026-08-24T23:00:00Z"),
       review(11, "CHANGES_REQUESTED", head, "2026-08-24T21:30:00Z"),
     ]),
-  ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "requested_after_current_head_review" });
+  ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "current_head_review_unmatched" });
 });
 
-test("an advanced-head publication consumes authority only on its published current head", () => {
+test("a remote advanced-head review never consumes the admitted old-head authority", () => {
   const reviews = [review(91, "APPROVED", otherHead, "2026-08-24T23:00:00Z")];
   expect(
     resolveReviewRequestAuthority({
@@ -76,25 +76,41 @@ test("an advanced-head publication consumes authority only on its published curr
       requests,
       reviews,
     }),
-  ).toEqual({ kind: "not_requested", reason: "current_head_review_effective" });
-  // Session completion reconciles the old claimed job; global authority must
-  // not infer that an arbitrary different-head review answered that old head.
+  ).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "current_head_review_unmatched" });
+  // Native session completion is host-owned and exact-head. A remote review
+  // on another head is not evidence that the admitted old-head job completed.
   expect(resolve(reviews)).toEqual({ kind: "requested", requestEpoch: requestAt, reason: "no_current_head_review" });
 });
 
-test("same-time request is not newer and malformed selected reviews fail closed", () => {
+test("review timestamps do not consume requests and malformed request epochs fail closed", () => {
   expect(resolve([review(1, "APPROVED", head, requestAt)])).toEqual({
-    kind: "not_requested",
-    reason: "current_head_review_effective",
+    kind: "requested",
+    requestEpoch: requestAt,
+    reason: "current_head_review_unmatched",
   });
   expect(resolve([review(1, "DISMISSED", head, "invalid")])).toEqual({
-    kind: "not_requested",
-    reason: "invalid_timestamp",
+    kind: "requested",
+    requestEpoch: requestAt,
+    reason: "current_head_review_dismissed",
   });
   expect(resolve([], [{ login: "snowykr", requestedAt: "invalid" }])).toEqual({
     kind: "not_requested",
     reason: "invalid_timestamp",
   });
+});
+
+test("R1 submitted after R2 cannot consume the exact same-head R2 request", () => {
+  const requestR2 = new Date(Date.parse(requestAt) + 1_000).toISOString();
+  const reviewR1 = new Date(Date.parse(requestR2) + 1_000).toISOString();
+  expect(
+    resolve(
+      [review(1, "APPROVED", head, reviewR1)],
+      [
+        { login: "snowykr", requestedAt: requestAt },
+        { login: "snowykr", requestedAt: requestR2 },
+      ],
+    ),
+  ).toEqual({ kind: "requested", requestEpoch: requestR2, reason: "current_head_review_unmatched" });
 });
 
 test("sealed epoch convergence rejects live-ahead, durable-ahead, and missing durable authority", () => {
@@ -150,7 +166,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
     const staleEpoch = "2026-08-24T22:00:00Z";
     const durableEpoch = "2026-08-24T23:00:00Z";
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Body" });
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     repositories.insertOrGetReviewDescriptionSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 7,
@@ -188,6 +204,16 @@ test("review admission rejects durable epoch divergence before creating a worktr
       source: "poll",
     });
     let worktrees = 0;
+    let requestEvents = [
+      { event: "review_requested", created_at: staleEpoch, requested_reviewer: { login: "snowykr" } },
+    ];
+    let remoteReviews: {
+      readonly id: number;
+      readonly state: string;
+      readonly commit_id: string;
+      readonly submitted_at: string;
+      readonly user: { readonly login: string };
+    }[] = [];
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -204,7 +230,8 @@ test("review admission rejects durable epoch divergence before creating a worktr
       } as never,
       runner: async ({ args }) => {
         const target = args[1] ?? "";
-        if (target === "user") return { exitCode: 0, stdout: JSON.stringify({ login: "snowykr" }), stderr: "" };
+        if (target === "user")
+          return { exitCode: 0, stdout: JSON.stringify({ id: 123, login: "snowykr" }), stderr: "" };
         if (target.includes("pulls?state=open"))
           return {
             exitCode: 0,
@@ -219,13 +246,11 @@ test("review admission rejects durable epoch divergence before creating a worktr
             ]),
             stderr: "",
           };
-        if (target.includes("/reviews?")) return { exitCode: 0, stdout: "[[]]", stderr: "" };
+        if (target.includes("/reviews?")) return { exitCode: 0, stdout: JSON.stringify([remoteReviews]), stderr: "" };
         if (target.includes("/timeline?"))
           return {
             exitCode: 0,
-            stdout: JSON.stringify([
-              [{ event: "review_requested", created_at: staleEpoch, requested_reviewer: { login: "snowykr" } }],
-            ]),
+            stdout: JSON.stringify([requestEvents]),
             stderr: "",
           };
         if (target.includes("/check-runs"))
@@ -275,6 +300,46 @@ test("review admission rejects durable epoch divergence before creating a worktr
     expect(legacyResult).toMatchObject({ completion: { code: "description_changed" } });
     expect(await runtime.executeReview(claimed!)).toMatchObject({
       completion: { code: "request_not_active", phase: "controller" },
+    });
+    const r1SubmittedAt = new Date(Date.parse(durableEpoch) + 1_000).toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      requestEpoch: staleEpoch,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: r1SubmittedAt,
+    });
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, head, staleEpoch)).toBeTrue();
+    expect(repositories.hasEffectiveFormalReview(repository.id, 7, head, durableEpoch)).toBeFalse();
+    const r2Queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest,
+      requestEpoch: durableEpoch,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    expect(r2Queued).not.toBeNull();
+    const r2Claimed = repositories.claimNextReviewJob();
+    expect(r2Claimed?.requestEpoch).toBe(durableEpoch);
+    requestEvents = [
+      { event: "review_requested", created_at: staleEpoch, requested_reviewer: { login: "snowykr" } },
+      { event: "review_requested", created_at: durableEpoch, requested_reviewer: { login: "snowykr" } },
+    ];
+    remoteReviews = [
+      {
+        id: 1,
+        state: "APPROVED",
+        commit_id: head,
+        submitted_at: r1SubmittedAt,
+        user: { login: "snowykr" },
+      },
+    ];
+    const r2Probe = { ...r2Claimed!, observedDescriptionDigest: "0".repeat(64) };
+    expect(await runtime.executeReview(r2Probe)).toMatchObject({
+      completion: { code: "description_changed" },
     });
     expect(worktrees).toBe(0);
   } finally {

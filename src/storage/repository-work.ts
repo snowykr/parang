@@ -307,6 +307,9 @@ type DashboardPublicationRow = {
   owner: string;
   name: string;
   github_host: string | null;
+  current_review_config_id: string | null;
+  current_policy_digest: string | null;
+  current_require_passed_ci: number;
 };
 
 function ciAllowsReview(
@@ -352,6 +355,8 @@ type DashboardCurrentCiRow = {
   running: number;
   changed_at: string | null;
   authorization_fingerprint: string | null;
+  review_config_id: string | null;
+  policy_digest: string | null;
   id: string;
   rowid: number;
 };
@@ -418,7 +423,8 @@ export interface AutomaticDescriptionEditAdmission {
   readonly pullRequestNumber: number;
   readonly headSha: string;
   readonly baseSha: string;
-  readonly reviewConfigId: string;
+  /** Review policy identity captured from the CI source, not a current-policy fallback. */
+  readonly reviewConfigId?: string;
   readonly requestAuthority: "assignment";
   /** Fresh authenticated assignment epoch observed after the PR refresh. */
   readonly requestEpoch: string;
@@ -437,6 +443,36 @@ export type AutomaticDescriptionEditAdmissionOutcome =
   | { readonly outcome: "requeued"; readonly job: ReviewJob }
   | { readonly outcome: "not_admitted" }
   | { readonly outcome: "stale" };
+
+export interface CiObservationAdmissionInput {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly status: CiStatus;
+  readonly sourceUrl?: string;
+  readonly identity?: ReviewIdentity;
+  readonly running?: boolean;
+  readonly force?: boolean;
+  readonly priority?: number;
+  readonly authorizationFingerprint?: string;
+  /** Original captured source metadata; absent values remain absent in CI evidence. */
+  readonly observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string };
+  readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
+}
+
+export interface CiCancelledReviewClaim {
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly evidenceEpoch: string;
+  readonly requestEpoch?: string;
+  readonly ciFingerprint?: string;
+}
+
+export interface CiObservationAdmissionOutcome {
+  readonly policy: "current" | "stale" | "unavailable";
+  readonly job: ReviewJob | null;
+  readonly cancelledClaims: readonly CiCancelledReviewClaim[];
+}
 
 function validGitHubLogin(login: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login);
@@ -568,7 +604,10 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
     return {
       ...(row.outcome_kind === "review_submitted" && row.outcome_code === "gjc_formal_review_submitted"
         ? { outcomeCode: "gjc_formal_review_submitted" }
-        : {}),
+        : row.outcome_kind === "completed_publication" &&
+            (row.outcome_code === "publication_confirmed" || row.outcome_code === "publication_reconciled")
+          ? { outcomeCode: row.outcome_code }
+          : {}),
       summary: "Review execution completed; verified submission details are unavailable.",
     };
   }
@@ -630,8 +669,11 @@ function dashboardExecutionResult(
 ): DashboardReviewExecution["result"] {
   if (
     row.state !== "COMPLETED" ||
-    row.outcome_kind !== "review_submitted" ||
-    row.outcome_code !== "gjc_formal_review_submitted"
+    !(
+      (row.outcome_kind === "review_submitted" && row.outcome_code === "gjc_formal_review_submitted") ||
+      (row.outcome_kind === "completed_publication" &&
+        (row.outcome_code === "publication_confirmed" || row.outcome_code === "publication_reconciled"))
+    )
   )
     return undefined;
   if (
@@ -2248,26 +2290,60 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return false;
     const job = this.database.sqlite
       .query<
-        { state: JobState; request_authority: "assignment" | "manual"; completion_code: string | null },
+        {
+          state: JobState;
+          request_authority: "assignment" | "manual";
+          completion_code: string | null;
+          publication_fenced: number;
+        },
         [string, number, string]
       >(
-        "SELECT state, request_authority, completion_code FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) ORDER BY requested_at DESC LIMIT 1",
+        `SELECT state, request_authority, completion_code,
+          EXISTS (SELECT 1 FROM action_reservations actions
+            WHERE actions.owner_job_id = review_jobs.id AND actions.owner_job_epoch IS review_jobs.evidence_epoch
+              AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced
+        FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+        ORDER BY requested_at DESC LIMIT 1`,
       )
       .get(repositoryId, pullRequestNumber, headSha);
     return (
       job === null ||
       job === undefined ||
-      (job.request_authority === "manual" &&
-        (job.state === "FAILED" || job.state === "CANCELLED") &&
+      ((job.state === "FAILED" || (job.state === "CANCELLED" && job.request_authority === "manual")) &&
+        job.publication_fenced === 0 &&
         job.completion_code !== "controller_summary_rejected")
     );
   }
 
   /** Prevent policy reseeding from leaving a replacement row claimable. */
-  reconcileRepositoryPolicy(id: string, reviewConfigId: string, commentOnSelfReview = true): boolean {
+  reconcileRepositoryPolicy(
+    id: string,
+    reviewConfigId: string | null,
+    commentOnSelfReview = true,
+    policyDigest?: string,
+    githubHost?: string,
+  ): boolean {
     return this.database.transaction(() => {
-      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, commentOnSelfReview);
+      const previous = this.database.sqlite
+        .query<
+          { review_config_id: string | null; comment_on_self_review: number; github_host: string | null },
+          [string]
+        >("SELECT review_config_id, comment_on_self_review, github_host FROM repositories WHERE id = ?")
+        .get(id);
+      const reviewIdentityChanged =
+        previous !== null &&
+        (previous.review_config_id !== reviewConfigId ||
+          (previous.comment_on_self_review === 1) !== commentOnSelfReview ||
+          (previous.github_host === null && githubHost !== undefined));
+      const changed = super.reconcileRepositoryPolicy(
+        id,
+        reviewConfigId,
+        commentOnSelfReview,
+        policyDigest,
+        githubHost,
+      );
       if (!changed) return false;
+      if (!reviewIdentityChanged) return true;
       const timestamp = now();
       for (const stop of this.activeOperatorStops().filter((candidate) => candidate.repositoryId === id)) {
         this.database.sqlite
@@ -2458,31 +2534,31 @@ export class RepositoryWork extends RepositoryLifecycle {
         previous.head_sha.toLowerCase() === request.headSha.toLowerCase()
       ) {
         const local = this.database.sqlite
-          .query<{ submitted_at: string | null }, [string, number, string]>(
-            "SELECT MAX(COALESCE(j.finished_at, j.requested_at)) AS submitted_at FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND j.completion_code IN ('publication_confirmed', 'publication_reconciled')",
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            "SELECT MAX(j.request_epoch) AS request_epoch FROM review_jobs AS j WHERE j.repository_id = ? AND j.pull_request_number = ? AND lower(j.head_sha) = lower(?) AND j.state = 'COMPLETED' AND j.completion_code IN ('publication_confirmed', 'publication_reconciled')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
         const intent = this.database.sqlite
-          .query<{ submitted_at: string | null }, [string, number, string]>(
-            `SELECT MAX(actions.confirmed_at) AS submitted_at
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            `SELECT MAX(intents.request_epoch) AS request_epoch
            FROM action_reservations AS actions JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
            WHERE intents.repository_id = ? AND intents.pull_request_number = ? AND lower(intents.head_sha) = lower(?)
              AND actions.state = 'CONFIRMED' AND intents.state = 'CONFIRMED'`,
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
         const remote = this.database.sqlite
-          .query<{ submitted_at: string | null }, [string, number, string]>(
-            "SELECT MAX(submitted_at) AS submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
+          .query<{ request_epoch: string | null }, [string, number, string]>(
+            "SELECT MAX(request_epoch) AS request_epoch FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED', 'MERGED')",
           )
           .get(request.repositoryId, request.pullRequestNumber, request.headSha);
-        const durableSubmittedAt = [local?.submitted_at, intent?.submitted_at, remote?.submitted_at]
+        const durableRequestEpoch = [local?.request_epoch, intent?.request_epoch, remote?.request_epoch]
           .filter((value): value is string => value !== null && value !== undefined)
           .sort()
           .at(-1);
         const requestAt = request.requestedAt === undefined ? undefined : Date.parse(request.requestedAt);
-        const durableAt = durableSubmittedAt === undefined ? Number.NaN : Date.parse(durableSubmittedAt);
+        const durableAt = durableRequestEpoch === undefined ? Number.NaN : Date.parse(durableRequestEpoch);
         if (
-          durableSubmittedAt !== undefined &&
+          durableRequestEpoch !== undefined &&
           (requestAt === undefined ||
             !Number.isFinite(requestAt) ||
             !Number.isFinite(durableAt) ||
@@ -2719,7 +2795,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 AND completed.pull_request_number = requests.pull_request_number
                 AND completed.head_sha = requests.head_sha
                 AND completed.status IN ('RESOLVED', 'MERGED')
-                AND (requests.requested_at IS NULL OR completed.submitted_at IS NULL OR completed.submitted_at >= requests.requested_at)
+                AND completed.request_epoch = requests.request_epoch
             )
             AND NOT EXISTS (
               SELECT 1 FROM ci_snapshots AS pending
@@ -2941,14 +3017,16 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE previous.repository_id = current.repository_id AND previous.pull_request_number = current.pull_request_number
               AND previous.rowid < current.rowid
               AND (lower(previous.head_sha) <> lower(current.head_sha)
-                OR previous.status <> current.status OR previous.running <> current.running)
+                OR previous.status <> current.status OR previous.running <> current.running
+                OR previous.review_config_id IS NOT current.review_config_id
+                OR previous.policy_digest IS NOT current.policy_digest)
           ), 0) AS boundary_rowid
         FROM current_ci_snapshots
         JOIN ci_snapshots AS current ON current.rowid = current_ci_snapshots.rowid
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running,
-      current.authorization_fingerprint,
+      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -2988,7 +3066,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       CASE WHEN actions.state = 'CONFIRMED' THEN actions.confirmed_at
         WHEN actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING') THEN actions.post_fenced_at
         ELSE intents.updated_at END AS changed_at,
-      repositories.owner, repositories.name, repositories.github_host
+      repositories.owner, repositories.name, repositories.github_host,
+      repositories.review_config_id AS current_review_config_id,
+      repositories.policy_digest AS current_policy_digest,
+      repositories.require_passed_ci AS current_require_passed_ci
       FROM review_publication_intents AS intents
       JOIN action_reservations AS actions ON actions.publication_intent_id = intents.id AND actions.identity_digest = intents.identity_digest
       JOIN repositories ON repositories.id = intents.repository_id
@@ -3075,6 +3156,27 @@ export class RepositoryWork extends RepositoryLifecycle {
         request.observed_at,
         ci !== undefined && sameHead(ci.head_sha, request.head_sha) ? ci.changed_at : undefined,
       );
+    const ciPolicyMatchesCurrent = (
+      ci: DashboardCurrentCiRow | undefined,
+      reviewConfigId: string | null,
+      policyDigest: string | null,
+    ): boolean =>
+      ci !== undefined &&
+      reviewConfigId !== null &&
+      ci.review_config_id === reviewConfigId &&
+      ci.policy_digest === policyDigest;
+    const manualPolicyIsCurrent = (job: DashboardCardJobRow | undefined): boolean => {
+      if (
+        job === undefined ||
+        job.request_authority !== "manual" ||
+        job.current_review_config_id === null ||
+        job.review_config_id !== job.current_review_config_id ||
+        job.policy_digest === null
+      )
+        return false;
+      // Manual admission defaults an unset policy digest to reviewConfigId.
+      return job.policy_digest === (job.current_policy_digest ?? job.current_review_config_id);
+    };
     const currentDescriptionFor = (job: DashboardCardJobRow): DashboardDescriptionSnapshotRow | undefined =>
       descriptionByKey.get(
         `${job.repository_id}:${job.pull_request_number}:${job.head_sha.toLowerCase()}:${job.base_sha.toLowerCase()}`,
@@ -3085,6 +3187,34 @@ export class RepositoryWork extends RepositoryLifecycle {
       job.lease_expires_at !== null &&
       job.lease_expires_at > timestamp &&
       (job.live_run === 1 || job.live_tree === 1);
+    const currentCiObservationForJob = (
+      job: DashboardCardJobRow | undefined,
+      ci: DashboardCurrentCiRow | undefined,
+      fallback?: {
+        readonly headSha: string;
+        readonly requirePassedCi: boolean;
+        readonly reviewConfigId: string | null;
+        readonly policyDigest: string | null;
+      },
+    ): DashboardQueuedCard["ciObservation"] => {
+      if (fallback !== undefined && job !== undefined && !sameHead(job.head_sha, fallback.headSha)) return undefined;
+      const headSha = job?.head_sha ?? fallback?.headSha;
+      if (headSha === undefined || ci === undefined || !sameHead(ci.head_sha, headSha)) return undefined;
+      const manualBypass = manualPolicyIsCurrent(job);
+      const reviewConfigId = job === undefined ? (fallback?.reviewConfigId ?? null) : job.current_review_config_id;
+      const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
+      return {
+        status: ci.status,
+        running: ci.running === 1,
+        requirePassedCi: manualBypass
+          ? false
+          : job === undefined
+            ? fallback?.requirePassedCi === true
+            : job.require_passed_ci === 1,
+        policyCurrent:
+          job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
+      };
+    };
     const actionFields = (
       job: DashboardCardJobRow,
       allowCancellation = true,
@@ -3158,10 +3288,13 @@ export class RepositoryWork extends RepositoryLifecycle {
                 copy: "Retry deferred by the controller.",
                 retryNotBefore: job.retry_not_before,
               };
+      const ciObservation = job.request_authority === "manual" ? undefined : currentCiObservationForJob(job, ci);
       return {
         kind: "QUEUED",
         lane: "Queued",
         gate,
+        ...(manualPolicyIsCurrent(job) ? { ciBypass: true } : {}),
+        ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: gate.tag,
         copy: gate.copy,
         ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
@@ -3263,7 +3396,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
     const publicationCard = (publication: DashboardPublicationRow, requestedAt?: string): DashboardCard => {
       const job =
-        publication.job_id === null ? undefined : jobs.find((candidate) => candidate.id === publication.job_id);
+        publication.job_id === null
+          ? undefined
+          : jobs.find(
+              (candidate) =>
+                candidate.id === publication.job_id &&
+                candidate.repository_id === publication.repository_id &&
+                candidate.pull_request_number === publication.pull_request_number &&
+                publication.owner_job_epoch !== null &&
+                candidate.evidence_epoch === publication.owner_job_epoch &&
+                publication.evidence_epoch === publication.owner_job_epoch &&
+                sameHead(candidate.head_sha, publication.head_sha),
+            );
       const live = job !== undefined && liveReviewRun(job);
       const terminal = job !== undefined && (job.state === "FAILED" || job.state === "CANCELLED");
       const identity = {
@@ -3280,12 +3424,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(requestedAt === undefined ? {} : { requestedAt }),
         // Reconciliation updated_at also records lease claims and inconclusive
         // polls. The durable post fence is stable until confirmation.
-        ...changedAt(
-          publication.changed_at,
-          job !== undefined && job.evidence_epoch === publication.owner_job_epoch
-            ? jobChangedAt(job).updatedAt
-            : undefined,
-        ),
+        ...changedAt(publication.changed_at, job === undefined ? undefined : jobChangedAt(job).updatedAt),
         ...(publication.request_epoch === null ? {} : { requestEpoch: publication.request_epoch }),
         evidenceEpoch: publication.evidence_epoch,
         publicationState: publication.state,
@@ -3298,6 +3437,9 @@ export class RepositoryWork extends RepositoryLifecycle {
                 publication.state !== "COMPLETED",
             )),
       };
+      const ci = ciByKey.get(keyOf(publication.repository_id, publication.pull_request_number));
+      const ciChangedAt = (ciObservation: DashboardQueuedCard["ciObservation"]) =>
+        changedAt(identity.updatedAt, ciObservation === undefined ? undefined : ci?.changed_at);
       if (terminal && publication.state === "PENDING") return inactiveCard(job!, requestedAt);
       if (publication.state === "PENDING" && live)
         return {
@@ -3312,6 +3454,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
         const waitingForCi = job?.completion_code === "ci_running";
         if (waitingForCi) {
+          const ciObservation = currentCiObservationForJob(job, ci);
           const gate: DashboardQueuedCard["gate"] = {
             kind: "CI_RUNNING",
             tag: "CI RUNNING",
@@ -3322,10 +3465,12 @@ export class RepositoryWork extends RepositoryLifecycle {
             kind: "QUEUED",
             lane: "Queued",
             gate,
+            ...(ciObservation === undefined ? {} : { ciObservation }),
             tag: gate.tag,
             copy: gate.copy,
             ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
             ...identity,
+            ...ciChangedAt(ciObservation),
           };
         }
         return {
@@ -3346,13 +3491,25 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...identity,
         };
       }
+      const ciObservation =
+        job?.request_authority === "manual"
+          ? undefined
+          : currentCiObservationForJob(job, ci, {
+              headSha: publication.head_sha,
+              requirePassedCi: publication.current_require_passed_ci === 1,
+              reviewConfigId: publication.current_review_config_id,
+              policyDigest: publication.current_policy_digest,
+            });
       return {
         kind: "QUEUED",
         lane: "Queued",
         gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+        ...(manualPolicyIsCurrent(job) ? { ciBypass: true } : {}),
+        ...(ciObservation === undefined ? {} : { ciObservation }),
         tag: "QUEUED",
         copy: "Queued for review.",
         ...identity,
+        ...ciChangedAt(ciObservation),
       };
     };
     const reviewStateFromVerdict = (verdict: Verdict | undefined | null): CompletedReviewState =>
@@ -3388,6 +3545,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
+      const currentPolicyCi =
+        ci !== undefined &&
+        sameHead(ci.head_sha, request.head_sha) &&
+        ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest);
       const base = {
         repositoryId: request.repository_id,
         pullRequestNumber: request.pull_request_number,
@@ -3406,8 +3567,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
       if (
         request.require_passed_ci === 1 &&
+        currentPolicyCi &&
         ci !== undefined &&
-        sameHead(ci.head_sha, request.head_sha) &&
         ci.status !== "PASSED" &&
         ci.status !== "PENDING" &&
         ci.running === 0
@@ -3420,22 +3581,24 @@ export class RepositoryWork extends RepositoryLifecycle {
           copy: "CI checks are not authorized for review.",
           ciStatus: ci.status,
         };
-      if (ci !== undefined && sameHead(ci.head_sha, request.head_sha) && ci.status === "PENDING")
+      if (currentPolicyCi && ci !== undefined && ci.status === "PENDING")
         return {
           ...base,
           kind: "REQUESTED_AWAITING_CI",
           lane: "Queued",
           tag: "REVIEW REQUESTED",
           copy: "Review requested · awaiting CI observation.",
+          ciRunning: true,
           ciStatus: ci.status,
         };
-      if (ci !== undefined && sameHead(ci.head_sha, request.head_sha))
+      if (currentPolicyCi && ci !== undefined)
         return {
           ...base,
           kind: "REQUESTED_AWAITING_ADMISSION",
           lane: "Queued",
           tag: "CI OBSERVED",
           copy: "CI observed · awaiting admission.",
+          ciRunning: ci.running === 1,
           ciStatus: ci.status,
         };
       return {
@@ -3444,7 +3607,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         lane: "Queued",
         tag: "REVIEW REQUESTED",
         copy: "Review requested · awaiting CI observation.",
-        ...(request.ci_status === null ? {} : { ciStatus: request.ci_status }),
+        ciRunning: false,
       };
     };
 
@@ -3602,6 +3765,16 @@ export class RepositoryWork extends RepositoryLifecycle {
           kind: "QUEUED",
           lane: "Queued",
           gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+          ...(sameHead(ci.head_sha, request.head_sha)
+            ? {
+                ciObservation: {
+                  status: ci.status,
+                  running: ci.running === 1,
+                  requirePassedCi: request.require_passed_ci === 1,
+                  policyCurrent: ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest),
+                },
+              }
+            : {}),
           tag: "CI RUNNING",
           copy: "Waiting for CI checks to finish.",
           repositoryId: request.repository_id,
@@ -3802,7 +3975,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       })
       .map((card) => {
         const authorLogin = authorByKey.get(keyOf(card.repositoryId, card.pullRequestNumber));
-        return authorLogin === undefined ? card : { ...card, authorLogin };
+        const repository = repositoryById.get(card.repositoryId);
+        const repositoryLabel =
+          repository !== undefined &&
+          /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(repository.owner) &&
+          /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(repository.name)
+            ? `${repository.owner}/${repository.name}`
+            : undefined;
+        return {
+          ...card,
+          ...(authorLogin === undefined ? {} : { authorLogin }),
+          ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
+        };
       });
   }
 
@@ -4467,11 +4651,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     sourceUrl?: string,
     running = false,
     authorizationFingerprint?: string,
+    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
   ): string {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -4483,6 +4668,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         sourceUrl ?? null,
         running ? 1 : 0,
         ciFingerprint(headSha, status, running, authorizationFingerprint),
+        observationPolicy?.reviewConfigId ?? null,
+        observationPolicy?.policyDigest ?? null,
       );
     return id;
   }
@@ -4498,6 +4685,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       (snapshot.reviewState !== "CHANGES_REQUESTED" || snapshot.submittedAt === undefined)
     )
       throw new TypeError("merged completed review requires CHANGES_REQUESTED review state and submitted time");
+    if (snapshot.requestEpoch !== undefined && !Number.isFinite(Date.parse(snapshot.requestEpoch)))
+      throw new TypeError("completed review request epoch must be a valid timestamp");
     if (
       snapshot.status === "STALE" &&
       !/^(?:closed|merged|merged_with_fix|dismissed|new_request|stale_head)$/i.test(snapshot.staleReason ?? "")
@@ -4518,7 +4707,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at, verified_comment_review) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, head_sha, status, review_state, stale_reason, submitted_at, observed_at, verified_comment_review, request_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -4531,6 +4720,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.submittedAt ?? null,
         snapshot.observedAt ?? now(),
         snapshot.verifiedCommentReview === true ? 1 : 0,
+        snapshot.requestEpoch ?? null,
       );
     if (
       snapshot.status === "RESOLVED" &&
@@ -4541,25 +4731,31 @@ export class RepositoryWork extends RepositoryLifecycle {
       Number.isFinite(Date.parse(snapshot.submittedAt))
     ) {
       const submittedAt = snapshot.submittedAt;
+      const requestEpoch = snapshot.requestEpoch;
       const answeredHeadSha = snapshot.answeredHeadSha ?? snapshot.headSha;
       this.database.transaction(() => {
         // A formal review consumes only the request it answers, never a later
         // re-request. Do not cancel a running GJC turn: its review monitor owns
         // process shutdown and its claimed completion.
-        this.database.sqlite
-          .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
+        if (requestEpoch !== undefined) {
+          this.database.sqlite
+            .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND cleared_at IS NULL
-            AND julianday(COALESCE(request_epoch, requested_at, observed_at)) <= julianday(?)`)
-          .run(
-            snapshot.observedAt ?? now(),
-            snapshot.repositoryId,
-            snapshot.pullRequestNumber,
-            answeredHeadSha,
-            submittedAt,
-          );
+            AND request_epoch = ?`)
+            .run(
+              snapshot.observedAt ?? now(),
+              snapshot.repositoryId,
+              snapshot.pullRequestNumber,
+              answeredHeadSha,
+              requestEpoch,
+            );
+        }
         // Settle work which has not started, or whose successful outcome was
-        // overwritten by erroneous CI readmission. Preserve attempt history.
+        // overwritten by erroneous CI readmission. Without an exact epoch,
+        // only an older manual request with no newer assignment is answered.
+        // Keep this correlation identical to the claim-time guard below.
+        // Preserve attempt history; a running job belongs to its monitor.
         if (this.activeOperatorStopForPullRequest(snapshot.repositoryId, snapshot.pullRequestNumber) === undefined)
           this.database.sqlite
             .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?,
@@ -4570,8 +4766,26 @@ export class RepositoryWork extends RepositoryLifecycle {
           error = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND state IN ('QUEUED', 'FAILED', 'CANCELLED')
-            AND julianday(COALESCE(request_epoch, requested_at)) <= julianday(?)`)
-            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, submittedAt);
+            AND EXISTS (
+              SELECT 1 FROM completed_review_snapshots AS completed
+              WHERE completed.id = ? AND (
+                completed.request_epoch = review_jobs.request_epoch
+                OR (completed.request_epoch IS NULL
+                  AND review_jobs.request_authority = 'manual'
+                  AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+                  AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
+                    ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM review_requests AS newer_request
+                    WHERE newer_request.repository_id = review_jobs.repository_id
+                      AND newer_request.pull_request_number = review_jobs.pull_request_number
+                      AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
+                      AND COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
+                        > julianday(completed.submitted_at)
+                  ))
+              )
+            )`)
+            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, id);
       });
     }
     return id;
@@ -4586,27 +4800,21 @@ export class RepositoryWork extends RepositoryLifecycle {
     const snapshot = this.database.sqlite
       .query<
         {
-          head_sha: string;
-          status: string;
-          review_state: string | null;
           submitted_at: string | null;
-          verified_comment_review: number;
+          request_epoch: string | null;
         },
-        [string, number]
-      >(`SELECT head_sha, status, review_state, submitted_at, verified_comment_review FROM completed_review_snapshots
-      WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1`)
-      .get(repositoryId, pullRequestNumber);
-    return (
-      snapshot !== null &&
-      snapshot.head_sha.toLowerCase() === headSha.toLowerCase() &&
-      snapshot.status === "RESOLVED" &&
-      (snapshot.review_state === "APPROVED" ||
-        snapshot.review_state === "CHANGES_REQUESTED" ||
-        (snapshot.review_state === "COMMENTED" && snapshot.verified_comment_review === 1)) &&
-      snapshot.submitted_at !== null &&
-      Number.isFinite(Date.parse(snapshot.submitted_at)) &&
-      (requestEpoch === undefined || Date.parse(requestEpoch) <= Date.parse(snapshot.submitted_at))
-    );
+        [string, number, string, string | null, string | null]
+      >(`WITH latest AS (
+        SELECT head_sha, status, review_state, submitted_at, verified_comment_review, request_epoch
+        FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ?
+        ORDER BY rowid DESC LIMIT 1
+      )
+      SELECT submitted_at, request_epoch FROM latest
+      WHERE lower(head_sha) = lower(?) AND status = 'RESOLVED'
+        AND (review_state IN ('APPROVED', 'CHANGES_REQUESTED') OR (review_state = 'COMMENTED' AND verified_comment_review = 1))
+        AND submitted_at IS NOT NULL AND (? IS NULL OR request_epoch = ?)`)
+      .get(repositoryId, pullRequestNumber, headSha, requestEpoch ?? null, requestEpoch ?? null);
+    return snapshot !== null && snapshot.submitted_at !== null && Number.isFinite(Date.parse(snapshot.submitted_at));
   }
   /** Latest completed-review observations used to seed bounded GitHub revalidation. */
   listOpenCompletedReviewSnapshots(maxAgeMs = Number.POSITIVE_INFINITY): readonly CompletedReviewSnapshot[] {
@@ -4622,9 +4830,10 @@ export class RepositoryWork extends RepositoryLifecycle {
               stale_reason: string | null;
               submitted_at: string | null;
               observed_at: string;
+              request_epoch: string | null;
             },
             [string]
-          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at
+          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at, current.request_epoch
         FROM completed_review_snapshots AS current
         WHERE current.status = 'RESOLVED' AND current.observed_at >= ? AND NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS newer
@@ -4644,9 +4853,10 @@ export class RepositoryWork extends RepositoryLifecycle {
               stale_reason: string | null;
               submitted_at: string | null;
               observed_at: string;
+              request_epoch: string | null;
             },
             []
-          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at
+          >(`SELECT current.repository_id, current.pull_request_number, current.head_sha, current.status, current.review_state, current.stale_reason, current.submitted_at, current.observed_at, current.request_epoch
         FROM completed_review_snapshots AS current
         WHERE current.status = 'RESOLVED' AND NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS newer
@@ -4663,6 +4873,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ...(row.review_state === null ? {} : { reviewState: row.review_state }),
       ...(row.stale_reason === null ? {} : { staleReason: row.stale_reason }),
       ...(row.submitted_at === null ? {} : { submittedAt: row.submitted_at }),
+      ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
       observedAt: row.observed_at,
     }));
   }
@@ -4818,7 +5029,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       input.pullRequestNumber < 1 ||
       !/^[0-9a-f]{40}$/i.test(input.headSha) ||
       !/^[0-9a-f]{40}$/i.test(input.baseSha) ||
-      !/^[0-9a-f]{64}$/i.test(input.reviewConfigId) ||
+      (input.reviewConfigId !== undefined && !/^[0-9a-f]{64}$/i.test(input.reviewConfigId)) ||
       typeof input.requestEpoch !== "string" ||
       input.requestEpoch.length === 0 ||
       !descriptionIdentityIsCurrent({
@@ -4834,11 +5045,25 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
       const repository = this.getEnabledRepository(input.repositoryId);
+      if (!repository) return { outcome: "stale" };
       if (
-        !repository ||
-        (repository.reviewConfigId !== undefined && repository.reviewConfigId !== input.reviewConfigId)
-      )
+        (repository.reviewConfigId !== undefined && repository.reviewConfigId !== input.reviewConfigId) ||
+        (repository.policyDigest !== undefined && repository.policyDigest !== input.policyDigest) ||
+        input.reviewConfigId === undefined ||
+        (repository.policyDigest !== undefined && input.policyDigest === undefined)
+      ) {
+        this.recordCiSnapshot(
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input.status,
+          input.sourceUrl,
+          input.running === true,
+          input.ciFingerprint,
+          input,
+        );
         return { outcome: "stale" };
+      }
       const request = this.database.sqlite
         .query<
           { request_epoch: string | null; requested_at: string | null; observed_at: string },
@@ -4861,6 +5086,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.sourceUrl,
         input.running === true,
         input.ciFingerprint,
+        input,
       );
       if (input.projection !== undefined)
         this.insertOrGetReviewDescriptionSnapshot({
@@ -5001,6 +5227,128 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /**
+   * Commits the captured CI evidence, optional canonical PR-description snapshot,
+   * and queue decision against one authoritative repository-policy read.
+   */
+  recordCiObservationWithAuthority(input: CiObservationAdmissionInput): CiObservationAdmissionOutcome {
+    const identity = input.identity;
+    const description = input.descriptionSnapshot;
+    if (
+      description !== undefined &&
+      (identity === undefined ||
+        description.repositoryId !== input.repositoryId ||
+        description.pullRequestNumber !== input.pullRequestNumber ||
+        description.headSha.toLowerCase() !== input.headSha.toLowerCase() ||
+        description.baseSha.toLowerCase() !== identity.baseSha.toLowerCase() ||
+        description.observedDescriptionDigest !== identity.observedDescriptionDigest ||
+        description.projectionDigest !== identity.projectionDigest)
+    )
+      throw new TypeError("CI description snapshot must match its admission identity");
+    const carriesDescriptionIdentity =
+      identity?.observedDescriptionDigest !== undefined || identity?.projectionDigest !== undefined;
+    if (input.status !== "CANCELLED" && carriesDescriptionIdentity && !descriptionIdentityIsCurrent(identity!))
+      throw new TypeError("CI admission requires both description digests");
+    if (
+      identity !== undefined &&
+      (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(identity.baseSha) || !/^[0-9a-f]{64}$/i.test(identity.reviewConfigId))
+    )
+      throw new TypeError("current base SHA and review policy identity are required");
+
+    return this.database.transaction((): CiObservationAdmissionOutcome => {
+      const repository = this.getEnabledRepository(input.repositoryId);
+      if (!repository) {
+        this.recordCiSnapshot(
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input.status,
+          input.sourceUrl,
+          input.running === true,
+          input.authorizationFingerprint ?? identity?.ciFingerprint,
+          input.observationPolicy ?? identity,
+        );
+        return { policy: "unavailable", job: null, cancelledClaims: [] };
+      }
+
+      const sourcePolicy = input.observationPolicy ?? identity;
+      const policyContradiction =
+        (repository.reviewConfigId !== undefined &&
+          ((identity?.reviewConfigId !== undefined && identity.reviewConfigId !== repository.reviewConfigId) ||
+            (sourcePolicy?.reviewConfigId !== undefined &&
+              sourcePolicy.reviewConfigId !== repository.reviewConfigId))) ||
+        (repository.policyDigest !== undefined &&
+          ((identity?.policyDigest !== undefined && identity.policyDigest !== repository.policyDigest) ||
+            (sourcePolicy?.policyDigest !== undefined && sourcePolicy.policyDigest !== repository.policyDigest)));
+      if (policyContradiction) {
+        this.recordCiSnapshot(
+          input.repositoryId,
+          input.pullRequestNumber,
+          input.headSha,
+          input.status,
+          input.sourceUrl,
+          input.running === true,
+          input.authorizationFingerprint ?? identity?.ciFingerprint,
+          input.observationPolicy ?? identity,
+        );
+        return { policy: "stale", job: null, cancelledClaims: [] };
+      }
+
+      const priorClaims = this.database.sqlite
+        .query<
+          {
+            job_id: string;
+            claim_token: string;
+            evidence_epoch: string;
+            request_epoch: string | null;
+            ci_fingerprint: string | null;
+          },
+          [string, number, string]
+        >(`SELECT jobs.id AS job_id, jobs.claim_token, runs.evidence_epoch, runs.request_epoch, runs.ci_fingerprint
+          FROM review_jobs AS jobs
+          JOIN review_runs AS runs ON runs.id = jobs.claim_token AND runs.job_id = jobs.id
+          WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) = lower(?)
+            AND jobs.state = 'RUNNING' AND runs.state = 'RUNNING'
+            AND length(jobs.claim_token) > 0 AND length(runs.evidence_epoch) > 0
+            AND runs.evidence_epoch = jobs.evidence_epoch AND runs.request_epoch IS jobs.request_epoch
+            AND (jobs.request_authority IS NULL OR jobs.request_authority != 'manual')`)
+        .all(input.repositoryId, input.pullRequestNumber, input.headSha);
+
+      if (input.descriptionSnapshot) this.insertOrGetReviewDescriptionSnapshot(input.descriptionSnapshot);
+      const job = this.recordCiAndEnqueue(
+        input.repositoryId,
+        input.pullRequestNumber,
+        input.headSha,
+        input.status,
+        input.sourceUrl,
+        input.identity,
+        input.running === true,
+        input.force ?? false,
+        input.priority ?? 0,
+        input.authorizationFingerprint,
+        input.observationPolicy,
+      );
+      const cancelledClaims = priorClaims.flatMap((claim): CiCancelledReviewClaim[] => {
+        const run = this.database.sqlite
+          .query<{ state: string }, [string, string, string, string | null, string | null]>(
+            "SELECT state FROM review_runs WHERE id = ? AND job_id = ? AND evidence_epoch = ? AND request_epoch IS ? AND ci_fingerprint IS ?",
+          )
+          .get(claim.claim_token, claim.job_id, claim.evidence_epoch, claim.request_epoch, claim.ci_fingerprint);
+        if (run?.state !== "CANCELLED") return [];
+        return [
+          {
+            jobId: claim.job_id,
+            claimToken: claim.claim_token,
+            evidenceEpoch: claim.evidence_epoch,
+            ...(claim.request_epoch === null ? {} : { requestEpoch: claim.request_epoch }),
+            ...(claim.ci_fingerprint === null ? {} : { ciFingerprint: claim.ci_fingerprint }),
+          },
+        ];
+      });
+      return { policy: "current", job, cancelledClaims };
+    });
+  }
+
   recordCiAndEnqueue(
     repositoryId: string,
     pullRequestNumber: number,
@@ -5012,6 +5360,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     force = false,
     priority = 0,
     authorizationFingerprint?: string,
+    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
   ): ReviewJob | null {
     // A supplied identity must be complete. Legacy fixture/recovery callers
     // may still create readable unsealed rows; production ingress rejects
@@ -5020,6 +5369,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       identity?.observedDescriptionDigest !== undefined || identity?.projectionDigest !== undefined;
     if (status !== "CANCELLED" && carriesDescriptionIdentity && !descriptionIdentityIsCurrent(identity!)) {
       throw new TypeError("CI admission requires both description digests");
+    }
+    if (
+      identity !== undefined &&
+      (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(identity.baseSha) || !/^[0-9a-f]{64}$/i.test(identity.reviewConfigId))
+    ) {
+      throw new TypeError("current base SHA and review policy identity are required");
     }
     return this.database.transaction(() => {
       const snapshotId = this.recordCiSnapshot(
@@ -5030,9 +5385,23 @@ export class RepositoryWork extends RepositoryLifecycle {
         sourceUrl,
         running,
         authorizationFingerprint ?? identity?.ciFingerprint,
+        observationPolicy ?? identity,
       );
       const repository = this.getEnabledRepository(repositoryId);
       if (!repository) return null;
+      // Keep source provenance as captured; only an explicit contradiction with known current policy fences mutation.
+      const sourcePolicy = observationPolicy ?? identity;
+      if (
+        (repository.reviewConfigId !== undefined &&
+          ((identity?.reviewConfigId !== undefined && identity.reviewConfigId !== repository.reviewConfigId) ||
+            (sourcePolicy?.reviewConfigId !== undefined &&
+              sourcePolicy.reviewConfigId !== repository.reviewConfigId))) ||
+        (repository.policyDigest !== undefined &&
+          ((identity?.policyDigest !== undefined && identity.policyDigest !== repository.policyDigest) ||
+            (sourcePolicy?.policyDigest !== undefined && sourcePolicy.policyDigest !== repository.policyDigest)))
+      ) {
+        return null;
+      }
       // CI rediscovery is evidence only while an operator stop is active. It
       // must not recreate automatic or ordinary manual work for this PR.
       if (this.activeOperatorStopForPullRequest(repositoryId, pullRequestNumber) !== undefined) return null;
@@ -5076,11 +5445,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, code);
         return null;
       }
-      if (
-        !identity ||
-        !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(identity.baseSha) ||
-        !/^[0-9a-f]{64}$/i.test(identity.reviewConfigId)
-      ) {
+      if (!identity) {
         throw new TypeError("current base SHA and review policy identity are required");
       }
       const fingerprint = ciFingerprint(headSha, status, running, authorizationFingerprint ?? identity.ciFingerprint);
@@ -5438,13 +5803,20 @@ export class RepositoryWork extends RepositoryLifecycle {
           { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
           [string, number, string]
         >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid
-        FROM ci_snapshots snapshot WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
+        FROM ci_snapshots snapshot JOIN repositories ON repositories.id = snapshot.repository_id
+        WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
           AND snapshot.head_sha = ? AND snapshot.status <> 'PASSED'
+          AND (repositories.review_config_id IS NULL OR snapshot.review_config_id IS NULL OR snapshot.review_config_id = repositories.review_config_id)
+          AND (repositories.policy_digest IS NULL OR snapshot.policy_digest IS NULL OR snapshot.policy_digest = repositories.policy_digest)
           AND NOT EXISTS (SELECT 1 FROM ci_snapshots prior WHERE prior.repository_id = snapshot.repository_id
             AND prior.pull_request_number = snapshot.pull_request_number AND prior.head_sha = snapshot.head_sha
+            AND (repositories.review_config_id IS NULL OR prior.review_config_id IS NULL OR prior.review_config_id = repositories.review_config_id)
+            AND (repositories.policy_digest IS NULL OR prior.policy_digest IS NULL OR prior.policy_digest = repositories.policy_digest)
             AND prior.rowid = (SELECT MAX(previous.rowid) FROM ci_snapshots previous
               WHERE previous.repository_id = snapshot.repository_id AND previous.pull_request_number = snapshot.pull_request_number
-                AND previous.head_sha = snapshot.head_sha AND previous.rowid < snapshot.rowid)
+                AND previous.head_sha = snapshot.head_sha AND previous.rowid < snapshot.rowid
+                AND (repositories.review_config_id IS NULL OR previous.review_config_id IS NULL OR previous.review_config_id = repositories.review_config_id)
+                AND (repositories.policy_digest IS NULL OR previous.policy_digest IS NULL OR previous.policy_digest = repositories.policy_digest))
             AND prior.status = snapshot.status AND prior.running = snapshot.running
             AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
         ORDER BY snapshot.rowid DESC LIMIT 1`)
@@ -5520,9 +5892,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           existing.completion_code === "gjc_formal_review_submitted" ||
           existing.completion_code === "remote_review_verified") &&
         descriptionIdentityMatches &&
-        existing.finished_at !== null &&
-        existing.finished_at !== undefined &&
-        (requestEpoch === undefined || Date.parse(requestEpoch) <= Date.parse(existing.finished_at))
+        (requestEpoch === undefined ||
+          (existing.request_epoch !== null &&
+            existing.request_epoch !== undefined &&
+            Date.parse(requestEpoch) <= Date.parse(existing.request_epoch)))
       )
         return mapJob(existing);
       if (
@@ -5757,21 +6130,9 @@ export class RepositoryWork extends RepositoryLifecycle {
           this.database.sqlite
             .query<{ count: number }, [string]>(`SELECT COUNT(*) AS count
               FROM review_jobs AS jobs
-              JOIN repositories ON repositories.id = jobs.repository_id
-              JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
-                SELECT MAX(current.rowid) FROM ci_snapshots AS current
-                WHERE current.repository_id = jobs.repository_id
-                  AND current.pull_request_number = jobs.pull_request_number
-              )
               WHERE jobs.state = 'RUNNING'
                 AND jobs.claim_token IS NOT NULL
                 AND jobs.lease_expires_at > ?
-                AND repositories.enabled = 1
-                AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
-                AND lower(latest_ci.head_sha) = lower(jobs.head_sha)
-                AND (jobs.request_authority = 'manual' OR latest_ci.running = 0)
-                AND (jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
-                AND (jobs.request_authority = 'manual' OR jobs.ci_fingerprint IS NULL OR jobs.ci_fingerprint = latest_ci.authorization_fingerprint)
                 AND EXISTS (
                   SELECT 1 FROM review_runs AS runs
                   WHERE runs.job_id = jobs.id
@@ -5804,11 +6165,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         SELECT MAX(current.rowid) FROM ci_snapshots AS current
         WHERE current.repository_id = review_jobs.repository_id
           AND current.pull_request_number = review_jobs.pull_request_number
+          AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
+          AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
       )
       WHERE review_jobs.state = 'QUEUED'
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND repositories.enabled = 1
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
+        AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
         AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
         AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
         AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
@@ -5827,7 +6191,22 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND completed.status = 'RESOLVED'
             AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
               OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
-            AND julianday(COALESCE(review_jobs.request_epoch, review_jobs.requested_at)) <= julianday(completed.submitted_at)
+            AND (
+              completed.request_epoch = review_jobs.request_epoch
+              OR (completed.request_epoch IS NULL
+                AND review_jobs.request_authority = 'manual'
+                AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+                AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
+                  ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_requests AS newer_request
+                  WHERE newer_request.repository_id = review_jobs.repository_id
+                    AND newer_request.pull_request_number = review_jobs.pull_request_number
+                    AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
+                    AND COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
+                      > julianday(completed.submitted_at)
+                ))
+            )
             AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
               WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
         )
@@ -6004,9 +6383,11 @@ export class RepositoryWork extends RepositoryLifecycle {
             request_epoch: string;
             ci_fingerprint: string | null;
             evidence_epoch: string | null;
+            review_config_id: string;
+            policy_digest: string | null;
           },
           []
-        >(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.request_epoch, jobs.ci_fingerprint, jobs.evidence_epoch
+        >(`SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.request_epoch, jobs.ci_fingerprint, jobs.evidence_epoch, jobs.review_config_id, jobs.policy_digest
         FROM review_jobs AS jobs
         JOIN review_runs AS runs ON runs.id = (
           SELECT latest.id FROM review_runs AS latest WHERE latest.job_id = jobs.id
@@ -6033,12 +6414,28 @@ export class RepositoryWork extends RepositoryLifecycle {
       for (const job of candidates) {
         const repository = this.getEnabledRepository(job.repository_id);
         if (!repository || this.activeOperatorStopForPullRequest(job.repository_id, job.pull_request_number)) continue;
+        if (
+          (repository.reviewConfigId !== undefined && job.review_config_id !== repository.reviewConfigId) ||
+          (repository.policyDigest !== undefined &&
+            job.policy_digest !== null &&
+            job.policy_digest !== repository.policyDigest)
+        )
+          continue;
         const current = this.database.sqlite
           .query<
             { head_sha: string; status: CiStatus; running: number; authorization_fingerprint: string | null },
             [string, number]
           >(
-            "SELECT head_sha, status, running, authorization_fingerprint FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+            `SELECT current.head_sha, current.status, current.running, current.authorization_fingerprint
+            FROM ci_snapshots AS current JOIN repositories ON repositories.id = current.repository_id
+            WHERE current.repository_id = ? AND current.pull_request_number = ?
+              AND current.rowid = (
+                SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
+                WHERE latest.repository_id = current.repository_id
+                  AND latest.pull_request_number = current.pull_request_number
+                  AND (repositories.review_config_id IS NULL OR latest.review_config_id IS NULL OR latest.review_config_id = repositories.review_config_id)
+                  AND (repositories.policy_digest IS NULL OR latest.policy_digest IS NULL OR latest.policy_digest = repositories.policy_digest)
+              )`,
           )
           .get(job.repository_id, job.pull_request_number);
         if (

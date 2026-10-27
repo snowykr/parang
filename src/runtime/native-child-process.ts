@@ -1,13 +1,16 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { waitForChildProcess } from "./process-wait.js";
 
 const O_CLOEXEC = 0x80000;
 const O_NONBLOCK = 0x800;
 const F_SETFL = 4;
+const F_DUPFD_CLOEXEC = 1030;
 const libc = dlopen("libc.so.6", {
   pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   memfd_create: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+  lseek: { args: [FFIType.i32, FFIType.i64, FFIType.i32], returns: FFIType.i64 },
   socketpair: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
   fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
   flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
@@ -40,18 +43,42 @@ export interface NativeChildProcess {
   kill(signal?: NodeJS.Signals): void;
 }
 
+export class UndrainedCommandError extends Error {
+  readonly code = "COMMAND_UNDRAINED";
+
+  constructor(message = "Supervised command did not prove that all descendants were drained") {
+    super(message);
+    this.name = "UndrainedCommandError";
+  }
+}
+
+export class CommandNotStartedError extends Error {
+  readonly code = "COMMAND_NOT_STARTED";
+
+  constructor(cause: unknown) {
+    super("Supervised command did not start", { cause });
+    this.name = "CommandNotStartedError";
+  }
+}
+
 const delay = (milliseconds: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-export async function acquireNativeFileLock(path: string, timeoutMs: number): Promise<() => void> {
+export type NativeFileLockRelease = (() => void) & { readonly fd: number };
+
+export async function acquireNativeFileLock(path: string, timeoutMs: number): Promise<NativeFileLockRelease> {
   const fd = openSync(path, "a", 0o600);
   const deadline = Date.now() + timeoutMs;
   try {
     for (;;) {
       if (libc.flock(fd, 2 | 4) === 0) {
-        return () => {
-          libc.flock(fd, 8);
+        let released = false;
+        const release = (() => {
+          if (released) return;
           closeSync(fd);
-        };
+          released = true;
+        }) as NativeFileLockRelease;
+        Object.defineProperty(release, "fd", { value: fd, enumerable: true });
+        return release;
       }
       if (Date.now() >= deadline) throw new Error("native file lock is unavailable");
       await delay(25);
@@ -374,6 +401,257 @@ export function spawnNativeCommand(input: {
       } catch {}
     throw error;
   } finally {
+    if (actionsInitialized) libc.posix_spawn_file_actions_destroy(ptr(actions));
+  }
+}
+
+function closeQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {}
+}
+
+function writeMemfd(fd: number, contents: Uint8Array): void {
+  for (let offset = 0; offset < contents.byteLength; )
+    offset += writeSync(fd, contents, offset, contents.byteLength - offset);
+  if (libc.lseek(fd, 0n, 0) < 0n) throw new Error("native supervisor could not rewind an input descriptor");
+}
+
+function duplicateForSpawn(fd: number): number {
+  const duplicate = libc.fcntl(fd, F_DUPFD_CLOEXEC, 64);
+  if (duplicate < 0) throw new Error("native supervisor could not duplicate an inherited descriptor");
+  return duplicate;
+}
+
+function readSupervisorStatus(fd: number, initial: string): Promise<number> {
+  return (async () => {
+    let text = initial;
+    let exit: number | undefined;
+    const buffer = Buffer.allocUnsafe(256);
+    for (;;) {
+      for (;;) {
+        const newline = text.indexOf("\n");
+        if (newline < 0) break;
+        const line = text.slice(0, newline);
+        text = text.slice(newline + 1);
+        const exitMatch = /^exit:(-?\d+)$/.exec(line);
+        if (exitMatch !== null) {
+          exit = Number(exitMatch[1]);
+          continue;
+        }
+        if (line === "drained") {
+          if (exit === undefined)
+            throw new UndrainedCommandError("Supervisor acknowledged drain without command status");
+          return exit;
+        }
+        const failure = /^(undrained|launch-error):(.*)$/.exec(line);
+        if (failure !== null) throw new UndrainedCommandError(failure[2] || undefined);
+        if (line === "undrained" || line === "launch-error") throw new UndrainedCommandError();
+      }
+      try {
+        const bytesRead = readSync(fd, buffer, 0, buffer.byteLength, null);
+        if (bytesRead === 0) throw new UndrainedCommandError();
+        text += buffer.toString("utf8", 0, bytesRead);
+      } catch (error) {
+        if (error instanceof UndrainedCommandError) throw error;
+        if (error instanceof Error && "code" in error && error.code === "EAGAIN") {
+          await delay(25);
+          continue;
+        }
+        throw new UndrainedCommandError();
+      }
+    }
+  })().finally(() => closeQuietly(fd));
+}
+
+/** Linux-only worker command launcher; the detached Bun supervisor owns the inherited lock until ECHILD. */
+export function spawnSupervisedCommand(input: {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly lockFd: number;
+  readonly cwd?: string;
+  readonly stdin?: Uint8Array;
+  readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+}): NativeCommandProcess {
+  let helperMayExist = false;
+  try {
+    return spawnSupervisedCommandInternal(input, (value) => {
+      helperMayExist = value;
+    });
+  } catch (error) {
+    if (helperMayExist) {
+      if (error instanceof UndrainedCommandError) throw error;
+      throw new UndrainedCommandError();
+    }
+    if (error instanceof CommandNotStartedError) throw error;
+    throw new CommandNotStartedError(error);
+  }
+}
+
+function spawnSupervisedCommandInternal(
+  input: {
+    readonly argv: readonly string[];
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly lockFd: number;
+    readonly cwd?: string;
+    readonly stdin?: Uint8Array;
+    readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+  },
+  setHelperMayExist: (value: boolean) => void,
+): NativeCommandProcess {
+  if (process.platform !== "linux") throw new Error("supervised commands require Linux");
+  if (input.argv.length === 0) throw new Error("native command argv is empty");
+  const controlPipe = new Int32Array(2);
+  const stdoutPipe = new Int32Array(2);
+  const stderrPipe = new Int32Array(2);
+  const statusPipe = new Int32Array(2);
+  const owned = new Set<number>();
+  const closeOwned = (fd: number): void => {
+    // Forget ownership before closing: another thread may immediately reuse the number.
+    if (owned.delete(fd)) closeQuietly(fd);
+  };
+  const config = {
+    argv: input.argv,
+    env: input.env,
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    ...(input.executionCustody === undefined ? {} : { executionCustody: input.executionCustody }),
+  };
+  const clones: number[] = [];
+  let actionsInitialized = false;
+  let attributesInitialized = false;
+  let helperSpawned = false;
+  const actions = Buffer.alloc(512);
+  // glibc posix_spawnattr_t contains two 128-byte sigset_t values (336 bytes on Linux LP64).
+  const attributes = Buffer.alloc(512);
+  try {
+    for (const pipe of [controlPipe, stdoutPipe, stderrPipe, statusPipe]) {
+      if (libc.pipe2(ptr(pipe), O_CLOEXEC | (pipe === controlPipe ? O_NONBLOCK : 0)) !== 0)
+        throw new Error("native supervisor failed to create process descriptors");
+      owned.add(pipe[0]!);
+      owned.add(pipe[1]!);
+    }
+    const stdinFd =
+      input.stdin === undefined
+        ? openSync("/dev/null", "r")
+        : libc.memfd_create(ptr(Buffer.from("parang-command-stdin\0")), 1);
+    if (stdinFd < 0) throw new Error("native supervisor failed to create stdin");
+    owned.add(stdinFd);
+    const configFd = libc.memfd_create(ptr(Buffer.from("parang-command-config\0")), 1);
+    if (configFd < 0) throw new Error("native supervisor failed to create configuration descriptor");
+    owned.add(configFd);
+    if (input.stdin !== undefined) writeMemfd(stdinFd, input.stdin);
+    writeMemfd(configFd, Buffer.from(JSON.stringify(config)));
+    const sources = [controlPipe[0]!, input.lockFd, configFd, stdinFd, statusPipe[1]!, stdoutPipe[1]!, stderrPipe[1]!];
+    const inherited = sources.map((fd) => {
+      const clone = duplicateForSpawn(fd);
+      clones.push(clone);
+      owned.add(clone);
+      return clone;
+    });
+    if (libc.posix_spawn_file_actions_init(ptr(actions)) !== 0)
+      throw new Error("native supervisor failed to initialize spawn actions");
+    actionsInitialized = true;
+    for (const [source, target] of [
+      [inherited[0]!, 3],
+      [inherited[1]!, 4],
+      [inherited[2]!, 5],
+      [inherited[3]!, 6],
+      [inherited[4]!, 7],
+      [inherited[5]!, 1],
+      [inherited[6]!, 2],
+    ] as const)
+      if (libc.posix_spawn_file_actions_adddup2(ptr(actions), source, target) !== 0)
+        throw new Error("native supervisor failed to configure helper descriptors");
+    for (const fd of clones)
+      if (libc.posix_spawn_file_actions_addclose(ptr(actions), fd) !== 0)
+        throw new Error("native supervisor failed to seal helper descriptors");
+    if (libc.posix_spawnattr_init(ptr(attributes)) !== 0)
+      throw new Error("native supervisor failed to initialize spawn attributes");
+    attributesInitialized = true;
+    // POSIX_SPAWN_SETSID keeps the helper out of the worker and command cancellation groups.
+    if (libc.posix_spawnattr_setflags(ptr(attributes), 0x80) !== 0)
+      throw new Error("native supervisor could not detach the helper");
+    const helperPath = fileURLToPath(new URL("./command-supervisor.ts", import.meta.url));
+    const argv = pointerVector([process.execPath, helperPath, "--parang-command-supervisor"]);
+    const environment = pointerVector(
+      Object.entries(process.env)
+        .filter((entry): entry is [string, string] => entry[1] !== undefined)
+        .map(([key, value]) => `${key}=${value}`),
+    );
+    const helperPid = new Int32Array(1);
+    setHelperMayExist(true);
+    const spawnResult = libc.posix_spawn(
+      ptr(helperPid),
+      ptr(argv.storage[0]!),
+      ptr(actions),
+      ptr(attributes),
+      ptr(argv.vector),
+      ptr(environment.vector),
+    );
+    if (spawnResult !== 0) {
+      setHelperMayExist(false);
+      throw new Error(`native supervisor spawn failed with errno ${spawnResult}`);
+    }
+    helperSpawned = true;
+    const helperExited = waitForChildProcess(
+      helperPid[0]!,
+      async () => -1,
+      () => null,
+    ).catch(() => -1);
+    for (const fd of clones) closeOwned(fd);
+    closeOwned(controlPipe[0]!);
+    closeOwned(stdoutPipe[1]!);
+    closeOwned(stderrPipe[1]!);
+    closeOwned(statusPipe[1]!);
+    closeOwned(stdinFd);
+    closeOwned(configFd);
+    const initialBuffer = Buffer.allocUnsafe(256);
+    const initialBytes = readSync(statusPipe[0]!, initialBuffer, 0, initialBuffer.byteLength, null);
+    const initialStatus = initialBuffer.toString("utf8", 0, initialBytes);
+    const started = /^started:(\d+)\n/.exec(initialStatus);
+    const launchFailure = /^launch-failed:(126|127)\n/.exec(initialStatus);
+    const startupError = /^(?:undrained|launch-error):(.*)\n/.exec(initialStatus);
+    if (started === null && launchFailure === null) {
+      throw new UndrainedCommandError(startupError?.[1] || "Supervisor failed before reporting its command process");
+    }
+    if (libc.fcntl(statusPipe[0]!, F_SETFL, O_NONBLOCK) !== 0) {
+      throw new UndrainedCommandError("Supervisor status pipe could not be monitored");
+    }
+    let controlClosed = false;
+    const closeControl = (): void => {
+      if (controlClosed) return;
+      controlClosed = true;
+      closeOwned(controlPipe[1]!);
+    };
+    // Each stream/status reader now owns its descriptor, independent of spawn cleanup.
+    owned.delete(stdoutPipe[0]!);
+    owned.delete(stderrPipe[0]!);
+    owned.delete(statusPipe[0]!);
+    const stdout = nonblockingStream(stdoutPipe[0]!);
+    const stderr = nonblockingStream(stderrPipe[0]!);
+    const exited = Promise.all([readSupervisorStatus(statusPipe[0]!, initialStatus), helperExited])
+      .then(([exitCode, helperStatus]) => {
+        if (helperStatus !== 0) throw new UndrainedCommandError();
+        return exitCode;
+      })
+      .catch((error) => {
+        if (error instanceof UndrainedCommandError) throw error;
+        throw new UndrainedCommandError();
+      })
+      .finally(closeControl);
+    return {
+      pid: started === null ? 0 : Number(started[1]),
+      stdout,
+      stderr,
+      exited,
+      kill: closeControl,
+    };
+  } catch (error) {
+    for (const fd of owned) closeOwned(fd);
+    if (helperSpawned && !(error instanceof UndrainedCommandError)) throw new UndrainedCommandError();
+    throw error;
+  } finally {
+    if (attributesInitialized) libc.posix_spawnattr_destroy(ptr(attributes));
     if (actionsInitialized) libc.posix_spawn_file_actions_destroy(ptr(actions));
   }
 }

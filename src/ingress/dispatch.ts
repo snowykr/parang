@@ -1,10 +1,9 @@
 import { canonicalJsonSha256 } from "../contracts/canonical.js";
-import type { Repositories } from "../storage/repositories.js";
-import type { ReviewIntentQueue, ReviewIntentResolver, ReviewRequestIntent } from "./types.js";
-import { manualGitHubReviewIntent, type GitHubRepositoryTarget, type GitHubRepositoryTargets } from "./github.js";
-import type { VerifiedChatEvent } from "./types.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
+import type { Repositories } from "../storage/repositories.js";
 import { descriptionIdentityIsCurrent } from "../storage/repository-types.js";
+import { type GitHubRepositoryTarget, type GitHubRepositoryTargets, manualGitHubReviewIntent } from "./github.js";
+import type { ReviewIntentQueue, ReviewIntentResolver, ReviewRequestIntent, VerifiedChatEvent } from "./types.js";
 
 export interface ReviewIngressDispatcherOptions {
   readonly repositories: Repositories;

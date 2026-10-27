@@ -1,10 +1,10 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
+import { createControlService } from "../../control/service.js";
 import { classifyGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
+import { createControlHandler, validateControlToken } from "../../http/control.js";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../../http/dashboard.js";
 import { startWebhookServer } from "../../http/server.js";
-import { createControlHandler, validateControlToken } from "../../http/control.js";
-import { createControlService } from "../../control/service.js";
 import { verifyDiscordEvent, verifyDiscordSignature } from "../../ingress/discord.js";
 import {
   dispatchVerifiedChatEvent,
@@ -29,12 +29,12 @@ import {
   TelegramTransport,
 } from "../../notifications/outbox.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../../observability/metrics.js";
-import { createProductionControlRuntime } from "../../runtime/production.js";
 import { gjcReviewPolicyDigest } from "../../runtime/gjc-review-session.js";
+import { createProductionControlRuntime } from "../../runtime/production.js";
+import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import { createControlReviewReader } from "../../storage/control-reviews.js";
-import type { CiObservation } from "../../workers/ci-gate.js";
+import { type CiObservation, processCiObservation } from "../../workers/ci-gate.js";
 import { policyReviewConfigId } from "../policy-identity.js";
 import {
   configuredGitHubHost,
@@ -135,6 +135,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         : createControlHandler({
             token: controlToken,
             service: createControlService(controls, repositoryLifecycle, createControlReviewReader(database)),
+            diagnose: (component, error) => daemonRuntime.diagnose?.({ component, error }),
           });
     const dashboard =
       trustedTailnetDashboard ||
@@ -144,6 +145,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         dashboardPassword.length > 0)
         ? createDashboardHandler({
             ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
+            repositoryHost: configuredGitHubHost(config) ?? "github.com",
             controls,
           })
         : undefined;
@@ -321,7 +323,17 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     },
     submitReview: async (pullRequestUrl: string) => {
       const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", ingress.targets);
-      return ingress.reviews.dispatch(intent);
+      const selected = repositories.getEnabledRepository(intent.repositoryId);
+      const requestedHost = new URL(pullRequestUrl).host;
+      if (selected?.githubHost === undefined || selected.githubHost !== requestedHost)
+        throw new TypeError("Review request does not identify an enabled host-bound repository");
+      const status = await ingress.reviews.dispatch(intent);
+      return {
+        status,
+        repositoryId: intent.repositoryId,
+        repositoryHost: selected.githubHost,
+        pullRequestNumber: intent.pullRequestNumber,
+      };
     },
     repositories: {
       list: () => repositoryLifecycle.list(),
@@ -329,7 +341,11 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
       add: async (input: RepositoryConfig) => {
         const parsed = parseRepository(input);
         await repositoryLifecycle.add(parsed);
+        return undefined;
       },
+      ...(repositoryLifecycle.update === undefined
+        ? {}
+        : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),
       remove: (id: string) => repositoryLifecycle.remove(id),
       setRequirePassedCi: async (repositoryId: string, requirePassedCi: boolean) => {
         if (repositoryLifecycle.update !== undefined) {
@@ -386,8 +402,22 @@ export function createProductionPassedReviewDispatcher(
 ): (observation: CiObservation) => Promise<void> {
   return async (observation) => {
     const repository = repositories.getEnabledRepository(observation.repositoryId);
-    if (!repository || observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId)
+    if (!repository) return;
+    if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
+      if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
+        repositories.recordCiSnapshot(
+          observation.repositoryId,
+          observation.pullRequestNumber,
+          observation.headSha,
+          observation.status,
+          observation.sourceUrl,
+          observation.running === true,
+          observation.ciFingerprint,
+          observation,
+        );
+      else processCiObservation(repositories, observation);
       return;
+    }
     const presetId = repository.reviewConfigId;
     if (
       presetId === undefined ||
@@ -395,13 +425,14 @@ export function createProductionPassedReviewDispatcher(
       observation.projectionDigest === undefined
     )
       return;
-    repositories.recordCiAndEnqueue(
-      observation.repositoryId,
-      observation.pullRequestNumber,
-      observation.headSha,
-      "PASSED",
-      observation.sourceUrl,
-      {
+    repositories.recordCiObservationWithAuthority({
+      repositoryId: observation.repositoryId,
+      pullRequestNumber: observation.pullRequestNumber,
+      headSha: observation.headSha,
+      status: "PASSED",
+      running: observation.running === true,
+      ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+      identity: {
         baseSha: observation.baseSha,
         reviewConfigId: presetId,
         policyDigest,
@@ -410,11 +441,10 @@ export function createProductionPassedReviewDispatcher(
         observedDescriptionDigest: observation.observedDescriptionDigest,
         projectionDigest: observation.projectionDigest,
       },
-      false,
-      true,
-      0,
-      observation.ciFingerprint,
-    );
+      force: true,
+      ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+      observationPolicy: observation,
+    });
   };
 }
 
@@ -504,6 +534,7 @@ export function createReviewIngress(
         observation.sourceUrl,
         observation.running,
         observation.ciFingerprint,
+        observation,
       );
       return {
         repositoryId: repository.id,
@@ -651,20 +682,34 @@ function jsonInteractionType(body: string): number | undefined {
 }
 
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
-  const githubHost = configuredGitHubHost(config);
+  const githubHost = configuredGitHubHost(config) ?? "github.com";
+  const policyDigest = gjcReviewPolicyDigest();
+  for (const repository of repositories.listRepositories()) {
+    if (repository.githubHost !== undefined && repository.githubHost !== githubHost)
+      throw new Error(
+        `Repository ${repository.id} is durably bound to GitHub host ${repository.githubHost}; configured host is ${githubHost}`,
+      );
+    if (repository.githubHost === undefined)
+      throw new Error(
+        `Repository ${repository.id} has no durable GitHub host identity; use repo bind-host to explicitly bind it to ${githubHost}`,
+      );
+  }
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
-      ...(githubHost === undefined ? {} : { githubHost }),
+      policyDigest,
+      githubHost,
     });
   }
-  for (const persisted of repositories.listRepositories()) {
+  for (const repository of repositories.listRepositories()) {
     repositories.reconcileRepositoryPolicy(
-      persisted.id,
-      policyReviewConfigId(persisted, config.providers),
-      persisted.commentOnSelfReview,
+      repository.id,
+      policyReviewConfigId(repository, config.providers),
+      repository.commentOnSelfReview,
+      policyDigest,
+      githubHost,
     );
   }
 }

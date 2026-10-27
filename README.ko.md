@@ -9,7 +9,7 @@ GitHub PR을 관찰하고, GJC로 검토하고, 실제 게시 결과까지 추�
 [English](README.md) · **한국어**
 
 [![CI](https://github.com/snowykr/parang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snowykr/parang/actions/workflows/ci.yml)
-[![Bun](https://img.shields.io/badge/Bun-1.4.2-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-%3E%3D1.4.0-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-5E6AD2?style=flat-square)](LICENSE)
 
@@ -28,7 +28,7 @@ Parang은 그 운영 상태를 SQLite에 보관합니다. 모델의 “리뷰를
 | 기능 | 실제로 하는 일 |
 | :--- | :--- |
 | **요청부터 게시까지** | 리뷰 요청·PR head·CI를 관찰하고, 실행 가능한 작업을 큐에 넣습니다. |
-| **다각도 GJC 리뷰** | 서브에이전트가 다섯 검토 축을 나눠 살펴보고, GJC가 하나의 리뷰로 종합해 게시합니다. |
+| **다각도 GJC 리뷰** | Critic들이 다섯 축을 검토하고, GJC가 구조화된 분석을 반환하면 Parang이 통합 리뷰를 렌더링하고 게시합니다. |
 | **커밋에 묶인 판단** | 요청·정책·CI·게시 결과를 head와 함께 검증합니다. 오래된 관찰로 새 작업을 승인하지 않습니다. |
 | **독립적인 두 프로세스** | 웹과 관찰은 control plane, 모델 실행은 worker가 맡습니다. 한쪽의 재시작이 다른 쪽의 재시작을 요구하지 않습니다. |
 | **운영자가 잡는 브레이크** | Stop, 명시적 Retry, 우선순위, 동시성 조정, 완료·중단 카드 숨기기를 제공합니다. |
@@ -61,6 +61,12 @@ flowchart LR
 
 기본 [리뷰 프롬프트](src/runtime/gjc-review-prompt.txt)는 다음 다섯 축을 다룹니다. 축마다 지적을 만들어 내는 방식이 아니라, **근거가 있는 실제 결함만** 최종 finding으로 남기도록 지시합니다.
 
+정책은 초기 critic을 정확히 다섯 명으로 정하고, 결론을 공유하기 전에 독립적인 초기 분석을 제출하도록 요구합니다. 담당 축은 최소 책임이지 조사 범위의 상한이 아닙니다. SDK 호스트는 ID A1–A5와 명시적인 `inheritContext: none`을 사용하는 단일 초기 배치, 서로 다른 다섯 critic의 성공한 yield 제출과 완료, 최종 메시지 및 인계 시 미완료 자식 작업이 없음을 기계적으로 확인합니다. 초기 분석 완료 전 추가 배치나 critic 조작·재개는 실행을 무효화하며, 초기 작업이 실패하면 새로운 호스트 시도가 필요합니다. 초기 성공 후 사실 확인은 기존 critic 문맥을 재사용할 수 있습니다. 이 검사는 배정·제출·완료의 증거이지 의미상 독립성, 충분한 조사나 누락 방지를 보장하지 않습니다. 조정은 다수결이나 중복 조사 대신 범위가 명확한 사실 확인과 중요한 충돌·고영향 후보 기각에 대한 독립 반증을 사용합니다. 영속 데이터가 바뀌는 경우 base가 남긴 상태를 head의 시작·복구 경로에 대입하고 중단 시점과 guard 실행 순서를 확인합니다. 구조화된 결과와 불변 소스 인용 검증은 계속 코드가 강제합니다.
+
+각 레인은 `critic` 모델 역할을 사용합니다. Parang은 실행 중 일회성 리뷰 체크아웃의 `.gjc/agents/critic.md`에 읽기 전용 [PR 코드 리뷰 critic 계약](src/runtime/gjc-review-critic.txt)을 제공하여, GJC의 기본 계획 검토 계약 대신 프로젝트 에이전트로 로드합니다. 실행 종료 시 해당 파일을 제거하며 공유 모델 인증 상태와 프리셋 매핑은 변경하지 않습니다. 기존 critic 파일이나 심볼릭 링크인 에이전트 디렉터리는 덮어쓰지 않고 실행을 중단합니다. 부모 프롬프트와 critic 계약 모두 리뷰 정책 식별자에 반영됩니다.
+
+Discovery also rejects any Markdown role declaring `name: critic` and symlinked Markdown agent files without overwriting them. The critic excludes mutating LSP tools and restricts shell access to read-only Git commands.
+
 | 축 | 확인하는 것 |
 | :--- | :--- |
 | **Intent & Contract** | 변경 의도, 정책, API·데이터 계약 |
@@ -78,7 +84,11 @@ flowchart LR
 | 다른 사람의 PR이고 현재 내게 리뷰 요청이 없음 | `COMMENT` 리뷰 + 본문의 검토 결과 |
 | 내 PR이고 `commentOnSelfReview = false` | 자체 리뷰 게시를 허용하지 않음 |
 
-여기서 `COMMENT`는 일반 이슈 댓글이 아니라 **커밋에 연결된 GitHub native review**입니다. 게시자는 GJC 하나뿐이며, Parang이 별도 댓글로 우회 게시하지 않습니다. 요청 메타데이터를 확인할 수 없으면 임의로 게시 방식을 선택하지 않습니다.
+`COMMENT`는 이슈 댓글이나 정식 승인이 아니라 **특정 커밋에 묶인 GitHub 네이티브 리뷰**입니다. GJC와 critic은 분석만 수행합니다. Parang은 정확한 head에 대응하는 구조화된 결과와 소스 인용을 검증하고, 두 게시 방식에 동일한 표준 렌더러를 적용한 뒤 호스트가 소유하는 v2 마커 하나를 추가합니다. 결정론적 리뷰 POST는 영속적인 게시 펜스 뒤에서만 실행됩니다. 출력이 잘못되었거나 권한이 바뀌면 게시를 거부하며, POST 성공 여부가 불확실하면 무작정 재시도하지 않고 게시 증거를 대조합니다.
+
+SDK 코디네이터에는 읽기·검색, 허용된 Git 조회와 critic 위임만 노출됩니다. GitHub 문맥은 호스트가 읽기 전용으로 제공하며, 모델 프로세스에는 GitHub 토큰을 전달하지 않습니다. Critic의 셸 명령 접두사도 제한됩니다. Linux Bubblewrap은 코디네이터와 모든 critic이 상속하는 파일시스템 보기를 추가로 제한합니다. 다른 리뷰의 체크아웃과 보존된 호스트 분석은 부모 경로·심볼릭 링크·Git 파일 인자로도 읽을 수 없습니다. 현재 체크아웃, 신뢰하는 런타임·시스템 파일, 선택한 기존 프로바이더 디렉터리, 비공개 임시 파일, 이번 시도의 SDK 체크포인트·소켓만 필요한 범위에서 노출합니다. 격리를 시작하지 못하면 실행을 거부하며 비격리 대체 경로는 없습니다. 프로바이더 통신을 위한 네트워크는 유지되며 같은 사용자 권한의 실행 파일·프로바이더 상태·SDK 내부 구현은 여전히 신뢰 대상입니다. 리뷰 런타임은 PR 코드나 테스트를 실행하지 않습니다.
+
+비공개 진단 자료는 `PARANG_WORKSPACE_ROOT/.review-diagnostics`에 남아 실패한 체크아웃을 정리해도 보존됩니다. 크기가 제한된 실행 메타데이터와 가능한 경우 비밀정보를 가린 스키마 유효 최종 분석만 저장하며, 중간 사고·도구 원문·프로바이더 상태는 수집하지 않습니다. SDK가 생성하는 텍스트 캐시는 시도별로 격리하고 원문 오류·크래시 로그는 리뷰에서 노출하지 않지만, 공유 프로바이더 인증·설정과 토큰 갱신은 유지합니다. worker 전용 프로필을 사용하세요. 잘못된 출력은 기각 메타데이터와 digest로만 남깁니다. 보존 기간과 해석상의 한계는 [운영 문서](docs/rollout-runbook.md#retained-review-diagnostics)를 참고하세요.
 
 ## 시작하기
 
@@ -91,8 +101,10 @@ flowchart LR
 ### 준비물
 
 - **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
-- **Bun 1.4.0 or newer** — required by the bundled review engine; CI pins 1.4.2.
+- **Bun 1.4.0 이상** — 고정된 GJC SDK의 요구 버전이며 CI는 Bun 1.4.2를 사용합니다.
 - **Git + GitHub CLI (`gh`)**
+- native 자식 프로세스 관리를 위한 PATH상의 **Linux `setsid` (util-linux)** — 개발용 TLS 테스트에는 OpenSSL도 필요합니다.
+- **Bubblewrap (`bwrap`)** 및 비특권 user/mount namespace 생성 권한 — Ubuntu에서는 `bubblewrap`을 설치합니다. worker 서비스의 `NoNewPrivileges` 환경에서도 격리가 없거나 동작하지 않으면 실행을 거부합니다.
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**
 - 사용할 모델의 인증 정보와 프리셋이 설정된 **전용 GJC 상태 디렉터리**
 
@@ -191,7 +203,7 @@ parang review-worker
 
 ### 5. 브라우저에서 저장소 등록과 리뷰 관리
 
-1. **Repositories → Add repository**를 열고 정식 공개 GitHub 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 대시보드가 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출합니다. **Default branch**의 기본값은 `main`이며, 저장소의 기본 브랜치가 다르면 변경할 수 있습니다.
+1. **Settings → Add repository**를 열고 정식 공개 GitHub 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 대시보드가 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출합니다. **Default branch**의 기본값은 `main`이며, 저장소의 기본 브랜치가 다르면 변경할 수 있습니다.
 
    **Enable pull request reviews**는 체크해 둡니다. **Require passed CI**와 **Comment on self review**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
 
@@ -268,7 +280,7 @@ Stop은 해당 PR의 자동 실행을 막는 durable 상태입니다. 재시작�
 `gjc.preset`은 실행 시작 때 다시 읽습니다. 대기 작업은 새 값을, 이미 실행 중인 작업은 시작 당시 값을 사용합니다. 설정 파일은 원자적으로 교체하세요. 이 동작은 프리셋에 한정되며, 다른 설정 전체를 hot-reload하는 것은 아닙니다.
 
 **3. Heartbeat는 진행률이 아닙니다.**\
-세션에는 기본 30분 실행 제한이 있고, 실행 중 PR 상태·리뷰 게시를 기본 1분 간격으로 확인합니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 제한시간 초과와 검증된 worker shutdown에는 제한적인 재시도 경로가 있지만, 일반 오류나 불확실한 게시는 무조건 재실행하지 않습니다. 종료 시간은 취소 처리와 원격 API 응답에 영향을 받습니다.
+각 네이티브 리뷰에는 기본 60분의 독립적인 호스트 실행 제한이 적용됩니다. 이는 조사 목표 시간이 아니라 안전 상한입니다. 워커에는 리뷰 전체를 묶는 실행 제한이 없으며, 하위 명령은 `timeoutMs: null`을 사용하므로 명령 실행기의 기본 10분 제한이 분석을 중단하지 않습니다. SDK 제어 프롬프트 임대 시간은 기본 60분, 최대 실행 시간은 6시간입니다. 네이티브 헬퍼는 이 제어 전송 경로가 아니라 `session.prompt`의 완료를 직접 기다립니다. 자식 프로세스 종료 대기와 정리는 별도로 완료를 기다리므로 총 소요 시간은 60분을 넘을 수 있습니다. 제한 시간 도달, PR 종료, 실행 권한 회수 또는 워커 종료 시 리뷰를 취소하고 자식 프로세스가 모두 종료된 후 작업 공간을 정리합니다. 지원되는 시스템 및 사용자 워커 서비스는 종료 시 90초를 허용한 뒤 cgroup을 강제 종료합니다. 분석 중에는 매분 PR 종료 여부를 확인하며, 원격 리뷰가 검증된 출력이나 호스트의 게시 펜스를 대신할 수는 없습니다. 닫히거나 병합된 PR은 재시도하지 않습니다. 시간 초과와 종료가 확인된 작업에는 조건부 재시도 경로가 있지만, 일반적인 실패나 게시 여부가 불확실한 작업을 무작정 다시 실행하지 않습니다. 실제 종료 시점은 취소 처리와 API 응답에 따라 달라집니다.
 
 **4. Dashboard는 관리 인터페이스입니다.**\
 공개 노출 시 HTTPS와 인증을 사용하세요. `PARANG_DASHBOARD_TRUST_TAILNET=true`는 Basic 인증을 제거합니다. 이 모드를 사용할 때는 **리스너 바인딩과 네트워크 접근 제어를 직접 제한**해야 합니다. 리뷰 대상 코드와 모델 실행은 신뢰할 수 없는 입력을 다루므로, 호스트와 계정도 그에 맞게 분리하세요.
@@ -309,13 +321,15 @@ DB 백업, 역할별 배포, 복구 절차는 [운영 가이드](docs/rollout-ru
 ## 개발
 
 ```bash
-bun run check   # Biome lint + TypeScript
+bun run check   # Biome 포맷·import·lint + TypeScript
 bun test        # 전체 테스트
 # Developer-only: validate this checkout rather than an installed snapshot.
 bun run cli -- config validate config/parang.example.toml
 ```
 
-CI는 PR의 실제 head SHA를 checkout해 검증합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
+`CI` 워크플로는 모든 브랜치 push와 모든 대상 브랜치의 PR에서 `Check`와 `Test`를 실행하며, draft·stacked PR도 포함합니다. PR 생성·커밋 갱신·재개·수정(대상 브랜치 변경 포함)이 검증을 실행합니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지합니다. 열린 PR에 push하면 push·PR 실행이 모두 생길 수 있으며, 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 ShellCheck로 워크플로·shell 문법도 검사합니다.
+
+CI는 가상의 merge 결과가 아닌 PR의 실제 head SHA를 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
 ```text
 src/cli/             CLI · control plane · worker 진입점

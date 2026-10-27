@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createControlHandler } from "../src/http/control.js";
 import { ControlError, type ControlOperation } from "../src/control/protocol.js";
-import { testTls, testCertificatePath } from "./fixtures/tls.js";
+import { createControlHandler } from "../src/http/control.js";
+import { testCertificatePath, testTls } from "./fixtures/tls.js";
 
 const bin = new URL("../src/cli/bin.ts", import.meta.url).pathname;
+const controlToken = "executable-control-token-0123456789abcdef";
 
 test("real CLI executes daemon RPC without configuration or SQLite bootstrap", async () => {
   const directory = mkdtempSync(join(tmpdir(), "parang-cli-control-"));
@@ -14,7 +15,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
   const calls: Array<{ operation: ControlOperation; input: Readonly<Record<string, unknown>> }> = [];
   let requests = 0;
   const handler = createControlHandler({
-    token: "executable-test-token",
+    token: controlToken,
     service: {
       async execute(operation, input) {
         calls.push({ operation, input });
@@ -32,7 +33,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
       return handler(request);
     },
   });
-  const execute = async (args: string[], token = "executable-test-token", controlUrl = server.url.origin) => {
+  const execute = async (args: string[], token = controlToken, controlUrl = server.url.origin) => {
     const child = Bun.spawn([process.execPath, bin, ...args], {
       env: {
         PATH: process.env.PATH ?? "",
@@ -112,7 +113,7 @@ test("real CLI executes daemon RPC without configuration or SQLite bootstrap", a
       ["repo", "show", "--endpoint", server.url.origin, "--json", "--", "-h"],
     ];
     for (const args of placements) {
-      const result = await execute(args, "executable-test-token", "not-a-url");
+      const result = await execute(args, controlToken, "not-a-url");
       expect(result.code).toBe(0);
       expect(result.stderr).toBe("");
       expect(JSON.parse(result.stdout).data.received).toEqual({ id: args.at(-1) === "-h" ? "-h" : "help" });

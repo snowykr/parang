@@ -8,6 +8,7 @@ import {
 } from "../control/protocol.js";
 import { parseGitHubPullRequestUrl } from "../ingress/github.js";
 import { runDaemon } from "./daemon/run.js";
+import type { RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
 
 export interface CliIo {
@@ -18,6 +19,7 @@ export interface CliIo {
 export interface CliDependencies {
   readonly control?: ControlService;
   readonly createControl?: (endpoint?: string) => ControlService;
+  readonly repositories?: RepositoryHostBindingCliApi;
   readonly loadConfig?: (path: string) => Promise<{ readonly repositories: readonly RepositoryConfig[] }>;
   readonly startDaemon?: (configPath: string) => Promise<void>;
   readonly startReviewWorker?: (configPath: string) => Promise<void>;
@@ -435,7 +437,50 @@ const controlCommands: readonly OperationalCommand[] = [
   },
 ];
 
+const storageOptions = {
+  "bind-host": ["id", "provider", "external-id", "host", "operator", "reason", "receipt-id"],
+  "recovery-list": ["cursor"],
+  "attest-publication": [
+    "intent-id",
+    "action-id",
+    "identity-digest",
+    "action-key",
+    "body-digest",
+    "target",
+    "protocol",
+    "marker",
+    "post-fenced-at",
+    "publisher-user-id",
+    "publisher-login",
+    "publisher-host",
+    "operator",
+    "reason",
+    "evidence-reference",
+    "receipt-id",
+    "legacy-receipt-id",
+    "pre-post-receipt-id",
+  ],
+} as const;
+
+const storageCommands: readonly LocalCommand[] = Object.entries(storageOptions).map(([name, names]) => ({
+  kind: "local" as const,
+  path: ["repo", name],
+  usage: `repo ${name} ${names.map((key) => (key === "cursor" || key === "legacy-receipt-id" || key === "pre-post-receipt-id" ? `[--${key} <value>]` : `--${key} <value>`)).join(" ")}`,
+  summary:
+    name === "bind-host"
+      ? "Bind a legacy repository host."
+      : name === "recovery-list"
+        ? "List legacy publication recovery candidates."
+        : "Attest an exact legacy publication fence.",
+  details: ["Uses local storage and configuration without policy seeding or GitHub access."],
+  positionals: noPositionals,
+  options: names.map((key) => option(key, key, (raw) => raw)),
+  writesOutput: true,
+  run: async ({ options }, dependencies) => runStorageCommand(name, options, dependencies.repositories ?? {}),
+}));
+
 const localCommands: readonly LocalCommand[] = [
+  ...storageCommands,
   {
     kind: "local",
     path: ["daemon"],
@@ -722,4 +767,104 @@ function writeFailure(
   else io.writeStderr(`${code}: ${message}\n`);
   return exitCode;
 }
+async function runStorageCommand(
+  name: string,
+  options: Readonly<Record<string, unknown>>,
+  api: RepositoryHostBindingCliApi,
+): Promise<unknown> {
+  const values = options as Readonly<Record<string, string>>;
+  if (name === "recovery-list") {
+    let afterActionId: string | undefined;
+    if (values.cursor !== undefined) {
+      const cursor = values.cursor;
+      if (cursor.length > 4096 || !/^v1\.[A-Za-z0-9_-]+$/.test(cursor))
+        throw new CliUsageError("--cursor must be a valid recovery-list cursor");
+      const encoded = cursor.slice(3);
+      const bytes = Buffer.from(encoded, "base64url");
+      afterActionId = bytes.toString("utf8");
+      if (
+        bytes.toString("base64url") !== encoded ||
+        Buffer.from(afterActionId, "utf8").compare(bytes) !== 0 ||
+        afterActionId.length === 0 ||
+        /[\u0000-\u001f\u007f]/.test(afterActionId)
+      )
+        throw new CliUsageError("--cursor must be a valid recovery-list cursor");
+    }
+    if (!api.listLegacyPublicationPublisherAttestationCandidatesV2)
+      throw new ControlError("UNAVAILABLE", "Legacy publisher inspection is not configured");
+    const rows = await api.listLegacyPublicationPublisherAttestationCandidatesV2(101, afterActionId);
+    const candidates = rows.slice(0, 100);
+    const nextCursor =
+      rows.length > 100 ? `v1.${Buffer.from(candidates[99]!.actionId, "utf8").toString("base64url")}` : null;
+    return { candidates, nextCursor };
+  }
+
+  const required = storageOptions[name as "bind-host" | "attest-publication"];
+  for (const key of required) {
+    const value = values[key];
+    const optional = key === "legacy-receipt-id" || key === "pre-post-receipt-id";
+    if (value === undefined && optional) continue;
+    if (value === undefined || value === "") throw new CliUsageError(`--${key} is required`);
+    const limit =
+      key === "reason" || key === "evidence-reference" ? 2_000 : key === "host" || key === "publisher-host" ? 255 : 256;
+    if (
+      value.trim() !== value ||
+      value.startsWith("--") ||
+      /[\u0000-\u001f\u007f]/.test(value) ||
+      Buffer.byteLength(value) > limit
+    )
+      throw new CliUsageError(
+        `--${key} must be a non-empty, bounded value without surrounding whitespace or control characters`,
+      );
+  }
+  if (name === "bind-host") {
+    if (values.provider !== "github") throw new CliUsageError("--provider must be github");
+    if (!api.bindLegacyRepositoryHostV1) throw new ControlError("UNAVAILABLE", "Legacy host binding is not configured");
+    const binding = await api.bindLegacyRepositoryHostV1({
+      repositoryId: values.id!,
+      expectedIdentity: { id: values.id!, provider: "github", externalId: values["external-id"]! },
+      fromHost: null,
+      toHost: values.host!,
+      operator: values.operator!,
+      reason: values.reason!,
+      requestReceiptId: values["receipt-id"]!,
+    });
+    return { binding };
+  }
+  for (const key of ["identity-digest", "body-digest"])
+    if (!/^[0-9a-f]{64}$/.test(values[key]!)) throw new CliUsageError(`--${key} must be a lowercase SHA-256 digest`);
+  if (values.target !== "formal_review" && values.target !== "pr_comment")
+    throw new CliUsageError("--target must be formal_review or pr_comment");
+  if (values.protocol !== "github_review_v1") throw new CliUsageError("--protocol must be github_review_v1");
+  if (!/^[1-9][0-9]*$/.test(values["publisher-user-id"]!))
+    throw new CliUsageError("--publisher-user-id must be a canonical positive decimal account ID");
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/.test(values["publisher-login"]!))
+    throw new CliUsageError("--publisher-login must be a valid GitHub login");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(values["receipt-id"]!))
+    throw new CliUsageError("--receipt-id must be an audit receipt identifier");
+  if (!api.attestLegacyPublicationPublisherV2)
+    throw new ControlError("UNAVAILABLE", "Legacy publisher attestation is not configured");
+  const attestation = await api.attestLegacyPublicationPublisherV2({
+    intentId: values["intent-id"]!,
+    actionId: values["action-id"]!,
+    identityDigest: values["identity-digest"]!,
+    actionKey: values["action-key"]!,
+    bodyDigest: values["body-digest"]!,
+    publicationTarget: values.target,
+    publicationProtocol: values.protocol,
+    marker: values.marker!,
+    postFencedAt: values["post-fenced-at"]!,
+    publisherUserId: values["publisher-user-id"]!,
+    ...(values["legacy-receipt-id"] === undefined ? {} : { legacyReceiptId: values["legacy-receipt-id"] }),
+    ...(values["pre-post-receipt-id"] === undefined ? {} : { prePostReceiptId: values["pre-post-receipt-id"] }),
+    publisherLogin: values["publisher-login"]!,
+    publisherHost: values["publisher-host"]!,
+    operator: values.operator!,
+    reason: values.reason!,
+    evidenceReference: values["evidence-reference"]!,
+    requestReceiptId: values["receipt-id"]!,
+  });
+  return { attestation };
+}
+
 class CliUsageError extends Error {}

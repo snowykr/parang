@@ -1,14 +1,15 @@
 import { expect, test } from "bun:test";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
-import { ParangDatabase } from "../src/storage/database.js";
-import { createControlReviewReader } from "../src/storage/control-reviews.js";
-import { Repositories } from "../src/storage/repositories.js";
 import { durableGitHubTargets, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
 
 test("canonical onboarding identity admits manual reviews without changing URL spelling or target fences", async () => {
   const database = new ParangDatabase(":memory:");
@@ -38,6 +39,7 @@ test("canonical onboarding identity admits manual reviews without changing URL s
       owner: "Acme",
       name: "Widget",
       githubHost: "github.com",
+      policyDigest: gjcReviewPolicyDigest(),
     });
 
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
@@ -74,12 +76,12 @@ test("canonical onboarding identity admits manual reviews without changing URL s
     const ingress = createReviewIngress(repositories, runtime);
     const controls = createDashboardControls(repositories, runtime, 3, lifecycle, ingress);
     const service = createControlService(controls, lifecycle, createControlReviewReader(database));
-    const handler = createControlHandler({ token: "integration-token", service });
+    const handler = createControlHandler({ token: "integration-token-0123456789abcdef", service });
     const request = async (url: string) => {
       const response = await handler(
         new Request("http://localhost/control/v1", {
           method: "POST",
-          headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+          headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
           body: JSON.stringify({ operation: "review.request", input: { url } }),
         }),
       );

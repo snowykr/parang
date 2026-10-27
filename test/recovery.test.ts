@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { provisionSeededRepositories } from "../src/cli/daemon/run.js";
+import { type DaemonRuntime, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
-import { type DaemonRuntime, seedRepositoryPolicies, startDaemonLifecycle } from "../src/cli/main.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
@@ -21,6 +21,7 @@ const repository = {
   owner: "acme",
   name: "widget",
   defaultBranch: "main",
+  githubHost: "github.com",
 };
 const head = "a".repeat(40);
 const reviewIdentity = {
@@ -375,17 +376,36 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       descriptionSnapshotKey: descriptionIdentity.snapshotKey,
     };
     const body = `CI failure\n${publicationMarkerV2(identity)}`;
-    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    const action = repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    });
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_login = 'replacement' WHERE id = ?")
+        .run(action.intentId),
+    ).toThrow("publication publisher identity is immutable");
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_host = 'ghe.example' WHERE id = ?")
+        .run(action.intentId),
+    ).toThrow("publication publisher identity is immutable");
     database.sqlite
       .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
       .run(action.intentId, action.identityDigest);
+    database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(action.actionId);
     database.sqlite
       .query(
-        "UPDATE action_reservations SET state = 'AMBIGUOUS', publication_target = 'pr_comment', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
+        "UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'pr_comment', publication_protocol = 'github_review_v1', post_fenced_at = ?, updated_at = ? WHERE id = ? AND publication_intent_id = ? AND identity_digest = ?",
       )
       .run(at, at, action.actionId, action.intentId, action.identityDigest);
+    expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "pr_comment")).toBeTrue();
     const work = repositories.claimPublicationReconciliationWork(1)[0];
     if (!work) throw new Error("expected reconciliation work");
+    expect(work).toMatchObject({ publisherLogin: "parang-reviewer", publisherHost: "github.com" });
 
     expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
       "inconclusive",
@@ -444,8 +464,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
   expect(environment).toContain("PARANG_GITHUB_USER_TOKEN=");
-  expect(environment).toContain("PARANG_GJC_CLI=");
-  expect(environment).toContain("one `gjc");
+  expect(environment).not.toContain("PARANG_GJC_CLI=");
+  expect(environment).toContain("constrained SDK");
   expect(environment).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   expect(service).not.toContain("GJC_CODING_AGENT_DIR");
   expect(worker).toContain("Environment=GJC_CODING_AGENT_DIR=/var/lib/parang/gjc-agent");
@@ -453,14 +473,14 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).not.toContain("createGjcHostModelTransport");
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  expect(packageManifest.dependencies?.["@gajae-code/utils"]).toBe("0.16.0");
+  for (const name of ["agent-core", "ai", "coding-agent", "utils"])
+    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.19.0");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",
     "PARANG_WORKSPACE_ROOT",
     "PARANG_CLEANUP_MAX_AGE_MS",
     "PARANG_GJC_AGENT_DIR",
-    "PARANG_GJC_CLI",
     "PARANG_WORKER_METRICS_PORT",
     "PARANG_GITHUB_WEBHOOK_URL",
     "PARANG_GITHUB_WEBHOOK_SECRET",
@@ -478,6 +498,10 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_TLS_KEY_FILE",
     "PARANG_CONTROL_CA_FILE",
   ]);
+  expect(environment).toContain("PARANG_CONTROL_URL=https://localhost:8787");
+  expect(environment).toContain("CLI transport requires authenticated HTTPS, including loopback");
+  expect(environment).toContain("Certificate chain and hostname verification are mandatory");
+  expect(environment).toContain("Dashboard credentials and trusted-tailnet mode never authorize this API");
 });
 
 test("systemd separates control from review-worker startup", async () => {

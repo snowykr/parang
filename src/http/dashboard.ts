@@ -1,9 +1,17 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import type { RepositoryPolicyPatch } from "../control/protocol.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
+import {
+  type DashboardCard,
+  type DashboardReviewExecution,
+  type RetryReviewOutcome,
+  ReviewIngressPayloadConflictError,
+} from "../storage/repository-types.js";
 import { MAX_DASHBOARD_CONCURRENCY } from "../storage/repository-work.js";
-import type { DashboardCard, DashboardReviewExecution, RetryReviewOutcome } from "../storage/repository-types.js";
+
 export type { DashboardCard } from "../storage/repository-types.js";
 
 /** The bounded status projection returned by the daemon's dashboard controls. */
@@ -69,11 +77,12 @@ export interface DashboardStatus {
   readonly concurrency: DashboardConcurrency;
 }
 
-export type DashboardReviewResult =
-  | "accepted"
-  | "duplicate"
-  | "stale"
-  | { readonly status: "accepted" | "duplicate" | "stale"; readonly [key: string]: unknown };
+export type DashboardReviewResult = {
+  readonly status: "accepted" | "duplicate" | "stale";
+  readonly repositoryId: string;
+  readonly repositoryHost: string;
+  readonly pullRequestNumber: number;
+};
 
 export interface DashboardRepositoryStatus {
   readonly id: string;
@@ -87,7 +96,11 @@ export interface DashboardRepositoryStatus {
 export interface DashboardRepositories {
   readonly list: () => Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   readonly status: (id?: string) => Promise<unknown> | unknown;
-  readonly add: (repository: RepositoryConfig) => Promise<void> | void;
+  readonly add: (repository: RepositoryConfig) => Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
+  readonly update?: (
+    id: string,
+    patch: RepositoryPolicyPatch,
+  ) => Promise<{ readonly repository: RepositoryConfig; readonly outcome: "updated" | "pending" }>;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setRequirePassedCi?: (
     repositoryId: string,
@@ -144,6 +157,7 @@ export interface DashboardAuth {
 
 export interface DashboardHandlerOptions {
   readonly controls: DashboardControl;
+  readonly repositoryHost?: string;
   /** Credentials may be supplied as a pair for direct embedding or grouped for daemon wiring. Omit only behind a trusted network boundary. */
   readonly auth?: DashboardAuth;
   readonly username?: string;
@@ -161,18 +175,21 @@ function reviewSubmissionFailure(error: unknown): Response {
   const candidate = error as { readonly code?: unknown; readonly errno?: unknown; readonly message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   const message = typeof candidate?.message === "string" ? candidate.message : "";
+  const ingressConflict = error instanceof ReviewIngressPayloadConflictError;
   const storageBusy =
     /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ||
     (typeof candidate?.errno === "number" && [5, 6].includes(candidate.errno & 0xff)) ||
     /\b(?:SQLITE_(?:BUSY|LOCKED)|database (?:is (?:locked|busy)|table is locked))\b/i.test(message);
-  const rateLimited = storageBusy ? undefined : classifyGhError(error);
-  const category = storageBusy
-    ? "local_storage_busy"
-    : rateLimited
-      ? "github_rate_limited"
-      : error instanceof TypeError
-        ? "invalid_review_request"
-        : "github_unavailable";
+  const rateLimited = storageBusy || ingressConflict ? undefined : classifyGhError(error);
+  const category = ingressConflict
+    ? "review_ingress_conflict"
+    : storageBusy
+      ? "local_storage_busy"
+      : rateLimited
+        ? "github_rate_limited"
+        : error instanceof TypeError
+          ? "invalid_review_request"
+          : "github_unavailable";
   // The logger redacts known token formats, not arbitrary upstream payloads.
   // Record only classified metadata and an exception fingerprint, never the
   // raw error/message/stdout/stderr (which may contain credentials or PR data).
@@ -182,6 +199,15 @@ function reviewSubmissionFailure(error: unknown): Response {
     ...(storageBusy && /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code) ? { code } : {}),
     ...(rateLimited === undefined ? {} : { rateLimitKind: rateLimited.kind }),
   });
+  if (ingressConflict)
+    return json(
+      {
+        error: "Review request conflicts with a stored ingress receipt.",
+        code: "review_ingress_conflict",
+        retryable: false,
+      },
+      409,
+    );
   if (storageBusy)
     return json(
       { error: "Local review storage is busy. Please retry shortly.", code: "local_storage_busy", retryable: true },
@@ -319,7 +345,7 @@ function validJobId(value: unknown): value is string {
 }
 
 function validId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(value);
+  return isValidRepositoryId(value);
 }
 
 function validText(value: unknown, maximum = 256): value is string {
@@ -329,7 +355,10 @@ function validText(value: unknown, maximum = 256): value is string {
 const githubOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const githubRepository = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
-function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | undefined {
+function repositoryFromUrl(
+  value: Record<string, unknown>,
+  repositoryHost: string,
+): Omit<RepositoryConfig, "id"> | undefined {
   if (
     !exactKeys(value, ["repositoryUrl", "defaultBranch", "enabled", "requirePassedCi", "commentOnSelfReview"]) ||
     !validText(value.repositoryUrl, 2_048) ||
@@ -350,7 +379,7 @@ function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | u
   const name = parts[2];
   if (
     url.protocol !== "https:" ||
-    url.host !== "github.com" ||
+    url.host !== repositoryHost ||
     url.username ||
     url.password ||
     parts.length !== 3 ||
@@ -358,12 +387,11 @@ function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | u
     name === undefined ||
     !githubOwner.test(owner) ||
     !githubRepository.test(name) ||
-    value.repositoryUrl !== `https://github.com/${owner}/${name}`
+    value.repositoryUrl !== `https://${repositoryHost}/${owner}/${name}`
   )
     return undefined;
   const externalId = `${owner}/${name}`;
   return {
-    id: `github-${createHash("sha256").update(externalId).digest("hex")}`,
     provider: "github",
     externalId,
     owner,
@@ -380,8 +408,14 @@ function repositoryFromUrl(value: Record<string, unknown>): RepositoryConfig | u
 
 function routeId(path: string, prefix: string): string | undefined {
   if (path.indexOf(prefix) !== 0) return undefined;
-  const value = path.slice(prefix.length);
-  return value.length === 0 || value.includes("/") ? undefined : value;
+  const encoded = path.slice(prefix.length);
+  if (encoded.length === 0 || encoded.includes("/")) return undefined;
+  try {
+    const value = decodeURIComponent(encoded);
+    return isValidRepositoryId(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Explicit allowlist: storage execution authority and raw agent output never leave this boundary. */
@@ -417,12 +451,13 @@ function renderDashboard(): string {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Parang · Review control center</title>
 <style>
-:root{color-scheme:dark;--bg:#0b0c0f;--panel:#121419;--panel-2:#17191f;--line:#2a2d35;--line-strong:#3b3f4a;--ink:#f7f7f8;--muted:#9a9ca5;--subtle:#747781;--purple:#a78bfa;--purple-strong:#8b5cf6;--green:#5ee6a8;--yellow:#f7ca70;--red:#fb7185;--blue:#7dd3fc;--radius:12px}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 18% -12%,#202037 0,#0b0c0f 42rem);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--purple);outline-offset:2px}main{max-width:1440px;margin:0 auto;padding:28px clamp(16px,4vw,56px) 64px}.topbar{display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;align-items:center;gap:11px;font-weight:650;letter-spacing:-.02em}.brand-mark{width:28px;height:28px;display:grid;place-items:center;border-radius:8px;background:linear-gradient(135deg,#c4b5fd,#7c3aed);box-shadow:0 5px 20px #8b5cf633}.brand-mark svg{width:17px;height:17px;fill:#fff}.subhead{color:var(--muted);margin:4px 0 0 39px;font-size:13px}.top-actions{display:flex;align-items:center;gap:9px}.icon-button,.secondary,.primary,.danger{border:1px solid var(--line);background:var(--panel-2);color:var(--ink);border-radius:8px;padding:8px 12px;min-height:40px}.icon-button{display:grid;place-items:center;padding:8px;min-width:40px}.icon-button svg{width:16px;height:16px;fill:currentColor}.primary{background:var(--purple-strong);border-color:#a78bfa66}.primary:hover{background:#9b73fa}.secondary:hover,.icon-button:hover{border-color:var(--line-strong);background:#20232c}.danger{color:#ff9cab;border-color:#763644}.danger:hover{background:#321820}.tabs{display:flex;gap:3px;border-bottom:1px solid var(--line);margin-top:32px}.tab{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:11px 14px;margin-bottom:-1px}.tab[aria-selected=true]{color:var(--ink);border-bottom-color:var(--purple)}.tab-panel{display:none}.tab-panel.active{display:block}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:22px 0}.metric{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.metric-label{color:var(--muted);font-size:12px}.metric-value{font-size:26px;font-weight:650;letter-spacing:-.04em;margin-top:4px}.metric-note{color:var(--subtle);font-size:12px;margin-top:2px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:26px 0 12px}.section-head h2{font-size:16px;margin:0;letter-spacing:-.02em}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.field,.select{border:1px solid var(--line);background:#0e1014;color:var(--ink);border-radius:8px;padding:8px 10px;min-width:0;min-height:40px}.field::placeholder{color:var(--subtle)}.number{width:88px}.panel{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.board{display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:12px;align-items:start}.lane{min-height:130px;background:#101116aa;border:1px solid var(--line);border-radius:var(--radius);padding:12px}.lane-head{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.lane-count{color:var(--subtle);font-variant-numeric:tabular-nums}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px;margin-top:10px;box-shadow:0 5px 16px #00000017}.card:hover{border-color:#4a4e5a}.card-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.pr{font-size:14px;font-weight:620;overflow-wrap:anywhere}.repo{color:var(--muted);font-size:12px;overflow-wrap:anywhere}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--subtle);margin-top:6px;flex:none}.status-dot.running{background:var(--blue);box-shadow:0 0 0 4px #7dd3fc18}.status-dot.queued{background:var(--yellow)}.status-dot.done{background:var(--green)}.status-dot.stopped{background:var(--red)}.status-dot.waiting{background:var(--purple)}.card-meta{color:var(--subtle);font-size:12px;margin-top:9px;display:flex;gap:7px;flex-wrap:wrap}.chip{border:1px solid var(--line);border-radius:999px;padding:2px 7px;color:var(--muted);font-size:11px}.card-actions{display:flex;gap:7px;align-items:center;margin-top:12px}.card-actions .select{padding:6px 8px;font-size:12px;flex:1}.small-button{padding:6px 9px;font-size:12px}.empty{padding:22px 8px;color:var(--subtle);font-size:13px;text-align:center}.inline-message{min-height:20px;color:var(--muted);font-size:13px;margin:12px 0}.error{color:#ff9cab}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:var(--radius)}table{border-collapse:collapse;width:100%;min-width:700px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}th{color:var(--subtle);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:550}td{color:var(--muted)}tr:last-child td{border-bottom:0}.repo-name,.session-name{color:var(--ink);font-weight:600}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.form-grid .wide{grid-column:1/-1}.form-label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px}.check{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}.check input{accent-color:var(--purple)}dialog{border:1px solid var(--line-strong);border-radius:14px;background:#171920;color:var(--ink);padding:0;width:min(420px,calc(100vw - 32px));box-shadow:0 24px 90px #000b}dialog::backdrop{background:#050509b8;backdrop-filter:blur(3px)}.dialog-inner{padding:22px}.dialog-inner h2{font-size:17px;margin:0 0 7px}.dialog-inner p{color:var(--muted);margin:0 0 20px}.dialog-actions{display:flex;justify-content:flex-end;gap:8px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:1050px){.board{grid-template-columns:repeat(2,minmax(220px,1fr))}}@media(max-width:680px){main{padding:20px 14px 44px}.topbar{align-items:flex-start}.top-actions{flex-wrap:wrap;justify-content:flex-end}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.board{grid-template-columns:1fr}.form-grid{grid-template-columns:1fr}.form-grid .wide{grid-column:auto}.subhead{margin-left:0}.brand{font-size:14px}}
+:root{color-scheme:dark;--bg:#0b0c0f;--panel:#121419;--panel-2:#17191f;--line:#2a2d35;--line-strong:#3b3f4a;--ink:#f7f7f8;--muted:#9a9ca5;--subtle:#747781;--purple:#a78bfa;--purple-strong:#8b5cf6;--green:#5ee6a8;--yellow:#f7ca70;--red:#fb7185;--blue:#7dd3fc;--radius:12px}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 18% -12%,#202037 0,#0b0c0f 42rem);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--purple);outline-offset:2px}main{max-width:1440px;margin:0 auto;padding:28px clamp(16px,4vw,56px) 64px}.icon-button,.secondary,.primary,.danger{border:1px solid var(--line);background:var(--panel-2);color:var(--ink);border-radius:8px;padding:8px 12px;min-height:40px}.icon-button{display:grid;place-items:center;padding:8px;min-width:40px}.icon-button svg{width:16px;height:16px;fill:currentColor}.primary{background:var(--purple-strong);border-color:#a78bfa66}.primary:hover{background:#9b73fa}.secondary:hover,.icon-button:hover{border-color:var(--line-strong);background:#20232c}.danger{color:#ff9cab;border-color:#763644}.danger:hover{background:#321820}.tabs{display:flex;gap:3px;border-bottom:1px solid var(--line)}.tab{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:11px 14px;margin-bottom:-1px}.tab[aria-selected=true]{color:var(--ink);border-bottom-color:var(--purple)}.tab-panel{display:none}.tab-panel.active{display:block}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:22px 0}.metric{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.metric-label{color:var(--muted);font-size:12px}.metric-value{font-size:26px;font-weight:650;letter-spacing:-.04em;margin-top:4px}.metric-note{color:var(--subtle);font-size:12px;margin-top:2px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:26px 0 12px}.section-head h2{font-size:16px;margin:0;letter-spacing:-.02em}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.field,.select{border:1px solid var(--line);background:#0e1014;color:var(--ink);border-radius:8px;padding:8px 10px;min-width:0;min-height:40px}.field::placeholder{color:var(--subtle)}.number{width:88px}.panel{background:#111319aa;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.board{display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:12px;align-items:start}.lane{min-height:130px;background:#101116aa;border:1px solid var(--line);border-radius:var(--radius);padding:12px}.lane-head{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.lane-count{color:var(--subtle);font-variant-numeric:tabular-nums}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px;margin-top:10px;box-shadow:0 5px 16px #00000017}.card:hover{border-color:#4a4e5a}.card-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.pr{font-size:14px;font-weight:620;overflow-wrap:anywhere}.repo{color:var(--muted);font-size:12px;overflow-wrap:anywhere}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--subtle);margin-top:6px;flex:none}.status-dot.running{background:var(--blue);box-shadow:0 0 0 4px #7dd3fc18}.status-dot.queued{background:var(--yellow)}.status-dot.done{background:var(--green)}.status-dot.stopped{background:var(--red)}.status-dot.waiting{background:var(--purple)}.card-meta{color:var(--subtle);font-size:12px;margin-top:9px;display:flex;gap:7px;flex-wrap:wrap}.chip{border:1px solid var(--line);border-radius:999px;padding:2px 7px;color:var(--muted);font-size:11px}.card-actions{display:flex;gap:7px;align-items:center;margin-top:12px}.card-actions .select{padding:6px 8px;font-size:12px;flex:1}.small-button{padding:6px 9px;font-size:12px}.empty{padding:22px 8px;color:var(--subtle);font-size:13px;text-align:center}.inline-message{min-height:20px;color:var(--muted);font-size:13px;margin:12px 0}.error{color:#ff9cab}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:var(--radius)}table{border-collapse:collapse;width:100%;min-width:700px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}th{color:var(--subtle);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:550}td{color:var(--muted)}tr:last-child td{border-bottom:0}.repo-name,.session-name{color:var(--ink);font-weight:600}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.form-grid .wide{grid-column:1/-1}.form-label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px}.check{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}.check input{accent-color:var(--purple)}dialog{border:1px solid var(--line-strong);border-radius:14px;background:#171920;color:var(--ink);padding:0;width:min(420px,calc(100vw - 32px));box-shadow:0 24px 90px #000b}dialog::backdrop{background:#050509b8;backdrop-filter:blur(3px)}.dialog-inner{padding:22px}.dialog-inner h2{font-size:17px;margin:0 0 7px}.dialog-inner p{color:var(--muted);margin:0 0 20px}.dialog-actions{display:flex;justify-content:flex-end;gap:8px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:1050px){.board{grid-template-columns:repeat(2,minmax(220px,1fr))}}@media(max-width:680px){main{padding:20px 14px 44px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.board{grid-template-columns:1fr}.form-grid{grid-template-columns:1fr}.form-grid .wide{grid-column:auto}}
 </style><style>
 /* VoltAgent awesome-design-md / linear.app: literal dark-system override. */
-:root{--bg:#010102;--panel:#0f1011;--panel-2:#141516;--line:#23252a;--line-strong:#23252a;--ink:#f7f8f8;--muted:#a0a0a8;--subtle:#6f7078;--purple:#5e6ad2;--purple-strong:#828fff;--green:#5e6ad2;--yellow:#828fff;--red:#5e6ad2;--blue:#828fff;--radius:8px}body{background:#010102}.brand-mark{display:none}.subhead{margin-left:0}.danger{background:transparent;border-color:#b83b4b;color:#fb7185}.danger:hover{background:#3a151b;border-color:#e05262;color:#fecdd3}
+:root{--bg:#010102;--panel:#0f1011;--panel-2:#141516;--line:#23252a;--line-strong:#23252a;--ink:#f7f8f8;--muted:#a0a0a8;--subtle:#6f7078;--purple:#5e6ad2;--purple-strong:#828fff;--green:#5e6ad2;--yellow:#828fff;--red:#5e6ad2;--blue:#828fff;--radius:8px}body{background:#010102}.danger{background:transparent;border-color:#b83b4b;color:#fb7185}.danger:hover{background:#3a151b;border-color:#e05262;color:#fecdd3}
 .status-dot{display:none}.card-title{align-items:flex-start}.card-top-actions{display:flex;gap:6px;margin-left:auto}.card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}.card-top-actions svg{width:15px;height:15px;fill:currentColor}.card-top-actions .danger{color:#fb7185}.card-top-actions .danger:hover{color:#fecdd3}
 .chip.verdict-changes{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.verdict-approved{background:#153b2b;border-color:#2f8d62;color:#c9f7df}.chip.verdict-ci{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.verdict-merged{background:#302152;border-color:#7250b5;color:#e4d8ff}
+.chip.queued-review-requested{background:#3b3d45;border-color:#777985;color:#f0f1f4}.chip.queued-ci-running{background:#4a3916;border-color:#a77b20;color:#fff0b8}.chip.queued-ci-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}.chip.queued-ready{background:#153b2b;border-color:#2f8d62;color:#c9f7df}
 .card-subline{margin-top:3px;color:var(--subtle);font-size:12px;line-height:1.35}.card-subline span{display:block}
 .board-status{display:flex;align-items:center;gap:12px;margin-bottom:16px}.board-status .inline-message{margin:0;min-width:0;overflow-wrap:anywhere}.card-sort{margin-left:auto;flex-shrink:0;display:inline-flex;align-items:center;gap:6px}.card-sort svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7}.card-sort[aria-pressed="true"] svg{transform:scaleY(-1)}
 .card-actions select.select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 17px) center,calc(100% - 12px) center;background-size:5px 5px;background-repeat:no-repeat}
@@ -431,16 +466,14 @@ function renderDashboard(): string {
 .table-wrap table{font-size:13px}.table-wrap th,.table-wrap td,.table-wrap td *{font-size:inherit}.execution-table{min-width:850px}.execution-table th{white-space:nowrap}.execution-table td{vertical-align:top}.execution-table td:first-child{min-width:180px}.execution-table .execution-status{min-width:260px;max-width:440px}.execution-table a{color:var(--ink);text-decoration:none}.execution-table a:hover{text-decoration:underline}.execution-meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere}.execution-summary{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere}.execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}.execution-time time{display:block}.chip.execution-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:0.01ms!important}}
 </style></head><body><main>
-<header class="topbar"><div><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v3H8v4h8v3H8v6H5V4Zm10 0h4v3h-4V4Z"/></svg></span><span>Parang control center</span></div><p class="subhead">Review operations at a glance</p></div></header>
-<nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Repositories</button></nav>
-<section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div><div class="metric-note">running now</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div><div class="metric-note">awaiting review</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div><div class="metric-note">current-head reviews</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div><div class="metric-note">inactive lane</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div><div id="board" class="board" aria-live="polite"></div></section>
+<nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Settings</button></nav>
+<section class="tab-panel active" data-panel="overview"><div class="metrics"><div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value" id="metric-active">—</div></div><div class="metric"><div class="metric-label">Queued</div><div class="metric-value" id="metric-queued">—</div></div><div class="metric"><div class="metric-label">Completed</div><div class="metric-value" id="metric-completed">—</div></div><div class="metric"><div class="metric-label">Inactive</div><div class="metric-value" id="metric-inactive">—</div></div></div><div class="section-head"><h2>Pull requests</h2><div class="toolbar"><label class="sr-only" for="concurrency">Concurrency target</label><input class="field number" id="concurrency" type="number" min="0" max="32" step="1" required inputmode="numeric" placeholder="Concurrency"><button class="secondary small-button" id="save-concurrency" type="button">Save</button></div></div><div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><button class="secondary small-button card-sort" id="sort-cards" type="button" aria-label="Newest first; sort PR cards oldest first" aria-pressed="false" title="Newest changes first. Switch to oldest changes first."><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14m-3-3 3 3 3-3M10 5h8M10 10h6M10 15h3"/></svg><span id="sort-cards-label">Newest first</span></button></div><div id="board" class="board" aria-live="polite"></div></section>
 <section class="tab-panel" data-panel="reviews"><div class="section-head"><h2>Manual review request</h2></div><p class="inline-message" id="review-message" role="status" aria-live="polite"></p><form id="review-form" class="panel"><label class="form-label" for="review-url">Pull request URL<input class="field" id="review-url" name="pullRequestUrl" type="url" required placeholder="https://github.com/org/repository/pull/123"></label><div class="card-actions"><button class="primary" type="submit">Queue review</button></div></form><div class="section-head"><h2>Review executions</h2><button class="secondary" id="refresh-sessions" type="button">Refresh</button></div><p class="inline-message">Latest 200 execution attempts. Queued requests appear in Overview. Times use your browser's local time zone.</p><p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p><div id="sessions" class="table-wrap"><div class="empty">Loading review executions…</div></div></section>
 <section class="tab-panel" data-panel="repositories"><div class="section-head"><h2>Repositories</h2><button class="secondary" id="refresh-repositories" type="button">Refresh</button></div><div id="repositories" class="table-wrap"><div class="empty">Loading repositories…</div></div><div class="section-head"><h2>Add repository</h2></div><p class="inline-message" id="repository-message" role="status" aria-live="polite"></p><form id="repository-form" class="panel"><div class="form-grid"><label class="form-label wide">Repository URL<input class="field" name="repositoryUrl" type="url" required placeholder="https://github.com/owner/repository"></label><label class="form-label wide">Default branch<input class="field" name="defaultBranch" value="main" required></label><label class="check wide"><input name="enabled" type="checkbox" checked> Enable pull request reviews</label><label class="check"><input name="requirePassedCi" type="checkbox" checked> Require passed CI</label><label class="check"><input name="commentOnSelfReview" type="checkbox" checked> Comment on self review</label></div><div class="card-actions"><button class="primary" type="submit">Add repository</button></div></form></section>
 </main><dialog id="stop-dialog" aria-modal="true" aria-labelledby="stop-title"><div class="dialog-inner"><h2 id="stop-title">Stop this review?</h2><p id="stop-copy">This cancels the durable review and stops active runtime work.</p><div class="dialog-actions"><button class="secondary" id="stop-close" type="button">Keep running</button><button class="danger" id="stop-confirm" type="button">Stop review</button></div></div></dialog><dialog id="dismiss-dialog" aria-modal="true" aria-labelledby="dismiss-title"><div class="dialog-inner"><h2 id="dismiss-title">Dismiss this merged review?</h2><p id="dismiss-copy">This durably hides the merged PR evidence from every dashboard lane. It reappears only if the pull request genuinely reopens on GitHub.</p><div class="dialog-actions"><button class="secondary" id="dismiss-close" type="button">Keep visible</button><button class="danger" id="dismiss-confirm" type="button">Dismiss</button></div></div></dialog>
 <script>
 const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
 const message=$('message');
-const redundantCardCopy=new Set(['Review is running.','Queued for review.','Waiting for CI checks to finish.','Review requested · awaiting CI observation.','CI observed · awaiting admission.','Publication retry is deferred.','Publication requires reconciliation.']);
 const priorityLabels=new Map([['100','P0'],['50','P1'],['0','P2'],['-50','P3']]);
 function relabelPriorityOptions(root){root.querySelectorAll('select.select option').forEach(option=>{const label=priorityLabels.get(option.value);if(label&&option.textContent!==label)option.textContent=label})}
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
@@ -451,7 +484,218 @@ function enterBusy(event){if(busyElement(event.target))state.busy++}
 function leaveBusy(event){if(busyElement(event.target))setTimeout(()=>{state.busy=Math.max(0,state.busy-1);if(state.busy===0&&state.refreshPending&&!$('stop-dialog').open&&!$('dismiss-dialog').open){state.refreshPending=false;void refresh()}},0)}
 document.addEventListener('focusin',enterBusy);document.addEventListener('focusout',leaveBusy);
 
-function renderTypedCard(item){const el=document.createElement('article');el.className='card';const title=document.createElement('div');title.className='card-title';const copy=document.createElement('div');const pr=document.createElement('div');pr.className='pr';pr.textContent='#'+String(item.pullRequestNumber??'—');const repo=document.createElement('div');repo.className='repo';repo.textContent=String(item.repositoryId??'Unknown repository');const subline=document.createElement('div');subline.className='card-subline';if(item.authorLogin){const author=document.createElement('span');author.textContent='@'+String(item.authorLogin).replace(/^@/,'');subline.append(author)}if(item.kind==='COMPLETED'&&item.submittedAt){const reviewed=new Date(item.submittedAt);if(!Number.isNaN(reviewed.getTime())){const stamp=document.createElement('span');stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);subline.append(stamp)}}copy.append(pr);if(subline.childNodes.length)copy.append(subline);copy.append(repo);const dot=document.createElement('span');dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');dot.setAttribute('aria-hidden','true');title.append(copy,dot);const topActions=document.createElement('div');topActions.className='card-top-actions';const iconSvg=pathData=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d',pathData);svg.append(path);return svg};const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{const button=document.createElement('button');button.className=className;button.type='button';button.title=titleText;button.setAttribute('aria-label',ariaLabel);button.append(iconSvg(pathData));button.onclick=onclick;return button};const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));topActions.append(stop)}if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{try{await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(retry)}if(item.kind==='COMPLETED'&&item.mergedWithoutFix){const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));topActions.append(dismiss)}if(item.kind==='COMPLETED'&&item.lane==='Completed'){const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hide)}if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{try{await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));await refresh(true)}catch(error){say(message,error.message,true)}});topActions.append(hideStopped)}const link=document.createElement('a');link.className='icon-button pr-link-button';link.href=item.pullRequestUrl;link.target='_blank';link.rel='noopener noreferrer';link.title='Open pull request';link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');linkSvg.setAttribute('viewBox','0 0 24 24');linkSvg.setAttribute('aria-hidden','true');const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');linkSvg.append(linkPath);link.append(linkSvg);topActions.append(link);title.append(topActions);el.append(title);const meta=document.createElement('div');meta.className='card-meta';const chip=document.createElement('span');chip.className='chip';chip.textContent=String(item.kind==='QUEUED'?item.gate.tag:item.tag);if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');if(item.kind==='RUNNING'||(item.kind==='QUEUED'&&(item.gate.kind==='CI_RUNNING'||item.kind==='REQUESTED_AWAITING_CI'||item.kind==='REQUESTED_AWAITING_ADMISSION'||item.kind==='CI_BLOCKED')))chip.classList.add('verdict-ci');meta.append(chip);if(item.headSha){const sha=document.createElement('span');sha.className='chip';sha.textContent=String(item.headSha).slice(0,8);meta.append(sha)}el.append(meta);const text=item.kind==='QUEUED'?item.gate.copy:item.copy;if(text&&item.lane!=='Completed'&&!redundantCardCopy.has(String(text))){const note=document.createElement('div');note.className='inline-message';note.textContent=String(text);el.append(note)}if(item.kind==='INACTIVE'&&item.reason){const reason=document.createElement('div');reason.className='inline-message error';reason.textContent=String(item.reason);el.append(reason)}if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&item.retryNotBefore){const retryAt=document.createElement('div');retryAt.className='metric-note';retryAt.textContent='Retry after '+String(item.retryNotBefore);el.append(retryAt)}if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){const actions=document.createElement('div');actions.className='card-actions';const select=document.createElement('select');select.className='select';select.setAttribute('aria-label','Priority for '+String(item.repositoryId)+' #'+String(item.pullRequestNumber));[['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;if(Number(item.priority)===Number(value))option.selected=true;select.append(option)});select.onchange=async()=>{try{await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));say(message,'Priority updated');await refresh(true)}catch(error){say(message,error.message,true)}};actions.append(select);el.append(actions)}return el}
+function renderTypedCard(item){
+  const el=document.createElement('article');
+  el.className='card';
+  const title=document.createElement('div');
+  title.className='card-title';
+  const copy=document.createElement('div');
+  const pr=document.createElement('div');
+  pr.className='pr';
+  pr.textContent='#'+String(item.pullRequestNumber??'—');
+  const repo=document.createElement('div');
+  repo.className='repo';
+  const repositoryLabel=item.repositoryLabel??'Repository unavailable';
+  repo.textContent=repositoryLabel;
+  const subline=document.createElement('div');
+  subline.className='card-subline';
+  if(item.authorLogin){
+    const author=document.createElement('span');
+    author.textContent='@'+String(item.authorLogin).replace(/^@/,'');
+    subline.append(author);
+  }
+  if(item.kind==='COMPLETED'&&item.submittedAt){
+    const reviewed=new Date(item.submittedAt);
+    if(!Number.isNaN(reviewed.getTime())){
+      const stamp=document.createElement('span');
+      stamp.textContent=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(reviewed);
+      subline.append(stamp);
+    }
+  }
+  copy.append(pr);
+  if(subline.childNodes.length)copy.append(subline);
+  copy.append(repo);
+  const dot=document.createElement('span');
+  dot.className='status-dot '+(item.lane==='Queued'?'queued':item.lane==='In progress'?'running':item.lane==='Completed'?'done':'stopped');
+  dot.setAttribute('aria-hidden','true');
+  title.append(copy,dot);
+  const topActions=document.createElement('div');
+  topActions.className='card-top-actions';
+  const iconSvg=pathData=>{
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('aria-hidden','true');
+    const path=document.createElementNS('http://www.w3.org/2000/svg','path');
+    path.setAttribute('d',pathData);
+    svg.append(path);
+    return svg;
+  };
+  const iconButton=(className,titleText,ariaLabel,pathData,onclick)=>{
+    const button=document.createElement('button');
+    button.className=className;
+    button.type='button';
+    button.title=titleText;
+    button.setAttribute('aria-label',ariaLabel);
+    button.append(iconSvg(pathData));
+    button.onclick=onclick;
+    return button;
+  };
+  const closeIcon='M6.4 7.8 7.8 6.4 12 10.6 16.2 6.4 17.6 7.8 13.4 12 17.6 16.2 16.2 17.6 12 13.4 7.8 17.6 6.4 16.2 10.6 12Z';
+  if(item.cancellable&&item.jobId&&(item.kind==='QUEUED'||item.kind==='RUNNING')){
+    const stop=iconButton('icon-button danger','Stop review','Stop review #'+String(item.pullRequestNumber),'M6 6h12v12H6V6Z',()=>openStop(item));
+    topActions.append(stop);
+  }
+  if(item.kind==='INACTIVE'&&item.jobId&&item.retryable===true){
+    const retry=iconButton('icon-button retry-button','Retry review','Retry review #'+String(item.pullRequestNumber),'M12 5a7 7 0 1 1-6.7 5H3l3.5-3.5L10 10H7.3A5 5 0 1 0 12 7V5Z',async()=>{
+      try{
+        await call('/dashboard/api/retry',jsonOptions({jobId:item.jobId}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(retry);
+  }
+  if(item.kind==='COMPLETED'&&item.mergedWithoutFix){
+    const dismiss=iconButton('icon-button dismiss-button','Dismiss merged review','Dismiss merged review #'+String(item.pullRequestNumber),closeIcon,()=>openDismiss(item));
+    topActions.append(dismiss);
+  }
+  if(item.kind==='COMPLETED'&&item.lane==='Completed'){
+    const hide=iconButton('icon-button dismiss-button','Hide completed card','Hide completed card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{
+      try{
+        await call('/dashboard/api/dismiss-completed',jsonOptions({repositoryId:item.repositoryId,pullRequestNumber:item.pullRequestNumber,headSha:item.headSha}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(hide);
+  }
+  if(item.kind==='INACTIVE'&&item.tag==='STOPPED'&&item.jobId&&item.stopToken){
+    const hideStopped=iconButton('icon-button dismiss-button','Hide stopped card','Hide stopped card for pull request #'+String(item.pullRequestNumber),closeIcon,async()=>{
+      try{
+        await call('/dashboard/api/dismiss-stopped',jsonOptions({jobId:item.jobId,stopToken:item.stopToken}));
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    });
+    topActions.append(hideStopped);
+  }
+  const link=document.createElement('a');
+  link.className='icon-button pr-link-button';
+  link.href=item.pullRequestUrl;
+  link.target='_blank';
+  link.rel='noopener noreferrer';
+  link.title='Open pull request';
+  link.setAttribute('aria-label','Open GitHub pull request #'+String(item.pullRequestNumber)+' in a new tab');
+  const linkSvg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  linkSvg.setAttribute('viewBox','0 0 24 24');
+  linkSvg.setAttribute('aria-hidden','true');
+  const linkPath=document.createElementNS('http://www.w3.org/2000/svg','path');
+  linkPath.setAttribute('d','M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42L17.59 5H14V3ZM5 5h6v2H7v10h10v-4h2v6H5V5Z');
+  linkSvg.append(linkPath);
+  link.append(linkSvg);
+  topActions.append(link);
+  title.append(topActions);
+  el.append(title);
+  const meta=document.createElement('div');
+  meta.className='card-meta';
+  let presentation;
+  if(item.kind==='REQUESTED_AWAITING_CI'){
+    presentation=item.ciRunning===true
+      ? {label:'CI in progress',className:'queued-ci-running'}
+      : {label:'Review requested',className:'queued-review-requested'};
+  }else if(item.kind==='REQUESTED_AWAITING_ADMISSION'){
+    if(item.ciRunning===true){
+      presentation={label:'CI in progress',className:'queued-ci-running'};
+    }else if(item.ciRunning!==false||!item.ciStatus){
+      presentation={label:'Review requested',className:'queued-review-requested'};
+    }else{
+      presentation={label:'Ready',className:'queued-ready'};
+    }
+  }else if(item.kind==='CI_BLOCKED'){
+    presentation={
+      label:'CI failed',
+      className:'queued-ci-failed',
+    };
+  }else if(item.kind==='QUEUED'){
+    const ciObservation=item.ciObservation;
+    if(ciObservation){
+      if(ciObservation.running||(ciObservation.policyCurrent===true&&ciObservation.status==='PENDING')){
+        presentation={label:'CI in progress',className:'queued-ci-running'};
+      }else if(ciObservation.policyCurrent!==true){
+        presentation={label:'Review requested',className:'queued-review-requested'};
+      }else if(ciObservation.requirePassedCi&&ciObservation.status!=='PASSED'){
+        presentation={label:'CI failed',className:'queued-ci-failed'};
+      }else{
+        presentation={label:'Ready',className:'queued-ready'};
+      }
+    }else if(item.ciBypass===true){
+      presentation={label:'Ready',className:'queued-ready'};
+    }else{
+      presentation={label:'Review requested',className:'queued-review-requested'};
+    }
+  }
+  const chip=document.createElement('span');
+  chip.className='chip';
+  chip.textContent=presentation?presentation.label:String(item.kind==='QUEUED'?item.gate.tag:item.tag);
+  if(presentation?.className)chip.classList.add(presentation.className);
+  if(item.kind==='COMPLETED'&&item.mergedWithoutFix)chip.classList.add('verdict-merged');
+  if(item.kind==='COMPLETED'&&item.tag==='CHANGES REQUESTED')chip.classList.add('verdict-changes');
+  if(item.kind==='COMPLETED'&&item.tag==='APPROVED')chip.classList.add('verdict-approved');
+  if(item.kind==='RUNNING')chip.classList.add('verdict-ci');
+  meta.append(chip);
+  if(item.headSha){
+    const sha=document.createElement('span');
+    sha.className='chip';
+    sha.textContent=String(item.headSha).slice(0,8);
+    meta.append(sha);
+  }
+  el.append(meta);
+  if(item.kind==='OWNER_CONFIRMATION'){
+    const note=document.createElement('div');
+    note.className='inline-message';
+    note.textContent='No formal verdict was published.';
+    el.append(note);
+  }
+  if(item.kind==='INACTIVE'&&item.reason){
+    const reason=String(item.reason);
+    if(reason!==String(item.tag)&&!(item.tag==='STOPPED'&&reason==='Stopped by operator.')){
+      const detail=document.createElement('div');
+      detail.className='inline-message'+(item.tag==='FAILED'?' error':'');
+      detail.textContent=reason;
+      el.append(detail);
+    }
+  }
+  const retryNotBefore=item.kind==='QUEUED'
+    ? item.retryNotBefore??item.gate?.retryNotBefore
+    : item.retryNotBefore;
+  if((item.kind==='QUEUED'||item.kind==='PUBLICATION_RETRYING')&&retryNotBefore){
+    const retryAt=document.createElement('div');
+    retryAt.className='metric-note';
+    retryAt.textContent='Retry after '+String(retryNotBefore);
+    el.append(retryAt);
+  }
+  if(item.kind==='QUEUED'&&item.cancellable&&item.jobId&&typeof item.priority==='number'){
+    const actions=document.createElement('div');
+    actions.className='card-actions';
+    const select=document.createElement('select');
+    select.className='select';
+    select.setAttribute('aria-label','Priority for '+repositoryLabel+' #'+String(item.pullRequestNumber));
+    [['100','Critical'],['50','High'],['0','Normal'],['-50','Low']].forEach(([value,label])=>{
+      const option=document.createElement('option');
+      option.value=value;
+      option.textContent=label;
+      if(Number(item.priority)===Number(value))option.selected=true;
+      select.append(option);
+    });
+    select.onchange=async()=>{
+      try{
+        await call('/dashboard/api/priority',jsonOptions({jobId:item.jobId,priority:Number(select.value)}));
+        say(message,'Priority updated');
+        await refresh(true);
+      }catch(error){say(message,error.message,true)}
+    };
+    actions.append(select);
+    el.append(actions);
+  }
+  return el;
+}
 function drawCards(status){state.lastStatus=status;const cards=status.cards;renderCardBoard(cards);const concurrency=status.concurrency||{};const active=Number(concurrency.active??cards.filter(item=>item.kind==='RUNNING').length);const queued=cards.filter(item=>item.lane==='Queued').length;const completed=cards.filter(item=>item.lane==='Completed').length;const inactive=cards.filter(item=>item.lane==='Inactive').length;$('metric-active').textContent=String(active);$('metric-queued').textContent=String(queued);$('metric-completed').textContent=String(completed);$('metric-inactive').textContent=String(inactive);if(Number.isSafeInteger(concurrency.target))$('concurrency').value=concurrency.target;say(message,'Updated '+new Date().toLocaleTimeString())}
 function sortedCards(cards,direction){
   return [...cards].sort((left,right)=>{
@@ -464,7 +708,8 @@ function sortedCards(cards,direction){
 function renderCardBoard(cards){
   const groups=new Map([['In progress',[]],['Queued',[]],['Completed',[]],['Inactive',[]]]);
   sortedCards(cards,state.cardSortDirection).forEach(item=>{const lane=groups.get(item.lane);if(lane)lane.push(item)});
-  const board=$('board');board.replaceChildren();
+  const board=$('board');
+  board.replaceChildren();
   groups.forEach((items,name)=>{
     const lane=document.createElement('section');lane.className='lane';
     const head=document.createElement('div');head.className='lane-head';const label=document.createElement('span');label.textContent=name;
@@ -784,19 +1029,34 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return json({ error: "pullRequestUrl is required" }, 400);
       try {
         const result = await options.controls.submitReview(body.pullRequestUrl);
-        const status = typeof result === "string" ? result : result.status;
-        return json(typeof result === "string" ? { status } : result, status === "accepted" ? 202 : 200);
+        return json(result, result.status === "accepted" ? 202 : 200);
       } catch (error) {
         return reviewSubmissionFailure(error);
       }
     }
     if (path === "/dashboard/api/repositories") {
-      const repository = repositoryFromUrl(body);
+      const repository = repositoryFromUrl(body, options.repositoryHost ?? "github.com");
       if (repository === undefined) return json({ error: "invalid_repository" }, 400);
       if (options.controls.repositories === undefined) return json({ error: "repository_adapter_unavailable" }, 503);
       try {
-        await options.controls.repositories.add(repository);
-        return json({ status: "added", id: repository.id }, 201);
+        const existing = (await options.controls.repositories.list()).find(
+          (candidate) =>
+            candidate.provider === repository.provider &&
+            candidate.externalId.toLowerCase() === repository.externalId.toLowerCase(),
+        );
+        const id = existing?.id ?? githubRepositoryId(repository.externalId);
+        if (!validId(id)) return json({ error: "invalid_repository" }, 400);
+        if (existing?.enabled || (existing !== undefined && !repository.enabled))
+          return json({ error: "repository_already_configured", id }, 409);
+        // Re-adding only restores availability; the creation form does not carry the full policy.
+        if (existing !== undefined) {
+          if (options.controls.repositories.update === undefined)
+            return json({ error: "repository_policy_adapter_unavailable" }, 503);
+          await options.controls.repositories.update(existing.id, { enabled: true });
+        } else {
+          await options.controls.repositories.add({ ...repository, id });
+        }
+        return json({ status: "added", id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);
       }

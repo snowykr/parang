@@ -1,18 +1,18 @@
 import { expect, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
-import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
-import { ParangDatabase } from "../src/storage/database.js";
-import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { createControlService } from "../src/control/service.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
+import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { runOneReview } from "../src/workers/scheduler.js";
 import {
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { runOneReview } from "../src/workers/scheduler.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -32,6 +32,7 @@ function repository(id: string, owner: string, name: string) {
     name,
     defaultBranch: "main",
     enabled: true,
+    githubHost: "github.com",
     reviewConfigId,
     policyDigest,
     requirePassedCi: false,
@@ -137,7 +138,13 @@ function requestPublication(
     descriptionSnapshotKey,
   };
   const body = `Review\n${publicationMarkerV2(identity)}`;
-  const action = repositories.materializePublicationIntentV2({ ...identity, body });
+  const action = repositories.materializePublicationIntentV2({
+    ...identity,
+    body,
+    publisherUserId: "12345",
+    publisherLogin: "reviewer",
+    publisherHost: configured.githubHost,
+  });
   const reservation = repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
     jobId: job.id,
     jobEpoch: job.evidenceEpoch,
@@ -152,6 +159,8 @@ function requestPublication(
       identityDigest: action.identityDigest,
       actionKey: publicationActionKeyV2(identity),
       bodyDigest: publicationBodyDigestV2(body),
+      publisherUserId: "12345",
+      publisherHost: configured.githubHost,
       claimToken: reservation.claimToken,
       target: "formal_review",
     })
@@ -442,6 +451,79 @@ test("same-millisecond CI heads follow durable append order rather than lexical 
     expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/7" })).toMatchObject({
       disposition: "active",
       currentJob: { id: current.id },
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("control review history preserves unknown hosts without matching them to public or Enterprise URLs", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const legacy = repository("legacy", "Acme", "Legacy");
+    const publicRepo = repository("public", "Acme", "Public");
+    const enterprise = { ...repository("enterprise-port", "Acme", "Enterprise"), githubHost: "ghe.example:8443" };
+    for (const configured of [legacy, publicRepo, enterprise]) repositories.upsertRepository(configured);
+    const legacyJob = enqueue(repositories, legacy.id, 7);
+    const publicJob = enqueue(repositories, publicRepo.id, 7);
+    const enterpriseJob = enqueue(repositories, enterprise.id, 7);
+    database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(legacy.id);
+
+    const reader = createControlReviewReader(database);
+    expect(reader.repository("github.com", "acme", "legacy")).toBeNull();
+    expect(reader.repository("ghe.example:8443", "acme", "legacy")).toBeNull();
+    expect(reader.repository("github.com", "acme", "public")).toMatchObject({ id: publicRepo.id });
+    expect(reader.repository("ghe.example:8443", "acme", "enterprise")).toMatchObject({ id: enterprise.id });
+    expect(reader.repository("ghe.example:8444", "acme", "enterprise")).toBeNull();
+    expect(reader.repository("GHE.EXAMPLE:8443", "acme", "enterprise")).toBeNull();
+    expect(reader.get(legacyJob.id)).toMatchObject({ id: legacyJob.id, pullRequestUrl: null });
+    expect(reader.get(publicJob.id)).toMatchObject({ pullRequestUrl: "https://github.com/Acme/Public/pull/7" });
+    expect(reader.get(enterpriseJob.id)).toMatchObject({
+      pullRequestUrl: "https://ghe.example:8443/Acme/Enterprise/pull/7",
+    });
+    expect(reader.list({}).map((job) => job.id)).toEqual(
+      expect.arrayContaining([legacyJob.id, publicJob.id, enterpriseJob.id]),
+    );
+
+    const controls = {
+      submitReview: () => ({
+        status: "accepted" as const,
+        repositoryId: legacy.id,
+        repositoryHost: "github.com",
+        pullRequestNumber: 7,
+      }),
+    } as unknown as DashboardControl;
+    const service = createControlService(
+      controls,
+      { list: () => [legacy, publicRepo, enterprise], add: () => undefined, remove: () => false, status: () => ({}) },
+      reader,
+    );
+    expect(await service.execute("review.show", { jobId: legacyJob.id })).toMatchObject({ pullRequestUrl: null });
+    expect(await service.execute("review.list", { repositoryId: legacy.id })).toMatchObject([
+      { id: legacyJob.id, pullRequestUrl: null },
+    ]);
+    expect(await service.execute("review.status", { url: "https://github.com/acme/legacy/pull/7" })).toMatchObject({
+      registration: "not_registered",
+      currentJob: null,
+      history: { jobs: [] },
+    });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/public/pull/7" })).toMatchObject({
+      registration: "registered",
+      currentJob: { id: publicJob.id },
+    });
+    expect(
+      await service.execute("review.status", { url: "https://ghe.example:8443/acme/enterprise/pull/7" }),
+    ).toMatchObject({
+      registration: "registered",
+      currentJob: { id: enterpriseJob.id },
+    });
+    await expect(
+      service.execute("review.status", { url: "https://ghe.example:8444/acme/enterprise/pull/7" }),
+    ).rejects.toMatchObject({ code: "USAGE" });
+    expect(await service.execute("review.request", { url: "https://github.com/acme/legacy/pull/7" })).toMatchObject({
+      outcome: "accepted",
+      jobs: [],
     });
   } finally {
     database.close();

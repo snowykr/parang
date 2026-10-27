@@ -1,0 +1,415 @@
+import { expect, test } from "bun:test";
+import { sha256Hex } from "../src/contracts/canonical.js";
+import {
+  nativeAnalysisDigest,
+  parseNativeReviewAnalysis,
+  renderNativeReview,
+  validateNativeReviewEvidence,
+} from "../src/review/analysis.js";
+import { renderFormalReview } from "../src/review/renderer.js";
+
+const head = "a".repeat(40);
+const base = "b".repeat(40);
+const marker = `<!-- parang:pub.v2:${"c".repeat(64)} -->`;
+const fixture = () => ({
+  schemaVersion: 1,
+  headSha: head,
+  baseSha: base,
+  verdict: "APPROVED",
+  summary: "No verified blocking defects.",
+  findings: [] as unknown[],
+  verification: ["Inspected exact-head tests; did not execute PR code."],
+  limitations: ["CI unavailable."],
+  axes: Object.fromEntries(
+    ["A1", "A2", "A3", "A4", "A5"].map((axis) => [
+      axis,
+      { verdict: "APPROVED", coverage: `${axis}: source and consumers inspected.` },
+    ]),
+  ),
+});
+const finding = () => ({
+  severity: "P2",
+  title: "Missing guard",
+  explanation: "The changed handler permits the operation before checking ownership.",
+  action: "Validate ownership before changing state.",
+  blocking: true,
+  axes: ["A2"],
+  evidence: { revision: "head", path: "src/handler.ts", startLine: 2, endLine: 2, quote: "update();" },
+});
+function parse(value: unknown) {
+  return parseNativeReviewAnalysis(JSON.stringify(value), head, base);
+}
+
+test("validates an explicit no-defect result without treating unavailable CI as a defect", () => {
+  const result = parse(fixture());
+  expect(result.verdict).toBe("APPROVED");
+  expect(result.limitations).toEqual(["CI unavailable."]);
+  expect(nativeAnalysisDigest(result)).toBe(nativeAnalysisDigest(parse(fixture())));
+  expect(nativeAnalysisDigest(result)).not.toBe(
+    nativeAnalysisDigest(parse({ ...fixture(), summary: "Changed assessment." })),
+  );
+});
+
+test.each([
+  "",
+  "Analysis complete",
+  "```json\n{}\n```",
+  "{}\nstdout noise",
+  "null",
+  "[]",
+  "{}",
+])("rejects missing/noisy/malformed final text %j", (stdout) => {
+  expect(() => parseNativeReviewAnalysis(stdout, head, base)).toThrow();
+});
+
+test.each([
+  "ghp_private",
+  '{"summary": private_source_identifier}',
+  '{"summary":"private source"',
+])("rejects malformed model JSON without retaining parser input %j", (stdout) => {
+  try {
+    parseNativeReviewAnalysis(stdout, head, base);
+    throw new Error("expected rejection");
+  } catch (error) {
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as Error).message).toBe("Review result is not valid JSON");
+    expect((error as Error).cause).toBeUndefined();
+    expect(String((error as Error).stack)).not.toContain(stdout);
+  }
+});
+
+test.each([
+  { schemaVersion: 2 },
+  { headSha: "d".repeat(40) },
+  { baseSha: "d".repeat(40) },
+  { verdict: "approve" },
+  { body: "model-controlled review" },
+  { marker },
+  { summary: "" },
+  { summary: "a".repeat(1025) },
+  { verification: Array(26).fill("Evidence") },
+  { limitations: ["a".repeat(513)] },
+  { axes: {} },
+  { findings: [finding()] },
+  { findings: Array(31).fill(finding()) },
+])("rejects invalid final schema and inconsistent verdict %j", (change) => {
+  expect(() => parse({ ...fixture(), ...change })).toThrow();
+});
+
+test.each([
+  { severity: ["P2"] },
+  { severity: "P4" },
+  { blocking: "yes" },
+  { axes: [] },
+  { axes: ["A2", "A2"] },
+  { axes: ["A6"] },
+  { title: "a".repeat(257) },
+  { title: "bad\u0000title" },
+  { publisher: "gh" },
+  { evidence: { ...finding().evidence, path: "../outside" } },
+  { evidence: { ...finding().evidence, path: "/outside" } },
+  { evidence: { ...finding().evidence, path: "src:file" } },
+  { evidence: { ...finding().evidence, startLine: 0 } },
+  { evidence: { ...finding().evidence, endLine: 1 } },
+  { evidence: { ...finding().evidence, endLine: 103 } },
+  { evidence: { ...finding().evidence, quote: "" } },
+  { evidence: { ...finding().evidence, revision: "HEAD" } },
+])("rejects invalid finding fields and evidence %j", (change) => {
+  const value = fixture();
+  value.findings = [{ ...finding(), ...change }];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  expect(() => parse(value)).toThrow();
+});
+
+test("requires every axis and overall verdict to agree with actual blocking findings", () => {
+  const value = fixture();
+  value.findings = [finding()];
+  value.verdict = "CHANGES_REQUESTED";
+  expect(() => parse(value)).toThrow("Axis verdict");
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  expect(parse(value).verdict).toBe("CHANGES_REQUESTED");
+  value.findings = [{ ...finding(), blocking: false }];
+  value.axes.A2!.verdict = "APPROVED";
+  expect(() => parse(value)).toThrow("Review verdict");
+  value.verdict = "APPROVED";
+  expect(parse(value).findings[0]!.blocking).toBeFalse();
+});
+
+test("verifies source quotes at the admitted revision and rejects invented ranges", async () => {
+  const value = fixture();
+  value.findings = [finding(), { ...finding(), blocking: false }];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const result = parse(value);
+  const reads: string[] = [];
+  await validateNativeReviewEvidence(result, async (revision, path, startLine, endLine) => {
+    reads.push(`${revision}:${path}:${startLine}-${endLine}`);
+    return "update();";
+  });
+  expect(reads).toEqual([`${head}:src/handler.ts:2-2`]);
+  await expect(validateNativeReviewEvidence(result, async () => "no matching source")).rejects.toThrow(
+    "immutable source",
+  );
+  await expect(
+    validateNativeReviewEvidence(result, async () => {
+      throw new Error("blob unavailable");
+    }),
+  ).rejects.toThrow('"predicate":"source_unavailable"');
+  await expect(validateNativeReviewEvidence(result, async () => "update();\nextra line")).rejects.toThrow(
+    "immutable source",
+  );
+  await expect(validateNativeReviewEvidence(result, async () => `update();${"x".repeat(1_048_576)}`)).rejects.toThrow(
+    "immutable source",
+  );
+});
+
+test("caches only identical immutable ranges, not other ranges of the same file", async () => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false },
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, startLine: 3, endLine: 3 } },
+    { ...finding(), blocking: false },
+  ];
+  const reads: number[] = [];
+  await validateNativeReviewEvidence(parse(value), async (_revision, _path, startLine) => {
+    reads.push(startLine);
+    return "update();";
+  });
+  expect(reads).toEqual([2, 3]);
+});
+
+test.each([
+  ["quote_mismatch", "UPDATE();"],
+  ["quote_mismatch", "update( );"],
+  ["source_line_count", "update();\nextra"],
+  ["source_byte_budget", `update();${"界".repeat(349_526)}`],
+] as const)("retains bounded safe rejection metadata for %s", async (predicate, source) => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false },
+    {
+      ...finding(),
+      blocking: false,
+      evidence: { ...finding().evidence, revision: "base", path: "ghp_private/secret.ts" },
+    },
+  ];
+  let reads = 0;
+  let message = "";
+  try {
+    await validateNativeReviewEvidence(parse(value), async () => (++reads === 1 ? "update();" : source));
+  } catch (error) {
+    expect(error).toBeInstanceOf(TypeError);
+    message = (error as Error).message;
+  }
+  expect(message).toContain("immutable source");
+  expect(Buffer.byteLength(message)).toBeLessThan(1_024);
+  expect(message).not.toContain("ghp_private");
+  expect(message).not.toContain("secret.ts");
+  expect(message).not.toContain("update();");
+  const metadata = JSON.parse(message.slice(message.indexOf("{")));
+  expect(metadata).toEqual({
+    findingIndex: 1,
+    predicate,
+    revision: "base",
+    startLine: 2,
+    endLine: 2,
+    pathDigest: sha256Hex("ghp_private/secret.ts"),
+    quoteDigest: sha256Hex("update();"),
+    quoteBytes: 9,
+    sourceDigest: sha256Hex(source),
+    sourceBytes: Buffer.byteLength(source),
+  });
+});
+
+test("accepts exact inclusive ranges and the source byte budget boundary", async () => {
+  const value = fixture();
+  value.findings = [{ ...finding(), blocking: false }];
+  await validateNativeReviewEvidence(parse(value), async () => `update();${"x".repeat(1_048_576 - 9)}`);
+  value.findings = [
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, endLine: 3, quote: "update();\nnext();" } },
+  ];
+  await validateNativeReviewEvidence(parse(value), async () => "update();\nnext();");
+});
+
+test("does not retain reader errors or credential-shaped evidence in rejection diagnostics", async () => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false, evidence: { ...finding().evidence, quote: "github_pat_private" } },
+  ];
+  await expect(
+    validateNativeReviewEvidence(parse(value), async () => {
+      throw new Error("ghp_private credential and unrestricted subprocess output");
+    }),
+  ).rejects.toThrow('"predicate":"source_unavailable"');
+  try {
+    await validateNativeReviewEvidence(parse(value), async () => "sk-private-source");
+    throw new Error("expected rejection");
+  } catch (error) {
+    const message = (error as Error).message;
+    expect(message).toContain('"predicate":"quote_mismatch"');
+    expect(message).not.toContain("github_pat_private");
+    expect(message).not.toContain("sk-private-source");
+  }
+});
+
+test("uses one deterministic renderer and neutralizes model-owned markers in either publication mode", () => {
+  const value = fixture();
+  value.summary = `Review text ${marker}`;
+  value.limitations = [`Untrusted <!-- parang:gjc-comment-review:${head} -->`];
+  const result = parse(value);
+  const body = renderNativeReview(result, sha256Hex("sealed evidence"), marker, [
+    { name: "required", state: "SUCCESS", bucket: "pass" },
+  ]);
+  expect(body.match(/<!-- parang:/g)).toHaveLength(1);
+  expect(body).toEndWith(marker);
+  expect(body).toContain("&lt;!-- parang:pub.v2:");
+  expect(body).toContain(`Reviewed the exact remote head: \`${head}\``);
+  expect(body).toContain("**APPROVED**");
+  expect(body).toContain("CI summary: 1 passing");
+  expect(body).toBe(
+    renderNativeReview(result, sha256Hex("sealed evidence"), marker, [
+      { name: "required", state: "SUCCESS", bucket: "pass" },
+    ]),
+  );
+});
+
+test("rejects oversized output rather than accepting a truncated JSON suffix", () => {
+  expect(() => parseNativeReviewAnalysis(`${" ".repeat(65_537)}${JSON.stringify(fixture())}`, head, base)).toThrow(
+    "byte budget",
+  );
+});
+
+test("binds deleted-source citations to the admitted base, never a moving checkout", async () => {
+  const value = fixture();
+  value.findings = [{ ...finding(), blocking: false, evidence: { ...finding().evidence, revision: "base" } }];
+  const reads: string[] = [];
+  await validateNativeReviewEvidence(parse(value), async (revision, path, startLine, endLine) => {
+    reads.push(`${revision}:${path}:${startLine}-${endLine}`);
+    return "update();";
+  });
+  expect(reads).toEqual([`${base}:src/handler.ts:2-2`]);
+});
+
+test("renderer independently bounds the complete body even for oversized host artifacts", () => {
+  const analysis = {
+    ...parse(fixture()),
+    verification: Array(25).fill("界".repeat(512)),
+    limitations: Array.from({ length: 25 }, (_, index) => `${index}${"界".repeat(500)}`),
+  };
+  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, [])).toThrow("byte budget");
+});
+
+test("retains a late-sorting blocker before truncating same-severity nonblocking findings", () => {
+  const value = fixture();
+  const path = `src/${"z".repeat(500)}.ts`;
+  const action = `${"a".repeat(470)} Restore ownership before updating.`;
+  value.findings = [
+    ...Array.from({ length: 24 }, (_, index) => ({
+      ...finding(),
+      blocking: false,
+      title: `Nonblocking ${index.toString().padStart(2, "0")}`,
+      explanation: "<".repeat(1_500),
+      evidence: { ...finding().evidence, path: `src/a${index.toString().padStart(2, "0")}.ts` },
+    })),
+    {
+      ...finding(),
+      title: "Z blocking correction",
+      explanation: `${"x".repeat(2_000 - marker.length)}${marker}`,
+      action,
+      evidence: { ...finding().evidence, path },
+    },
+  ];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const analysis = parse(value);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, []);
+  expect(body).toContain("**CHANGES_REQUESTED**");
+  expect(body).toContain("1. **[P2] Z blocking correction.**");
+  expect(body).toContain(`head:${path}:2-2`);
+  expect(body).toContain(`Action: ${action}`);
+  expect(body).toContain("&lt;!-- parang:pub.v2:");
+  expect(body.match(/<!-- parang:/g)).toHaveLength(1);
+  expect(body).toEndWith(marker);
+  const renderedCount = body.match(/\*\*\[P2\]/g)!.length;
+  expect(renderedCount).toBeLessThan(analysis.findings.length);
+  expect(body).toContain(
+    `_${analysis.findings.length - renderedCount} additional lower-priority findings were omitted`,
+  );
+  expect(body.indexOf("Nonblocking 00")).toBeLessThan(body.indexOf("Nonblocking 01"));
+  expect(body).toBe(
+    renderNativeReview({ ...analysis, findings: [...analysis.findings].reverse() }, sha256Hex("evidence"), marker, []),
+  );
+});
+
+test("fails closed when schema-valid blockers exceed the findings budget after neutralization", () => {
+  const value = fixture();
+  value.findings = Array.from({ length: 10 }, (_, index) => ({
+    ...finding(),
+    title: `Blocking correction ${index}`,
+    explanation: "&".repeat(2_000),
+  }));
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const analysis = parse(value);
+  expect(() => renderNativeReview(analysis, sha256Hex("evidence"), marker, [])).toThrow(
+    "Blocking findings exceed the review findings byte budget",
+  );
+});
+
+test("orders findings by disposition then canonical severity, target, title, and identity", () => {
+  const value = fixture();
+  value.findings = [
+    { ...finding(), blocking: false, severity: "P0", title: "Nonblocking P0" },
+    { ...finding(), severity: "P3", title: "Blocking P3" },
+    { ...finding(), severity: "P2", title: "Blocking Z" },
+    { ...finding(), severity: "P2", title: "Blocking A" },
+    { ...finding(), severity: "P2", title: "Blocking earlier path", evidence: { ...finding().evidence, path: "a.ts" } },
+    { ...finding(), blocking: false, severity: "P1", title: "Nonblocking P1" },
+  ];
+  value.verdict = "CHANGES_REQUESTED";
+  value.axes.A2!.verdict = "CHANGES_REQUESTED";
+  const analysis = parse(value);
+  const body = renderNativeReview(analysis, sha256Hex("evidence"), marker, []);
+  const expected = [
+    ["P2", "Blocking earlier path"],
+    ["P2", "Blocking A"],
+    ["P2", "Blocking Z"],
+    ["P3", "Blocking P3"],
+    ["P0", "Nonblocking P0"],
+    ["P1", "Nonblocking P1"],
+  ];
+  for (const [index, [severity, title]] of expected.entries()) {
+    expect(body).toContain(`${index + 1}. **[${severity}] ${title}.**`);
+  }
+  expect(body).toBe(
+    renderNativeReview({ ...analysis, findings: [...analysis.findings].reverse() }, sha256Hex("evidence"), marker, []),
+  );
+});
+
+test("shared renderer fails closed for oversized findings without disposition metadata", () => {
+  expect(() =>
+    renderFormalReview({
+      verdict: "CHANGES_REQUESTED",
+      summary: "A correction is required.",
+      findings: [
+        {
+          findingId: "accepted-finding",
+          severity: "P2",
+          targetId: "src/handler.ts:2",
+          title: "Missing guard",
+          explanation: "x".repeat(48_000),
+          action: "Validate ownership before changing state.",
+        },
+      ],
+      verification: [],
+      limitations: [],
+      axisCoverage: { A1: "Reviewed", A2: "Reviewed", A3: "Reviewed", A4: "Reviewed", A5: "Reviewed" },
+      axisVerdicts: { A1: "APPROVED", A2: "CHANGES_REQUESTED", A3: "APPROVED", A4: "APPROVED", A5: "APPROVED" },
+      reviewedHeadSha: head,
+      baseSha: base,
+      evidenceDigest: sha256Hex("evidence"),
+      marker,
+    }),
+  ).toThrow("Blocking findings exceed the review findings byte budget");
+});

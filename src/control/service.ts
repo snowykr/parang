@@ -1,13 +1,14 @@
-import type { RepositoryConfig } from "../config/types.js";
-import { parseGitHubPullRequestUrl } from "../ingress/github.js";
-import type { DashboardControl } from "../http/dashboard.js";
-import type { JobState } from "../storage/repository-types.js";
 import type { RepositoryCliApi } from "../cli/repository-api.js";
+import type { RepositoryConfig } from "../config/types.js";
+import type { DashboardControl, DashboardStatus } from "../http/dashboard.js";
+import { parseGitHubPullRequestUrl } from "../ingress/github.js";
+import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
+import type { JobState } from "../storage/repository-types.js";
 import {
   ControlError,
+  type ControlOperation,
   type ControlReviewFilter,
   type ControlReviewReader,
-  type ControlOperation,
   type ControlService,
   type RepositoryPolicyPatch,
 } from "./protocol.js";
@@ -97,6 +98,30 @@ async function repositories(lifecycle: RepositoryCliApi): Promise<readonly Repos
   return await lifecycle.list();
 }
 
+function safeControlStatus(status: DashboardStatus): DashboardStatus {
+  return {
+    ...status,
+    cards: status.cards.map((card) => {
+      if (card.kind === "QUEUED") {
+        const { error: _error, ...safeCard } = card;
+        return safeCard;
+      }
+      if (card.kind === "INACTIVE") {
+        const { error: _error, ...safeCard } = card;
+        return { ...safeCard, reason: card.tag };
+      }
+      return card;
+    }),
+    jobs: status.jobs.map((job) => {
+      const { error: _error, completionCode, ...safeJob } = job;
+      return {
+        ...safeJob,
+        ...(completionCode === undefined || !isSafeControlCompletionCode(completionCode) ? {} : { completionCode }),
+      };
+    }),
+  };
+}
+
 function inputRecord(input: unknown): Readonly<Record<string, unknown>> {
   if (!isRecord(input)) usage("Input must be an object");
   return input;
@@ -113,7 +138,7 @@ async function executeOperation(
   switch (operation) {
     case "status": {
       if (!exactKeys(input, [])) usage("status does not accept arguments");
-      return controls.status();
+      return safeControlStatus(controls.status());
     }
     case "review.status": {
       if (!exactKeys(input, ["url", "limit", "offset"], ["url"]) || !validText(input.url, 2_048))
@@ -201,16 +226,25 @@ async function executeOperation(
         if (error instanceof TypeError) usage("url must identify a pull request in an enabled repository");
         throw error;
       }
-      const outcome = typeof result === "string" ? result : result.status;
-      const repository = (await repositories(lifecycle)).find(
-        (candidate) =>
-          candidate.owner.toLowerCase() === target.owner.toLowerCase() &&
-          candidate.name.toLowerCase() === target.name.toLowerCase(),
-      );
+      if (result.pullRequestNumber !== target.pullRequestNumber)
+        unavailable("Review admission returned a mismatched pull-request identity");
+      if (result.repositoryHost !== target.host)
+        unavailable("Review admission returned a mismatched GitHub host identity");
+      const outcome = result.status;
+      const repository = (await repositories(lifecycle)).find((candidate) => candidate.id === result.repositoryId);
+      if (
+        repository !== undefined &&
+        (repository.provider !== "github" ||
+          repository.enabled === false ||
+          repository.owner.toLowerCase() !== target.owner.toLowerCase() ||
+          repository.name.toLowerCase() !== target.name.toLowerCase())
+      )
+        unavailable("Review admission repository is no longer enabled for the requested GitHub host");
       const jobs =
         repository === undefined
           ? []
           : reviews.list({ repositoryId: repository.id, pullRequestNumber: target.pullRequestNumber }).filter((job) => {
+              if (job.pullRequestUrl === null) return false;
               try {
                 const returnedTarget = parseGitHubPullRequestUrl(job.pullRequestUrl);
                 return (
@@ -376,12 +410,7 @@ export function createControlService(
 ): ControlService {
   return {
     async execute(operation, input) {
-      try {
-        return await executeOperation(controls, lifecycle, reviews, operation, input);
-      } catch (error) {
-        if (error instanceof ControlError) throw error;
-        throw new ControlError("FAILED", "Control operation failed");
-      }
+      return await executeOperation(controls, lifecycle, reviews, operation, input);
     },
   };
 }

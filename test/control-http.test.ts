@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
-import { ControlError, controlPath, type ControlOperation, type ControlService } from "../src/control/protocol.js";
+import { ControlError, type ControlOperation, type ControlService, controlPath } from "../src/control/protocol.js";
+import { createControlService } from "../src/control/service.js";
 import { createControlHandler } from "../src/http/control.js";
 import { startWebhookServer } from "../src/http/server.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 
-const token = "control-secret-token";
+const token = "0123456789abcdef0123456789abcdef";
 const endpoint = `http://localhost${controlPath}`;
 
 function service(
@@ -47,8 +49,15 @@ test("control API requires the dedicated bearer token without exposing credentia
   expect(await missing.text()).not.toContain(token);
   expect(await wrong.text()).not.toContain("wrong-token");
   expect(calls).toBe(0);
-  expect(() => createControlHandler({ token: "", service: service() })).toThrow(TypeError);
-  for (const invalid of [" ", "with spaces", "secret\n", "한글-token"]) {
+  expect(() => createControlHandler({ token: "", service: service() })).toThrow("Control API token must not be empty");
+  expect(() => createControlHandler({ token: "x".repeat(31), service: service() })).toThrow(/at least 32/);
+  expect(() => createControlHandler({ token: "x".repeat(32), service: service() })).not.toThrow();
+  for (const invalid of [
+    " ".repeat(32),
+    "with spaces".padEnd(32, "x"),
+    "secret\n".padEnd(32, "x"),
+    "한글-token".padEnd(32, "x"),
+  ]) {
     expect(() => createControlHandler({ token: invalid, service: service() })).toThrow(TypeError);
   }
 });
@@ -153,6 +162,119 @@ test("control API maps service errors and hides unexpected failures", async () =
   });
   expect(diagnostic).toHaveLength(1);
   expect(diagnostic[0]).toBeInstanceOf(Error);
+});
+
+test("control service failures are diagnosed once without exposing details or misclassifying domain errors", async () => {
+  const failure = new Error(`internal-secret-detail ${token}`);
+  const controls = {
+    status: () => {
+      throw failure;
+    },
+    setPriority: () => "updated" as const,
+    cancel: async () => "cancelled" as const,
+    dismissMerged: () => "dismissed" as const,
+    concurrency: () => ({ target: 3, active: 0 }),
+    setConcurrency: (value: number) => ({ target: value, active: 0 }),
+  };
+  const lifecycle = {
+    add: () => undefined,
+    remove: () => false,
+    list: () => [],
+    status: () => undefined,
+  };
+  const reviews = { repository: () => null, observedHead: () => null, list: () => [], get: () => undefined };
+  const diagnostic: { component: string; error: unknown }[] = [];
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service: createControlService(controls, lifecycle, reviews),
+    diagnose: (component, error) => {
+      diagnostic.push({ component, error });
+      logger.error("control failure", { component, error });
+      throw new Error("diagnostic sink failed");
+    },
+  });
+
+  const response = await handler(request(envelope()));
+  expect(response.status).toBe(500);
+  const body = await response.text();
+  expect(body).not.toContain("internal-secret-detail");
+  expect(JSON.parse(body)).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  expect(diagnostic).toHaveLength(1);
+  expect(diagnostic[0]?.component).toBe("control-service");
+  expect(diagnostic[0]?.error).toBeInstanceOf(Error);
+  expect((diagnostic[0]?.error as Error).message).toBe("internal-secret-detail [redacted]");
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toContain(token);
+  expect(logs[0]).toContain("internal-secret-detail [redacted]");
+
+  const invalid = await handler(request(envelope("status", { unexpected: true })));
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toEqual({
+    ok: false,
+    error: { code: "USAGE", message: "status does not accept arguments" },
+  });
+  const missing = await handler(request(envelope("repo.show", { id: "missing" })));
+  expect(missing.status).toBe(404);
+  expect(await missing.json()).toEqual({
+    ok: false,
+    error: { code: "NOT_FOUND", message: "Repository missing was not found" },
+  });
+  expect(diagnostic).toHaveLength(1);
+});
+
+test("control diagnostics preserve redacted string failures", async () => {
+  const diagnostic: unknown[] = [];
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      throw `database read-only ${token}; Authorization: Basic c2VjcmV0; token=provider-secret-123; Bearer provider-secret-456; access_token=provider-private-123; "client_secret":"provider private 456"; password="correct horse battery"`;
+    }),
+    diagnose: (component, error) => {
+      diagnostic.push(error);
+      logger.error("control failure", { component, error });
+    },
+  });
+  const response = await handler(request(envelope()));
+  expect(response.status).toBe(500);
+  expect(await response.text()).not.toContain(token);
+  expect(diagnostic).toHaveLength(1);
+  expect((diagnostic[0] as Error).message).toBe(
+    'database read-only [redacted]; Authorization: Basic [redacted]; token=[redacted]; Bearer [redacted]; access_token=[redacted]; "client_secret":[redacted]; password=[redacted]',
+  );
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toContain(token);
+  expect(logs[0]).not.toContain("c2VjcmV0");
+  expect(logs[0]).not.toContain("provider-secret-123");
+  expect(logs[0]).not.toContain("provider-secret-456");
+  expect(logs[0]).not.toContain("provider-private-123");
+  expect(logs[0]).not.toContain("provider private 456");
+  expect(logs[0]).not.toContain("horse battery");
+});
+
+test.each([
+  String.raw`password="first \" secret-suffix"`,
+  String.raw`password='first \' secret-suffix'`,
+  String.raw`password="first \\ secret-suffix"`,
+  'password="secret-suffix\\',
+  "password='secret-suffix\\",
+])("control diagnostics redact escaped and truncated credentials", async (failure) => {
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      throw failure;
+    }),
+    diagnose: (component, error) => logger.error("control failure", { component, error }),
+  });
+  expect((await handler(request(envelope()))).status).toBe(500);
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toContain("secret-suffix");
+  expect(logs[0]).toContain("password=[redacted]");
 });
 
 test("control API dispatches allowed operations with the input object", async () => {

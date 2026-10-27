@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
+import { runCli } from "../src/cli/commands.js";
+import { createControlClient } from "../src/cli/control-client.js";
 import { createDashboardControls, createReviewIngress, runDaemon } from "../src/cli/daemon/run.js";
+import { configuredGitHubHost } from "../src/cli/repository-api.js";
 import { createControlService } from "../src/control/service.js";
-import { createControlHandler } from "../src/http/control.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { createControlHandler } from "../src/http/control.js";
+import { startWebhookServer } from "../src/http/server.js";
+import { githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { createControlReviewReader } from "../src/storage/control-reviews.js";
-import { configuredGitHubHost } from "../src/cli/repository-api.js";
-import { runCli } from "../src/cli/commands.js";
-import { githubWebhookReviewIntent } from "../src/ingress/github.js";
-import { startWebhookServer } from "../src/http/server.js";
-import { createControlClient } from "../src/cli/control-client.js";
 import { testTls } from "./fixtures/tls.js";
 
 test("invalid control token fails before opening daemon config, database or workers", async () => {
@@ -36,6 +36,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       name: "widget",
       defaultBranch: "main",
       enabled: true,
+      githubHost: "github.com",
       reviewConfigId: "c".repeat(64),
     };
     repositories.upsertRepository(repository);
@@ -53,7 +54,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       intentProjection: description.projection,
     };
     const runtime = { refreshCi: async () => observation, resolvePullRequest: async () => observation };
-    const lifecycle = { add: () => {}, remove: () => true, list: () => [repository], status: () => ({}) };
+    const lifecycle = { add: () => undefined, remove: () => true, list: () => [repository], status: () => ({}) };
     const controls = createDashboardControls(
       repositories,
       runtime,
@@ -62,14 +63,14 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       createReviewIngress(repositories, runtime),
     );
     const handler = createControlHandler({
-      token: "integration-token",
+      token: "integration-token-0123456789abcdef",
       service: createControlService(controls, lifecycle, createControlReviewReader(database)),
     });
     const call = (operation: string, input: Record<string, unknown>) =>
       handler(
         new Request("http://localhost/control/v1", {
           method: "POST",
-          headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+          headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
           body: JSON.stringify({ operation, input }),
         }),
       );
@@ -86,6 +87,69 @@ test("manual request URL spelling resolves a durable job that stays queryable af
     expect(shown).toMatchObject({ ok: true, data: { id: jobId, state: "COMPLETED", cancellation: null } });
     const listed = await (await call("review.list", { state: "COMPLETED", limit: 1, offset: 0 })).json();
     expect(listed.data.map((job: { id: string }) => job.id)).toEqual([jobId]);
+  } finally {
+    database.close();
+  }
+});
+
+test("authenticated status redacts credential-bearing worker errors", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository = {
+      id: "acme/widget",
+      provider: "github" as const,
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
+    };
+    repositories.upsertRepository(repository);
+    const description = createDescriptionObservationV1({ title: "Fixture", body: "Review current changes" });
+    const job = repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, {
+      baseSha: "b".repeat(40),
+      reviewConfigId: repository.reviewConfigId,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("Expected queued review");
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("Expected claimed review");
+    const diagnostic = "Authorization: Bearer provider-secret-456";
+    repositories.failReviewJob(claimed.id, claimed.claimToken, diagnostic);
+
+    const runtime = { refreshCi: async () => undefined };
+    const lifecycle = {
+      add: () => undefined,
+      remove: () => true,
+      list: () => [repository],
+      status: () => ({}),
+    };
+    const controls = createDashboardControls(
+      repositories,
+      runtime,
+      3,
+      lifecycle,
+      createReviewIngress(repositories, runtime),
+    );
+    expect(JSON.stringify(controls.status())).toContain(diagnostic);
+    const handler = createControlHandler({
+      token: "integration-token-0123456789abcdef",
+      service: createControlService(controls, lifecycle, createControlReviewReader(database)),
+    });
+    const response = await handler(
+      new Request("http://localhost/control/v1", {
+        method: "POST",
+        headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
+        body: JSON.stringify({ operation: "status", input: {} }),
+      }),
+    );
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(body).not.toContain(diagnostic);
+    expect(body).toContain('"state":"FAILED"');
   } finally {
     database.close();
   }
@@ -151,12 +215,12 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch: createControlHandler({ token: "integration-token", service }),
+    fetch: createControlHandler({ token: "integration-token-0123456789abcdef", service }),
   });
   const call = (operation: string, input: Record<string, unknown>) =>
     fetch(new URL("/control/v1", server.url), {
       method: "POST",
-      headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+      headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
       body: JSON.stringify({ operation, input }),
     });
   try {
@@ -238,6 +302,18 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
   }
 });
 
+test("manual review requires an exact durable host binding including the Enterprise port", () => {
+  const target = { id: "enterprise", externalId: "Acme/Widget", reviewConfigId: "c".repeat(64) };
+  const url = "https://ghe.example.com:8443/Acme/Widget/pull/8";
+  expect(() => manualGitHubReviewIntent(url, "fixture", [target])).toThrow();
+  expect(() => manualGitHubReviewIntent(url, "fixture", [{ ...target, githubHost: "ghe.example.com:8444" }])).toThrow();
+  expect(manualGitHubReviewIntent(url, "fixture", [{ ...target, githubHost: "ghe.example.com:8443" }])).toMatchObject({
+    repositoryId: target.id,
+    pullRequestNumber: 8,
+  });
+  expect(() => manualGitHubReviewIntent("https://github.com/Acme/Widget/pull/8", "fixture", [target])).toThrow();
+});
+
 test("configured Enterprise HTTPS ports survive CLI status/request and webhook intent parsing", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -275,7 +351,7 @@ test("configured Enterprise HTTPS ports survive CLI status/request and webhook i
       intentProjection: description.projection,
     };
     const runtime = { resolvePullRequest: async () => observation, refreshCi: async () => observation };
-    const lifecycle = { list: () => [repository], add: () => {}, remove: () => false, status: () => ({}) };
+    const lifecycle = { list: () => [repository], add: () => undefined, remove: () => false, status: () => ({}) };
     const controls = createDashboardControls(
       repositories,
       runtime,
@@ -343,6 +419,7 @@ test("configured Enterprise HTTPS ports survive CLI status/request and webhook i
 });
 
 test("the existing daemon listener serves authenticated machine control over TLS", async () => {
+  const token = "tls-fixture-control-token-0123456789abcdef";
   const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
   const port = probe.port!;
   probe.stop(true);
@@ -350,20 +427,17 @@ test("the existing daemon listener serves authenticated machine control over TLS
     hostname: "127.0.0.1",
     port,
     tls: testTls,
-    control: createControlHandler({ token: "tls-fixture", service: { execute: async () => ({ ready: true }) } }),
+    control: createControlHandler({ token, service: { execute: async () => ({ ready: true }) } }),
   });
   try {
     expect(
-      await createControlClient({ endpoint: server.url.origin, token: "tls-fixture", ca: testTls.cert }).execute(
-        "status",
-        {},
-      ),
+      await createControlClient({ endpoint: server.url.origin, token, ca: testTls.cert }).execute("status", {}),
     ).toEqual({ ready: true });
     await expect(
       createControlClient({ endpoint: server.url.origin, token: "wrong", ca: testTls.cert }).execute("status", {}),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     await expect(
-      createControlClient({ endpoint: server.url.origin, token: "tls-fixture" }).execute("status", {}),
+      createControlClient({ endpoint: server.url.origin, token }).execute("status", {}),
     ).rejects.toMatchObject({ code: "UNAVAILABLE" });
   } finally {
     server.stop(true);

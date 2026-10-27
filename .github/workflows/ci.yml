@@ -2,16 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
-    branches: [main]
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -41,6 +41,20 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Validate workflow syntax and shell scripts
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --location --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          shellcheck_path="$(command -v shellcheck)"
+          "$shellcheck_path" --version
+          "$RUNNER_TEMP/actionlint" -shellcheck "$shellcheck_path" .github/workflows/ci.yml
       - run: bun run check
 
   test:
@@ -69,6 +83,36 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun test
+      - name: Install and verify native filesystem isolation
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap apparmor
+          sudo apparmor_parser --replace <<'PROFILE'
+          abi <abi/4.0>,
+          profile parang-ci-review flags=(unconfined) {
+            userns,
+            /usr/bin/bwrap ix,
+          }
+          PROFILE
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runner_groups="$(id -G)"
+          runner_groups="${runner_groups// /,}"
+          sudo --preserve-env aa-exec --profile parang-ci-review -- \
+            setpriv --reuid="$runner_uid" --regid="$runner_gid" --groups="$runner_groups" \
+            --no-new-privs env HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" \
+            bwrap --unshare-user --cap-drop ALL \
+            --die-with-parent --ro-bind / / -- /usr/bin/true
+      - name: Run complete suite in native namespace domain
+        run: |
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runner_groups="$(id -G)"
+          runner_groups="${runner_groups// /,}"
+          bun="$(command -v bun)"
+          sudo --preserve-env aa-exec --profile parang-ci-review -- \
+            setpriv --reuid="$runner_uid" --regid="$runner_gid" --groups="$runner_groups" \
+            --no-new-privs env HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" \
+            "$bun" test
       - name: CLI smoke test
         run: bun run cli -- config validate config/parang.example.toml

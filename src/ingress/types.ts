@@ -55,7 +55,12 @@ export interface VerifiedChatEvent {
   /** Verified provider-native callback authority, retained only for this reply. */
   readonly replyTarget: Readonly<
     | { readonly provider: "discord"; readonly applicationId: string; readonly interactionToken: string }
-    | { readonly provider: "slack"; readonly channelId: string; readonly responseUrl?: string; readonly threadTs?: string }
+    | {
+        readonly provider: "slack";
+        readonly channelId: string;
+        readonly responseUrl?: string;
+        readonly threadTs?: string;
+      }
   >;
   readonly command: ChatCommand;
 }

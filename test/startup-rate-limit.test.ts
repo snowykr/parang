@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { startDaemonLifecycle } from "../src/cli/main.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandResult } from "../src/github-user/types.js";
+import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -81,7 +81,7 @@ test("successful startup persists the non-secret GitHub login for a future rate-
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const gateway: GhGateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
+      verifyUser: async () => ({ id: "123", login: "reviewer" }),
       getPullRequest: async () => {
         throw new Error("not called");
       },
@@ -110,7 +110,7 @@ test("control closure durably revokes manual claims without operator-stop author
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
     const gateway = {
-      verifyUser: async () => ({ login: "reviewer" }),
+      verifyUser: async () => ({ id: "123", login: "reviewer" }),
     } as unknown as GhGateway;
     const runtime = await createProductionControlRuntime(runtimeOptions(repositories, gateway));
     const ci = repositories.recordCiSnapshot(repository.id, 7, "b".repeat(40), "PASSED");

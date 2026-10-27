@@ -1,13 +1,12 @@
-// Explicit npm entry avoids Bun's built-in, fetch-backed undici shim.
-import { Client, type Dispatcher } from "undici/index.js";
 import { readFileSync } from "node:fs";
+import type { Client, Dispatcher } from "undici/index.js";
 import {
   ControlError,
-  controlOperations,
-  controlPath,
   type ControlErrorCode,
   type ControlResponse,
   type ControlService,
+  controlOperations,
+  controlPath,
 } from "../control/protocol.js";
 
 const DEFAULT_ENDPOINT = "https://localhost:8787";
@@ -75,7 +74,9 @@ export function createControlClient(options: ControlClientOptions = {}): Control
           } else {
             const caPath = process.env.PARANG_CONTROL_CA_FILE;
             const ca = options.ca ?? (caPath === undefined ? undefined : readFileSync(caPath, "utf8"));
-            client = new Client(url.origin, {
+            // Explicit npm entry avoids Bun's built-in, fetch-backed undici shim.
+            const { Client: UndiciClient } = await import("undici/index.js");
+            client = new UndiciClient(url.origin, {
               pipelining: 0,
               connect: { rejectUnauthorized: true, ...(ca === undefined ? {} : { ca }) },
             });

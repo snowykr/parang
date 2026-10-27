@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { createControlService } from "../src/control/service.js";
+import type { RepositoryCliApi } from "../src/cli/repository-api.js";
+import type { RepositoryConfig } from "../src/config/types.js";
 import type {
   ControlError,
   ControlOperation,
@@ -7,8 +8,7 @@ import type {
   ControlReviewJob,
   ControlReviewReader,
 } from "../src/control/protocol.js";
-import type { RepositoryConfig } from "../src/config/types.js";
-import type { RepositoryCliApi } from "../src/cli/repository-api.js";
+import { createControlService } from "../src/control/service.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 
@@ -85,7 +85,12 @@ function fixture(
     dismissMerged: () => "dismissed",
     concurrency: () => ({ target: 3, active: 0 }),
     setConcurrency: (value) => ({ target: value, active: 0 }),
-    submitReview: async () => "accepted" as const,
+    submitReview: async () => ({
+      status: "accepted",
+      repositoryId: repository.id,
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
     cancelQueued: async () => "cancelled",
     retry: async () => "requeued" as const,
     ...options.controls,
@@ -164,7 +169,12 @@ test("status and manual review request return dashboard projections without clai
     controls: {
       submitReview: async (url) => {
         submittedUrl = url;
-        return "accepted" as const;
+        return {
+          status: "accepted",
+          repositoryId: repository.id,
+          repositoryHost: "github.com",
+          pullRequestNumber: 7,
+        };
       },
     },
   });
@@ -176,7 +186,16 @@ test("status and manual review request return dashboard projections without clai
   });
   expect(submittedUrl).toBe(pullRequestUrl);
   for (const outcome of ["duplicate", "stale"] as const) {
-    const alternate = fixture({ controls: { submitReview: async () => outcome } }).service;
+    const alternate = fixture({
+      controls: {
+        submitReview: async () => ({
+          status: outcome,
+          repositoryId: repository.id,
+          repositoryHost: "github.com",
+          pullRequestNumber: 7,
+        }),
+      },
+    }).service;
     expect(await alternate.execute("review.request", { url: pullRequestUrl })).toEqual({ outcome, jobs: [] });
   }
   await expectControlError(
@@ -188,11 +207,44 @@ test("status and manual review request return dashboard projections without clai
   await expectControlError("status", { unexpected: true }, "USAGE", service);
 });
 
+test("status omits raw worker diagnostics while retaining safe completion codes", async () => {
+  const diagnostic = "Authorization: Bearer provider-secret-123";
+  const failed = job({ state: "FAILED", error: diagnostic, completionCode: "runtime_failure" });
+  const inactive: DashboardCard = {
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    pullRequestUrl,
+    headSha: "a".repeat(40),
+    cancellable: false,
+    reason: diagnostic,
+    error: diagnostic,
+  };
+  const { service } = fixture({ status: status([failed], [inactive]) });
+
+  const result = await service.execute("status", {});
+  const serialized = JSON.stringify(result);
+  expect(serialized).not.toContain(diagnostic);
+  expect(result).toMatchObject({
+    jobs: [{ id: failed.id, state: "FAILED", completionCode: "runtime_failure" }],
+    cards: [{ kind: "INACTIVE", tag: "FAILED", reason: "FAILED" }],
+  });
+});
+
 test("manual review response uses repository and pull-request identity, not raw URL spelling", async () => {
   const completed = job({ id: "job-done", state: "COMPLETED", pullRequestUrl });
   const { service } = fixture({
     status: status([completed]),
-    controls: { submitReview: async () => "duplicate" as const },
+    controls: {
+      submitReview: async () => ({
+        status: "duplicate",
+        repositoryId: repository.id,
+        repositoryHost: "github.com",
+        pullRequestNumber: 7,
+      }),
+    },
   });
   expect(await service.execute("review.request", { url: "https://GITHUB.com/ACME/WIDGET/pull/7/" })).toEqual({
     outcome: "duplicate",

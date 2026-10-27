@@ -15,7 +15,7 @@
   },
   "scripts": {
     "install:local": "bun run scripts/install.ts",
-    "check": "biome lint . && bun run check:types",
+    "check": "biome check . && bun run check:types",
     "check:types": "tsc --noEmit",
     "lint": "biome lint .",
     "format": "biome format --write .",
@@ -29,10 +29,10 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@gajae-code/agent-core": "0.16.0",
-    "@gajae-code/ai": "0.16.0",
-    "@gajae-code/coding-agent": "0.16.0",
-    "@gajae-code/utils": "0.16.0",
+    "@gajae-code/agent-core": "0.19.0",
+    "@gajae-code/ai": "0.19.0",
+    "@gajae-code/coding-agent": "0.19.0",
+    "@gajae-code/utils": "0.19.0",
     "undici": "7.30.0"
   }
 }

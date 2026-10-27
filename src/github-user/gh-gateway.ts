@@ -1,34 +1,35 @@
+import { object, parseGitHubUserJson, parseJson, string } from "./gh-gateway-json.js";
+import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
+import {
+  type CoherentPullRequestObservation,
+  getCoherentPullRequestObservation,
+  getPullRequest,
+  getPullRequestCommitMessages,
+  getPullRequestCommitShas,
+  getPullRequestGraphQlChecks,
+  getPullRequestHeads,
+  getPullRequestRestChecks,
+  getPullRequestReviewRequests,
+  getPullRequestReviews,
+  listReviewedByMePullRequests,
+  listReviewRequestedPullRequests,
+  type ObservePullRequestChecks,
+} from "./gh-gateway-pr.js";
+import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
+import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
 import {
   assertHeadSha,
   assertPullRequestRef,
-  repositorySlug,
   type CommandResult,
   type CommandRunner,
   type GitHubUserCredential,
   type PullRequestRef,
   type RepositoryRef,
+  repositorySlug,
 } from "./types.js";
-import { object, parseJson, string } from "./gh-gateway-json.js";
-import {
-  getCoherentPullRequestObservation,
-  getPullRequest,
-  getPullRequestRestChecks,
-  getPullRequestGraphQlChecks,
-  getPullRequestCommitMessages,
-  getPullRequestCommitShas,
-  getPullRequestHeads,
-  getPullRequestReviewRequests,
-  getPullRequestReviews,
-  listReviewedByMePullRequests,
-  listReviewRequestedPullRequests,
-  type CoherentPullRequestObservation,
-  type ObservePullRequestChecks,
-} from "./gh-gateway-pr.js";
-import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
-import { classifyGhError, GhRateLimitedError, RateLimitGate } from "./rate-limit.js";
-import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 
 export interface GitHubUserIdentity {
+  readonly id: string;
   readonly login: string;
 }
 export interface PullRequestData {
@@ -120,7 +121,7 @@ export interface GhGateway {
     headSha: string,
   ): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
-  run(args: readonly string[]): Promise<CommandResult>;
+  run(args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult>;
   readonly rateLimitGate?: RateLimitGate;
 }
 
@@ -209,10 +210,13 @@ export function createGhGateway(
     run,
     rateLimitGate: gate,
     async verifyUser(expectedLogin?: string): Promise<GitHubUserIdentity> {
-      const login = string(object(parseJson((await run(["api", "user", "--method", "GET"])).stdout)).login, "login");
+      const account = object(parseGitHubUserJson((await run(["api", "user", "--method", "GET"])).stdout));
+      const login = string(account.login, "login");
+      const id = string(account.id, "id");
+      if (!login || !/^[1-9][0-9]*$/.test(id)) throw new Error("GitHub USER identity is incomplete");
       if (expectedLogin !== undefined && login.toLowerCase() !== expectedLogin.toLowerCase())
         throw new Error("Configured GitHub USER credential belongs to a different login");
-      return { login };
+      return { id, login };
     },
     getPullRequest: (pr) => getPullRequest(run, pr),
     async getCoherentPullRequestObservation(
