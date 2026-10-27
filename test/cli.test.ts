@@ -862,6 +862,9 @@ test("local configuration diagnostics expose only known fields and fixed reasons
         () => parseConfig({ providers: {}, repositories: [], unlabelledOpaqueCredential: true }),
         "Local configuration is invalid",
       ],
+      [() => loadConfigText("repositories = bad"), "line 1: must be a quoted string, boolean, or string array"],
+      [() => loadConfigText("not a valid assignment"), "line 1: must be a table or scalar assignment"],
+      [() => loadConfigText("opaqueValue = 1\nopaqueValue = 2"), "line 2: duplicate configuration key"],
       [
         () => {
           throw new ConfigError("PARANG_UNKNOWN_SECRET must be set");
@@ -881,6 +884,17 @@ test("local configuration diagnostics expose only known fields and fixed reasons
       expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
       expect(output.stderr[0]).not.toContain("PARANG_UNKNOWN_SECRET");
     }
+  }
+});
+
+test("local config file read failure reports a safe category without disclosing the path", async () => {
+  for (const json of [false, true]) {
+    const output = fakeIo();
+    const missing = join(tmpdir(), "unlabelledOpaqueCredential", "missing.toml");
+    expect(await runCli(["config", "validate", missing, ...(json ? ["--json"] : [])], { io: output.io })).toBe(2);
+    expect(output.stderr[0]).toContain("Cannot read the configuration file; check its path and permissions");
+    expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+    expect(output.stderr[0]).not.toContain(missing);
   }
 });
 

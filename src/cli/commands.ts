@@ -646,15 +646,27 @@ const configReasons = new Set([
 ]);
 const safeConfigPath =
   /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|repositories(?:\[\d{1,9}\](?:\.(?:id|provider|externalId|owner|name|defaultBranch|enabled|useWebhook|ciSource|requirePassedCi|requiredCiChecks|commentOnSelfReview))?)?|maxConcurrentReviews|notifications(?:\.(?:discordWebhookUrl|slackWebhookUrl|telegramBotToken|telegramChatId))?|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
+const safeTomlReasons = new Set([
+  "array table conflicts with a non-array",
+  "table conflicts with a scalar or array",
+  "must be a table or scalar assignment",
+  "must be a quoted string, boolean, or string array",
+]);
 
 function localErrorMessage(error: unknown, path: readonly string[]): string {
   if (error instanceof ConfigError) {
     if (safeConfigMessages.has(error.message)) return error.message;
+    if (error.message.startsWith("cannot read config "))
+      return "Cannot read the configuration file; check its path and permissions";
     const separator = error.message.indexOf(": ");
     if (separator !== -1) {
       const field = error.message.slice(0, separator);
       const reason = error.message.slice(separator + 2);
       if (safeConfigPath.test(field) && configReasons.has(reason)) return `${field}: ${reason}`;
+      if (/^line [1-9]\d{0,8}$/.test(field)) {
+        if (safeTomlReasons.has(reason)) return `${field}: ${reason}`;
+        if (reason.startsWith("duplicates ")) return `${field}: duplicate configuration key`;
+      }
     }
     if (
       path.join(" ") === "repo bind-host" &&
