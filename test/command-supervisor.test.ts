@@ -620,6 +620,7 @@ test("stdin acquisition failure releases pipes allocated before openSync", async
   });
   try {
     for (let attempt = 0; attempt < 10; attempt++) {
+      pipesAtFailure = [];
       pipesBefore = openPipeTargets();
       expect(() => spawnSupervisedCommand({ argv: ["/bin/true"], env: process.env, lockFd: release.fd })).toThrow(
         CommandNotStartedError,
