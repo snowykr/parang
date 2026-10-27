@@ -309,7 +309,9 @@ test("seeding does not overwrite durable enabled state when the TOML bootstrap d
       repositories,
     );
 
-    expect(repositories.listRepositories()[0]?.enabled).toBe(true);
+    const persisted = repositories.listRepositories()[0]!;
+    expect(persisted.enabled).toBe(true);
+    expect(persisted.reviewConfigId).toBe(policyReviewConfigId(persisted));
   } finally {
     database.close();
   }

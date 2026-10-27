@@ -664,14 +664,10 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       ...(githubHost === undefined ? {} : { githubHost }),
     });
   }
-  const configuredById = new Map(config.repositories.map((repository) => [repository.id, repository]));
   for (const repository of repositories.listRepositories()) {
-    const configured = configuredById.get(repository.id);
-    const policyIdentity =
-      configured === undefined ? repository : { ...repository, enabled: configured.enabled !== false };
     repositories.reconcileRepositoryPolicy(
       repository.id,
-      policyReviewConfigId(policyIdentity, config.providers),
+      policyReviewConfigId(repository, config.providers),
       repository.commentOnSelfReview,
       policyDigest,
     );
