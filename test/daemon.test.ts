@@ -371,7 +371,11 @@ test("normal policy seed projects current CI and repairs missing digest without 
       useWebhook: true,
       policyDigest: digest,
     });
-    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(jobBefore);
+    expect(jobBefore).toMatchObject({ state: "QUEUED" });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toMatchObject({
+      state: "CANCELLED",
+      completion_code: "review_config_changed",
+    });
     expect(
       database.sqlite
         .query<{ policy_digest: string }, [string]>("SELECT policy_digest FROM ci_snapshots WHERE id = ?")
