@@ -224,6 +224,22 @@ test("control service failures are diagnosed once without exposing details or mi
   expect(diagnostic).toHaveLength(1);
 });
 
+test("control diagnostics preserve redacted string failures", async () => {
+  const diagnostic: unknown[] = [];
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      throw `database read-only ${token}`;
+    }),
+    diagnose: (_component, error) => diagnostic.push(error),
+  });
+  const response = await handler(request(envelope()));
+  expect(response.status).toBe(500);
+  expect(await response.text()).not.toContain(token);
+  expect(diagnostic).toHaveLength(1);
+  expect((diagnostic[0] as Error).message).toBe("database read-only [redacted]");
+});
+
 test("control API dispatches allowed operations with the input object", async () => {
   let received: { operation: ControlOperation; input: Readonly<Record<string, unknown>> } | undefined;
   const handler = createControlHandler({
