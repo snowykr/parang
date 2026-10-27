@@ -297,6 +297,24 @@ test("seeding preserves durable repository mutations and reconciles identity wit
   }
 });
 
+test("seeding does not overwrite durable enabled state when the TOML bootstrap default changes", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const initiallyEnabled: ParangConfig = { providers: {}, repositories: [baseRepository] };
+    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+
+    seedRepositoryPolicies(
+      { ...initiallyEnabled, repositories: [{ ...baseRepository, enabled: false }] },
+      repositories,
+    );
+
+    expect(repositories.listRepositories()[0]?.enabled).toBe(true);
+  } finally {
+    database.close();
+  }
+});
+
 test("seeding revokes stale work without replaying sealed authority and permits fresh authenticated admission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
