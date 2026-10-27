@@ -2201,6 +2201,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
       add: (repository) => {
         added.push(repository);
         calls.push(`add:${repository.id}`);
+        return undefined;
       },
       remove: (id) => {
         calls.push(`remove:${id}`);
@@ -2403,6 +2404,7 @@ test("dashboard repository admission is bound to the configured provider host", 
         status: () => [],
         add: (repository) => {
           added.push(repository.externalId);
+          return undefined;
         },
         remove: () => true,
       },
@@ -2626,7 +2628,10 @@ test("dashboard repository creation never reports a derived ID for a conflicting
       repositories: {
         list: () => [],
         status: () => [],
-        add: (repository) => repositories.upsertRepository(repository),
+        add: (repository) => {
+          repositories.upsertRepository(repository);
+          return undefined;
+        },
         remove: (id) => repositories.removeRepository(id),
       },
     });
@@ -2671,6 +2676,7 @@ test("dashboard repository creation enforces canonical GitHub URLs before adapte
       status: () => [],
       add: (repository) => {
         added.push(repository);
+        return undefined;
       },
       remove: () => false,
     },
@@ -2814,7 +2820,7 @@ test("dashboard require-passed-ci route validates and persists repository policy
     repositories: {
       list: () => [],
       status: () => [],
-      add: () => {},
+      add: () => undefined,
       remove: () => false,
       setRequirePassedCi: (repositoryId, requirePassedCi) => {
         calls.push({ repositoryId, requirePassedCi });
@@ -2841,7 +2847,7 @@ test("dashboard webhook toggle is strict, same-origin, and reports convergence",
     repositories: {
       list: () => [],
       status: () => [],
-      add: () => {},
+      add: () => undefined,
       remove: () => false,
       setUseWebhook: (repositoryId, useWebhook) => {
         calls.push({ repositoryId, useWebhook });

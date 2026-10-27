@@ -1591,7 +1591,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
         sessionAborts.push(sessionId);
       },
     };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
       reviews: new ReviewIngressDispatcher({
@@ -1769,7 +1769,7 @@ test("dashboard retry without an operator retry adapter leaves failures terminal
       refreshCi: async () => undefined,
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
-    const repositoryLifecycle = { list: () => [], status: () => [], add: () => {}, remove: () => true };
+    const repositoryLifecycle = { list: () => [], status: () => [], add: () => undefined, remove: () => true };
     const ingress = {
       targets: durableGitHubTargets(repositories),
       reviews: new ReviewIngressDispatcher({

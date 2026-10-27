@@ -359,17 +359,21 @@ test("a delayed POST response preserves a newer same-head request for discovery 
   }
 });
 
-test("reviewed-by-me discovery settles an older queued manual review without a request epoch", async () => {
+test.each([
+  null,
+  "2026-09-03T00:00:00.000Z",
+])("reviewed-by-me discovery settles a queued manual review with job epoch %s and no review epoch", async (requestEpoch) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
     const requestedAt = "2026-09-03T00:00:00.000Z";
     const submittedAt = "2026-09-03T00:01:00.000Z";
     const job = admitNativeJob(repositories, repository, requestedAt, false);
-    // A manual request admitted without a GitHub assignment has no remote epoch.
+    // Production manual admission uses an ISO epoch even without a GitHub
+    // assignment; legacy manual jobs may have no epoch at all.
     database.sqlite
-      .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
-      .run(requestedAt, job.id);
+      .query("UPDATE review_jobs SET request_epoch = ?, requested_at = ? WHERE id = ?")
+      .run(requestEpoch, requestedAt, job.id);
     repositories.upsertReviewRequest({
       repositoryId: repository.id,
       pullRequestNumber: 7,
@@ -421,7 +425,14 @@ test("reviewed-by-me discovery settles an older queued manual review without a r
   }
 });
 
-for (const scenario of ["later_manual", "later_github", "later_cleared_github", "assignment"] as const) {
+for (const scenario of [
+  "later_manual",
+  "legacy_later_manual",
+  "invalid_manual",
+  "later_github",
+  "later_cleared_github",
+  "assignment",
+] as const) {
   test(`an older no-epoch completion preserves ${scenario} review authority`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -431,9 +442,16 @@ for (const scenario of ["later_manual", "later_github", "later_cleared_github", 
       const later = "2026-09-03T00:02:00.000Z";
       const job = admitNativeJob(repositories, repository, earlier, false);
       database.sqlite
-        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ?, request_authority = ? WHERE id = ?")
+        .query("UPDATE review_jobs SET request_epoch = ?, requested_at = ?, request_authority = ? WHERE id = ?")
         .run(
-          scenario === "later_manual" ? later : earlier,
+          scenario === "legacy_later_manual"
+            ? null
+            : scenario === "later_manual"
+              ? later
+              : scenario === "invalid_manual"
+                ? "invalid-timestamp"
+                : earlier,
+          scenario === "legacy_later_manual" ? later : earlier,
           scenario === "assignment" ? "assignment" : "manual",
           job.id,
         );
@@ -582,7 +600,7 @@ for (const state of ["QUEUED", "FAILED", "CANCELLED", "RUNNING"] as const) {
       const requestedAt = "2026-09-03T00:00:00.000Z";
       const job = admitNativeJob(repositories, repository, requestedAt, state === "RUNNING");
       database.sqlite
-        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ?, state = ? WHERE id = ?")
+        .query("UPDATE review_jobs SET requested_at = ?, state = ? WHERE id = ?")
         .run(requestedAt, state, job.id);
       repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
@@ -631,13 +649,14 @@ for (const completionEpoch of ["matching", "different", "missing"] as const) {
             }),
       });
       const matching = completionEpoch === "matching";
+      const settled = matching || completionEpoch === "missing";
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
-        state: matching ? "COMPLETED" : "QUEUED",
+        state: settled ? "COMPLETED" : "QUEUED",
       });
       expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(matching ? 0 : 1);
-      if (matching) database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      if (settled) database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
       const claimed = repositories.claimNextReviewJob();
-      if (matching) expect(claimed).toBeNull();
+      if (settled) expect(claimed).toBeNull();
       else expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestEpoch: requestedAt });
     } finally {
       database.close();

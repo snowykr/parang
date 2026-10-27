@@ -41,7 +41,11 @@ export interface RepositoryHostBindingCliApi {
 }
 
 export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
-  add(repository: RepositoryConfig): Promise<void> | void;
+  /** Void adapters support new repositories only; production returns the durable policy. */
+  add(
+    repository: RepositoryConfig,
+    suppliedPolicy?: RepositoryPolicyPatch,
+  ): Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
   addFromSlug?(
     slug: string,
     id?: string,
@@ -543,7 +547,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         outcome: webhookIsPending(updated) ? "pending" : "updated",
       };
     },
-    async add(repository): Promise<void> {
+    async add(repository, suppliedPolicy): Promise<RepositoryConfig> {
       const existing = options.repositories
         .listRepositories()
         .find(
@@ -564,8 +568,27 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             "CONFLICT",
             `Repository ${repository.externalId} or id ${repository.id} is already configured`,
           );
-        await this.update!(existing.id, { enabled: true });
-        return;
+        const storedPolicy = policyRepository(existing);
+        const requestedPolicy = policyRepository(repository);
+        const supplied = suppliedPolicy ?? repository;
+        const conflictingPolicy = policyPatchKeys.some(
+          (key) =>
+            key !== "enabled" &&
+            Object.hasOwn(supplied, key) &&
+            JSON.stringify(requestedPolicy[key]) !== JSON.stringify(storedPolicy[key]),
+        );
+        if (
+          conflictingPolicy ||
+          repository.owner !== existing.owner ||
+          repository.name !== existing.name ||
+          repository.defaultBranch !== existing.defaultBranch
+        )
+          throw new ControlError(
+            "CONFLICT",
+            `Repository ${repository.id} has different durable settings; use repo update to change its policy`,
+          );
+        const updated = await this.update!(existing.id, { enabled: true });
+        return updated.repository;
       }
       const normalized = policy(repository);
       options.repositories.seedRepository({
@@ -573,7 +596,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         githubHost,
         useWebhook: normalized.useWebhook === true,
       });
-      if (!normalized.enabled || normalized.useWebhook !== true) return;
+      if (!normalized.enabled || normalized.useWebhook !== true) return policy(repositoryById(normalized.id)!);
       try {
         if (preflightRepository === undefined)
           throw new ConfigError("GitHub gateway does not support repository preflight");
@@ -584,9 +607,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           error instanceof Error ? error.message : String(error),
           true,
         );
-        return;
+        return policy(repositoryById(normalized.id)!);
       }
       await enqueueWebhookOperation(normalized.id, () => performSetUseWebhook(normalized.id));
+      return policy(repositoryById(normalized.id)!);
     },
     async remove(id): Promise<boolean> {
       const repository = options.repositories.listRepositories().find((candidate) => candidate.id === id);

@@ -96,7 +96,7 @@ export interface DashboardRepositoryStatus {
 export interface DashboardRepositories {
   readonly list: () => Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   readonly status: (id?: string) => Promise<unknown> | unknown;
-  readonly add: (repository: RepositoryConfig) => Promise<void> | void;
+  readonly add: (repository: RepositoryConfig) => Promise<RepositoryConfig | undefined> | RepositoryConfig | undefined;
   readonly update?: (
     id: string,
     patch: RepositoryPolicyPatch,

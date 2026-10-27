@@ -662,6 +662,7 @@ test("CLI drives repository lifecycle with JSON output through an injected API",
     add: (item) => {
       calls.push(`add:${item.id}`);
       state.set(item.id, item);
+      return undefined;
     },
     remove: (id) => {
       calls.push(`remove:${id}`);
@@ -722,6 +723,7 @@ test("CLI refuses malformed lifecycle input without calling the repository API",
   const api: RepositoryCliApi = {
     add: () => {
       called = true;
+      return undefined;
     },
     remove: () => {
       called = true;
@@ -750,6 +752,7 @@ test("CLI persists formal-review repository lifecycle configuration", async () =
   const api: RepositoryCliApi = {
     add: (item) => {
       added = item;
+      return undefined;
     },
     remove: () => false,
     list: () => [],
@@ -874,6 +877,7 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
     expect(added).toMatchObject({ policyDigest: digest });
     const listed = await api.list();
     expect(listed).toMatchObject([{ policyDigest: digest }]);
+    expect(JSON.parse(output.stdout[0]!)).toEqual({ added: listed[0] });
     await api.ensureWebhookEvents!(listed[0]!);
     expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
     expect(await runCli(["repo", "status", "widget"], dependencies)).toBe(0);
@@ -886,12 +890,103 @@ test("CLI production repository lifecycle uses an injected GitHub USER runner an
     database.close();
   }
 });
+test("CLI re-add rejects policy conflicts and reports preserved durable policy when re-enabling", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      ...repository,
+      enabled: false,
+      useWebhook: false,
+      requirePassedCi: false,
+      requiredCiChecks: ["Build", "Lint"],
+      ciSource: "graphql_status_check_rollup",
+      commentOnSelfReview: false,
+    });
+    const calls: unknown[] = [];
+    const api = createProductionRepositoryCliApiFromEnvironment(
+      { providers: {}, repositories: [] },
+      repositories,
+      { PARANG_GITHUB_USER_TOKEN: "unused-token" },
+      async (request) => {
+        calls.push(request);
+        throw new Error("Re-enabling must not call GitHub");
+      },
+    );
+    const args = [
+      "repo",
+      "add",
+      "--id",
+      "widget",
+      "--provider",
+      "github",
+      "--external-id",
+      "acme/widget",
+      "--owner",
+      "acme",
+      "--name",
+      "widget",
+      "--default-branch",
+      "main",
+      "--enabled",
+      "true",
+    ];
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    for (const flags of [
+      ["--use-webhook", "true"],
+      ["--ci-source", "rest_check_runs"],
+      ["--comment-on-self-review", "true"],
+    ]) {
+      const output = fakeIo();
+      expect(await runCli([...args, ...flags], { repositories: api, io: output.io })).toBe(1);
+      expect(output.stdout).toEqual([]);
+      expect(JSON.parse(output.stderr[0]!).error).toEqual({
+        code: "CONFLICT",
+        message: expect.stringContaining("repo update"),
+      });
+      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+      expect(calls).toEqual([]);
+    }
+    const stored = (await api.list())[0]!;
+    for (const patch of [{ requiredCiChecks: [] }, { requirePassedCi: true }]) {
+      await expect(api.add({ ...stored, ...patch, enabled: true })).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+      expect(calls).toEqual([]);
+    }
+    const output = fakeIo();
+    expect(await runCli([...args, "--use-webhook", "false"], { repositories: api, io: output.io })).toBe(0);
+    expect(output.stderr).toEqual([]);
+    const durable = (await api.list())[0]!;
+    expect(JSON.parse(output.stdout[0]!)).toEqual({ added: durable });
+    expect(durable).toMatchObject({
+      enabled: true,
+      useWebhook: false,
+      requirePassedCi: false,
+      requiredCiChecks: ["Build", "Lint"],
+      ciSource: "graphql_status_check_rollup",
+      commentOnSelfReview: false,
+    });
+    expect(calls).toEqual([]);
+    const enabled = database.sqlite.query("SELECT * FROM repositories").all();
+    const duplicate = fakeIo();
+    expect(await runCli(args, { repositories: api, io: duplicate.io })).toBe(1);
+    expect(JSON.parse(duplicate.stderr[0]!).error.code).toBe("CONFLICT");
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(enabled);
+    expect(calls).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("new CLI instances retain SQLite lifecycle changes rather than TOML repository defaults", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const first = new Repositories(database);
     const firstApi: RepositoryCliApi = {
-      add: (item) => first.upsertRepository(item),
+      add: (item) => {
+        first.upsertRepository(item);
+        return undefined;
+      },
       remove: (id) => first.removeRepository(id),
       list: () => first.listRepositories().map(() => repository),
       status: (id) => first.repositoryStatus(id),
@@ -922,7 +1017,10 @@ test("new CLI instances retain SQLite lifecycle changes rather than TOML reposit
 
     const second = new Repositories(database);
     const secondApi: RepositoryCliApi = {
-      add: (item) => second.upsertRepository(item),
+      add: (item) => {
+        second.upsertRepository(item);
+        return undefined;
+      },
       remove: (id) => second.removeRepository(id),
       list: () => second.listRepositories().map(() => repository),
       status: (id) => second.repositoryStatus(id),

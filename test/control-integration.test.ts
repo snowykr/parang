@@ -50,7 +50,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       intentProjection: description.projection,
     };
     const runtime = { refreshCi: async () => observation, resolvePullRequest: async () => observation };
-    const lifecycle = { add: () => {}, remove: () => true, list: () => [repository], status: () => ({}) };
+    const lifecycle = { add: () => undefined, remove: () => true, list: () => [repository], status: () => ({}) };
     const controls = createDashboardControls(
       repositories,
       runtime,

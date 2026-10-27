@@ -1,5 +1,6 @@
 import { ConfigError, loadConfigFile, parseRepository } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import { ControlError } from "../control/protocol.js";
 import { runDaemon } from "./daemon/run.js";
 import type { RepositoryCliApi, RepositoryHostBindingCliApi } from "./repository-api.js";
 import { runReviewWorker } from "./review-worker.js";
@@ -120,6 +121,7 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
   } catch (error) {
     if (error instanceof CliUsageError) return fail(io, "USAGE", error.message);
     if (error instanceof ConfigError) return fail(io, "CONFIG_INVALID", error.message);
+    if (error instanceof ControlError) return fail(io, error.code, error.message, 1);
     return fail(io, "FAILED", error instanceof Error ? error.message : String(error), 1);
   }
 }
@@ -272,8 +274,14 @@ async function addRepository(arguments_: readonly string[], api: RepositoryCliAp
       values["comment-on-self-review"] !== "false"
     )
       throw new CliUsageError("--comment-on-self-review must be true or false");
-    await api.add(repository);
-    io.writeStdout(json({ added: repository }));
+    const added = await api.add(repository, {
+      ...(values["use-webhook"] === undefined ? {} : { useWebhook: repository.useWebhook }),
+      ...(values["ci-source"] === undefined ? {} : { ciSource: repository.ciSource }),
+      ...(values["comment-on-self-review"] === undefined
+        ? {}
+        : { commentOnSelfReview: repository.commentOnSelfReview }),
+    });
+    io.writeStdout(json({ added: added ?? repository }));
     return 0;
   } catch (error) {
     if (error instanceof ConfigError) throw new CliUsageError(error.message);

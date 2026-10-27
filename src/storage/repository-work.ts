@@ -4770,10 +4770,11 @@ export class RepositoryWork extends RepositoryLifecycle {
               SELECT 1 FROM completed_review_snapshots AS completed
               WHERE completed.id = ? AND (
                 completed.request_epoch = review_jobs.request_epoch
-                OR (completed.request_epoch IS NULL AND review_jobs.request_epoch IS NULL
+                OR (completed.request_epoch IS NULL
                   AND review_jobs.request_authority = 'manual'
                   AND lower(completed.head_sha) = lower(review_jobs.head_sha)
-                  AND julianday(review_jobs.requested_at) <= julianday(completed.submitted_at)
+                  AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
+                    ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
                   AND NOT EXISTS (
                     SELECT 1 FROM review_requests AS newer_request
                     WHERE newer_request.repository_id = review_jobs.repository_id
@@ -6192,10 +6193,11 @@ export class RepositoryWork extends RepositoryLifecycle {
               OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
             AND (
               completed.request_epoch = review_jobs.request_epoch
-              OR (completed.request_epoch IS NULL AND review_jobs.request_epoch IS NULL
+              OR (completed.request_epoch IS NULL
                 AND review_jobs.request_authority = 'manual'
                 AND lower(completed.head_sha) = lower(review_jobs.head_sha)
-                AND julianday(review_jobs.requested_at) <= julianday(completed.submitted_at)
+                AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
+                  ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
                 AND NOT EXISTS (
                   SELECT 1 FROM review_requests AS newer_request
                   WHERE newer_request.repository_id = review_jobs.repository_id
