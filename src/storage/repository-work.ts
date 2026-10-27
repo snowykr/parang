@@ -4779,7 +4779,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                     WHERE newer_request.repository_id = review_jobs.repository_id
                       AND newer_request.pull_request_number = review_jobs.pull_request_number
                       AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
-                      AND julianday(COALESCE(newer_request.requested_at, newer_request.request_epoch, newer_request.observed_at))
+                      AND COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
                         > julianday(completed.submitted_at)
                   ))
               )
@@ -6201,7 +6201,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                   WHERE newer_request.repository_id = review_jobs.repository_id
                     AND newer_request.pull_request_number = review_jobs.pull_request_number
                     AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
-                    AND julianday(COALESCE(newer_request.requested_at, newer_request.request_epoch, newer_request.observed_at))
+                    AND COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
                       > julianday(completed.submitted_at)
                 ))
             )

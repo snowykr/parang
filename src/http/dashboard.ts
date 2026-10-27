@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import type { RepositoryPolicyPatch } from "../control/protocol.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
 import { StructuredLogger } from "../observability/logger.js";
 import {
@@ -96,6 +97,10 @@ export interface DashboardRepositories {
   readonly list: () => Promise<readonly RepositoryConfig[]> | readonly RepositoryConfig[];
   readonly status: (id?: string) => Promise<unknown> | unknown;
   readonly add: (repository: RepositoryConfig) => Promise<void> | void;
+  readonly update?: (
+    id: string,
+    patch: RepositoryPolicyPatch,
+  ) => Promise<{ readonly repository: RepositoryConfig; readonly outcome: "updated" | "pending" }>;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setRequirePassedCi?: (
     repositoryId: string,
@@ -1044,9 +1049,13 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         if (existing?.enabled || (existing !== undefined && !repository.enabled))
           return json({ error: "repository_already_configured", id }, 409);
         // Re-adding only restores availability; the creation form does not carry the full policy.
-        await options.controls.repositories.add(
-          existing === undefined ? { ...repository, id } : { ...existing, enabled: true },
-        );
+        if (existing !== undefined) {
+          if (options.controls.repositories.update === undefined)
+            return json({ error: "repository_policy_adapter_unavailable" }, 503);
+          await options.controls.repositories.update(existing.id, { enabled: true });
+        } else {
+          await options.controls.repositories.add({ ...repository, id });
+        }
         return json({ status: "added", id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);

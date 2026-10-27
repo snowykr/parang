@@ -328,6 +328,9 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
         const parsed = parseRepository(input);
         await repositoryLifecycle.add(parsed);
       },
+      ...(repositoryLifecycle.update === undefined
+        ? {}
+        : { update: repositoryLifecycle.update.bind(repositoryLifecycle) }),
       remove: (id: string) => repositoryLifecycle.remove(id),
       setRequirePassedCi: async (repositoryId: string, requirePassedCi: boolean) => {
         if (repositoryLifecycle.update !== undefined) {

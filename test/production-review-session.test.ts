@@ -468,6 +468,112 @@ for (const scenario of ["later_manual", "later_github", "later_cleared_github", 
   });
 }
 
+for (const cleared of [false, true]) {
+  test(`a timestamp-less rediscovered request${cleared ? " subsequently cleared" : ""} excludes an older no-epoch completion`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const clock = Date.now();
+      const requestedAt = new Date(clock - 120_000).toISOString();
+      const submittedAt = new Date(clock - 60_000).toISOString();
+      const job = admitNativeJob(repositories, repository, requestedAt, false);
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+        .run(requestedAt, job.id);
+      const request = { repositoryId: repository.id, pullRequestNumber: 7, headSha, source: "poll" as const };
+      repositories.upsertReviewRequest({ ...request, requestedAt });
+      repositories.clearReviewRequest(repository.id, 7, "removed");
+      repositories.upsertReviewRequest(request);
+      if (cleared) repositories.clearReviewRequest(repository.id, 7, "removed_again");
+      const readRequest = () =>
+        database.sqlite
+          .query<
+            {
+              requested_at: string;
+              request_epoch: string;
+              observed_at: string;
+              cleared_at: string | null;
+              cleared_reason: string | null;
+            },
+            [string]
+          >(
+            "SELECT requested_at, request_epoch, observed_at, cleared_at, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = 7",
+          )
+          .get(repository.id)!;
+      const before = readRequest();
+      expect(before.requested_at).toBe(requestedAt);
+      expect(before.request_epoch).toBe(before.observed_at);
+      expect(Date.parse(before.request_epoch)).toBeGreaterThan(Date.parse(submittedAt));
+      expect(before.cleared_reason).toBe(cleared ? "removed_again" : null);
+      expect(before.cleared_at === null).toBe(!cleared);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      expect(readRequest()).toEqual(before);
+      // A delayed state writer must not let claim-time attribution use the
+      // retained original requested_at in place of the rediscovered epoch.
+      database.sqlite.query("UPDATE review_jobs SET state = 'FAILED' WHERE id = ?").run(job.id);
+      database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      expect(readRequest()).toEqual(before);
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const invalid of [null, "invalid-timestamp"]) {
+  for (const fallback of ["requested_at", "observed_at"] as const) {
+    test(`no-epoch completion uses ${fallback} when newer request timestamps are ${invalid}`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const requestedAt = "2026-09-03T00:00:00.000Z";
+        const submittedAt = "2026-09-03T00:01:00.000Z";
+        const later = "2026-09-03T00:02:00.000Z";
+        const job = admitNativeJob(repositories, repository, requestedAt, false);
+        database.sqlite
+          .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+          .run(requestedAt, job.id);
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+        });
+        database.sqlite
+          .query(
+            "UPDATE review_requests SET request_epoch = ?, requested_at = ?, observed_at = ? WHERE repository_id = ?",
+          )
+          .run(invalid, fallback === "requested_at" ? later : invalid, later, repository.id);
+        repositories.recordCompletedReviewSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+          state: "QUEUED",
+        });
+        expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(1);
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+      } finally {
+        database.close();
+      }
+    });
+  }
+}
+
 for (const state of ["QUEUED", "FAILED", "CANCELLED", "RUNNING"] as const) {
   test(`no-epoch verified completion respects ${state} manual job ownership`, () => {
     const database = new ParangDatabase(":memory:");

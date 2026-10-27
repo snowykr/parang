@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { RepositoryConfig } from "../src/config/types.js";
@@ -2499,7 +2500,7 @@ test("dashboard enabled duplicate preserves production CI and webhook policy wit
   }
 });
 
-test("dashboard readding disabled repositories uses production policy lifecycle without resurrecting stale work", async () => {
+test("dashboard readding disabled repositories uses daemon policy wiring without resurrecting stale work", async () => {
   const externalId = "Yeachan-Heo/Gajae-Code";
   const defaultId = `github-${createHash("sha256").update(externalId.toLowerCase()).digest("hex")}`;
   const legacyId = `github-${createHash("sha256").update(externalId).digest("hex")}`;
@@ -2538,7 +2539,10 @@ test("dashboard readding disabled repositories uses production policy lifecycle 
         webhookUrl: "",
         webhookSecret: "",
       });
-      const dashboard = handler({ repositories: api });
+      const runtime = { refreshCi: async () => undefined };
+      const dashboard = handler(
+        createDashboardControls(repositories, runtime, 3, api, createReviewIngress(repositories, runtime)),
+      );
       const removed = await dashboard(
         new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
           method: "DELETE",
@@ -2560,6 +2564,16 @@ test("dashboard readding disabled repositories uses production policy lifecycle 
             commentOnSelfReview: false,
           }),
         });
+      const withoutUpdateApi = { ...api };
+      delete withoutUpdateApi.update;
+      const withoutUpdate = handler(
+        createDashboardControls(repositories, runtime, 3, withoutUpdateApi, createReviewIngress(repositories, runtime)),
+      );
+      const before = database.sqlite.query("SELECT * FROM repositories").all();
+      const unavailable = await withoutUpdate(request(externalId));
+      expect(unavailable.status).toBe(503);
+      expect(await unavailable.json()).toEqual({ error: "repository_policy_adapter_unavailable" });
+      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
       for (const urlExternalId of [externalId.toLowerCase(), externalId]) {
         const disabled = repositories.listRepositories()[0]!;
         expect(disabled.reviewConfigId).not.toBe(reviewConfigId);
