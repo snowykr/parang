@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
+import { portFromEnvironment, requiredEnvironment } from "../src/cli/daemon/process.js";
+import { runDaemon, seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { type CliDependencies, type CliIo, runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import {
@@ -14,7 +15,7 @@ import {
   type RepositoryCliApi,
   type RepositoryHostBindingCliApi,
 } from "../src/cli/repository-api.js";
-import { ConfigError } from "../src/config/load.js";
+import { ConfigError, loadConfigText, parseConfig } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import {
   ControlError,
@@ -840,6 +841,135 @@ test("offline recovery surfaces real storage refusals", async () => {
     }
   } finally {
     database.close();
+  }
+});
+
+test("local configuration diagnostics expose only known fields and fixed reasons", async () => {
+  for (const json of [false, true]) {
+    for (const [load, expected] of [
+      [
+        () => parseConfig({ providers: {}, repositories: [{ provider: "github", enabled: "bad" }] }),
+        "repositories[0].enabled: must be a boolean; defaults are not applied",
+      ],
+      [
+        () =>
+          loadConfigText(
+            '{"providers":{"github":{"apiUrl":"https://hooks.slack.com/services/T000/B000/opaqueValue"}},"repositories":[]}',
+          ),
+        "github.apiUrl: must be an HTTPS origin",
+      ],
+      [
+        () => parseConfig({ providers: {}, repositories: [], unlabelledOpaqueCredential: true }),
+        "Local configuration is invalid",
+      ],
+      [
+        () => {
+          throw new ConfigError("PARANG_UNKNOWN_SECRET must be set");
+        },
+        "Local configuration is invalid",
+      ],
+    ] as const) {
+      const output = fakeIo();
+      expect(
+        await runCli(["config", "validate", "ignored", ...(json ? ["--json"] : [])], {
+          io: output.io,
+          loadConfig: async () => load(),
+        }),
+      ).toBe(2);
+      expect(output.stderr[0]).toContain(expected);
+      expect(output.stderr[0]).not.toContain("opaqueValue");
+      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+      expect(output.stderr[0]).not.toContain("PARANG_UNKNOWN_SECRET");
+    }
+  }
+});
+
+test("local environment and legacy host errors retain safe operator guidance", async () => {
+  const oldPort = process.env.PARANG_HTTP_PORT;
+  const oldDatabase = process.env.PARANG_DATABASE_PATH;
+  const oldCert = process.env.PARANG_TLS_CERT_FILE;
+  const oldKey = process.env.PARANG_TLS_KEY_FILE;
+  const oldToken = process.env.PARANG_CONTROL_TOKEN;
+  const database = new ParangDatabase(":memory:");
+  try {
+    process.env.PARANG_HTTP_PORT = "invalid";
+    process.env.PARANG_TLS_CERT_FILE = "unused";
+    delete process.env.PARANG_TLS_KEY_FILE;
+    delete process.env.PARANG_CONTROL_TOKEN;
+    delete process.env.PARANG_DATABASE_PATH;
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    for (const json of [false, true]) {
+      for (const [start, expected, exit] of [
+        [() => requiredEnvironment("PARANG_DATABASE_PATH"), "PARANG_DATABASE_PATH must be set", 2],
+        [
+          () => portFromEnvironment("PARANG_HTTP_PORT", 8787),
+          "PARANG_HTTP_PORT must be an integer between 1 and 65535",
+          2,
+        ],
+        [() => runDaemon("unused"), "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together", 2],
+        [() => seedRepositoryPolicies(config, repositories), "use repo bind-host", 1],
+      ] as const) {
+        const output = fakeIo();
+        expect(
+          await runCli(["daemon", ...(json ? ["--json"] : [])], {
+            io: output.io,
+            startDaemon: async () => {
+              await start();
+            },
+          }),
+        ).toBe(exit);
+        expect(output.stderr[0]).toContain(expected);
+      }
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          new URL("../src/cli/bin.ts", import.meta.url).pathname,
+          "repo",
+          "recovery-list",
+          ...(json ? ["--json"] : []),
+        ],
+        {
+          env: process.env,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      expect(exit).toBe(2);
+      expect(stderr).toContain("PARANG_DATABASE_PATH must be set");
+    }
+    database.sqlite
+      .query("UPDATE repositories SET github_host = ? WHERE id = ?")
+      .run("private-host.example", repository.id);
+    for (const json of [false, true]) {
+      const output = fakeIo();
+      expect(
+        await runCli(["daemon", ...(json ? ["--json"] : [])], {
+          io: output.io,
+          startDaemon: async () => {
+            seedRepositoryPolicies(config, repositories);
+          },
+        }),
+      ).toBe(1);
+      expect(output.stderr[0]).toContain("different GitHub host");
+      expect(output.stderr[0]).toContain("configure the matching host");
+      expect(output.stderr[0]).not.toContain("private-host.example");
+      expect(output.stderr[0]).not.toContain(repository.id);
+    }
+  } finally {
+    database.close();
+    if (oldPort === undefined) delete process.env.PARANG_HTTP_PORT;
+    else process.env.PARANG_HTTP_PORT = oldPort;
+    if (oldDatabase === undefined) delete process.env.PARANG_DATABASE_PATH;
+    else process.env.PARANG_DATABASE_PATH = oldDatabase;
+    if (oldCert === undefined) delete process.env.PARANG_TLS_CERT_FILE;
+    else process.env.PARANG_TLS_CERT_FILE = oldCert;
+    if (oldKey === undefined) delete process.env.PARANG_TLS_KEY_FILE;
+    else process.env.PARANG_TLS_KEY_FILE = oldKey;
+    if (oldToken === undefined) delete process.env.PARANG_CONTROL_TOKEN;
+    else process.env.PARANG_CONTROL_TOKEN = oldToken;
   }
 });
 

@@ -612,8 +612,50 @@ const localStorageRefusals: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+const safeConfigMessages = new Set([
+  "config is empty",
+  "PARANG_DATABASE_PATH must be set",
+  "PARANG_WORKSPACE_ROOT must be set",
+  "PARANG_DISCORD_PUBLIC_KEY must be set",
+  "PARANG_SLACK_SIGNING_SECRET must be set",
+  "PARANG_SLACK_BOT_TOKEN must be set",
+  "PARANG_TLS_CERT_FILE and PARANG_TLS_KEY_FILE must be configured together",
+  "Unable to read daemon TLS certificate/key files",
+  "PARANG_HTTP_PORT must be an integer between 1 and 65535",
+  "PARANG_WORKER_METRICS_PORT must be an integer between 1 and 65535",
+  "PARANG_POLL_INTERVAL_MS must be a non-negative integer",
+  "PARANG_POLL_INTERVAL_MS must be at least 30000 milliseconds",
+  "PARANG_CLEANUP_MAX_AGE_MS must be a non-negative integer",
+]);
+const configReasons = new Set([
+  "must be an object",
+  "must be an array",
+  "must be a non-empty string",
+  "must be a boolean",
+  "must be a boolean; defaults are not applied",
+  "must be a supported provider",
+  "must be rest_check_runs or graphql_status_check_rollup",
+  "must be an array of unique non-empty exact check names",
+  "must equal the GitHub repository full_name owner/name",
+  "must be a non-negative safe integer",
+  "must be an absolute HTTPS origin",
+  "must be an HTTPS origin",
+  "telegramBotToken and telegramChatId must be supplied together",
+  "must configure at least one notification target",
+  "must configure at least one provider",
+]);
+const safeConfigPath =
+  /^(?:config|providers|providers\.github(?:\.apiUrl)?|github\.apiUrl|repositories(?:\[\d{1,9}\](?:\.(?:id|provider|externalId|owner|name|defaultBranch|enabled|useWebhook|ciSource|requirePassedCi|requiredCiChecks|commentOnSelfReview))?)?|maxConcurrentReviews|notifications(?:\.(?:discordWebhookUrl|slackWebhookUrl|telegramBotToken|telegramChatId))?|gjc(?:\.preset)?|ingress(?:\.(?:discord|slack)(?:\.(?:guildId|workspaceId|channelId|actorId))?)?)$/;
+
 function localErrorMessage(error: unknown, path: readonly string[]): string {
   if (error instanceof ConfigError) {
+    if (safeConfigMessages.has(error.message)) return error.message;
+    const separator = error.message.indexOf(": ");
+    if (separator !== -1) {
+      const field = error.message.slice(0, separator);
+      const reason = error.message.slice(separator + 2);
+      if (safeConfigPath.test(field) && configReasons.has(reason)) return `${field}: ${reason}`;
+    }
     if (
       path.join(" ") === "repo bind-host" &&
       error.message.startsWith("--host must exactly match configured GitHub host ")
@@ -627,6 +669,15 @@ function localErrorMessage(error: unknown, path: readonly string[]): string {
     return "Local configuration is invalid; check the configuration file and settings";
   }
   if (error instanceof Error) {
+    if (path[0] === "daemon" && error.message.startsWith("Repository ")) {
+      if (error.message.includes(" has no durable GitHub host identity; use repo bind-host to explicitly bind it to "))
+        return "A repository has no durable GitHub host identity; use repo bind-host to bind it explicitly";
+      if (
+        error.message.includes(" is durably bound to GitHub host ") &&
+        error.message.includes("; configured host is ")
+      )
+        return "A repository is bound to a different GitHub host; configure the matching host or investigate the binding";
+    }
     if ((path[0] === "daemon" || path[0] === "review-worker") && "code" in error && error.code === "EADDRINUSE")
       return "Listener address is already in use; check for another process using the configured address";
     const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
