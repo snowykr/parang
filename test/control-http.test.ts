@@ -3,7 +3,7 @@ import { ControlError, type ControlOperation, type ControlService, controlPath }
 import { createControlHandler } from "../src/http/control.js";
 import { startWebhookServer } from "../src/http/server.js";
 
-const token = "control-secret-token";
+const token = "0123456789abcdef0123456789abcdef";
 const endpoint = `http://localhost${controlPath}`;
 
 function service(
@@ -47,8 +47,15 @@ test("control API requires the dedicated bearer token without exposing credentia
   expect(await missing.text()).not.toContain(token);
   expect(await wrong.text()).not.toContain("wrong-token");
   expect(calls).toBe(0);
-  expect(() => createControlHandler({ token: "", service: service() })).toThrow(TypeError);
-  for (const invalid of [" ", "with spaces", "secret\n", "한글-token"]) {
+  expect(() => createControlHandler({ token: "", service: service() })).toThrow("Control API token must not be empty");
+  expect(() => createControlHandler({ token: "x".repeat(31), service: service() })).toThrow(/at least 32/);
+  expect(() => createControlHandler({ token: "x".repeat(32), service: service() })).not.toThrow();
+  for (const invalid of [
+    " ".repeat(32),
+    "with spaces".padEnd(32, "x"),
+    "secret\n".padEnd(32, "x"),
+    "한글-token".padEnd(32, "x"),
+  ]) {
     expect(() => createControlHandler({ token: invalid, service: service() })).toThrow(TypeError);
   }
 });

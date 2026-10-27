@@ -7,6 +7,8 @@ import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
+const integrationToken = "integration-token-0123456789abcdef";
+
 test("invalid control token fails before opening daemon config, database or workers", async () => {
   const previous = process.env.PARANG_CONTROL_TOKEN;
   process.env.PARANG_CONTROL_TOKEN = "";
@@ -56,14 +58,14 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       createReviewIngress(repositories, runtime),
     );
     const handler = createControlHandler({
-      token: "integration-token",
+      token: "integration-token-0123456789abcdef",
       service: createControlService(controls, lifecycle, createControlReviewReader(database)),
     });
     const call = (operation: string, input: Record<string, unknown>) =>
       handler(
         new Request("http://localhost/control/v1", {
           method: "POST",
-          headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+          headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
           body: JSON.stringify({ operation, input }),
         }),
       );
@@ -129,13 +131,13 @@ test("authenticated status redacts credential-bearing worker errors", async () =
     );
     expect(JSON.stringify(controls.status())).toContain(diagnostic);
     const handler = createControlHandler({
-      token: "integration-token",
+      token: "integration-token-0123456789abcdef",
       service: createControlService(controls, lifecycle, createControlReviewReader(database)),
     });
     const response = await handler(
       new Request("http://localhost/control/v1", {
         method: "POST",
-        headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+        headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
         body: JSON.stringify({ operation: "status", input: {} }),
       }),
     );
@@ -208,12 +210,12 @@ test("authenticated HTTP controls preserve queue/attempt identity and durable co
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch: createControlHandler({ token: "integration-token", service }),
+    fetch: createControlHandler({ token: "integration-token-0123456789abcdef", service }),
   });
   const call = (operation: string, input: Record<string, unknown>) =>
     fetch(new URL("/control/v1", server.url), {
       method: "POST",
-      headers: { authorization: "Bearer integration-token", "content-type": "application/json" },
+      headers: { authorization: "Bearer integration-token-0123456789abcdef", "content-type": "application/json" },
       body: JSON.stringify({ operation, input }),
     });
   try {

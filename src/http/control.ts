@@ -8,6 +8,7 @@ import {
 } from "../control/protocol.js";
 
 const defaultMaxBodyBytes = 64 * 1024;
+const minimumControlTokenLength = 32;
 const bearerPrefix = /^Bearer ([^\s]+)$/i;
 const operationSet: ReadonlySet<string> = new Set(controlOperations);
 
@@ -116,6 +117,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function validateControlToken(token: string): void {
   if (token.length === 0) throw new TypeError("Control API token must not be empty");
   if (!/^[\x21-\x7e]+$/.test(token)) throw new TypeError("Control API token must be a valid bearer token");
+  if (token.length < minimumControlTokenLength) {
+    throw new TypeError(`Control API token must be at least ${minimumControlTokenLength} printable ASCII characters`);
+  }
 }
 
 /** Creates the authenticated, machine-only control API handler. */
