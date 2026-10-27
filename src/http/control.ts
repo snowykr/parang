@@ -104,8 +104,13 @@ function diagnose(options: ControlHandlerOptions, error: unknown): void {
   try {
     const message =
       error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected control failure";
-    const safeError = new Error(message.split(options.token).join("[redacted]"));
-    if (error instanceof Error) safeError.name = error.name.split(options.token).join("[redacted]");
+    const redact = (value: string): string =>
+      value
+        .split(options.token)
+        .join("[redacted]")
+        .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]");
+    const safeError = new Error(redact(message));
+    if (error instanceof Error) safeError.name = redact(error.name);
     options.diagnose?.("control-service", safeError);
   } catch {
     // Diagnostics must not alter the control response.

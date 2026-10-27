@@ -226,18 +226,26 @@ test("control service failures are diagnosed once without exposing details or mi
 
 test("control diagnostics preserve redacted string failures", async () => {
   const diagnostic: unknown[] = [];
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
   const handler = createControlHandler({
     token,
     service: service(async () => {
-      throw `database read-only ${token}`;
+      throw `database read-only ${token}; Authorization: Bearer provider-secret-123`;
     }),
-    diagnose: (_component, error) => diagnostic.push(error),
+    diagnose: (component, error) => {
+      diagnostic.push(error);
+      logger.error("control failure", { component, error });
+    },
   });
   const response = await handler(request(envelope()));
   expect(response.status).toBe(500);
   expect(await response.text()).not.toContain(token);
   expect(diagnostic).toHaveLength(1);
-  expect((diagnostic[0] as Error).message).toBe("database read-only [redacted]");
+  expect((diagnostic[0] as Error).message).toBe("database read-only [redacted]; Authorization: Bearer [redacted]");
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toContain(token);
+  expect(logs[0]).not.toContain("provider-secret-123");
 });
 
 test("control API dispatches allowed operations with the input object", async () => {
