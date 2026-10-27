@@ -544,8 +544,31 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       };
     },
     async add(repository): Promise<void> {
+      const existing = options.repositories
+        .listRepositories()
+        .find(
+          (candidate) =>
+            candidate.id === repository.id ||
+            (candidate.provider === repository.provider &&
+              candidate.externalId.toLowerCase() === repository.externalId.toLowerCase()),
+        );
+      if (existing !== undefined) {
+        if (
+          existing.enabled !== false ||
+          !repository.enabled ||
+          existing.id !== repository.id ||
+          existing.provider !== repository.provider ||
+          existing.externalId.toLowerCase() !== repository.externalId.toLowerCase()
+        )
+          throw new ControlError(
+            "CONFLICT",
+            `Repository ${repository.externalId} or id ${repository.id} is already configured`,
+          );
+        await this.update!(existing.id, { enabled: true });
+        return;
+      }
       const normalized = policy(repository);
-      options.repositories.upsertRepository({
+      options.repositories.seedRepository({
         ...normalized,
         githubHost,
         useWebhook: normalized.useWebhook === true,

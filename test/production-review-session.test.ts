@@ -359,6 +359,186 @@ test("a delayed POST response preserves a newer same-head request for discovery 
   }
 });
 
+test("reviewed-by-me discovery settles an older queued manual review without a request epoch", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const submittedAt = "2026-09-03T00:01:00.000Z";
+    const job = admitNativeJob(repositories, repository, requestedAt, false);
+    // A manual request admitted without a GitHub assignment has no remote epoch.
+    database.sqlite
+      .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ? WHERE id = ?")
+      .run(requestedAt, job.id);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+    });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, requestedReviewers: [] }),
+      listReviewRequestedPullRequests: async () => [],
+      listReviewedByMePullRequests: async () => [{ number: 7, headSha, baseSha }],
+      getPullRequestReviewRequests: async () => [],
+      getPullRequestCommitShas: async () => [headSha],
+      getPullRequestReviews: async () => [
+        { id: 456, login: "reviewer", commitId: headSha, state: "APPROVED", submittedAt },
+      ],
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+      seams: { gateway },
+    });
+    const observations = await control.discoverCompletedReviews!(repository);
+    expect(observations).toMatchObject([{ status: "RESOLVED", reviewState: "APPROVED", submittedAt }]);
+    expect(observations[0]?.requestEpoch).toBeUndefined();
+    repositories.recordCompletedReviewSnapshot(observations[0]!);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "COMPLETED",
+      completion_code: "remote_review_verified",
+    });
+    // Missing request identity must not consume even the older GitHub request.
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: requestedAt }]);
+    expect(
+      await runOneReview(repositories, async () => {
+        throw new Error("independently completed manual review must not execute");
+      }),
+    ).toBeFalse();
+    // A delayed writer can restore QUEUED after settlement. Claim independently
+    // applies the same correlation before acquiring any execution authority.
+    database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ?").get(job.id)).toEqual({
+      count: 0,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+for (const scenario of ["later_manual", "later_github", "later_cleared_github", "assignment"] as const) {
+  test(`an older no-epoch completion preserves ${scenario} review authority`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const earlier = "2026-09-03T00:00:00.000Z";
+      const submittedAt = "2026-09-03T00:01:00.000Z";
+      const later = "2026-09-03T00:02:00.000Z";
+      const job = admitNativeJob(repositories, repository, earlier, false);
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ?, request_authority = ? WHERE id = ?")
+        .run(
+          scenario === "later_manual" ? later : earlier,
+          scenario === "assignment" ? "assignment" : "manual",
+          job.id,
+        );
+      if (scenario === "later_github" || scenario === "later_cleared_github") {
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestedAt: later,
+        });
+        if (scenario === "later_cleared_github") repositories.clearReviewRequest(repository.id, 7, "removed");
+      }
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "QUEUED",
+      });
+      if (scenario === "later_github") {
+        expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: later }]);
+      }
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const state of ["QUEUED", "FAILED", "CANCELLED", "RUNNING"] as const) {
+  test(`no-epoch verified completion respects ${state} manual job ownership`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const requestedAt = "2026-09-03T00:00:00.000Z";
+      const job = admitNativeJob(repositories, repository, requestedAt, state === "RUNNING");
+      database.sqlite
+        .query("UPDATE review_jobs SET request_epoch = NULL, requested_at = ?, state = ? WHERE id = ?")
+        .run(requestedAt, state, job.id);
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "COMMENTED",
+        verifiedCommentReview: true,
+        submittedAt: requestedAt,
+      });
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: state === "RUNNING" ? "RUNNING" : "COMPLETED",
+        claim_token: job.claimToken ?? null,
+      });
+    } finally {
+      database.close();
+    }
+  });
+}
+
+for (const completionEpoch of ["matching", "different", "missing"] as const) {
+  test(`external completion retains exact epoch matching when its epoch is ${completionEpoch}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const requestedAt = "2026-09-03T00:00:00.000Z";
+      const job = admitNativeJob(repositories, repository, requestedAt, false);
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestedAt,
+      });
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        status: "RESOLVED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt: "2026-09-03T00:01:00.000Z",
+        ...(completionEpoch === "missing"
+          ? {}
+          : {
+              requestEpoch: completionEpoch === "matching" ? requestedAt : "2026-09-02T00:00:00.000Z",
+            }),
+      });
+      const matching = completionEpoch === "matching";
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+        state: matching ? "COMPLETED" : "QUEUED",
+      });
+      expect(repositories.listOpenReviewRequests(repository.id)).toHaveLength(matching ? 0 : 1);
+      if (matching) database.sqlite.query("UPDATE review_jobs SET state = 'QUEUED' WHERE id = ?").run(job.id);
+      const claimed = repositories.claimNextReviewJob();
+      if (matching) expect(claimed).toBeNull();
+      else expect(claimed).toMatchObject({ id: job.id, state: "RUNNING", requestEpoch: requestedAt });
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("scheduler retries a safe-mode deferral with the original sealed native payload despite needs-human context drift", async () => {
   const database = new ParangDatabase(":memory:");
   let custodyStatus: ReturnType<typeof spyOn> | undefined;

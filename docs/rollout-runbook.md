@@ -388,9 +388,12 @@ the explicit pre-seed command before ordinary repository administration:
 `parang repo bind-host --id ID --provider github --external-id OWNER/REPO
 --host HOST --operator NAME --reason REASON --receipt-id RECEIPT`. `HOST` must
 exactly match the configured GitHub API host. This command does not contact
-GitHub or start publication work; it preserves the existing policy and refuses
-to rebind an already-bound repository or one with unresolved fenced publication
-work.
+GitHub or start publication work. It refuses an already-bound repository. For
+an unresolved fenced legacy publication, it changes only the NULL host binding
+and appends the operator receipt; the publication fence, job state and policy
+remain unchanged. Binding the host does not attest publisher identity or settle
+the POST. Without an unresolved fence, the command retains its ordinary
+active-work safeguards.
 
 `parang repo recovery-list` shows bounded identifiers and digests for unresolved
 fenced legacy publications that have no stored publisher provenance. After
@@ -408,8 +411,10 @@ or an empty GitHub review list.
 저장소 호스트 바인딩이 없는 기존 데이터베이스를 업그레이드할 때는 일반
 저장소 관리 명령 전에 명시적으로 `parang repo bind-host`를 실행합니다.
 지정한 `HOST`는 설정된 GitHub API 호스트와 정확히 같아야 합니다. 이 명령은
-GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 저장소나 미해결
-게시 펜스가 있는 저장소는 변경하지 않습니다.
+GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 저장소는 변경하지
+않습니다. 미해결 게시 펜스가 있는 경우 NULL 호스트와 운영자 감사 기록만
+추가하고 게시 펜스, 작업 상태 및 정책은 그대로 보존합니다. 호스트 바인딩은
+게시자 신원을 확인하거나 POST 결과를 확정하지 않습니다.
 
 `parang repo recovery-list`는 게시자 출처가 누락된 미해결 펜스의 제한된 식별자와
 다이제스트만 표시합니다. 보존된 운영 증거로 과거 게시자를 별도로 검증한 후에만

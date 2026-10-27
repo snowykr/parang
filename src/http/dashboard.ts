@@ -1041,13 +1041,12 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         );
         const id = existing?.id ?? githubRepositoryId(repository.externalId);
         if (!validId(id)) return json({ error: "invalid_repository" }, 400);
-        await options.controls.repositories.add({
-          ...repository,
-          id,
-          externalId: existing?.externalId ?? repository.externalId,
-          owner: existing?.owner ?? repository.owner,
-          name: existing?.name ?? repository.name,
-        });
+        if (existing?.enabled || (existing !== undefined && !repository.enabled))
+          return json({ error: "repository_already_configured", id }, 409);
+        // Re-adding only restores availability; the creation form does not carry the full policy.
+        await options.controls.repositories.add(
+          existing === undefined ? { ...repository, id } : { ...existing, enabled: true },
+        );
         return json({ status: "added", id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);

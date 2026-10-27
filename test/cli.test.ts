@@ -438,7 +438,7 @@ test("storage-only publisher adapter requires the exact configured canonical hos
   }
 });
 
-test("bin recovery commands are tokenless, pre-seed and preserve fenced publication state", async () => {
+test("bin Enterprise host binding and recovery are tokenless, pre-seed and preserve fenced publication state", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-cli-recovery-"));
   const databasePath = join(root, "state.sqlite");
   const configPath = join(root, "config.json");
@@ -451,8 +451,8 @@ test("bin recovery commands are tokenless, pre-seed and preserve fenced publicat
       const repositories = new Repositories(database);
       repositories.upsertRepository({
         ...repository,
-        githubHost: "github.com",
         reviewConfigId: "legacy-review-config",
+        policyDigest: "4".repeat(64),
       });
       const observation = createDescriptionObservationV1({ title: "Legacy publisher", body: "bounded description" });
       const snapshot = {
@@ -464,11 +464,38 @@ test("bin recovery commands are tokenless, pre-seed and preserve fenced publicat
         projectionDigest: observation.projection.projectionDigest,
       };
       repositories.insertOrGetReviewDescriptionSnapshot({ ...snapshot, projection: observation.projection });
+      const ciSnapshotId = repositories.recordCiSnapshot(
+        repository.id,
+        snapshot.pullRequestNumber,
+        snapshot.headSha,
+        "PASSED",
+      );
+      const job = repositories.enqueueReviewForPassedHead(
+        repository.id,
+        snapshot.pullRequestNumber,
+        snapshot.headSha,
+        {
+          ...snapshot,
+          reviewConfigId: "legacy-review-config",
+          policyDigest: "4".repeat(64),
+          requestEpoch: "5".repeat(64),
+          ciFingerprint: "6".repeat(64),
+        },
+        ciSnapshotId,
+        true,
+        0,
+        "manual",
+      );
+      const running = repositories.claimNextReviewJob();
+      if (!job || !running?.claimToken || !running.evidenceEpoch || !running.requestEpoch || !running.ciFingerprint)
+        throw new Error("expected publication owner");
       const identity = {
         ...snapshot,
         channel: "ci_failure" as const,
         verdict: "APPROVED" as const,
-        evidenceEpoch: "3".repeat(64),
+        evidenceEpoch: running.evidenceEpoch,
+        requestEpoch: running.requestEpoch,
+        ciFingerprint: running.ciFingerprint,
         reviewConfigId: "legacy-review-config",
         policyDigest: "4".repeat(64),
         descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
@@ -476,7 +503,10 @@ test("bin recovery commands are tokenless, pre-seed and preserve fenced publicat
       const body = `Private legacy review\n${publicationMarkerV2(identity)}`;
       const intent = repositories.materializePublicationIntentV2({ ...identity, body });
       database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(intent.intentId);
-      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(intent.actionId);
+      database.sqlite
+        .query(`UPDATE action_reservations SET state = 'RESERVED', owner_job_id = ?, owner_job_epoch = ?,
+          owner_claim_token = ? WHERE id = ?`)
+        .run(running.id, running.evidenceEpoch, running.claimToken, intent.actionId);
       database.sqlite
         .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review',
         publication_protocol = 'github_review_v1', post_fenced_at = '2026-10-26' WHERE id = ?`)
@@ -484,6 +514,7 @@ test("bin recovery commands are tokenless, pre-seed and preserve fenced publicat
       input = {
         ...publisherAttestation,
         ...intent,
+        publisherHost: hostBinding.toHost,
         actionKey: publicationActionKeyV2(identity),
         bodyDigest: publicationBodyDigestV2(body),
       };
@@ -493,7 +524,10 @@ test("bin recovery commands are tokenless, pre-seed and preserve fenced publicat
     }
     await Bun.write(
       configPath,
-      JSON.stringify({ providers: { github: {} }, repositories: [{ ...repository, id: "configured-only" }] }),
+      JSON.stringify({
+        providers: { github: { apiUrl: `https://${hostBinding.toHost}` } },
+        repositories: [{ ...repository, id: "configured-only" }],
+      }),
     );
     const invoke = async (args: string[]) => {
       const environment: Record<string, string | undefined> = {
@@ -514,6 +548,25 @@ test("bin recovery commands are tokenless, pre-seed and preserve fenced publicat
       ]);
       return { exitCode, stdout, stderr };
     };
+    const unbound = await invoke(["repo", "recovery-list"]);
+    expect(unbound.exitCode).toBe(0);
+    expect(JSON.parse(unbound.stdout).candidates).toEqual([]);
+    const bound = await invoke(bindHostArguments());
+    expect(bound.exitCode).toBe(0);
+    expect(bound.stderr).toBe("");
+    expect(JSON.parse(bound.stdout).binding).toMatchObject(hostBinding);
+    expect(await invoke(bindHostArguments())).toEqual(bound);
+    const boundDatabase = new ParangDatabase(databasePath);
+    try {
+      expect(tables.map((table) => boundDatabase.sqlite.query(`SELECT * FROM ${table}`).all())).toEqual([
+        [{ ...(before[0]![0] as object), github_host: hostBinding.toHost }],
+        ...before.slice(1),
+      ]);
+      before = tables.map((table) => boundDatabase.sqlite.query(`SELECT * FROM ${table}`).all());
+      expect(boundDatabase.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toHaveLength(1);
+    } finally {
+      boundDatabase.close();
+    }
     const listed = await invoke(["repo", "recovery-list"]);
     expect(listed.exitCode).toBe(0);
     expect(listed.stderr).toBe("");

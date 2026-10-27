@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import type { RepositoryConfig } from "../src/config/types.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -2421,7 +2425,81 @@ test("dashboard repository admission is bound to the configured provider host", 
   expect(added).toEqual(["acme/widget"]);
 });
 
-test("dashboard readding exact and case-variant repository URLs preserves durable identity without duplicates", async () => {
+test("dashboard enabled duplicate preserves production CI and webhook policy without mutation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository: RepositoryConfig = {
+      id: "custom/repository-id",
+      provider: "github",
+      externalId: "Acme/Widget",
+      owner: "Acme",
+      name: "Widget",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: true,
+      requiredCiChecks: ["security"],
+      ciSource: "graphql_status_check_rollup",
+      commentOnSelfReview: true,
+      useWebhook: true,
+    };
+    repositories.seedRepository({
+      ...repository,
+      reviewConfigId: policyReviewConfigId(repository),
+      githubHost: "github.com",
+    });
+    const gateway = {
+      getPullRequest: async () => ({
+        number: 7,
+        headRefOid: "a".repeat(40),
+        baseRefOid: "b".repeat(40),
+        baseRefName: "main",
+        title: "Unrelated passing CI",
+        body: "The required security check is absent.",
+        state: "OPEN",
+        isDraft: false,
+      }),
+      getPullRequestGraphQlChecks: async () => [{ name: "unrelated", state: "SUCCESS", bucket: "pass" }],
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {}, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const dashboard = handler({ repositories: api });
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    for (const externalId of ["acme/widget", "Acme/Widget"]) {
+      const duplicate = await dashboard(
+        new Request("http://localhost/dashboard/api/repositories", {
+          method: "POST",
+          headers: { authorization: auth, "content-type": "application/json" },
+          body: JSON.stringify({
+            repositoryUrl: `https://github.com/${externalId}`,
+            defaultBranch: "develop",
+            enabled: true,
+            requirePassedCi: false,
+            commentOnSelfReview: false,
+          }),
+        }),
+      );
+      expect(duplicate.status).toBe(409);
+      expect(await duplicate.json()).toEqual({ error: "repository_already_configured", id: repository.id });
+      expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+    }
+    await expect(api.add({ ...repository, requiredCiChecks: [], useWebhook: false })).rejects.toThrow(
+      "already configured",
+    );
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+    expect(await api.requestReview!("https://github.com/Acme/Widget/pull/7")).not.toMatchObject({ review: "accepted" });
+    expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard readding disabled repositories uses production policy lifecycle without resurrecting stale work", async () => {
   const externalId = "Yeachan-Heo/Gajae-Code";
   const defaultId = `github-${createHash("sha256").update(externalId.toLowerCase()).digest("hex")}`;
   const legacyId = `github-${createHash("sha256").update(externalId).digest("hex")}`;
@@ -2429,7 +2507,7 @@ test("dashboard readding exact and case-variant repository URLs preserves durabl
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
-      repositories.seedRepository({
+      const repository: RepositoryConfig = {
         id,
         provider: "github",
         externalId,
@@ -2438,19 +2516,29 @@ test("dashboard readding exact and case-variant repository URLs preserves durabl
         defaultBranch: "main",
         enabled: true,
         requirePassedCi: true,
+        requiredCiChecks: ["security"],
+        ciSource: "graphql_status_check_rollup",
         commentOnSelfReview: true,
+      };
+      const reviewConfigId = policyReviewConfigId(repository);
+      repositories.seedRepository({ ...repository, reviewConfigId, githubHost: "github.com" });
+      const stale = repositories.recordCiAndEnqueue(
+        id,
+        7,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewJobIdentity("b".repeat(40), reviewConfigId),
+      );
+      if (!stale) throw new Error("expected queued work before disabling repository");
+      const api = createProductionRepositoryCliApi({
+        config: { providers: {}, repositories: [] },
+        repositories,
+        gateway: {} as GhGateway,
+        webhookUrl: "",
+        webhookSecret: "",
       });
-      const dashboard = handler({
-        repositories: {
-          list: async () =>
-            repositories
-              .listRepositories()
-              .map((repository) => ({ ...repository, enabled: repository.enabled ?? false })),
-          status: () => [],
-          add: (repository) => repositories.upsertRepository(repository),
-          remove: (repositoryId) => repositories.removeRepository(repositoryId),
-        },
-      });
+      const dashboard = handler({ repositories: api });
       const removed = await dashboard(
         new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
           method: "DELETE",
@@ -2473,6 +2561,8 @@ test("dashboard readding exact and case-variant repository URLs preserves durabl
           }),
         });
       for (const urlExternalId of [externalId.toLowerCase(), externalId]) {
+        const disabled = repositories.listRepositories()[0]!;
+        expect(disabled.reviewConfigId).not.toBe(reviewConfigId);
         const added = await dashboard(request(urlExternalId));
         expect(added.status).toBe(201);
         expect(await added.json()).toEqual({ status: "added", id });
@@ -2483,12 +2573,21 @@ test("dashboard readding exact and case-variant repository URLs preserves durabl
             externalId,
             owner: "Yeachan-Heo",
             name: "Gajae-Code",
-            defaultBranch: "develop",
+            defaultBranch: "main",
             enabled: true,
-            requirePassedCi: false,
-            commentOnSelfReview: false,
+            requirePassedCi: true,
+            requiredCiChecks: ["security"],
+            ciSource: "graphql_status_check_rollup",
+            useWebhook: disabled.useWebhook,
+            commentOnSelfReview: true,
+            reviewConfigId,
           },
         ]);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(stale.id)).toEqual({
+          state: "CANCELLED",
+        });
+        await api.remove(id);
       }
     } finally {
       database.close();

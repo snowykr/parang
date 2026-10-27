@@ -211,6 +211,8 @@ async function bindRepositoryHost(
   }
   if (values.provider !== "github") throw new CliUsageError("--provider must be github");
   if (!api.bindLegacyRepositoryHostV1) return fail(io, "UNAVAILABLE", "Legacy host binding is not configured", 1);
+  // Host attestation also unlocks legacy recovery inspection; it does not settle
+  // a publication fence or attest the publisher of an unresolved POST.
   const binding = await api.bindLegacyRepositoryHostV1({
     repositoryId: values.id!,
     expectedIdentity: { id: values.id!, provider: "github", externalId: values["external-id"]! },

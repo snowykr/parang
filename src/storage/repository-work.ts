@@ -4733,25 +4733,29 @@ export class RepositoryWork extends RepositoryLifecycle {
       const submittedAt = snapshot.submittedAt;
       const requestEpoch = snapshot.requestEpoch;
       const answeredHeadSha = snapshot.answeredHeadSha ?? snapshot.headSha;
-      if (requestEpoch === undefined) return id;
       this.database.transaction(() => {
         // A formal review consumes only the request it answers, never a later
         // re-request. Do not cancel a running GJC turn: its review monitor owns
         // process shutdown and its claimed completion.
-        this.database.sqlite
-          .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
+        if (requestEpoch !== undefined) {
+          this.database.sqlite
+            .query(`UPDATE review_requests SET cleared_at = ?, cleared_reason = 'review_submitted'
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND cleared_at IS NULL
             AND request_epoch = ?`)
-          .run(
-            snapshot.observedAt ?? now(),
-            snapshot.repositoryId,
-            snapshot.pullRequestNumber,
-            answeredHeadSha,
-            requestEpoch,
-          );
+            .run(
+              snapshot.observedAt ?? now(),
+              snapshot.repositoryId,
+              snapshot.pullRequestNumber,
+              answeredHeadSha,
+              requestEpoch,
+            );
+        }
         // Settle work which has not started, or whose successful outcome was
-        // overwritten by erroneous CI readmission. Preserve attempt history.
+        // overwritten by erroneous CI readmission. Without an exact epoch,
+        // only an older manual request with no newer assignment is answered.
+        // Keep this correlation identical to the claim-time guard below.
+        // Preserve attempt history; a running job belongs to its monitor.
         if (this.activeOperatorStopForPullRequest(snapshot.repositoryId, snapshot.pullRequestNumber) === undefined)
           this.database.sqlite
             .query(`UPDATE review_jobs SET state = 'COMPLETED', finished_at = ?,
@@ -4762,8 +4766,25 @@ export class RepositoryWork extends RepositoryLifecycle {
           error = NULL, retry_not_before = NULL, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
           WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
             AND state IN ('QUEUED', 'FAILED', 'CANCELLED')
-            AND request_epoch = ?`)
-            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, requestEpoch);
+            AND EXISTS (
+              SELECT 1 FROM completed_review_snapshots AS completed
+              WHERE completed.id = ? AND (
+                completed.request_epoch = review_jobs.request_epoch
+                OR (completed.request_epoch IS NULL AND review_jobs.request_epoch IS NULL
+                  AND review_jobs.request_authority = 'manual'
+                  AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+                  AND julianday(review_jobs.requested_at) <= julianday(completed.submitted_at)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM review_requests AS newer_request
+                    WHERE newer_request.repository_id = review_jobs.repository_id
+                      AND newer_request.pull_request_number = review_jobs.pull_request_number
+                      AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
+                      AND julianday(COALESCE(newer_request.requested_at, newer_request.request_epoch, newer_request.observed_at))
+                        > julianday(completed.submitted_at)
+                  ))
+              )
+            )`)
+            .run(submittedAt, snapshot.repositoryId, snapshot.pullRequestNumber, answeredHeadSha, id);
       });
     }
     return id;
@@ -6169,7 +6190,21 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND completed.status = 'RESOLVED'
             AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
               OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
-            AND completed.request_epoch = review_jobs.request_epoch
+            AND (
+              completed.request_epoch = review_jobs.request_epoch
+              OR (completed.request_epoch IS NULL AND review_jobs.request_epoch IS NULL
+                AND review_jobs.request_authority = 'manual'
+                AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+                AND julianday(review_jobs.requested_at) <= julianday(completed.submitted_at)
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_requests AS newer_request
+                  WHERE newer_request.repository_id = review_jobs.repository_id
+                    AND newer_request.pull_request_number = review_jobs.pull_request_number
+                    AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
+                    AND julianday(COALESCE(newer_request.requested_at, newer_request.request_epoch, newer_request.observed_at))
+                      > julianday(completed.submitted_at)
+                ))
+            )
             AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
               WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
         )
