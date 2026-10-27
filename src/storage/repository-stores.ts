@@ -2339,6 +2339,7 @@ export class Repositories extends RepositoryWork {
         (existing.publisher_login !== (input.publisherLogin ?? null) ||
           existing.publisher_host !== (input.publisherHost ?? null))
       ) {
+        const canonicalPublisherLogin = input.publisherLogin?.toLowerCase();
         // This is evidence of the current authenticated publisher before the first
         // fence, never a claim about who published a historical external object.
         const row = this.database.sqlite
@@ -2372,8 +2373,8 @@ export class Repositories extends RepositoryWork {
           !row ||
           existing.publisher_login !== null ||
           existing.publisher_host !== null ||
-          !input.publisherLogin ||
-          !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(input.publisherLogin) ||
+          !canonicalPublisherLogin ||
+          !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(canonicalPublisherLogin) ||
           !canonicalHost ||
           row.provider !== "github" ||
           row.github_host !== input.publisherHost ||
@@ -2417,7 +2418,7 @@ export class Repositories extends RepositoryWork {
           action_key: actionKey,
           body_digest: bodyDigest,
           marker,
-          publisher_login: input.publisherLogin,
+          publisher_login: canonicalPublisherLogin,
           publisher_host: input.publisherHost,
           reason: "runtime_pre_post_binding",
           evidence: "authenticated_publisher_exact_unfenced_intent",
@@ -2439,7 +2440,7 @@ export class Repositories extends RepositoryWork {
               actionKey,
               bodyDigest,
               marker,
-              input.publisherLogin,
+              canonicalPublisherLogin,
               input.publisherHost!,
               fields.reason,
               fields.evidence,

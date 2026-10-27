@@ -671,6 +671,65 @@ test("post-fence AbortError cannot POST again or rematerialize when only request
   }
 });
 
+test("case-insensitive authenticated publisher resumes an exact unfenced legacy intent", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const job = setupPublicationAuthority(repositories);
+    const body = v2Body(job, "APPROVED");
+    const description = descriptionIdentity();
+    const identity = {
+      channel: "ci_failure" as const,
+      repositoryId: repository.id,
+      pullRequestNumber: pr.number,
+      headSha,
+      baseSha,
+      verdict: "APPROVED" as const,
+      evidenceEpoch: job.evidenceEpoch!,
+      requestEpoch: job.requestEpoch!,
+      ciFingerprint: job.ciFingerprint!,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projectionDigest,
+      descriptionSnapshotKey: description.snapshotKey,
+    };
+    const legacy = repositories.materializePublicationIntentV2({ ...identity, body });
+    let posts = 0;
+    const api = gateway(async (args) => {
+      if (args.includes("POST")) posts += 1;
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ id: 909, commit_id: headSha, state: "APPROVED", submitted_at: requestEpoch }),
+        stderr: "",
+      };
+    });
+    api.verifyUser = async () => ({ login: "Yeachan-Heo" });
+
+    await expect(
+      publishReview("APPROVED", {
+        ...dependencies(repositories, job, body, api),
+        publisherHost: "github.com",
+      }),
+    ).resolves.toMatchObject({ kind: "published", code: "publication_confirmed" });
+
+    expect(posts).toBe(1);
+    expect(legacy).toMatchObject({ intentId: expect.any(String), actionId: expect.any(String) });
+    expect(
+      database.sqlite.query("SELECT publisher_login, publisher_host FROM review_publication_intents").get(),
+    ).toEqual({
+      publisher_login: null,
+      publisher_host: null,
+    });
+    expect(
+      database.sqlite.query("SELECT publisher_login, publisher_host FROM publication_pre_post_publishers_v1").get(),
+    ).toEqual({ publisher_login: "yeachan-heo", publisher_host: "github.com" });
+  } finally {
+    database.close();
+  }
+});
+
 test("native authority mismatch and owner confirmation reject before intent, action, or GitHub POST", async () => {
   const database = new ParangDatabase(":memory:");
   try {

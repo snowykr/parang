@@ -2953,6 +2953,10 @@ BEGIN SELECT RAISE(ABORT, 'legacy repository host binding audit is append-only')
 CREATE TRIGGER legacy_repository_host_bindings_v1_no_delete
 BEFORE DELETE ON legacy_repository_host_bindings_v1
 BEGIN SELECT RAISE(ABORT, 'legacy repository host binding audit is append-only'); END;
+CREATE TRIGGER legacy_repository_host_bindings_v1_no_replace BEFORE INSERT ON legacy_repository_host_bindings_v1
+WHEN EXISTS (SELECT 1 FROM legacy_repository_host_bindings_v1 b
+  WHERE b.request_receipt_id = NEW.request_receipt_id OR b.repository_id = NEW.repository_id)
+BEGIN SELECT RAISE(ABORT, 'legacy repository host binding audit is append-only'); END;
 `,
   },
   {

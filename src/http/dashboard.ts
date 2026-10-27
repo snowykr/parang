@@ -1035,11 +1035,19 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (options.controls.repositories === undefined) return json({ error: "repository_adapter_unavailable" }, 503);
       try {
         const existing = (await options.controls.repositories.list()).find(
-          (candidate) => candidate.provider === repository.provider && candidate.externalId === repository.externalId,
+          (candidate) =>
+            candidate.provider === repository.provider &&
+            candidate.externalId.toLowerCase() === repository.externalId.toLowerCase(),
         );
         const id = existing?.id ?? githubRepositoryId(repository.externalId);
         if (!validId(id)) return json({ error: "invalid_repository" }, 400);
-        await options.controls.repositories.add({ ...repository, id });
+        await options.controls.repositories.add({
+          ...repository,
+          id,
+          externalId: existing?.externalId ?? repository.externalId,
+          owner: existing?.owner ?? repository.owner,
+          name: existing?.name ?? repository.name,
+        });
         return json({ status: "added", id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);

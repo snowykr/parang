@@ -2421,10 +2421,11 @@ test("dashboard repository admission is bound to the configured provider host", 
   expect(added).toEqual(["acme/widget"]);
 });
 
-test("dashboard readding an exact mixed-case repository URL preserves its durable ID without duplicates", async () => {
-  const externalId = "Yeachan-Heo/gajae-code";
+test("dashboard readding exact and case-variant repository URLs preserves durable identity without duplicates", async () => {
+  const externalId = "Yeachan-Heo/Gajae-Code";
+  const defaultId = `github-${createHash("sha256").update(externalId.toLowerCase()).digest("hex")}`;
   const legacyId = `github-${createHash("sha256").update(externalId).digest("hex")}`;
-  for (const id of [legacyId, "custom/repository-id"]) {
+  for (const id of [defaultId, legacyId, "custom/repository-id"]) {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -2433,9 +2434,11 @@ test("dashboard readding an exact mixed-case repository URL preserves its durabl
         provider: "github",
         externalId,
         owner: "Yeachan-Heo",
-        name: "gajae-code",
+        name: "Gajae-Code",
         defaultBranch: "main",
         enabled: true,
+        requirePassedCi: true,
+        commentOnSelfReview: true,
       });
       const dashboard = handler({
         repositories: {
@@ -2457,25 +2460,34 @@ test("dashboard readding an exact mixed-case repository URL preserves its durabl
       expect(removed.status).toBe(200);
       expect(repositories.listRepositories()).toMatchObject([{ id, enabled: false }]);
 
-      const request = () =>
+      const request = (urlExternalId: string) =>
         new Request("http://localhost/dashboard/api/repositories", {
           method: "POST",
           headers: { authorization: auth, "content-type": "application/json" },
           body: JSON.stringify({
-            repositoryUrl: `https://github.com/${externalId}`,
+            repositoryUrl: `https://github.com/${urlExternalId}`,
             defaultBranch: "develop",
             enabled: true,
-            requirePassedCi: true,
-            commentOnSelfReview: true,
+            requirePassedCi: false,
+            commentOnSelfReview: false,
           }),
         });
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const added = await dashboard(request());
+      for (const urlExternalId of [externalId.toLowerCase(), externalId]) {
+        const added = await dashboard(request(urlExternalId));
         expect(added.status).toBe(201);
         expect(await added.json()).toEqual({ status: "added", id });
         expect(repositories.listRepositories()).toHaveLength(1);
         expect(repositories.listRepositories()).toMatchObject([
-          { id, externalId, defaultBranch: "develop", enabled: true },
+          {
+            id,
+            externalId,
+            owner: "Yeachan-Heo",
+            name: "Gajae-Code",
+            defaultBranch: "develop",
+            enabled: true,
+            requirePassedCi: false,
+            commentOnSelfReview: false,
+          },
         ]);
       }
     } finally {

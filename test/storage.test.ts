@@ -3162,6 +3162,35 @@ test("legacy host binding preserves NULL policy and repository settings with an 
   }
 });
 
+test("legacy host binding audit rejects replacement through either unique key and preserves exact replay", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    database.sqlite.exec("PRAGMA recursive_triggers = OFF");
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, id: "repo-2", externalId: "other-repository" });
+    const receipt = repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
+    const audit = database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").get();
+    for (const [requestReceiptId, repositoryId] of [
+      [legacyHostBinding.requestReceiptId, "repo-2"],
+      ["replacement-receipt", repository.id],
+    ] as const) {
+      expect(() =>
+        database.sqlite
+          .query(`INSERT OR REPLACE INTO legacy_repository_host_bindings_v1
+            SELECT ?, ?, provider, external_id, from_host, to_host, operator, 'changed', created_at
+            FROM legacy_repository_host_bindings_v1`)
+          .run(requestReceiptId, repositoryId),
+      ).toThrow("append-only");
+      expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([audit]);
+      expect(repositories.bindLegacyRepositoryHostV1(legacyHostBinding)).toEqual(receipt);
+      expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([audit]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
 test("legacy host binding refuses missing rows, identity mismatches and conflicting receipts or hosts", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -3546,7 +3575,7 @@ test.each([
   { publisherHost: "elsewhere.example" },
   { publisherHost: "GitHub.com" },
   { publisherHost: "github.com/path" },
-  { publisherLogin: "Other" },
+  { publisherLogin: "Bad Login" },
   { body: "mismatched body" },
 ])("runtime pre-POST binding rejects mismatched current provenance: %j", (change) => {
   const { database, repositories, identity, input } = legacyPublisherAttestationFixture({}, false);
