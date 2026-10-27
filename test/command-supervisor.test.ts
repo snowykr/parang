@@ -35,6 +35,20 @@ function running(pid: number): boolean {
   }
 }
 
+function openPipeTargets(): Set<string> {
+  return new Set(
+    fs.readdirSync("/proc/self/fd").flatMap((fd) => {
+      try {
+        const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+        return target.startsWith("pipe:[") ? [target] : [];
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw error;
+      }
+    }),
+  );
+}
+
 test.each(["ENOENT", "ESRCH", "EACCES"])("supervisor liveness handles only disappearance code %s", (code) => {
   const error = Object.assign(new Error("procfs fixture"), { code });
   const read = spyOn(fs, "readFileSync").mockImplementation(() => {
@@ -595,18 +609,25 @@ test("stdin acquisition failure releases pipes allocated before openSync", async
   const f = await fixture();
   const release = await acquireNativeFileLock(f.databasePath, 0);
   const originalOpen = fs.openSync;
-  const before = fs.readdirSync("/proc/self/fd").length;
+  let pipesBefore = new Set<string>();
+  let pipesAtFailure: string[] = [];
   const open = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
-    if (path === "/dev/null") throw new Error("fixture stdin open failed");
+    if (path === "/dev/null") {
+      pipesAtFailure = [...openPipeTargets()].filter((target) => !pipesBefore.has(target));
+      throw new Error("fixture stdin open failed");
+    }
     return originalOpen(path, flags, mode);
   });
   try {
     for (let attempt = 0; attempt < 10; attempt++) {
+      pipesBefore = openPipeTargets();
       expect(() => spawnSupervisedCommand({ argv: ["/bin/true"], env: process.env, lockFd: release.fd })).toThrow(
         CommandNotStartedError,
       );
+      const remainingPipes = openPipeTargets();
+      expect(pipesAtFailure.length).toBeGreaterThan(0);
+      expect(pipesAtFailure.some((target) => remainingPipes.has(target))).toBeFalse();
     }
-    expect(fs.readdirSync("/proc/self/fd").length).toBe(before);
   } finally {
     open.mockRestore();
     release();
