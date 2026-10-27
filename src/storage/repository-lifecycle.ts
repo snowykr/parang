@@ -288,6 +288,20 @@ export class RepositoryLifecycle {
         );
     });
   }
+  /** Creates an operator-requested repository only when its identity is unused. */
+  createRepository(input: RepositoryInput): boolean {
+    return this.database.transaction(() => {
+      const conflict = this.listRepositories().some(
+        (repository) =>
+          repository.id === input.id ||
+          (repository.provider === input.provider &&
+            repository.externalId.toLowerCase() === input.externalId.toLowerCase()),
+      );
+      if (conflict) return false;
+      this.seedRepository(input);
+      return true;
+    });
+  }
   /** Applies policy fields, intent, job revocation, and identity rotation atomically. */
   applyRepositoryPolicy(
     id: string,

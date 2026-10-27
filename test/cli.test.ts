@@ -836,6 +836,57 @@ function productionCliRequestFixture(checks: readonly PullRequestCheck[], requir
   };
 }
 
+test("concurrent onboarding rejects a stale same-id and same-slug request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-onboarding-race-"));
+  const database = new ParangDatabase(join(root, "state.sqlite"));
+  const otherDatabase = new ParangDatabase(join(root, "state.sqlite"));
+  try {
+    const repositories = new Repositories(database);
+    const other = new Repositories(otherDatabase);
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    const gateway = {
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ full_name: "acme/widget", default_branch: "main" }),
+        stderr: "",
+      }),
+    } as unknown as GhGateway;
+    const winner = createProductionRepositoryCliApi({
+      config,
+      repositories: other,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const loser = createProductionRepositoryCliApi({
+      config,
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const stale = repositories.listRepositories();
+    expect(stale).toEqual([]);
+    expect((await winner.addFromSlug!("acme/widget", "widget")).outcome).toBe("added");
+
+    const list = repositories.listRepositories.bind(repositories);
+    let reads = 0;
+    repositories.listRepositories = () => (++reads <= 2 ? stale : list());
+    await expect(loser.addFromSlug!("acme/widget", "widget")).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(other.listRepositories()).toHaveLength(1);
+    expect(other.listRepositories()[0]).toMatchObject({ id: "widget", externalId: "acme/widget", enabled: true });
+
+    other.seedRepository({ ...repository, enabled: false });
+    expect(other.listRepositories()[0]!.enabled).toBe(true);
+    expect(other.createRepository({ ...repository, id: "another", externalId: "ACME/WIDGET" })).toBe(false);
+    expect(other.createRepository({ ...repository, externalId: "acme/another" })).toBe(false);
+  } finally {
+    otherDatabase.close();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("repository policy patches merge with the authoritative row after interleaved writes", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-policy-race-"));
   const database = new ParangDatabase(join(root, "state.sqlite"));

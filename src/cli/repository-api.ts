@@ -491,21 +491,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         policyDigest: gjcReviewPolicyDigest(),
         githubHost,
       };
-      try {
-        options.repositories.seedRepository(normalized);
-      } catch (error) {
-        const racedConflict = options.repositories
-          .listRepositories()
-          .some(
-            (repository) =>
-              repository.id === id ||
-              (repository.provider === "github" &&
-                repository.externalId.toLowerCase() === parsed.externalId.toLowerCase()),
-          );
-        if (racedConflict)
-          throw new ControlError("CONFLICT", `Repository ${parsed.externalId} or id ${id} is already configured`);
-        throw error;
-      }
+      if (!options.repositories.createRepository(normalized))
+        throw new ControlError("CONFLICT", `Repository ${parsed.externalId} or id ${id} is already configured`);
       const stored = repositoryById(id);
       if (stored === undefined || stored.externalId.toLowerCase() !== parsed.externalId.toLowerCase())
         throw new ControlError("CONFLICT", `Repository ${parsed.externalId} could not be added with id ${id}`);

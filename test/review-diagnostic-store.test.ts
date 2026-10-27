@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import {
   chmod,
@@ -945,84 +945,96 @@ test.each([
   }
 });
 
-test.each([
-  "before_marker_unlink",
-  "after_marker_unlink",
-] as const)("persisted %s producer cleanup boundaries remain recoverable across fresh admissions", async (boundary) => {
-  const testRoot = root;
-  const work = (async () => {
-    const attempt = `${boundary}-0`;
-    const evidence = create(attempt, {}, testRoot);
-    const producer = dirname(evidence.executionPath);
-    const temporary = `${evidence.executionPath}.tmp`;
-    await writeFile(temporary, "interrupted SDK update", { mode: 0o600 });
-    const metadata = fs.lstatSync(producer);
-    const originalUnlink = fs.unlinkSync;
-    const originalSync = fs.fsyncSync;
-    const failure = new Error(`fixture crash ${boundary}`);
-    let temporaryRemovalSynced = false;
-    let reached = false;
-    const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
-      const target = fs.fstatSync(fd);
-      if (target.dev === metadata.dev && target.ino === metadata.ino) {
-        expect(fs.existsSync(temporary)).toBeFalse();
-        if (!fs.existsSync(evidence.executionPath) && boundary === "after_marker_unlink") {
-          expect(temporaryRemovalSynced).toBeTrue();
-          reached = true;
-          throw failure;
-        }
-        originalSync(fd);
-        temporaryRemovalSynced = true;
-        return;
-      }
-      originalSync(fd);
-    });
-    const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
-      if (path === evidence.executionPath) {
-        expect(temporaryRemovalSynced).toBeTrue();
-        expect(fs.existsSync(temporary)).toBeFalse();
-        if (boundary === "before_marker_unlink") {
-          reached = true;
-          throw failure;
-        }
-      }
-      originalUnlink(path);
-    });
-    try {
-      expect(() => evidence.finish("failed")).toThrow(failure.message);
-    } finally {
-      unlink.mockRestore();
-      sync.mockRestore();
-    }
-    expect(reached).toBeTrue();
-    expect(fs.existsSync(temporary)).toBeFalse();
-    expect(fs.existsSync(evidence.executionPath)).toBe(boundary === "before_marker_unlink");
-    // A fresh cleanup owner sees only disk state, never the old store object.
-    finalizeReviewDiagnosticsForCleanup(testRoot, `acme-widget-pr7-a${attempt}`);
-    if (boundary === "before_marker_unlink") expect(fs.existsSync(producer)).toBeFalse();
-    else expect(await readdir(producer)).toEqual([]);
-    pruneReviewDiagnostics(testRoot);
+for (const boundary of ["before_marker_unlink", "after_marker_unlink"] as const) {
+  describe(`persisted ${boundary} producer cleanup boundaries`, () => {
+    let testRoot: string | undefined;
+    let recovered = 0;
 
-    // Exercise count pruning separately with successful admissions; repeating
-    // an fsync-failure fixture makes the default 5s test budget hide cleanup defects.
+    afterAll(async () => {
+      if (testRoot) await rm(testRoot, { recursive: true, force: true });
+    });
+
+    // Separate tests retain the same on-disk history without a single long-running test.
     for (let index = 0; index < REVIEW_DIAGNOSTIC_MAX_FILES + 4; index += 1) {
-      const admitted = create(`fresh-admission-${boundary}-${index}`, {}, testRoot);
-      admitted.finish("completed");
+      test(`fault and recover iteration ${index}`, async () => {
+        const work = (async () => {
+          expect(recovered).toBe(index);
+          testRoot ??= await mkdtemp(join(tmpdir(), "parang-retained-cleanup-"));
+          const attempt = `${boundary}-${index}`;
+          const evidence = create(attempt, {}, testRoot);
+          const producer = dirname(evidence.executionPath);
+          const temporary = `${evidence.executionPath}.tmp`;
+          await writeFile(temporary, "interrupted SDK update", { mode: 0o600 });
+          const metadata = fs.lstatSync(producer);
+          const originalUnlink = fs.unlinkSync;
+          const originalSync = fs.fsyncSync;
+          const failure = new Error(`fixture crash ${boundary}`);
+          let temporaryRemovalSynced = false;
+          let reached = false;
+          const sync = spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+            const target = fs.fstatSync(fd);
+            if (target.dev === metadata.dev && target.ino === metadata.ino) {
+              expect(fs.existsSync(temporary)).toBeFalse();
+              if (!fs.existsSync(evidence.executionPath) && boundary === "after_marker_unlink") {
+                expect(temporaryRemovalSynced).toBeTrue();
+                reached = true;
+                throw failure;
+              }
+              originalSync(fd);
+              temporaryRemovalSynced = true;
+              return;
+            }
+            originalSync(fd);
+          });
+          const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+            if (path === evidence.executionPath) {
+              expect(temporaryRemovalSynced).toBeTrue();
+              expect(fs.existsSync(temporary)).toBeFalse();
+              if (boundary === "before_marker_unlink") {
+                reached = true;
+                throw failure;
+              }
+            }
+            originalUnlink(path);
+          });
+          try {
+            expect(() => evidence.finish("failed")).toThrow(failure.message);
+          } finally {
+            unlink.mockRestore();
+            sync.mockRestore();
+          }
+          expect(reached).toBeTrue();
+          expect(fs.existsSync(temporary)).toBeFalse();
+          expect(fs.existsSync(evidence.executionPath)).toBe(boundary === "before_marker_unlink");
+          // A fresh cleanup owner sees only disk state, never the old store object.
+          finalizeReviewDiagnosticsForCleanup(testRoot, `acme-widget-pr7-a${attempt}`);
+          if (boundary === "before_marker_unlink") expect(fs.existsSync(producer)).toBeFalse();
+          else expect(await readdir(producer)).toEqual([]);
+          pruneReviewDiagnostics(testRoot);
+          recovered += 1;
+        })();
+        pendingTestWork = work;
+        try {
+          await work;
+        } finally {
+          if (pendingTestWork === work) pendingTestWork = undefined;
+        }
+      });
     }
-    const fresh = create(`fresh-after-${boundary}`, {}, testRoot);
-    fresh.finish("completed");
-    expect(JSON.parse(await readFile(fresh.path, "utf8")).outcome).toBe("completed");
-    expect((await readdir(join(testRoot, ".review-diagnostics"))).length).toBeLessThanOrEqual(
-      REVIEW_DIAGNOSTIC_MAX_FILES,
-    );
-  })();
-  pendingTestWork = work;
-  try {
-    await work;
-  } finally {
-    if (pendingTestWork === work) pendingTestWork = undefined;
-  }
-});
+
+    test("admits fresh evidence after repeated recovery without exceeding the retention limit", async () => {
+      expect(recovered).toBe(REVIEW_DIAGNOSTIC_MAX_FILES + 4);
+      expect(testRoot).toBeDefined();
+      if (!testRoot) throw new Error("cleanup fixture root was not created");
+      const fresh = create(`fresh-after-${boundary}`, {}, testRoot);
+      fresh.finish("completed");
+      expect(JSON.parse(await readFile(fresh.path, "utf8")).outcome).toBe("completed");
+      expect((await readdir(join(testRoot, ".review-diagnostics"))).length).toBeLessThanOrEqual(
+        REVIEW_DIAGNOSTIC_MAX_FILES,
+      );
+    });
+  });
+}
 
 test.each([
   "unknown",
