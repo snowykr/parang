@@ -1,6 +1,26 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 
 export type Provider = "github";
+export interface LegacyRepositoryHostBindingRequestV1 {
+  readonly repositoryId: string;
+  readonly expectedIdentity: {
+    readonly id: string;
+    readonly provider: Provider;
+    readonly externalId: string;
+  };
+  readonly fromHost: null;
+  readonly toHost: string;
+  /** Operator identity attesting that the legacy repository belongs to this host. */
+  readonly operator: string;
+  readonly reason: string;
+  readonly requestReceiptId: string;
+}
+
+export interface LegacyRepositoryHostBindingV1 extends LegacyRepositoryHostBindingRequestV1 {
+  readonly schemaVersion: 1;
+  readonly createdAt: string;
+}
+
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
@@ -328,6 +348,48 @@ export function assertPublicationPayloadV2(
     throw new TypeError("publication v2 body must contain exactly its marker");
 }
 
+/** Redacted local inspection only; this is not a claim or permission to publish. */
+export interface LegacyPublicationPublisherAttestationCandidateV1 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly verdict: "APPROVED" | "CHANGES_REQUESTED";
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol: "github_review_v1";
+  readonly repositoryHost: string;
+  readonly publisherLogin: string | null;
+  readonly publisherHost: string | null;
+  readonly actionState: "POST_FENCED" | "AMBIGUOUS" | "RECONCILING";
+  readonly publisherAttestationReceiptId: string | null;
+}
+
+export interface LegacyPublicationPublisherAttestationRequestV1 {
+  readonly intentId: string;
+  readonly actionId: string;
+  readonly identityDigest: string;
+  readonly actionKey: string;
+  readonly bodyDigest: string;
+  readonly publicationTarget: PublicationTarget;
+  readonly publicationProtocol: "github_review_v1";
+  readonly publisherLogin: string;
+  readonly publisherHost: string;
+  readonly operator: string;
+  readonly reason: string;
+  readonly evidenceReference: string;
+  readonly requestReceiptId: string;
+}
+
+export interface LegacyPublicationPublisherAttestationV1 extends LegacyPublicationPublisherAttestationRequestV1 {
+  readonly repositoryId: string;
+  readonly marker: string;
+  readonly createdAt: string;
+}
+
 export interface PublicationReconciliationWorkItem {
   readonly reconciliationToken: string;
   readonly actionId: string;
@@ -356,6 +418,7 @@ export interface PublicationReconciliationWorkItem {
   readonly projectionDigest: string;
   readonly publisherLogin?: string;
   readonly publisherHost?: string;
+  readonly publisherAttestationReceiptId?: string;
   readonly ownerJobId?: string;
   readonly ownerJobEpoch?: string;
   readonly sourceTreeId?: string;

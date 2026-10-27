@@ -375,10 +375,49 @@ TLS.
 ## Ingress
 
 Use the configured public HTTPS address for GitHub:
-Repository IDs default to `github-` plus the SHA-256 of the lower-cased
-`owner/repository` slug; the dashboard and CLI use the same value. `--id`
-selects a custom ID, and IDs containing `/` are percent-encoded in dashboard
+`parang repo add` requires an explicit repository ID via `--id`; the CLI does
+not generate a default ID. IDs containing `/` are percent-encoded in dashboard
 API paths.
+
+`parang repo add` 명령은 `--id`로 저장소 ID를 명시해야 하며, CLI는 기본 ID를
+자동으로 생성하지 않습니다. `/`가 포함된 ID는 대시보드 API 경로에서
+퍼센트 인코딩됩니다.
+
+For upgrades with durable repositories that have no GitHub host binding, use
+the explicit pre-seed command before ordinary repository administration:
+`parang repo bind-host --id ID --provider github --external-id OWNER/REPO
+--host HOST --operator NAME --reason REASON --receipt-id RECEIPT`. `HOST` must
+exactly match the configured GitHub API host. This command does not contact
+GitHub or start publication work; it preserves the existing policy and refuses
+to rebind an already-bound repository or one with unresolved fenced publication
+work.
+
+`parang repo recovery-list` shows bounded identifiers and digests for unresolved
+fenced legacy publications that have no stored publisher provenance. After
+independently verifying the historical publisher from retained operator
+evidence, `parang repo attest-publication` records an immutable assertion for
+one exact intent/action. Supply the listed intent, action, identity/action/body
+digests and target, plus the canonical publisher login/host, operator, reason,
+evidence reference and unique receipt ID. Neither recovery command reads
+GitHub, posts a review, infers absence, or retries a publication. Ordinary
+reconciliation still requires the current authenticated publisher and exact
+host to match the receipt before reading GitHub; unknown identity or protocol
+remains inconclusive. Never attest based only on the current configured login
+or an empty GitHub review list.
+
+저장소 호스트 바인딩이 없는 기존 데이터베이스를 업그레이드할 때는 일반
+저장소 관리 명령 전에 명시적으로 `parang repo bind-host`를 실행합니다.
+지정한 `HOST`는 설정된 GitHub API 호스트와 정확히 같아야 합니다. 이 명령은
+GitHub에 접속하거나 리뷰를 게시하지 않으며, 이미 바인딩된 저장소나 미해결
+게시 펜스가 있는 저장소는 변경하지 않습니다.
+
+`parang repo recovery-list`는 게시자 출처가 누락된 미해결 펜스의 제한된 식별자와
+다이제스트만 표시합니다. 보존된 운영 증거로 과거 게시자를 별도로 검증한 후에만
+`parang repo attest-publication`으로 정확한 intent/action에 불변 확인 기록을
+남깁니다. 이 두 명령은 GitHub를 조회하거나 리뷰를 게시/재시도하지 않습니다.
+일반 복구는 현재 인증된 게시자와 호스트가 기록과 일치할 때만 GitHub를 읽으며,
+출처가 불명확하면 계속 inconclusive 상태로 둡니다. 현재 설정된 로그인이나 빈
+리뷰 목록만으로 과거 게시자를 확인하지 마십시오.
 
 ```sh
 parang repo add --id example-owner-example-repository --provider github \

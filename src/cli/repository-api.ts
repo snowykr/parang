@@ -18,10 +18,29 @@ import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
 import { ciAuthorizationFingerprint, ciProofPassed, ciStatus } from "../runtime/production-command.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
-import type { RetryReviewOutcome } from "../storage/repository-types.js";
+import type {
+  LegacyPublicationPublisherAttestationCandidateV1,
+  LegacyPublicationPublisherAttestationRequestV1,
+  LegacyPublicationPublisherAttestationV1,
+  LegacyRepositoryHostBindingRequestV1,
+  LegacyRepositoryHostBindingV1,
+  RetryReviewOutcome,
+} from "../storage/repository-types.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 
-export interface RepositoryCliApi {
+export interface RepositoryHostBindingCliApi {
+  listLegacyPublicationPublisherAttestationCandidatesV1?():
+    | Promise<readonly LegacyPublicationPublisherAttestationCandidateV1[]>
+    | readonly LegacyPublicationPublisherAttestationCandidateV1[];
+  attestLegacyPublicationPublisherV1?(
+    request: LegacyPublicationPublisherAttestationRequestV1,
+  ): Promise<LegacyPublicationPublisherAttestationV1> | LegacyPublicationPublisherAttestationV1;
+  bindLegacyRepositoryHostV1?(
+    request: LegacyRepositoryHostBindingRequestV1,
+  ): Promise<LegacyRepositoryHostBindingV1> | LegacyRepositoryHostBindingV1;
+}
+
+export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   add(repository: RepositoryConfig): Promise<void> | void;
   addFromSlug?(
     slug: string,
@@ -77,6 +96,28 @@ export function policyRepository(repository: RepositoryInput | RepositoryConfig)
 export function configuredGitHubHost(config: ParangConfig): string | undefined {
   const apiUrl = config.providers.github?.apiUrl;
   return apiUrl === undefined ? undefined : githubApiHost(apiUrl);
+}
+
+export function createRepositoryHostBindingCliApi(
+  config: ParangConfig,
+  repositories: Repositories,
+): RepositoryHostBindingCliApi {
+  const githubHost = configuredGitHubHost(config) ?? "github.com";
+  return {
+    listLegacyPublicationPublisherAttestationCandidatesV1() {
+      return repositories.listLegacyPublicationPublisherAttestationCandidatesV1();
+    },
+    attestLegacyPublicationPublisherV1(request) {
+      if (request.publisherHost !== githubHost)
+        throw new ConfigError(`--publisher-host must exactly match configured GitHub host ${githubHost}`);
+      return repositories.attestLegacyPublicationPublisherV1(request);
+    },
+    bindLegacyRepositoryHostV1(request) {
+      if (request.toHost !== githubHost)
+        throw new ConfigError(`--host must exactly match configured GitHub host ${githubHost}`);
+      return repositories.bindLegacyRepositoryHostV1(request);
+    },
+  };
 }
 
 const repositorySlugPattern = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/;
@@ -367,6 +408,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     repository.webhookState !== undefined &&
     repository.webhookState !== (repository.useWebhook === true ? "enabled" : "disabled");
   return {
+    ...createRepositoryHostBindingCliApi(options.config, options.repositories),
     ensureWebhookEvents,
     setUseWebhook,
     async addFromSlug(slug, requestedId, requestedBranch) {

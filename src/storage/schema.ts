@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 88;
+export const SCHEMA_VERSION = 91;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2931,6 +2931,105 @@ CREATE TRIGGER review_publication_intents_publisher_immutable_v88
 BEFORE UPDATE OF publisher_login, publisher_host ON review_publication_intents
 WHEN NEW.publisher_login IS NOT OLD.publisher_login OR NEW.publisher_host IS NOT OLD.publisher_host
 BEGIN SELECT RAISE(ABORT, 'publication publisher identity is immutable'); END;
+`,
+  },
+  {
+    version: 89,
+    sql: `
+CREATE TABLE legacy_repository_host_bindings_v1 (
+  request_receipt_id TEXT PRIMARY KEY NOT NULL CHECK (length(CAST(request_receipt_id AS BLOB)) BETWEEN 1 AND 256),
+  repository_id TEXT NOT NULL UNIQUE REFERENCES repositories(id) ON DELETE RESTRICT,
+  provider TEXT NOT NULL CHECK (provider = 'github'),
+  external_id TEXT NOT NULL,
+  from_host TEXT CHECK (from_host IS NULL),
+  to_host TEXT NOT NULL CHECK (length(to_host) BETWEEN 1 AND 255),
+  operator TEXT NOT NULL CHECK (length(CAST(operator AS BLOB)) BETWEEN 1 AND 256),
+  reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 2000),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER legacy_repository_host_bindings_v1_no_update
+BEFORE UPDATE ON legacy_repository_host_bindings_v1
+BEGIN SELECT RAISE(ABORT, 'legacy repository host binding audit is append-only'); END;
+CREATE TRIGGER legacy_repository_host_bindings_v1_no_delete
+BEFORE DELETE ON legacy_repository_host_bindings_v1
+BEGIN SELECT RAISE(ABORT, 'legacy repository host binding audit is append-only'); END;
+`,
+  },
+  {
+    version: 90,
+    sql: `
+CREATE TABLE legacy_publication_publishers_v1 (
+  request_receipt_id TEXT PRIMARY KEY NOT NULL CHECK (length(CAST(request_receipt_id AS BLOB)) BETWEEN 1 AND 256 AND request_receipt_id NOT GLOB '*[^A-Za-z0-9._:-]*' AND substr(request_receipt_id, 1, 1) GLOB '[A-Za-z0-9]'),
+  intent_id TEXT NOT NULL UNIQUE REFERENCES review_publication_intents(id) ON DELETE RESTRICT,
+  action_id TEXT NOT NULL UNIQUE REFERENCES action_reservations(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  identity_digest TEXT NOT NULL CHECK (length(identity_digest) = 64 AND identity_digest NOT GLOB '*[^0-9a-f]*'),
+  action_key TEXT NOT NULL,
+  body_digest TEXT NOT NULL CHECK (length(body_digest) = 64 AND body_digest NOT GLOB '*[^0-9a-f]*'),
+  marker TEXT NOT NULL,
+  publication_target TEXT NOT NULL CHECK (publication_target IN ('formal_review','pr_comment')),
+  publication_protocol TEXT NOT NULL CHECK (publication_protocol = 'github_review_v1'),
+  publisher_login TEXT NOT NULL CHECK (length(publisher_login) BETWEEN 1 AND 256),
+  publisher_host TEXT NOT NULL CHECK (length(publisher_host) BETWEEN 1 AND 255),
+  operator TEXT NOT NULL CHECK (length(CAST(operator AS BLOB)) BETWEEN 1 AND 256),
+  reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 2000),
+  evidence_reference TEXT NOT NULL CHECK (length(CAST(evidence_reference AS BLOB)) BETWEEN 1 AND 2000),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER legacy_publication_publishers_v1_no_update BEFORE UPDATE ON legacy_publication_publishers_v1
+BEGIN SELECT RAISE(ABORT, 'legacy publication publisher audit is append-only'); END;
+CREATE TRIGGER legacy_publication_publishers_v1_no_delete BEFORE DELETE ON legacy_publication_publishers_v1
+BEGIN SELECT RAISE(ABORT, 'legacy publication publisher audit is append-only'); END;
+CREATE TRIGGER legacy_publication_publishers_v1_no_replace BEFORE INSERT ON legacy_publication_publishers_v1
+WHEN EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 p
+  WHERE p.request_receipt_id = NEW.request_receipt_id OR p.intent_id = NEW.intent_id OR p.action_id = NEW.action_id)
+BEGIN SELECT RAISE(ABORT, 'legacy publication publisher audit is append-only'); END;
+`,
+  },
+  {
+    version: 91,
+    sql: `
+CREATE TABLE publication_pre_post_publishers_v1 (
+  receipt_id TEXT PRIMARY KEY NOT NULL CHECK (length(receipt_id) BETWEEN 1 AND 256),
+  intent_id TEXT NOT NULL UNIQUE REFERENCES review_publication_intents(id) ON DELETE RESTRICT,
+  action_id TEXT NOT NULL UNIQUE REFERENCES action_reservations(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  identity_digest TEXT NOT NULL,
+  action_key TEXT NOT NULL,
+  body_digest TEXT NOT NULL,
+  marker TEXT NOT NULL,
+  publisher_login TEXT NOT NULL CHECK (length(publisher_login) BETWEEN 1 AND 256),
+  publisher_host TEXT NOT NULL CHECK (length(publisher_host) BETWEEN 1 AND 255),
+  reason TEXT NOT NULL CHECK (reason = 'runtime_pre_post_binding'),
+  evidence TEXT NOT NULL CHECK (evidence = 'authenticated_publisher_exact_unfenced_intent'),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER publication_pre_post_publishers_v1_no_update BEFORE UPDATE ON publication_pre_post_publishers_v1
+BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt is append-only'); END;
+CREATE TRIGGER publication_pre_post_publishers_v1_exact_unfenced BEFORE INSERT ON publication_pre_post_publishers_v1
+WHEN NOT EXISTS (
+  SELECT 1 FROM review_publication_intents i
+  JOIN action_reservations a ON a.publication_intent_id = i.id AND a.identity_digest = i.identity_digest
+    AND a.action_key = i.action_key AND a.repository_id = i.repository_id
+    AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+  JOIN repositories r ON r.id = i.repository_id
+  WHERE i.id = NEW.intent_id AND a.id = NEW.action_id AND i.repository_id = NEW.repository_id
+    AND i.identity_version = 2 AND i.identity_digest = NEW.identity_digest
+    AND i.action_key = NEW.action_key AND i.body_digest = NEW.body_digest AND i.marker = NEW.marker
+    AND i.publisher_login IS NULL AND i.publisher_host IS NULL
+    AND r.provider = 'github' AND r.github_host = NEW.publisher_host
+    AND i.state IN ('PENDING','DEFERRED','ACTIVE') AND a.state IN ('PENDING','DEFERRED','RESERVED')
+    AND a.publication_target IS NULL AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL
+    AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND i.released_at IS NULL
+    AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+)
+BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt requires exact unfenced intent'); END;
+CREATE TRIGGER publication_pre_post_publishers_v1_no_delete BEFORE DELETE ON publication_pre_post_publishers_v1
+BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt is append-only'); END;
+CREATE TRIGGER publication_pre_post_publishers_v1_no_replace BEFORE INSERT ON publication_pre_post_publishers_v1
+WHEN EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 p
+  WHERE p.receipt_id = NEW.receipt_id OR p.intent_id = NEW.intent_id OR p.action_id = NEW.action_id)
+BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt is append-only'); END;
 `,
   },
 ];

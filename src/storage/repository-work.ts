@@ -2318,7 +2318,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   /** Prevent policy reseeding from leaving a replacement row claimable. */
   reconcileRepositoryPolicy(
     id: string,
-    reviewConfigId: string,
+    reviewConfigId: string | null,
     commentOnSelfReview = true,
     policyDigest?: string,
     githubHost?: string,

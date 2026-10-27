@@ -350,7 +350,10 @@ function validText(value: unknown, maximum = 256): value is string {
 const githubOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const githubRepository = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
-function repositoryFromUrl(value: Record<string, unknown>, repositoryHost: string): RepositoryConfig | undefined {
+function repositoryFromUrl(
+  value: Record<string, unknown>,
+  repositoryHost: string,
+): Omit<RepositoryConfig, "id"> | undefined {
   if (
     !exactKeys(value, ["repositoryUrl", "defaultBranch", "enabled", "requirePassedCi", "commentOnSelfReview"]) ||
     !validText(value.repositoryUrl, 2_048) ||
@@ -384,7 +387,6 @@ function repositoryFromUrl(value: Record<string, unknown>, repositoryHost: strin
     return undefined;
   const externalId = `${owner}/${name}`;
   return {
-    id: githubRepositoryId(externalId),
     provider: "github",
     externalId,
     owner,
@@ -1032,8 +1034,13 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (repository === undefined) return json({ error: "invalid_repository" }, 400);
       if (options.controls.repositories === undefined) return json({ error: "repository_adapter_unavailable" }, 503);
       try {
-        await options.controls.repositories.add(repository);
-        return json({ status: "added", id: repository.id }, 201);
+        const existing = (await options.controls.repositories.list()).find(
+          (candidate) => candidate.provider === repository.provider && candidate.externalId === repository.externalId,
+        );
+        const id = existing?.id ?? githubRepositoryId(repository.externalId);
+        if (!validId(id)) return json({ error: "invalid_repository" }, 400);
+        await options.controls.repositories.add({ ...repository, id });
+        return json({ status: "added", id }, 201);
       } catch (error) {
         return json({ error: error instanceof Error ? error.message : String(error) }, 422);
       }

@@ -1301,6 +1301,9 @@ async function createProductionRoleRuntime(
               if (jobSignal?.aborted) throw jobSignal.reason;
               if (first.kind === "closed")
                 return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
+              const afterTimeout = await gateway.getPullRequest(reviewRef).catch(() => undefined);
+              if (afterTimeout !== undefined && afterTimeout.state !== "OPEN")
+                return detailFailure("review_request_removed", "Pull request was closed or merged.", "stale_request");
               const detail = {
                 phase: "controller",
                 code: "review_session_stale",

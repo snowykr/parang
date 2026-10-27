@@ -1891,6 +1891,8 @@ test.each([
     let aborted = false;
     let cleaned = false;
     let remoteReads = 0;
+    let reviewSignal: AbortSignal | undefined;
+    let timeoutRecheckRead = false;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} }, repositories: [repository] },
       repositories,
@@ -1906,10 +1908,17 @@ test.each([
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => {
             if (launched) remoteReads += 1;
+            if (scenario === "MERGED" && reviewSignal?.aborted) timeoutRecheckRead = true;
             return {
               ...pullRequest,
               state:
-                launched && remoteReads > 1 && (scenario === "MERGED" || scenario === "CLOSED") ? scenario : "OPEN",
+                scenario === "MERGED"
+                  ? reviewSignal?.aborted
+                    ? "MERGED"
+                    : "OPEN"
+                  : launched && remoteReads > 1 && scenario === "CLOSED"
+                    ? "CLOSED"
+                    : "OPEN",
             };
           },
           getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
@@ -1927,6 +1936,7 @@ test.each([
         }),
         runReviewSession: async ({ signal }) => {
           launched = true;
+          reviewSignal = signal;
           await new Promise<void>((_resolve, reject) =>
             signal!.addEventListener(
               "abort",
@@ -1956,6 +1966,7 @@ test.each([
       });
       expect(result.completion!.retryNotBefore).toBeUndefined();
       expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
+      if (scenario === "MERGED") expect(timeoutRecheckRead).toBeTrue();
     }
   } finally {
     database.close();

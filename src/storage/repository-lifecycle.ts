@@ -317,7 +317,7 @@ export class RepositoryLifecycle {
   /** Revokes obsolete work without replaying its sealed admission authority. */
   reconcileRepositoryPolicy(
     id: string,
-    reviewConfigId: string,
+    reviewConfigId: string | null,
     commentOnSelfReview = true,
     policyDigest?: string,
     githubHost?: string,
@@ -349,8 +349,8 @@ export class RepositoryLifecycle {
       const staleLive =
         reviewIdentityChanged || hostBindingChanged
           ? this.database.sqlite
-              .query<{ id: string }, [string, number, string]>(
-                "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND (? = 1 OR review_config_id != ?)",
+              .query<{ id: string }, [string, number, string | null]>(
+                "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND (? = 1 OR review_config_id IS NOT ?)",
               )
               .all(id, hostBindingChanged ? 1 : 0, reviewConfigId)
           : [];

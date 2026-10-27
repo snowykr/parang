@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -2418,6 +2419,69 @@ test("dashboard repository admission is bound to the configured provider host", 
   expect((await dashboard(post("https://github.com/acme/widget"))).status).toBe(400);
   expect((await dashboard(post("https://ghe.example/acme/widget"))).status).toBe(201);
   expect(added).toEqual(["acme/widget"]);
+});
+
+test("dashboard readding an exact mixed-case repository URL preserves its durable ID without duplicates", async () => {
+  const externalId = "Yeachan-Heo/gajae-code";
+  const legacyId = `github-${createHash("sha256").update(externalId).digest("hex")}`;
+  for (const id of [legacyId, "custom/repository-id"]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.seedRepository({
+        id,
+        provider: "github",
+        externalId,
+        owner: "Yeachan-Heo",
+        name: "gajae-code",
+        defaultBranch: "main",
+        enabled: true,
+      });
+      const dashboard = handler({
+        repositories: {
+          list: async () =>
+            repositories
+              .listRepositories()
+              .map((repository) => ({ ...repository, enabled: repository.enabled ?? false })),
+          status: () => [],
+          add: (repository) => repositories.upsertRepository(repository),
+          remove: (repositoryId) => repositories.removeRepository(repositoryId),
+        },
+      });
+      const removed = await dashboard(
+        new Request(`http://localhost/dashboard/api/repositories/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: { authorization: auth },
+        }),
+      );
+      expect(removed.status).toBe(200);
+      expect(repositories.listRepositories()).toMatchObject([{ id, enabled: false }]);
+
+      const request = () =>
+        new Request("http://localhost/dashboard/api/repositories", {
+          method: "POST",
+          headers: { authorization: auth, "content-type": "application/json" },
+          body: JSON.stringify({
+            repositoryUrl: `https://github.com/${externalId}`,
+            defaultBranch: "develop",
+            enabled: true,
+            requirePassedCi: true,
+            commentOnSelfReview: true,
+          }),
+        });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const added = await dashboard(request());
+        expect(added.status).toBe(201);
+        expect(await added.json()).toEqual({ status: "added", id });
+        expect(repositories.listRepositories()).toHaveLength(1);
+        expect(repositories.listRepositories()).toMatchObject([
+          { id, externalId, defaultBranch: "develop", enabled: true },
+        ]);
+      }
+    } finally {
+      database.close();
+    }
+  }
 });
 
 test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {

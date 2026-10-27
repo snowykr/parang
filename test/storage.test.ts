@@ -783,8 +783,7 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(88);
-  expect(migrations.at(-1)?.version).toBe(88);
+  expect(SCHEMA_VERSION).toBe(migrations.at(-1)!.version);
   expect(migrations.find((migration) => migration.version === 78)?.sql).toContain("controller_worktree_custody_v1");
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
@@ -3106,6 +3105,946 @@ test("repository seed conflicts fail while same-id seeds remain idempotent and p
     expect(repositories.listEnabledRepositories()).toEqual([]);
   } finally {
     database.close();
+  }
+});
+
+const legacyHostBinding = {
+  repositoryId: repository.id,
+  expectedIdentity: { id: repository.id, provider: repository.provider, externalId: repository.externalId },
+  fromHost: null,
+  toHost: "github.enterprise.example",
+  operator: "upgrade-operator@example.com",
+  reason: "Verified the legacy repository external ID against the enterprise host using operator credentials",
+  requestReceiptId: "legacy-host-upgrade-1",
+};
+
+test("legacy host binding preserves NULL policy and repository settings with an append-only receipt", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, enabled: false, useWebhook: true, webhookId: 17 });
+    repositories.failWebhookLifecycle(repository.id, "existing webhook error", true);
+    const before = database.sqlite.query<Record<string, unknown>, []>("SELECT * FROM repositories").get();
+    const receipt = repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
+    expect(receipt).toEqual({ ...legacyHostBinding, schemaVersion: 1, createdAt: expect.any(String) });
+    expect(database.sqlite.query("SELECT * FROM repositories").get()).toEqual({
+      ...before,
+      github_host: legacyHostBinding.toHost,
+      updated_at: expect.any(String),
+    });
+    expect(database.sqlite.query("SELECT review_config_id, policy_digest FROM repositories").get()).toEqual({
+      review_config_id: null,
+      policy_digest: null,
+    });
+    const audit = database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").get();
+    expect(audit).toEqual({
+      request_receipt_id: legacyHostBinding.requestReceiptId,
+      repository_id: repository.id,
+      provider: repository.provider,
+      external_id: repository.externalId,
+      from_host: null,
+      to_host: legacyHostBinding.toHost,
+      operator: legacyHostBinding.operator,
+      reason: legacyHostBinding.reason,
+      created_at: receipt.createdAt,
+    });
+    expect(() => database.sqlite.exec("UPDATE legacy_repository_host_bindings_v1 SET reason = 'changed'")).toThrow(
+      "append-only",
+    );
+    expect(() => database.sqlite.exec("DELETE FROM legacy_repository_host_bindings_v1")).toThrow("append-only");
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([audit]);
+    const bound = database.sqlite.query("SELECT * FROM repositories").get();
+    expect(repositories.bindLegacyRepositoryHostV1(legacyHostBinding)).toEqual(receipt);
+    expect(database.sqlite.query("SELECT * FROM repositories").get()).toEqual(bound);
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([audit]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy host binding refuses missing rows, identity mismatches and conflicting receipts or hosts", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    expect(() => repositories.bindLegacyRepositoryHostV1(legacyHostBinding)).toThrow("does not exist");
+    repositories.upsertRepository(repository);
+    for (const expectedIdentity of [
+      { ...legacyHostBinding.expectedIdentity, id: "another-local-id" },
+      { ...legacyHostBinding.expectedIdentity, externalId: "another-external-id" },
+    ]) {
+      expect(() => repositories.bindLegacyRepositoryHostV1({ ...legacyHostBinding, expectedIdentity })).toThrow(
+        "identity mismatch",
+      );
+    }
+    expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([]);
+    repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
+    const before = database.sqlite.query("SELECT * FROM repositories").get();
+    for (const request of [
+      { ...legacyHostBinding, toHost: "different.enterprise.example" },
+      { ...legacyHostBinding, reason: "Different attestation" },
+      { ...legacyHostBinding, operator: "different-operator" },
+      { ...legacyHostBinding, requestReceiptId: "new-receipt" },
+    ])
+      expect(() => repositories.bindLegacyRepositoryHostV1(request)).toThrow();
+    repositories.upsertRepository({
+      ...repository,
+      id: "repo-2",
+      externalId: "456",
+      githubHost: legacyHostBinding.toHost,
+    });
+    expect(() =>
+      repositories.bindLegacyRepositoryHostV1({
+        ...legacyHostBinding,
+        repositoryId: "repo-2",
+        requestReceiptId: "new-receipt",
+        expectedIdentity: { ...legacyHostBinding.expectedIdentity, id: "repo-2", externalId: "456" },
+      }),
+    ).toThrow("already bound");
+    expect(database.sqlite.query("SELECT * FROM repositories WHERE id = 'repo-1'").get()).toEqual(before);
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toHaveLength(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy host binding rejects malformed hosts and unbounded or malformed attestations", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    for (const toHost of [
+      "",
+      "https://github.enterprise.example",
+      "GitHub.com",
+      "api.github.com",
+      "github.com/",
+      "github.com.",
+      "user@github.com",
+      "github.com?query",
+      "github.com#fragment",
+      "bad host",
+      "-invalid.example",
+    ]) {
+      expect(() => repositories.bindLegacyRepositoryHostV1({ ...legacyHostBinding, toHost })).toThrow(TypeError);
+    }
+    for (const reason of [
+      "",
+      " ",
+      " leading",
+      "trailing ",
+      "control\ncharacter",
+      "x".repeat(2_001),
+      "가".repeat(667),
+    ]) {
+      expect(() => repositories.bindLegacyRepositoryHostV1({ ...legacyHostBinding, reason })).toThrow(TypeError);
+    }
+    for (const operator of ["", "operator\u0000", "x".repeat(257)]) {
+      expect(() => repositories.bindLegacyRepositoryHostV1({ ...legacyHostBinding, operator })).toThrow(TypeError);
+    }
+    for (const requestReceiptId of ["", " x", "x".repeat(257)]) {
+      expect(() => repositories.bindLegacyRepositoryHostV1({ ...legacyHostBinding, requestReceiptId })).toThrow(
+        TypeError,
+      );
+    }
+    expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy host binding stops live work through policy reconciliation and rolls back if auditing fails", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected queued legacy work");
+    const running = repositories.claimNextReviewJob();
+    if (!running) throw new Error("expected running legacy work");
+    const before = database.sqlite.query("SELECT * FROM review_jobs").all();
+    database.sqlite.exec(`CREATE TRIGGER reject_host_binding_audit BEFORE INSERT ON legacy_repository_host_bindings_v1
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;`);
+    expect(() => repositories.bindLegacyRepositoryHostV1(legacyHostBinding)).toThrow("audit unavailable");
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(before);
+    expect(database.sqlite.query("SELECT github_host, review_config_id FROM repositories").get()).toEqual({
+      github_host: null,
+      review_config_id: null,
+    });
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([]);
+    database.sqlite.exec("DROP TRIGGER reject_host_binding_audit");
+    repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
+    expect(database.sqlite.query("SELECT state, completion_code FROM review_jobs").get()).toEqual({
+      state: "CANCELLED",
+      completion_code: "review_config_changed",
+    });
+    expect(database.sqlite.query("SELECT review_config_id FROM repositories").get()).toEqual({
+      review_config_id: null,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "POST_FENCED",
+  "AMBIGUOUS",
+  "RECONCILING",
+  "CONFIRMED",
+  "ABSENT",
+])("legacy host binding cannot bypass a %s publication owner", (state) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const job = queueDashboardJob(repositories);
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken || !running.evidenceEpoch) throw new Error("expected publication owner");
+    const identity: PublicationIntentV2Identity = {
+      channel: "ci_failure",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: job.headSha,
+      baseSha: reviewIdentity.baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch: running.evidenceEpoch,
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: "f".repeat(64),
+      observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+      projectionDigest: reviewIdentity.projectionDigest,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: job.headSha,
+        baseSha: reviewIdentity.baseSha,
+        observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+      }),
+    };
+    const action = repositories.materializePublicationIntentV2({
+      ...identity,
+      body: `legacy host binding fence\n${publicationMarkerV2(identity)}`,
+    });
+    database.sqlite
+      .query(`UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ?,
+        owner_claim_token = ?, state = 'RESERVED' WHERE id = ?`)
+      .run(job.id, running.evidenceEpoch, running.claimToken, action.actionId);
+    const timestamp = new Date().toISOString();
+    database.sqlite
+      .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+        publication_target = 'formal_review', publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
+      .run(timestamp, action.actionId);
+    database.sqlite.query(`UPDATE action_reservations SET state = ? WHERE id = ?`).run(state, action.actionId);
+    const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const actions = database.sqlite.query("SELECT * FROM action_reservations").all();
+    const repo = database.sqlite.query("SELECT * FROM repositories").get();
+    expect(() => repositories.bindLegacyRepositoryHostV1(legacyHostBinding)).toThrow();
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+    expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual(actions);
+    expect(database.sqlite.query("SELECT * FROM repositories").get()).toEqual(repo);
+    expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy host binding audit and replay survive reopening the database", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-legacy-host-binding-"));
+  const path = join(root, "parang.sqlite");
+  try {
+    const first = new ParangDatabase(path);
+    let receipt: ReturnType<Repositories["bindLegacyRepositoryHostV1"]> | undefined;
+    try {
+      const repositories = new Repositories(first);
+      repositories.upsertRepository(repository);
+      receipt = repositories.bindLegacyRepositoryHostV1(legacyHostBinding);
+    } finally {
+      first.close();
+    }
+    const second = new ParangDatabase(path);
+    try {
+      expect(new Repositories(second).bindLegacyRepositoryHostV1(legacyHostBinding)).toEqual(receipt);
+      expect(second.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toHaveLength(1);
+    } finally {
+      second.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function legacyPublisherAttestationFixture(
+  original: { publisherLogin?: string; publisherHost?: string } = {},
+  fenced = true,
+) {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  repositories.upsertRepository({
+    ...repository,
+    githubHost: "github.com",
+    reviewConfigId: reviewIdentity.reviewConfigId,
+  });
+  const observation = createDescriptionObservationV1({ title: "Legacy publisher", body: "bounded description" });
+  const snapshot = {
+    repositoryId: repository.id,
+    pullRequestNumber: 83,
+    headSha: "1".repeat(40),
+    baseSha: "2".repeat(40),
+    observedDescriptionDigest: observation.observedDescriptionDigest,
+    projectionDigest: observation.projection.projectionDigest,
+  };
+  repositories.insertOrGetReviewDescriptionSnapshot({ ...snapshot, projection: observation.projection });
+  const identity: PublicationIntentV2Identity = {
+    ...snapshot,
+    channel: "ci_failure",
+    verdict: "APPROVED",
+    evidenceEpoch: "3".repeat(64),
+    reviewConfigId: reviewIdentity.reviewConfigId,
+    policyDigest: "4".repeat(64),
+    descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+  };
+  const body = `Legacy exact review\n${publicationMarkerV2(identity)}`;
+  const intent = repositories.materializePublicationIntentV2({ ...identity, ...original, body });
+  const timestamp = new Date().toISOString();
+  database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(intent.intentId);
+  database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(intent.actionId);
+  if (fenced) {
+    database.sqlite
+      .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review',
+      publication_protocol = 'github_review_v1', post_fenced_at = ? WHERE id = ?`)
+      .run(timestamp, intent.actionId);
+    repositories.markPublicationPostAmbiguousV2(intent.intentId, intent.actionId, "formal_review");
+  }
+  const input = {
+    ...intent,
+    actionKey: publicationActionKeyV2(identity),
+    bodyDigest: publicationBodyDigestV2(body),
+    publicationTarget: "formal_review" as const,
+    publicationProtocol: "github_review_v1" as const,
+    publisherLogin: "operator-bot[bot]",
+    publisherHost: "github.com",
+    operator: "oncall@example.test",
+    reason: "Verified the original publisher against retained execution evidence",
+    evidenceReference: "audit://incident-35/exact-intent",
+    requestReceiptId: "legacy-publisher-35",
+  };
+  return { database, repositories, input, identity };
+}
+
+test("runtime pre-POST publisher binding is exact, immutable and leaves original rows unchanged", () => {
+  const { database, repositories, input, identity } = legacyPublisherAttestationFixture({}, false);
+  try {
+    const body = `Legacy exact review\n${publicationMarkerV2(identity)}`;
+    const request = { ...identity, body, publisherLogin: input.publisherLogin, publisherHost: input.publisherHost };
+    const tables = ["repositories", "review_publication_intents", "action_reservations", "review_jobs"];
+    const snapshot = () => tables.map((table) => database.sqlite.query(`SELECT * FROM ${table}`).all());
+    const before = snapshot();
+    expect(repositories.materializePublicationIntentV2(request)).toMatchObject({
+      intentId: input.intentId,
+      actionId: input.actionId,
+      identityDigest: input.identityDigest,
+    });
+    expect(snapshot()).toEqual(before);
+    const receipts = database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all();
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      intent_id: input.intentId,
+      action_id: input.actionId,
+      repository_id: identity.repositoryId,
+      identity_digest: input.identityDigest,
+      action_key: input.actionKey,
+      body_digest: input.bodyDigest,
+      marker: publicationMarkerV2(identity),
+      publisher_login: input.publisherLogin,
+      publisher_host: input.publisherHost,
+      reason: "runtime_pre_post_binding",
+      evidence: "authenticated_publisher_exact_unfenced_intent",
+    });
+    expect(receipts[0]).not.toHaveProperty("body");
+    expect(JSON.stringify(receipts)).not.toContain("Legacy exact review");
+    repositories.materializePublicationIntentV2(request);
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toEqual(receipts);
+    expect(() => repositories.materializePublicationIntentV2({ ...request, publisherLogin: "other" })).toThrow();
+    for (const sql of [
+      "UPDATE publication_pre_post_publishers_v1 SET publisher_login = 'other'",
+      "DELETE FROM publication_pre_post_publishers_v1",
+      "INSERT OR REPLACE INTO publication_pre_post_publishers_v1 SELECT * FROM publication_pre_post_publishers_v1",
+    ])
+      expect(() => database.sqlite.exec(sql)).toThrow();
+    expect(snapshot()).toEqual(before);
+    expect(repositories.claimPublicationReconciliationWork(1)).toEqual([]);
+    database.sqlite
+      .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+      publication_target = 'formal_review', publication_protocol = 'github_review_v1',
+      post_fenced_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), input.actionId);
+    repositories.markPublicationPostAmbiguousV2(input.intentId, input.actionId, "formal_review");
+    expect(() => repositories.materializePublicationIntentV2(request)).toThrow();
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    expect(work).toMatchObject({
+      intentId: input.intentId,
+      actionId: input.actionId,
+      identityDigest: input.identityDigest,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+    });
+    expect(work?.publisherAttestationReceiptId).toBeUndefined();
+    expect(
+      database.sqlite.query("SELECT publisher_login, publisher_host FROM review_publication_intents").get(),
+    ).toEqual({ publisher_login: null, publisher_host: null });
+    expect(database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toEqual([]);
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1()).toEqual([]);
+    expect(() => repositories.attestLegacyPublicationPublisherV1(input)).toThrow(
+      "already bound by exact pre-POST runtime provenance",
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("runtime pre-POST binding never invents a publisher for an existing fence", () => {
+  const { database, repositories, identity, input } = legacyPublisherAttestationFixture();
+  try {
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...identity,
+        body: `Legacy exact review\n${publicationMarkerV2(identity)}`,
+        publisherLogin: input.publisherLogin,
+        publisherHost: input.publisherHost,
+      }),
+    ).toThrow();
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toEqual([]);
+    repositories.attestLegacyPublicationPublisherV1(input);
+    expect(repositories.claimPublicationReconciliationWork(1)[0]).toMatchObject({
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      publisherAttestationReceiptId: input.requestReceiptId,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test.each(["PENDING", "DEFERRED", "RESERVED"])("runtime pre-POST binding accepts never-posted %s actions", (state) => {
+  const { database, repositories, identity, input } = legacyPublisherAttestationFixture({}, false);
+  try {
+    database.sqlite.query("UPDATE action_reservations SET state = ? WHERE id = ?").run(state, input.actionId);
+    repositories.materializePublicationIntentV2({
+      ...identity,
+      body: `Legacy exact review\n${publicationMarkerV2(identity)}`,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+    });
+    expect(database.sqlite.query("SELECT state FROM action_reservations").get()).toEqual({ state });
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toHaveLength(1);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  { publisherHost: "elsewhere.example" },
+  { publisherHost: "GitHub.com" },
+  { publisherHost: "github.com/path" },
+  { publisherLogin: "Other" },
+  { body: "mismatched body" },
+])("runtime pre-POST binding rejects mismatched current provenance: %j", (change) => {
+  const { database, repositories, identity, input } = legacyPublisherAttestationFixture({}, false);
+  try {
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...identity,
+        body: `Legacy exact review\n${publicationMarkerV2(identity)}`,
+        publisherLogin: input.publisherLogin,
+        publisherHost: input.publisherHost,
+        ...change,
+      }),
+    ).toThrow();
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "UPDATE repositories SET github_host = 'elsewhere.example'",
+  "UPDATE repositories SET github_host = NULL",
+  "UPDATE action_reservations SET post_fenced_at = NULL",
+  `DROP TRIGGER action_reservations_v86_protocol_update;
+    UPDATE action_reservations SET publication_protocol = NULL`,
+])("runtime pre-POST reconciliation fails closed on changed fence or host: %s", (mutation) => {
+  const { database, repositories, identity, input } = legacyPublisherAttestationFixture({}, false);
+  try {
+    repositories.materializePublicationIntentV2({
+      ...identity,
+      body: `Legacy exact review\n${publicationMarkerV2(identity)}`,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+    });
+    database.sqlite
+      .query(`UPDATE action_reservations SET state = 'POST_FENCED',
+      publication_target = 'formal_review', publication_protocol = 'github_review_v1',
+      post_fenced_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), input.actionId);
+    repositories.markPublicationPostAmbiguousV2(input.intentId, input.actionId, "formal_review");
+    database.sqlite.exec(mutation);
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    expect(work).toBeDefined();
+    expect(work?.publisherLogin).toBeUndefined();
+    expect(work?.publisherHost).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "UPDATE repositories SET github_host = NULL",
+  "UPDATE repositories SET github_host = 'elsewhere.example'",
+
+  "UPDATE review_publication_intents SET confirmed_at = '2020-01-01'",
+  "UPDATE review_publication_intents SET absent_at = '2020-01-01'",
+  "UPDATE review_publication_intents SET released_at = '2020-01-01'",
+  "UPDATE action_reservations SET confirmed_at = '2020-01-01'",
+  "UPDATE action_reservations SET absent_at = '2020-01-01'",
+  "UPDATE action_reservations SET released_at = '2020-01-01'",
+])("runtime pre-POST publisher binding rejects unsafe provenance: %s", (mutation) => {
+  const { database, repositories, identity, input } = legacyPublisherAttestationFixture({}, false);
+  try {
+    database.sqlite.exec(mutation);
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...identity,
+        body: `Legacy exact review\n${publicationMarkerV2(identity)}`,
+        publisherLogin: input.publisherLogin,
+        publisherHost: input.publisherHost,
+      }),
+    ).toThrow();
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  { publisherLogin: "original" },
+  { publisherHost: "github.com" },
+])("runtime pre-POST publisher binding rejects partial original provenance: %j", (original) => {
+  const { database, repositories, identity, input } = legacyPublisherAttestationFixture(original, false);
+  try {
+    expect(() =>
+      repositories.materializePublicationIntentV2({
+        ...identity,
+        body: `Legacy exact review\n${publicationMarkerV2(identity)}`,
+        publisherLogin: input.publisherLogin,
+        publisherHost: input.publisherHost,
+      }),
+    ).toThrow();
+    expect(database.sqlite.query("SELECT * FROM publication_pre_post_publishers_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy publisher inspection is redacted and read-only, including existing attestation receipts", () => {
+  const { database, repositories, input, identity } = legacyPublisherAttestationFixture();
+  try {
+    repositories.attestLegacyPublicationPublisherV1(input);
+    database.sqlite
+      .query(`UPDATE action_reservations SET state = 'RECONCILING',
+      reconciliation_token = 'existing-token', reconciliation_lease_expires_at = '2099-01-01' WHERE id = ?`)
+      .run(input.actionId);
+    const tables = database.sqlite
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    const snapshot = () => tables.map((table) => database.sqlite.query(`SELECT * FROM "${table}"`).all());
+    const before = snapshot();
+    const changes = database.sqlite.query("SELECT total_changes() AS changes").get();
+    database.sqlite.exec("PRAGMA query_only = ON");
+    const rows = repositories.listLegacyPublicationPublisherAttestationCandidatesV1();
+    expect(rows).toEqual([
+      {
+        intentId: input.intentId,
+        actionId: input.actionId,
+        repositoryId: repository.id,
+        pullRequestNumber: identity.pullRequestNumber,
+        headSha: identity.headSha,
+        verdict: identity.verdict,
+        identityDigest: input.identityDigest,
+        actionKey: input.actionKey,
+        bodyDigest: input.bodyDigest,
+        publicationTarget: "formal_review",
+        publicationProtocol: "github_review_v1",
+        repositoryHost: "github.com",
+        publisherLogin: null,
+        publisherHost: null,
+        actionState: "RECONCILING",
+        publisherAttestationReceiptId: input.requestReceiptId,
+      },
+    ]);
+    expect(JSON.stringify(rows)).not.toContain("Legacy exact review");
+    expect(snapshot()).toEqual(before);
+    expect(database.sqlite.query("SELECT total_changes() AS changes").get()).toEqual(changes);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy publisher inspection bounds and orders by durable creation and action identity", () => {
+  const { database, repositories, input, identity } = legacyPublisherAttestationFixture();
+  try {
+    database.sqlite
+      .query("UPDATE review_publication_intents SET created_at = '2020-01-01' WHERE id = ?")
+      .run(input.intentId);
+    for (let index = 1; index <= 204; index++) {
+      const next = { ...identity, evidenceEpoch: index.toString(16).padStart(64, "0") };
+      const intent = repositories.materializePublicationIntentV2({
+        ...next,
+        body: `private body ${index}\n${publicationMarkerV2(next)}`,
+      });
+      database.sqlite
+        .query("UPDATE review_publication_intents SET state = 'ACTIVE', created_at = ? WHERE id = ?")
+        .run(index <= 102 ? "2021-01-01" : "2022-01-01", intent.intentId);
+      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(intent.actionId);
+      database.sqlite
+        .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'pr_comment',
+        publication_protocol = 'github_review_v1', post_fenced_at = '2023-01-01' WHERE id = ?`)
+        .run(intent.actionId);
+    }
+    const expected = database.sqlite
+      .query<{ actionId: string }, []>(`SELECT a.id AS actionId
+      FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id
+      ORDER BY i.created_at, a.id`)
+      .all()
+      .map((row) => row.actionId);
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1().map((row) => row.actionId)).toEqual(
+      expected.slice(0, 100),
+    );
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1(200).map((row) => row.actionId)).toEqual(
+      expected.slice(0, 200),
+    );
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1(1)[0]?.actionId).toBe(input.actionId);
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1(200)[1]).toMatchObject({
+      publicationTarget: "pr_comment",
+      actionState: "POST_FENCED",
+      publisherAttestationReceiptId: null,
+    });
+    for (const limit of [0, -1, 201, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
+      expect(() => repositories.listLegacyPublicationPublisherAttestationCandidatesV1(limit)).toThrow("1 to 200");
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "PENDING",
+  "DEFERRED",
+  "RESERVED",
+  "RELEASED",
+])("legacy publisher inspection excludes an unfenced %s action", (state) => {
+  const { database, repositories, input, identity } = legacyPublisherAttestationFixture();
+  try {
+    const next = { ...identity, evidenceEpoch: "5".repeat(64) };
+    const intent = repositories.materializePublicationIntentV2({
+      ...next,
+      body: `unfenced private body\n${publicationMarkerV2(next)}`,
+    });
+    database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(intent.intentId);
+    database.sqlite.query("UPDATE action_reservations SET state = ? WHERE id = ?").run(state, intent.actionId);
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1().map((row) => row.intentId)).toEqual([
+      input.intentId,
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "UPDATE review_publication_intents SET state = 'CONFIRMED'",
+  "UPDATE review_publication_intents SET state = 'ABSENT'",
+  "UPDATE review_publication_intents SET state = 'RELEASED'",
+  "UPDATE review_publication_intents SET state = 'PENDING'",
+  "UPDATE review_publication_intents SET state = 'DEFERRED'",
+  "UPDATE action_reservations SET state = 'CONFIRMED'",
+  "UPDATE action_reservations SET state = 'ABSENT'",
+  "UPDATE action_reservations SET post_fenced_at = NULL",
+  "UPDATE review_publication_intents SET confirmed_at = '2020-01-01'",
+  "UPDATE review_publication_intents SET absent_at = '2020-01-01'",
+  "UPDATE review_publication_intents SET released_at = '2020-01-01'",
+  "UPDATE action_reservations SET confirmed_at = '2020-01-01'",
+  "UPDATE action_reservations SET absent_at = '2020-01-01'",
+  "UPDATE action_reservations SET released_at = '2020-01-01'",
+  "UPDATE repositories SET github_host = NULL",
+  "UPDATE repositories SET github_host = ''",
+  `DROP TRIGGER action_reservations_v86_protocol_update;
+    UPDATE action_reservations SET publication_protocol = NULL`,
+])("legacy publisher inspection excludes ineligible fences: %s", (mutation) => {
+  const { database, repositories } = legacyPublisherAttestationFixture();
+  try {
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1()).toHaveLength(1);
+    database.sqlite.exec(mutation);
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  { publisherLogin: "original" },
+  { publisherHost: "github.com" },
+  { publisherLogin: "original", publisherHost: "github.com" },
+])("legacy publisher inspection excludes non-null original provenance: %j", (original) => {
+  const { database, repositories } = legacyPublisherAttestationFixture(original);
+  try {
+    expect(repositories.listLegacyPublicationPublisherAttestationCandidatesV1()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy publisher attestation is an immutable exact receipt, not an execution or state mutation", () => {
+  const { database, repositories, input } = legacyPublisherAttestationFixture();
+  try {
+    const tables = ["repositories", "review_publication_intents", "action_reservations", "review_jobs"];
+    const before = tables.map((table) => database.sqlite.query(`SELECT * FROM ${table}`).all());
+    const receipt = repositories.attestLegacyPublicationPublisherV1(input);
+    expect(receipt).toMatchObject({
+      ...input,
+      repositoryId: repository.id,
+      marker: `<!-- parang:pub.v2:${input.identityDigest} -->`,
+    });
+    expect(Number.isFinite(Date.parse(receipt.createdAt))).toBeTrue();
+    const audit = database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all();
+    expect(audit).toEqual([
+      {
+        request_receipt_id: input.requestReceiptId,
+        intent_id: input.intentId,
+        action_id: input.actionId,
+        repository_id: repository.id,
+        identity_digest: input.identityDigest,
+        action_key: input.actionKey,
+        body_digest: input.bodyDigest,
+        marker: receipt.marker,
+        publication_target: input.publicationTarget,
+        publication_protocol: input.publicationProtocol,
+        publisher_login: input.publisherLogin,
+        publisher_host: input.publisherHost,
+        operator: input.operator,
+        reason: input.reason,
+        evidence_reference: input.evidenceReference,
+        created_at: receipt.createdAt,
+      },
+    ]);
+    expect(repositories.attestLegacyPublicationPublisherV1(input)).toEqual(receipt);
+    expect(tables.map((table) => database.sqlite.query(`SELECT * FROM ${table}`).all())).toEqual(before);
+    expect(() => database.sqlite.exec("UPDATE legacy_publication_publishers_v1 SET publisher_login = 'other'")).toThrow(
+      "append-only",
+    );
+    expect(() => database.sqlite.exec("DELETE FROM legacy_publication_publishers_v1")).toThrow("append-only");
+    expect(() =>
+      database.sqlite.exec(`INSERT OR REPLACE INTO legacy_publication_publishers_v1
+      SELECT * FROM legacy_publication_publishers_v1`),
+    ).toThrow("append-only");
+    expect(() => database.sqlite.exec("UPDATE review_publication_intents SET publisher_login = 'other'")).toThrow(
+      "immutable",
+    );
+    expect(database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toEqual(audit);
+    for (const change of [
+      { requestReceiptId: "new-receipt" },
+      { publisherLogin: "different" },
+      { operator: "another-operator" },
+      { reason: "different reason" },
+      { evidenceReference: "audit://different" },
+    ])
+      expect(() => repositories.attestLegacyPublicationPublisherV1({ ...input, ...change })).toThrow("conflicts");
+    expect(database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toEqual(audit);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy publisher attestation rejects non-exact action, digests, protocol, host and unsafe audit input", () => {
+  const { database, repositories, input } = legacyPublisherAttestationFixture();
+  try {
+    for (const change of [
+      { intentId: "wrong-intent" },
+      { actionId: "wrong-action" },
+      { identityDigest: "a".repeat(64) },
+      { actionKey: "pub.v2:wrong" },
+      { bodyDigest: "b".repeat(64) },
+      { publicationTarget: "pr_comment" as const },
+      { publisherHost: "github.example.test" },
+      { publisherHost: "https://github.com" },
+      { publisherHost: "GitHub.com" },
+      { publisherHost: "api.github.com" },
+      { publisherLogin: "MixedCase" },
+      { operator: "" },
+      { reason: "x".repeat(2001) },
+      { evidenceReference: "bad\nreference" },
+      { requestReceiptId: "unsafe receipt" },
+    ])
+      expect(() => repositories.attestLegacyPublicationPublisherV1({ ...input, ...change })).toThrow();
+    expect(() =>
+      repositories.attestLegacyPublicationPublisherV1({
+        ...input,
+        publicationProtocol: "unknown" as "github_review_v1",
+      }),
+    ).toThrow();
+    database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(repository.id);
+    expect(() => repositories.attestLegacyPublicationPublisherV1(input)).toThrow("exact publication fence");
+    expect(database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  { publisherLogin: "original" },
+  { publisherHost: "github.com" },
+  { publisherLogin: "original", publisherHost: "github.com" },
+])("legacy publisher attestation never fills partial or non-null original provenance: %j", (original) => {
+  const { database, repositories, input } = legacyPublisherAttestationFixture(original);
+  try {
+    expect(() => repositories.attestLegacyPublicationPublisherV1(input)).toThrow("NULL provenance");
+    const item = repositories.claimPublicationReconciliationWork(1)[0];
+    expect(item?.publisherLogin).toBe(original.publisherLogin);
+    expect(item?.publisherHost).toBe(original.publisherHost);
+    expect(item?.publisherAttestationReceiptId).toBeUndefined();
+    expect(database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy null publisher remains inconclusive until attested, then resolves only through existing reconciliation", () => {
+  const { database, repositories, input, identity } = legacyPublisherAttestationFixture();
+  try {
+    const initial = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!initial) throw new Error("expected legacy reconciliation work");
+    expect(initial.publisherLogin).toBeUndefined();
+    expect(initial.publisherHost).toBeUndefined();
+    expect(initial.publisherAttestationReceiptId).toBeUndefined();
+    expect(repositories.applyPublicationReconciliationObservation({ ...initial, observation: "INCONCLUSIVE" })).toBe(
+      "inconclusive",
+    );
+    const receipt = repositories.attestLegacyPublicationPublisherV1(input);
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!work) throw new Error("expected attested reconciliation work");
+    expect(work).toMatchObject({
+      actionId: input.actionId,
+      intentId: input.intentId,
+      publisherLogin: input.publisherLogin,
+      publisherHost: input.publisherHost,
+      publisherAttestationReceiptId: input.requestReceiptId,
+    });
+    expect(
+      database.sqlite.query("SELECT publisher_login, publisher_host FROM review_publication_intents").get(),
+    ).toEqual({ publisher_login: null, publisher_host: null });
+    expect(repositories.reservePublicationIntentV2(input.intentId, input.actionId)).toBeNull();
+    expect(
+      repositories.applyPublicationReconciliationObservation({
+        ...work,
+        observation: "MATCH",
+        review: {
+          reviewId: 35,
+          reviewHeadSha: identity.headSha,
+          reviewState: "APPROVED",
+          submittedAt: "2026-10-27T00:00:00.000Z",
+        },
+      }),
+    ).toBe("confirmed");
+    expect(repositories.attestLegacyPublicationPublisherV1(input)).toEqual(receipt);
+    expect(repositories.claimPublicationReconciliationWork(1)).toEqual([]);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "identity_digest",
+  "action_key",
+  "body_digest",
+  "marker",
+  "publication_target",
+  "action_id",
+])("reconciliation ignores an attestation with a mismatched %s", (mismatch) => {
+  const { database, repositories, input, identity } = legacyPublisherAttestationFixture();
+  try {
+    const otherIdentity = { ...identity, evidenceEpoch: "5".repeat(64) };
+    const other = repositories.materializePublicationIntentV2({
+      ...otherIdentity,
+      body: `Other intent\n${publicationMarkerV2(otherIdentity)}`,
+    });
+    const fields: Record<string, string> = {
+      identity_digest: input.identityDigest,
+      action_key: input.actionKey,
+      body_digest: input.bodyDigest,
+      marker: publicationMarkerV2(identity),
+      publication_target: input.publicationTarget,
+      action_id: input.actionId,
+    };
+    fields[mismatch] =
+      mismatch === "action_id"
+        ? other.actionId
+        : mismatch === "publication_target"
+          ? "pr_comment"
+          : mismatch.endsWith("digest")
+            ? "a".repeat(64)
+            : "wrong-binding";
+    database.sqlite
+      .query(`INSERT INTO legacy_publication_publishers_v1
+        (request_receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+          marker, publication_target, publication_protocol, publisher_login, publisher_host, operator,
+          reason, evidence_reference, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        input.requestReceiptId,
+        input.intentId,
+        fields.action_id!,
+        repository.id,
+        fields.identity_digest!,
+        fields.action_key!,
+        fields.body_digest!,
+        fields.marker!,
+        fields.publication_target!,
+        input.publicationProtocol,
+        input.publisherLogin,
+        input.publisherHost,
+        input.operator,
+        input.reason,
+        input.evidenceReference,
+        new Date().toISOString(),
+      );
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    expect(work?.intentId).toBe(input.intentId);
+    expect(work?.publisherLogin).toBeUndefined();
+    expect(work?.publisherHost).toBeUndefined();
+    expect(work?.publisherAttestationReceiptId).toBeUndefined();
+    expect(() => repositories.attestLegacyPublicationPublisherV1(input)).toThrow("conflicts");
+  } finally {
+    database.close();
+  }
+});
+
+test("legacy publisher attestation rejects unsealed protocols and terminal fences", () => {
+  for (const invalid of ["protocol", "terminal", "unfenced"] as const) {
+    const { database, repositories, input } = legacyPublisherAttestationFixture();
+    try {
+      if (invalid === "protocol") {
+        // Model a historical fence whose protocol could not be established by v86.
+        database.sqlite.exec("DROP TRIGGER action_reservations_v86_protocol_update");
+        database.sqlite.exec("UPDATE action_reservations SET publication_protocol = NULL");
+      } else if (invalid === "terminal") {
+        database.sqlite.exec("UPDATE action_reservations SET state = 'CONFIRMED'");
+        database.sqlite.exec("UPDATE review_publication_intents SET state = 'CONFIRMED'");
+      } else {
+        database.sqlite.exec("UPDATE action_reservations SET post_fenced_at = NULL");
+      }
+      expect(() => repositories.attestLegacyPublicationPublisherV1(input)).toThrow();
+      expect(database.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toEqual([]);
+    } finally {
+      database.close();
+    }
   }
 });
 

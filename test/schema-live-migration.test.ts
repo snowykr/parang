@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { migrations } from "../src/storage/schema.js";
+import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 
 const repositoryId = "v37-repo";
 const headSha = "a".repeat(40);
@@ -410,7 +410,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: 88,
+          version: SCHEMA_VERSION,
         });
         migrated.sqlite
           .query(

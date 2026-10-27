@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { seedRepositoryPolicies } from "../src/cli/daemon/run.js";
 import {
   type CliIo,
@@ -6,7 +9,7 @@ import {
   type RepositoryCliApi,
   runCli,
 } from "../src/cli/main.js";
-import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { createProductionRepositoryCliApi, createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
 import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
@@ -16,7 +19,14 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { makeDescriptionSnapshotKey, publicationMarkerV2 } from "../src/storage/repository-types.js";
+import {
+  type LegacyPublicationPublisherAttestationRequestV1,
+  type LegacyRepositoryHostBindingRequestV1,
+  makeDescriptionSnapshotKey,
+  publicationActionKeyV2,
+  publicationBodyDigestV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -42,6 +52,501 @@ const repository: RepositoryConfig = {
   requiredCiChecks: [],
   commentOnSelfReview: true,
 };
+
+const hostBinding: LegacyRepositoryHostBindingRequestV1 = {
+  repositoryId: "widget",
+  expectedIdentity: { id: "widget", provider: "github", externalId: "acme/widget" },
+  fromHost: null,
+  toHost: "github.enterprise.example",
+  operator: "operator@example.com",
+  reason: "Verified legacy repository ownership",
+  requestReceiptId: "legacy-host-receipt-1",
+};
+
+function bindHostArguments(host = hostBinding.toHost): string[] {
+  return [
+    "repo",
+    "bind-host",
+    "--id",
+    hostBinding.repositoryId,
+    "--provider",
+    hostBinding.expectedIdentity.provider,
+    "--external-id",
+    hostBinding.expectedIdentity.externalId,
+    "--host",
+    host,
+    "--operator",
+    hostBinding.operator,
+    "--reason",
+    hostBinding.reason,
+    "--receipt-id",
+    hostBinding.requestReceiptId,
+  ];
+}
+
+test("CLI bind-host passes the exact durable identity and operator attestation", async () => {
+  const calls: LegacyRepositoryHostBindingRequestV1[] = [];
+  const receipt = { ...hostBinding, schemaVersion: 1 as const, createdAt: "2026-10-27T00:00:00.000Z" };
+  const api: RepositoryCliApi = {
+    add: () => {
+      throw new Error("Unexpected add");
+    },
+    remove: () => {
+      throw new Error("Unexpected remove");
+    },
+    list: () => {
+      throw new Error("Unexpected list");
+    },
+    status: () => {
+      throw new Error("Unexpected status");
+    },
+    bindLegacyRepositoryHostV1: (request) => {
+      calls.push(request);
+      return receipt;
+    },
+  };
+  const output = fakeIo();
+  expect(await runCli(bindHostArguments(), { repositories: api, io: output.io })).toBe(0);
+  expect(calls).toEqual([hostBinding]);
+  expect(output.stdout.map((line) => JSON.parse(line))).toEqual([{ binding: receipt }]);
+  expect(output.stderr).toEqual([]);
+
+  const valid = bindHostArguments();
+  const malformed: string[][] = [
+    [...valid, "--unknown", "value"],
+    [...valid, "--id", "duplicate"],
+    [...valid, "--reason"],
+    [...valid, "positional", "value"],
+    valid.map((value) => (value === "github" ? "gitlab" : value)),
+    valid.map((value) => (value === "--host" ? "--host=github.enterprise.example" : value)),
+  ];
+  for (let index = 2; index < valid.length; index += 2) {
+    malformed.push([...valid.slice(0, index), ...valid.slice(index + 2)]);
+    for (const value of ["", " ", " trailing ", "bad\nvalue", "--another-flag", "x".repeat(2_001)]) {
+      const invalid = [...valid];
+      invalid[index + 1] = value;
+      malformed.push(invalid);
+    }
+  }
+  for (const args of malformed) {
+    const rejected = fakeIo();
+    expect(await runCli(args, { repositories: api, io: rejected.io })).toBe(2);
+    expect(rejected.stdout).toEqual([]);
+    expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
+  }
+  expect(calls).toEqual([hostBinding]);
+});
+
+test("production CLI binds only the exact configured canonical host without GitHub or webhook calls", async () => {
+  for (const apiUrl of [undefined, "https://api.github.com", "https://github.enterprise.example:8443"]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({ ...repository, useWebhook: true });
+      const calls: unknown[] = [];
+      const runner: CommandRunner = async (request) => {
+        calls.push(request);
+        throw new Error("Host binding must not call GitHub");
+      };
+      const config: ParangConfig = {
+        providers: apiUrl === undefined ? {} : { github: { apiUrl } },
+        repositories: [repository],
+      };
+      const api = createProductionRepositoryCliApiFromEnvironment(
+        config,
+        repositories,
+        { PARANG_GITHUB_USER_TOKEN: "unused-host-binding-token" },
+        runner,
+      );
+      const host = apiUrl?.includes("enterprise") ? "github.enterprise.example:8443" : "github.com";
+      for (const mismatch of ["other.example", host.toUpperCase(), `https://${host}`, `${host}/`, "api.github.com"]) {
+        const output = fakeIo();
+        expect(await runCli(bindHostArguments(mismatch), { repositories: api, io: output.io })).toBe(2);
+        expect(JSON.parse(output.stderr[0]!).error.code).toBe("CONFIG_INVALID");
+        expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
+        expect(database.sqlite.query("SELECT * FROM legacy_repository_host_bindings_v1").all()).toEqual([]);
+      }
+      const staleIdentity = bindHostArguments(host);
+      staleIdentity[7] = "another/repository";
+      const rejected = fakeIo();
+      expect(await runCli(staleIdentity, { repositories: api, io: rejected.io })).toBe(1);
+      expect(JSON.parse(rejected.stderr[0]!).error.message).toContain("identity mismatch");
+      const output = fakeIo();
+      expect(await runCli(bindHostArguments(host), { repositories: api, io: output.io })).toBe(0);
+      expect(JSON.parse(output.stdout[0]!).binding).toEqual({
+        ...hostBinding,
+        toHost: host,
+        schemaVersion: 1,
+        createdAt: expect.any(String),
+      });
+      expect(
+        database.sqlite
+          .query("SELECT github_host, review_config_id, policy_digest, use_webhook FROM repositories")
+          .get(),
+      ).toEqual({ github_host: host, review_config_id: null, policy_digest: null, use_webhook: 1 });
+      expect(calls).toEqual([]);
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("bin bind-host bypasses policy seeding while ordinary repo and review commands still seed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-cli-bind-host-"));
+  const databasePath = join(root, "state.sqlite");
+  const configPath = join(root, "config.json");
+  try {
+    const database = new ParangDatabase(databasePath);
+    try {
+      new Repositories(database).upsertRepository(repository);
+    } finally {
+      database.close();
+    }
+    await Bun.write(
+      configPath,
+      JSON.stringify({
+        providers: { github: { apiUrl: `https://${hostBinding.toHost}` } },
+        repositories: [{ ...repository, id: "configured-only", externalId: "acme/other", name: "other" }],
+      }),
+    );
+    const invoke = async (args: string[]) => {
+      const environment: Record<string, string | undefined> = {
+        ...process.env,
+        PARANG_DATABASE_PATH: databasePath,
+        PARANG_CONFIG_PATH: configPath,
+      };
+      if (args[0] === "repo" && args[1] === "bind-host") delete environment.PARANG_GITHUB_USER_TOKEN;
+      else environment.PARANG_GITHUB_USER_TOKEN = "unused-host-binding-token";
+      const child = Bun.spawn([process.execPath, new URL("../src/cli/bin.ts", import.meta.url).pathname, ...args], {
+        env: environment,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      return { exitCode, stdout, stderr };
+    };
+    for (const args of [
+      ["repo", "list"],
+      ["review", "status"],
+      ["repo", "bind-host-extra"],
+      ["repo", "recovery-list-extra"],
+      ["repo", "attest-publication-extra"],
+    ]) {
+      const result = await invoke(args);
+      expect(result.exitCode).toBe(1);
+      expect(JSON.parse(result.stderr).error.message).toContain("cannot be rebound");
+    }
+    const malformed = await invoke(bindHostArguments().slice(0, -2));
+    expect(malformed.exitCode).toBe(2);
+    expect(JSON.parse(malformed.stderr).error.code).toBe("USAGE");
+    const bound = await invoke(bindHostArguments());
+    expect(bound.exitCode).toBe(0);
+    expect(bound.stderr).toBe("");
+    expect(JSON.parse(bound.stdout).binding).toMatchObject(hostBinding);
+    const unseeded = new ParangDatabase(databasePath);
+    try {
+      expect(
+        unseeded.sqlite.query("SELECT id, github_host, review_config_id, policy_digest FROM repositories").all(),
+      ).toEqual([{ id: repository.id, github_host: hostBinding.toHost, review_config_id: null, policy_digest: null }]);
+    } finally {
+      unseeded.close();
+    }
+    const listed = await invoke(["repo", "list"]);
+    expect(listed.exitCode).toBe(0);
+    expect(listed.stderr).toBe("");
+    expect(JSON.parse(listed.stdout).repositories.map((item: RepositoryConfig) => item.id)).toEqual([
+      "configured-only",
+      "widget",
+    ]);
+    const seeded = new ParangDatabase(databasePath);
+    try {
+      expect(
+        seeded.sqlite.query("SELECT review_config_id, policy_digest FROM repositories WHERE id = 'widget'").get(),
+      ).toEqual({ review_config_id: expect.any(String), policy_digest: expect.any(String) });
+    } finally {
+      seeded.close();
+    }
+    const status = await invoke(["review", "status"]);
+    expect(status.exitCode).toBe(0);
+    expect(status.stderr).toBe("");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const publisherAttestation: LegacyPublicationPublisherAttestationRequestV1 = {
+  intentId: "legacy-intent",
+  actionId: "legacy-action",
+  identityDigest: "a".repeat(64),
+  actionKey: "legacy-action-key",
+  bodyDigest: "b".repeat(64),
+  publicationTarget: "formal_review",
+  publicationProtocol: "github_review_v1",
+  publisherLogin: "publisher[bot]",
+  publisherHost: "github.com",
+  operator: "oncall@example.test",
+  reason: "Verified retained publisher evidence",
+  evidenceReference: "audit://incident-35/exact-intent",
+  requestReceiptId: "legacy-publisher-35",
+};
+
+function attestPublicationArguments(input = publisherAttestation): string[] {
+  return [
+    "repo",
+    "attest-publication",
+    "--intent-id",
+    input.intentId,
+    "--action-id",
+    input.actionId,
+    "--identity-digest",
+    input.identityDigest,
+    "--action-key",
+    input.actionKey,
+    "--body-digest",
+    input.bodyDigest,
+    "--target",
+    input.publicationTarget,
+    "--protocol",
+    input.publicationProtocol,
+    "--publisher-login",
+    input.publisherLogin,
+    "--publisher-host",
+    input.publisherHost,
+    "--operator",
+    input.operator,
+    "--reason",
+    input.reason,
+    "--evidence-reference",
+    input.evidenceReference,
+    "--receipt-id",
+    input.requestReceiptId,
+  ];
+}
+
+test("CLI recovery inspection and attestation validate exact arguments and emit storage receipts", async () => {
+  const requests: LegacyPublicationPublisherAttestationRequestV1[] = [];
+  let inspections = 0;
+  const receipt = {
+    ...publisherAttestation,
+    repositoryId: repository.id,
+    marker: "exact-marker",
+    createdAt: "2026-10-27",
+  };
+  const api = {
+    listLegacyPublicationPublisherAttestationCandidatesV1() {
+      inspections++;
+      return [];
+    },
+    attestLegacyPublicationPublisherV1(input: LegacyPublicationPublisherAttestationRequestV1) {
+      requests.push(input);
+      return receipt;
+    },
+  };
+  const output = fakeIo();
+  expect(await runCli(["repo", "recovery-list"], { repositories: api, io: output.io })).toBe(0);
+  expect(await runCli(attestPublicationArguments(), { repositories: api, io: output.io })).toBe(0);
+  expect(output.stdout.map((line) => JSON.parse(line))).toEqual([{ candidates: [] }, { attestation: receipt }]);
+  expect(output.stderr).toEqual([]);
+  expect(requests).toEqual([publisherAttestation]);
+  const valid = attestPublicationArguments();
+  const malformed = [
+    [...valid, "--unknown", "value"],
+    [...valid, "--intent-id", "duplicate"],
+    [...valid, "--reason"],
+    [...valid, "positional", "value"],
+  ];
+  for (let index = 2; index < valid.length; index += 2) {
+    malformed.push([...valid.slice(0, index), ...valid.slice(index + 2)]);
+    for (const value of ["", " ", " trailing ", "bad\nvalue", "--another-flag", "é".repeat(1_001)]) {
+      const invalid = [...valid];
+      invalid[index + 1] = value;
+      malformed.push(invalid);
+    }
+  }
+  for (const change of [
+    { identityDigest: "A".repeat(64) },
+    { identityDigest: "a".repeat(63) },
+    { bodyDigest: "z".repeat(64) },
+    { publisherLogin: "Publisher" },
+    { publisherLogin: "-invalid" },
+    { requestReceiptId: "unsafe receipt" },
+  ])
+    malformed.push(attestPublicationArguments({ ...publisherAttestation, ...change }));
+  for (const [flag, value] of [
+    ["--target", "review"],
+    ["--protocol", "github_review_v2"],
+  ]) {
+    const invalid = [...valid];
+    invalid[invalid.indexOf(flag!) + 1] = value!;
+    malformed.push(invalid);
+  }
+  for (const args of [...malformed, ["repo", "recovery-list", "extra"], ["repo", "recovery-list", "--limit", "1"]]) {
+    const rejected = fakeIo();
+    expect(await runCli(args, { repositories: api, io: rejected.io })).toBe(2);
+    expect(rejected.stdout).toEqual([]);
+    expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
+  }
+  expect(inspections).toBe(1);
+  expect(requests).toEqual([publisherAttestation]);
+});
+
+test("storage-only publisher adapter requires the exact configured canonical host", async () => {
+  for (const apiUrl of [undefined, "https://api.github.com", "https://github.enterprise.example:8443"]) {
+    const requests: LegacyPublicationPublisherAttestationRequestV1[] = [];
+    const host = apiUrl?.includes("enterprise") ? "github.enterprise.example:8443" : "github.com";
+    const api = createRepositoryHostBindingCliApi(
+      {
+        providers: apiUrl === undefined ? {} : { github: { apiUrl } },
+        repositories: [],
+      },
+      {
+        attestLegacyPublicationPublisherV1(input: LegacyPublicationPublisherAttestationRequestV1) {
+          requests.push(input);
+          return { ...input, repositoryId: repository.id, marker: "exact-marker", createdAt: "2026-10-27" };
+        },
+      } as unknown as Repositories,
+    );
+    for (const publisherHost of [
+      "other.example",
+      host.toUpperCase(),
+      `https://${host}`,
+      `${host}/`,
+      "api.github.com",
+    ]) {
+      const output = fakeIo();
+      expect(
+        await runCli(attestPublicationArguments({ ...publisherAttestation, publisherHost }), {
+          repositories: api,
+          io: output.io,
+        }),
+      ).toBe(2);
+      expect(JSON.parse(output.stderr[0]!).error.code).toBe("CONFIG_INVALID");
+    }
+    expect(requests).toEqual([]);
+    const output = fakeIo();
+    expect(
+      await runCli(attestPublicationArguments({ ...publisherAttestation, publisherHost: host }), {
+        repositories: api,
+        io: output.io,
+      }),
+    ).toBe(0);
+    expect(requests).toEqual([{ ...publisherAttestation, publisherHost: host }]);
+  }
+});
+
+test("bin recovery commands are tokenless, pre-seed and preserve fenced publication state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-cli-recovery-"));
+  const databasePath = join(root, "state.sqlite");
+  const configPath = join(root, "config.json");
+  try {
+    const database = new ParangDatabase(databasePath);
+    let input: LegacyPublicationPublisherAttestationRequestV1;
+    let before: unknown[][];
+    const tables = ["repositories", "review_publication_intents", "action_reservations", "review_jobs"];
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({
+        ...repository,
+        githubHost: "github.com",
+        reviewConfigId: "legacy-review-config",
+      });
+      const observation = createDescriptionObservationV1({ title: "Legacy publisher", body: "bounded description" });
+      const snapshot = {
+        repositoryId: repository.id,
+        pullRequestNumber: 83,
+        headSha: "1".repeat(40),
+        baseSha: "2".repeat(40),
+        observedDescriptionDigest: observation.observedDescriptionDigest,
+        projectionDigest: observation.projection.projectionDigest,
+      };
+      repositories.insertOrGetReviewDescriptionSnapshot({ ...snapshot, projection: observation.projection });
+      const identity = {
+        ...snapshot,
+        channel: "ci_failure" as const,
+        verdict: "APPROVED" as const,
+        evidenceEpoch: "3".repeat(64),
+        reviewConfigId: "legacy-review-config",
+        policyDigest: "4".repeat(64),
+        descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+      };
+      const body = `Private legacy review\n${publicationMarkerV2(identity)}`;
+      const intent = repositories.materializePublicationIntentV2({ ...identity, body });
+      database.sqlite.query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ?").run(intent.intentId);
+      database.sqlite.query("UPDATE action_reservations SET state = 'RESERVED' WHERE id = ?").run(intent.actionId);
+      database.sqlite
+        .query(`UPDATE action_reservations SET state = 'POST_FENCED', publication_target = 'formal_review',
+        publication_protocol = 'github_review_v1', post_fenced_at = '2026-10-26' WHERE id = ?`)
+        .run(intent.actionId);
+      input = {
+        ...publisherAttestation,
+        ...intent,
+        actionKey: publicationActionKeyV2(identity),
+        bodyDigest: publicationBodyDigestV2(body),
+      };
+      before = tables.map((table) => database.sqlite.query(`SELECT * FROM ${table}`).all());
+    } finally {
+      database.close();
+    }
+    await Bun.write(
+      configPath,
+      JSON.stringify({ providers: { github: {} }, repositories: [{ ...repository, id: "configured-only" }] }),
+    );
+    const invoke = async (args: string[]) => {
+      const environment: Record<string, string | undefined> = {
+        ...process.env,
+        PARANG_DATABASE_PATH: databasePath,
+        PARANG_CONFIG_PATH: configPath,
+      };
+      delete environment.PARANG_GITHUB_USER_TOKEN;
+      const child = Bun.spawn([process.execPath, new URL("../src/cli/bin.ts", import.meta.url).pathname, ...args], {
+        env: environment,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      return { exitCode, stdout, stderr };
+    };
+    const listed = await invoke(["repo", "recovery-list"]);
+    expect(listed.exitCode).toBe(0);
+    expect(listed.stderr).toBe("");
+    expect(JSON.parse(listed.stdout).candidates).toEqual([
+      expect.objectContaining({
+        intentId: input.intentId,
+        actionId: input.actionId,
+        publisherLogin: null,
+        publisherHost: null,
+        actionState: "POST_FENCED",
+        publisherAttestationReceiptId: null,
+      }),
+    ]);
+    expect(listed.stdout).not.toContain("Private legacy review");
+    const attested = await invoke(attestPublicationArguments(input));
+    expect(attested.exitCode).toBe(0);
+    expect(attested.stderr).toBe("");
+    expect(JSON.parse(attested.stdout).attestation).toMatchObject(input);
+    const repeated = await invoke(attestPublicationArguments(input));
+    expect(repeated).toEqual(attested);
+    const inspected = await invoke(["repo", "recovery-list"]);
+    expect(JSON.parse(inspected.stdout).candidates[0].publisherAttestationReceiptId).toBe(input.requestReceiptId);
+    const unchanged = new ParangDatabase(databasePath);
+    try {
+      expect(tables.map((table) => unchanged.sqlite.query(`SELECT * FROM ${table}`).all())).toEqual(before);
+      expect(unchanged.sqlite.query("SELECT * FROM legacy_publication_publishers_v1").all()).toHaveLength(1);
+    } finally {
+      unchanged.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 function productionCliRequestFixture(checks: readonly PullRequestCheck[], requirePassedCi = false) {
   const database = new ParangDatabase(":memory:");
