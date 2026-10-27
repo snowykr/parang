@@ -32,6 +32,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
     "review_tree_publication_intents_v2",
     "review_independent_publication_provenance_v1",
     "review_engine_bindings_v1",
+    "review_description_snapshots",
     "review_jobs",
     "review_runs",
     "legacy_publication_publishers_v1",
@@ -157,7 +158,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         policyDigest: "6".repeat(64),
         observedDescriptionDigest: "7".repeat(64),
         projectionDigest: "8".repeat(64),
-        descriptionSnapshotKey: "independent-description",
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"7".repeat(64)}`,
       };
       const independentIdentityDigest = publicationIdentityDigestV2(independentIdentity);
       const independentActionKey = publicationActionKeyV2(independentIdentity);
@@ -226,7 +227,7 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
             body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state,
             created_at, updated_at)
           VALUES ('independent-intent', 2, ?, 'review', ?, 7, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, ?, ?,
-            'LegacyOwner', 'github.com', ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
+            NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
         .run(
           independentIdentityDigest,
           repositoryId,
@@ -274,6 +275,99 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
           independentSynthesisDigest,
           timestamp,
         );
+      const nativeIdentity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "f".repeat(64),
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"e".repeat(64)}`,
+      };
+      const nativeActionKey = publicationActionKeyV2(nativeIdentity);
+      const nativeMarker = publicationMarkerV2(nativeIdentity);
+      const nativeBody = `legacy released native synthesis\n${nativeMarker}`;
+      const nativeBodyDigest = publicationBodyDigestV2(nativeBody);
+      const nativeSourceSnapshot = "2".repeat(64);
+      const nativeAcceptedSynthesis = "3".repeat(64);
+      const nativeLeaseExpiresAt = new Date(Date.now() + 600_000).toISOString();
+      legacy
+        .query(`UPDATE review_jobs SET lease_expires_at = ?, policy_digest = ?, observed_description_digest = ?,
+          projection_digest = ?, request_authority = 'manual' WHERE id = 'v92-owner'`)
+        .run(
+          nativeLeaseExpiresAt,
+          nativeIdentity.policyDigest,
+          nativeIdentity.observedDescriptionDigest,
+          nativeIdentity.projectionDigest,
+        );
+      legacy
+        .query(`INSERT INTO review_description_snapshots
+          (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest,
+            projection_digest, projection_json, observed_at)
+          VALUES (?, 7, ?, ?, ?, ?, '{}', ?)`)
+        .run(
+          repositoryId,
+          headSha,
+          baseSha,
+          nativeIdentity.observedDescriptionDigest,
+          nativeIdentity.projectionDigest,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO review_publication_intents
+          (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha,
+            verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest,
+            observed_description_digest, projection_digest, description_snapshot_key, publisher_login,
+            publisher_host, action_key, marker, body, body_digest, source_snapshot_digest,
+            accepted_synthesis_digest, state, released_at, created_at, updated_at)
+          VALUES ('native-released-intent', 2, ?, 'review', ?, 7, ?, ?, 'APPROVED', ?, NULL, NULL, ?, ?, ?, ?, ?,
+            NULL, NULL, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?)`)
+        .run(
+          publicationIdentityDigestV2(nativeIdentity),
+          repositoryId,
+          headSha,
+          baseSha,
+          nativeIdentity.evidenceEpoch,
+          reviewConfigId,
+          nativeIdentity.policyDigest,
+          nativeIdentity.observedDescriptionDigest,
+          nativeIdentity.projectionDigest,
+          nativeIdentity.descriptionSnapshotKey,
+          nativeActionKey,
+          nativeMarker,
+          nativeBody,
+          nativeBodyDigest,
+          nativeSourceSnapshot,
+          nativeAcceptedSynthesis,
+          timestamp,
+          timestamp,
+        );
+      legacy
+        .query(`INSERT INTO action_reservations
+          (id, publication_intent_id, identity_digest, repository_id, pull_request_number, head_sha, action_key,
+            state, created_at, updated_at)
+          VALUES ('native-released-action', 'native-released-intent', ?, ?, 7, ?, ?, 'PENDING', ?, ?) `)
+        .run(publicationIdentityDigestV2(nativeIdentity), repositoryId, headSha, nativeActionKey, timestamp, timestamp);
+      legacy
+        .query(`UPDATE action_reservations
+          SET owner_job_id = 'v92-owner', owner_job_epoch = ?, owner_claim_token = 'v92-claim'
+          WHERE id = 'native-released-action'`)
+        .run(nativeIdentity.evidenceEpoch);
+      legacy
+        .query(
+          "UPDATE action_reservations SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = 'native-released-action'",
+        )
+        .run(timestamp, timestamp);
+      legacy
+        .query(
+          "UPDATE review_publication_intents SET state = 'RELEASED', released_at = ?, updated_at = ? WHERE id = 'native-released-intent'",
+        )
+        .run(timestamp, timestamp);
       before = tables.map((table) => legacy.query(`SELECT * FROM ${table} ORDER BY rowid`).all());
       intents = legacy.query<Record<string, unknown>, []>("SELECT * FROM review_publication_intents ORDER BY id").all();
       legacy.exec("COMMIT");
@@ -352,14 +446,14 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
         policyDigest: "6".repeat(64),
         observedDescriptionDigest: "7".repeat(64),
         projectionDigest: "8".repeat(64),
-        descriptionSnapshotKey: "independent-description",
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"7".repeat(64)}`,
       };
       const reusableMarker = publicationMarkerV2(reusableIdentity);
       const reused = repositories.materializePublicationIntentV2({
         ...reusableIdentity,
         body: `new attempt body\n${reusableMarker}`,
         publisherUserId: "12345",
-        publisherLogin: "LegacyOwner",
+        publisherLogin: "FreshOwner",
         publisherHost: "github.com",
         sourceTreeId: "v92-independent-tree",
         sourceSnapshotDigest: "2".repeat(64),
@@ -391,7 +485,120 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
             "SELECT publisher_user_id, publisher_login, publisher_host FROM review_publication_intents WHERE id = 'independent-intent'",
           )
           .get(),
-      ).toEqual({ publisher_user_id: "12345", publisher_login: "LegacyOwner", publisher_host: "github.com" });
+      ).toEqual({ publisher_user_id: "12345", publisher_login: null, publisher_host: null });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT publisher_login, publisher_host, reason, evidence FROM publication_pre_post_publishers_v1 WHERE intent_id = 'independent-intent'",
+          )
+          .get(),
+      ).toEqual({
+        publisher_login: "freshowner",
+        publisher_host: "github.com",
+        reason: "runtime_pre_post_binding",
+        evidence: "authenticated_publisher_exact_unfenced_intent",
+      });
+      const nativeIdentity: PublicationIntentV2Identity = {
+        channel: "review",
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        verdict: "APPROVED",
+        evidenceEpoch: "f".repeat(64),
+        reviewConfigId,
+        policyDigest: "d".repeat(64),
+        observedDescriptionDigest: "e".repeat(64),
+        projectionDigest: "f".repeat(64),
+        descriptionSnapshotKey: `${repositoryId}:7:${headSha}:${baseSha}:${"e".repeat(64)}`,
+      };
+      const nativePublisher = { jobId: "v92-owner", jobClaimToken: "v92-claim" };
+      const nativeActionKey = publicationActionKeyV2(nativeIdentity);
+      const nativeMarker = publicationMarkerV2(nativeIdentity);
+      const nativeBody = `legacy released native synthesis\n${nativeMarker}`;
+      const nativeBodyDigest = publicationBodyDigestV2(nativeBody);
+      expect(repositories.readSealedNativePublicationV2({ ...nativeIdentity, ...nativePublisher })).toMatchObject({
+        verdict: "APPROVED",
+        body: nativeBody,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+      });
+      const nativeAuthority = {
+        ...nativePublisher,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+        bodyDigest: nativeBodyDigest,
+      };
+      const nativeReused = repositories.materializePublicationIntentV2({
+        ...nativeIdentity,
+        body: nativeBody,
+        publisherUserId: "67890",
+        publisherLogin: "LegacyOwner",
+        publisherHost: "github.com",
+        sourceSnapshotDigest: nativeAuthority.sourceSnapshotDigest,
+        acceptedSynthesisDigest: nativeAuthority.acceptedSynthesisDigest,
+        nativeAuthority,
+      });
+      expect(nativeReused).toMatchObject({
+        intentId: "native-released-intent",
+        actionId: "native-released-action",
+      });
+      expect(repositories.readSealedNativePublicationV2({ ...nativeIdentity, ...nativePublisher })).toMatchObject({
+        verdict: "APPROVED",
+        body: nativeBody,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+      });
+      expect(
+        migrated.sqlite
+          .query(`SELECT i.publisher_user_id, i.publisher_login, i.publisher_host, i.state, i.released_at,
+            a.state AS action_state, a.publication_target, a.publication_protocol, a.post_fenced_at, a.released_at AS action_released_at
+            FROM review_publication_intents i JOIN action_reservations a ON a.publication_intent_id = i.id
+            WHERE i.id = 'native-released-intent'`)
+          .get(),
+      ).toEqual({
+        publisher_user_id: "67890",
+        publisher_login: null,
+        publisher_host: null,
+        state: "PENDING",
+        released_at: null,
+        action_state: "PENDING",
+        publication_target: null,
+        publication_protocol: null,
+        post_fenced_at: null,
+        action_released_at: null,
+      });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT publisher_login, publisher_host, reason, evidence FROM publication_pre_post_publishers_v1 WHERE intent_id = 'native-released-intent'",
+          )
+          .get(),
+      ).toEqual({
+        publisher_login: "legacyowner",
+        publisher_host: "github.com",
+        reason: "runtime_pre_post_binding",
+        evidence: "authenticated_publisher_exact_unfenced_intent",
+      });
+      const nativeReservation = repositories.reservePublicationIntentV2(nativeReused.intentId, nativeReused.actionId, {
+        jobId: nativePublisher.jobId,
+        jobEpoch: nativeIdentity.evidenceEpoch,
+        jobClaimToken: nativePublisher.jobClaimToken,
+      });
+      if (!nativeReservation) throw new Error("expected migrated native retry reservation");
+      expect(
+        repositories.fencePublicationV2({
+          intentId: nativeReused.intentId,
+          actionId: nativeReused.actionId,
+          identityDigest: nativeReused.identityDigest,
+          actionKey: nativeActionKey,
+          bodyDigest: nativeBodyDigest,
+          publisherUserId: "67890",
+          publisherHost: "github.com",
+          claimToken: nativeReservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
       expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       migrated.close();

@@ -2375,21 +2375,53 @@ export class Repositories extends RepositoryWork {
         const intentLoginExists = reusable.publisher_login !== null;
         const intentHostExists = reusable.publisher_host !== null;
         if (intentLoginExists !== intentHostExists) throw new PublicationIdentityConflictError();
-        if (reusable.pre_post_host !== null && reusable.pre_post_host !== input.publisherHost)
-          throw new PublicationIdentityConflictError();
-        const hostMatches = intentHostExists
-          ? reusable.publisher_host === input.publisherHost
-          : reusable.pre_post_host === input.publisherHost;
-        if (!hostMatches) throw new PublicationIdentityConflictError();
-        if (reusable.publisher_user_id === null) {
-          const loginMatches = intentLoginExists
-            ? reusable.publisher_login === (input.publisherLogin ?? null)
-            : reusable.pre_post_login === input.publisherLogin?.toLowerCase();
-          if (
-            !loginMatches ||
-            (reusable.pre_post_login !== null && reusable.pre_post_login !== input.publisherLogin?.toLowerCase())
-          )
+        const missingHistoricalPublisher =
+          !intentLoginExists &&
+          !intentHostExists &&
+          reusable.pre_post_login === null &&
+          reusable.pre_post_host === null;
+        if (reusable.publisher_user_id === null && missingHistoricalPublisher) {
+          const canonicalLogin = input.publisherLogin?.toLowerCase();
+          if (!canonicalLogin || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(canonicalLogin))
             throw new PublicationIdentityConflictError();
+          this.database.sqlite
+            .query(`INSERT INTO publication_pre_post_publishers_v1
+            (receipt_id, intent_id, action_id, repository_id, identity_digest, action_key, body_digest,
+              marker, publisher_login, publisher_host, reason, evidence, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'runtime_pre_post_binding',
+              'authenticated_publisher_exact_unfenced_intent', ?)`)
+            .run(
+              randomUUID(),
+              reusable.intent_id,
+              reusable.action_id,
+              input.repositoryId,
+              identityDigest,
+              actionKey,
+              publicationBodyDigestV2(reusable.body),
+              marker,
+              canonicalLogin,
+              input.publisherHost,
+              now(),
+            );
+        } else {
+          if (reusable.pre_post_host !== null && reusable.pre_post_host !== input.publisherHost)
+            throw new PublicationIdentityConflictError();
+          const hostMatches = intentHostExists
+            ? reusable.publisher_host === input.publisherHost
+            : reusable.pre_post_host === input.publisherHost;
+          if (!hostMatches) throw new PublicationIdentityConflictError();
+        }
+        if (reusable.publisher_user_id === null) {
+          if (!missingHistoricalPublisher) {
+            const loginMatches = intentLoginExists
+              ? reusable.publisher_login === (input.publisherLogin ?? null)
+              : reusable.pre_post_login === input.publisherLogin?.toLowerCase();
+            if (
+              !loginMatches ||
+              (reusable.pre_post_login !== null && reusable.pre_post_login !== input.publisherLogin?.toLowerCase())
+            )
+              throw new PublicationIdentityConflictError();
+          }
           const sealed = this.database.sqlite
             .query(
               "UPDATE review_publication_intents SET publisher_user_id = ? WHERE id = ? AND publisher_user_id IS NULL",
@@ -2515,6 +2547,15 @@ export class Repositories extends RepositoryWork {
           row?.owner_job_id === input.nativeAuthority.jobId &&
           row.owner_job_epoch === input.evidenceEpoch &&
           ["PENDING", "DEFERRED", "RELEASED"].includes(row.action_state);
+        const publisherSealStateEligible =
+          ((row?.state === "PENDING" || row?.state === "DEFERRED" || row?.state === "ACTIVE") &&
+            (row?.action_state === "PENDING" || row?.action_state === "DEFERRED" || row?.action_state === "RESERVED") &&
+            row?.released_at === null &&
+            row?.action_released_at === null) ||
+          (row?.state === "RELEASED" &&
+            row?.action_state === "RELEASED" &&
+            row?.released_at !== null &&
+            row?.action_released_at !== null);
         if (
           !row ||
           !publisherIdentityMatches ||
@@ -2537,17 +2578,14 @@ export class Repositories extends RepositoryWork {
           row.body !== input.body ||
           row.body_digest !== bodyDigest ||
           (!stablePublisherId &&
-            (!["PENDING", "DEFERRED", "ACTIVE"].includes(row.state) ||
-              !["PENDING", "DEFERRED", "RESERVED"].includes(row.action_state) ||
+            (!publisherSealStateEligible ||
               row.publication_target !== null ||
               row.publication_protocol !== null ||
               row.post_fenced_at !== null ||
               row.confirmed_at !== null ||
               row.absent_at !== null ||
-              row.released_at !== null ||
               row.action_confirmed_at !== null ||
-              row.action_absent_at !== null ||
-              row.action_released_at !== null)) ||
+              row.action_absent_at !== null)) ||
           (input.nativeAuthority !== undefined &&
             (row.owner_job_id !== input.nativeAuthority.jobId ||
               row.owner_job_epoch !== input.evidenceEpoch ||
@@ -2579,7 +2617,6 @@ export class Repositories extends RepositoryWork {
           this.database.sqlite
             .query(`UPDATE review_publication_intents SET publisher_user_id = ? WHERE id = ?`)
             .run(input.publisherUserId, intentId);
-          return { intentId, actionId: row.action_id, identityDigest, body: input.body };
         }
       }
       if (!existing)

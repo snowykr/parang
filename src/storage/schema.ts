@@ -3039,6 +3039,27 @@ BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt is append-only'); END;
   {
     version: 92,
     sql: `
+DROP TRIGGER publication_pre_post_publishers_v1_exact_unfenced;
+CREATE TRIGGER publication_pre_post_publishers_v1_exact_unfenced BEFORE INSERT ON publication_pre_post_publishers_v1
+WHEN NOT EXISTS (
+  SELECT 1 FROM review_publication_intents i
+  JOIN action_reservations a ON a.publication_intent_id = i.id AND a.identity_digest = i.identity_digest
+    AND a.action_key = i.action_key AND a.repository_id = i.repository_id
+    AND a.pull_request_number = i.pull_request_number AND a.head_sha = i.head_sha
+  JOIN repositories r ON r.id = i.repository_id
+  WHERE i.id = NEW.intent_id AND a.id = NEW.action_id AND i.repository_id = NEW.repository_id
+    AND i.identity_version = 2 AND i.identity_digest = NEW.identity_digest
+    AND i.action_key = NEW.action_key AND i.body_digest = NEW.body_digest AND i.marker = NEW.marker
+    AND i.publisher_login IS NULL AND i.publisher_host IS NULL
+    AND r.provider = 'github' AND r.github_host = NEW.publisher_host
+    AND ((i.state IN ('PENDING','DEFERRED','ACTIVE') AND a.state IN ('PENDING','DEFERRED','RESERVED')
+        AND i.released_at IS NULL AND a.released_at IS NULL)
+      OR (i.state = 'RELEASED' AND a.state = 'RELEASED'
+        AND i.released_at IS NOT NULL AND a.released_at IS NOT NULL))
+    AND a.publication_target IS NULL AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL
+    AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
+)
+BEGIN SELECT RAISE(ABORT, 'pre-POST publisher receipt requires exact unfenced intent'); END;
 ALTER TABLE review_publication_intents ADD COLUMN publisher_user_id TEXT
   CHECK (publisher_user_id IS NULL OR (typeof(publisher_user_id) = 'text'
     AND publisher_user_id GLOB '[1-9]*' AND publisher_user_id NOT GLOB '*[^0-9]*'));
@@ -3061,9 +3082,8 @@ WHEN NEW.publisher_user_id IS NOT OLD.publisher_user_id AND NOT COALESCE((
   AND NEW.id = OLD.id AND NEW.identity_digest = OLD.identity_digest AND NEW.action_key = OLD.action_key
   AND NEW.repository_id = OLD.repository_id AND NEW.body_digest = OLD.body_digest AND NEW.body = OLD.body
   AND NEW.marker = OLD.marker AND NEW.state = OLD.state AND NEW.identity_version = 2
-  AND OLD.state IN ('PENDING','DEFERRED','ACTIVE')
-  AND OLD.confirmed_at IS NULL AND OLD.absent_at IS NULL AND OLD.released_at IS NULL
-  AND NEW.confirmed_at IS NULL AND NEW.absent_at IS NULL AND NEW.released_at IS NULL
+  AND OLD.confirmed_at IS NULL AND OLD.absent_at IS NULL
+  AND NEW.confirmed_at IS NULL AND NEW.absent_at IS NULL
   AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v1 p WHERE p.intent_id = OLD.id
     OR p.action_id IN (SELECT id FROM action_reservations WHERE publication_intent_id = OLD.id))
   AND NOT EXISTS (SELECT 1 FROM legacy_publication_publishers_v2 p WHERE p.intent_id = OLD.id
@@ -3072,9 +3092,13 @@ WHEN NEW.publisher_user_id IS NOT OLD.publisher_user_id AND NOT COALESCE((
     WHERE a.publication_intent_id = OLD.id AND a.identity_digest = OLD.identity_digest
       AND a.action_key = OLD.action_key AND a.repository_id = OLD.repository_id
       AND a.pull_request_number = OLD.pull_request_number AND a.head_sha = OLD.head_sha
-      AND a.state IN ('PENDING','DEFERRED','RESERVED') AND a.publication_target IS NULL
+      AND ((OLD.state IN ('PENDING','DEFERRED','ACTIVE') AND OLD.released_at IS NULL
+          AND NEW.released_at IS NULL AND a.state IN ('PENDING','DEFERRED','RESERVED') AND a.released_at IS NULL)
+        OR (OLD.state = 'RELEASED' AND OLD.released_at IS NOT NULL AND NEW.released_at IS OLD.released_at
+          AND a.state = 'RELEASED' AND a.released_at IS NOT NULL))
+      AND a.publication_target IS NULL
       AND a.publication_protocol IS NULL AND a.post_fenced_at IS NULL
-      AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
+      AND a.confirmed_at IS NULL AND a.absent_at IS NULL
       AND r.provider = 'github' AND (r.github_host = OLD.publisher_host OR (
         OLD.publisher_login IS NULL AND OLD.publisher_host IS NULL AND EXISTS (
           SELECT 1 FROM publication_pre_post_publishers_v1 b WHERE b.intent_id = OLD.id AND b.action_id = a.id

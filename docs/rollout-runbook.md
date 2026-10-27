@@ -418,6 +418,16 @@ and exact host to match; unknown IDs or protocol remain inconclusive. An explici
 `PARANG_GITHUB_USER_LOGIN` pin remains an admission guard: update it after an account
 rename, even though the stable account ID is unchanged.
 
+A migrated, never-fenced intent with no stored publisher ID is not an attestation
+candidate. A same-epoch runtime retry may reuse it only after exact source/identity
+checks and fresh authentication for the repository's configured host. If historical
+login/host provenance is absent, the retry appends a pre-POST binding receipt for the
+current account; it leaves those historical fields and the immutable publication
+payload unchanged. This also applies to an exact released-but-unfenced native retry:
+the stable ID is sealed transactionally with its authorized rearm before any POST.
+Fenced intents are never repaired from current credentials and still require the
+exact-fence operator attestation above.
+
 저장소 호스트 바인딩이 없는 기존 데이터베이스를 업그레이드할 때는 일반
 저장소 관리 명령 전에 명시적으로 `parang repo bind-host`를 실행합니다.
 지정한 `HOST`는 설정된 GitHub API 호스트와 정확히 같아야 합니다. 이 명령은
