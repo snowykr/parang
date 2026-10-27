@@ -62,9 +62,12 @@ test("isolated user-prefix executable supports every command outside the checkou
   let database = new ParangDatabase(join(root, "daemon.sqlite"));
   let repositories = new Repositories(database);
   const gateway = {
-    run: async () => ({
+    run: async (args: readonly string[]) => ({
       exitCode: 0,
-      stdout: JSON.stringify({ full_name: "Acme/Widget", default_branch: "main" }),
+      stdout: JSON.stringify({
+        full_name: args.includes("repos/acme/other") ? "Acme/Other" : "Acme/Widget",
+        default_branch: "main",
+      }),
       stderr: "",
     }),
     getPullRequest: async () => ({
@@ -256,6 +259,12 @@ test("isolated user-prefix executable supports every command outside the checkou
     await json(["repo", "update", "widget", "--enabled", "true"]);
     await json(["repo", "remove", "widget"]);
     expect((await json(["repo", "show", "widget"])).enabled).toBe(false);
+    const generated = await json(["repo", "add", "acme/other"]);
+    const generatedId = "github-5095472c32f2ed39ae001d6394b357bc07cb86ba30ccaf14ab8a03505f31406e";
+    expect(generated.repository.id).toBe(generatedId);
+    expect((await json(["repo", "show", generatedId])).externalId).toBe("Acme/Other");
+    expect((await json(["repo", "update", generatedId, "--enabled", "false"])).repository.enabled).toBe(false);
+    expect(await json(["review", "list", "--repo", generatedId])).toEqual([]);
     const missing = await run(["review", "show", "unknown", "--json"]);
     expect(missing.code).toBe(3);
     expect(JSON.parse(missing.stderr).error.code).toBe("NOT_FOUND");

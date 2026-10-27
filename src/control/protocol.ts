@@ -57,6 +57,13 @@ export interface ControlReviewFilter {
   readonly limit?: number;
   readonly offset?: number;
 }
+export type ControlObservedHead =
+  | {
+      readonly sha: string;
+      readonly observedAt: string;
+      readonly source: "request_observation" | "ci_observation" | "accepted_job";
+    }
+  | { readonly sha: null; readonly observedAt: string; readonly source: "ambiguous" };
 export interface ControlReviewReader {
   repository(
     host: string,
@@ -65,14 +72,7 @@ export interface ControlReviewReader {
   ): { readonly id: string; readonly owner: string; readonly name: string } | null;
   list(filter: ControlReviewFilter): readonly ControlReviewJob[];
   get(jobId: string): ControlReviewJob | undefined;
-  observedHead(
-    repositoryId: string,
-    pullRequestNumber: number,
-  ): {
-    readonly sha: string;
-    readonly observedAt: string;
-    readonly source: string;
-  } | null;
+  observedHead(repositoryId: string, pullRequestNumber: number): ControlObservedHead | null;
 }
 export type RepositoryPolicyPatch = {
   readonly enabled?: boolean;

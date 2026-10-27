@@ -204,20 +204,32 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
         .get(host, owner, name);
     },
     observedHead(repositoryId, pullRequestNumber) {
-      return database.sqlite
-        .query<{ sha: string; observedAt: string; source: string }, [string, number, string, number, string, number]>(`
-        SELECT head_sha AS sha, observed_at AS observedAt, source FROM (
-          SELECT head_sha, observed_at, 'request_observation' AS source, 0 AS rank, rowid AS sequence FROM review_requests
-            WHERE repository_id = ? AND pull_request_number = ?
-          UNION ALL
-          SELECT head_sha, observed_at, 'ci_observation', 1, rowid FROM ci_snapshots
-            WHERE repository_id = ? AND pull_request_number = ?
-          UNION ALL
-          SELECT head_sha, requested_at, 'accepted_job', 2, rowid FROM review_jobs
-            WHERE repository_id = ? AND pull_request_number = ?
-        ) ORDER BY (source = 'accepted_job'), observed_at DESC, rank, sequence DESC, head_sha LIMIT 1
+      const observations = database.sqlite
+        .query<
+          { sha: string; observedAt: string; source: "request_observation" | "ci_observation" | "accepted_job" },
+          [string, number, string, number, string, number]
+        >(`
+        WITH request AS (
+          SELECT head_sha AS sha, observed_at AS observedAt, 'request_observation' AS source FROM review_requests
+          WHERE repository_id = ? AND pull_request_number = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1
+        ), ci AS (
+          SELECT head_sha AS sha, observed_at AS observedAt, 'ci_observation' AS source FROM ci_snapshots
+          WHERE repository_id = ? AND pull_request_number = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1
+        ), accepted AS (
+          SELECT head_sha AS sha, requested_at AS observedAt, 'accepted_job' AS source FROM review_jobs
+          WHERE repository_id = ? AND pull_request_number = ? ORDER BY requested_at DESC, rowid DESC LIMIT 1
+        )
+        SELECT * FROM request UNION ALL SELECT * FROM ci UNION ALL
+        SELECT * FROM accepted WHERE NOT EXISTS (SELECT 1 FROM request) AND NOT EXISTS (SELECT 1 FROM ci)
       `)
-        .get(repositoryId, pullRequestNumber, repositoryId, pullRequestNumber, repositoryId, pullRequestNumber);
+        .all(repositoryId, pullRequestNumber, repositoryId, pullRequestNumber, repositoryId, pullRequestNumber);
+      const first = observations[0];
+      const second = observations[1];
+      if (first === undefined) return null;
+      if (second === undefined || first.observedAt > second.observedAt) return first;
+      if (second.observedAt > first.observedAt) return second;
+      if (first.sha.toLowerCase() === second.sha.toLowerCase()) return first;
+      return { sha: null, observedAt: first.observedAt, source: "ambiguous" };
     },
     list(filter) {
       const limit = filter.limit ?? 200;

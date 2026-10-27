@@ -457,6 +457,116 @@ test("same-millisecond CI heads follow durable append order rather than lexical 
   }
 });
 
+test("cross-source same-millisecond heads are ambiguous regardless of insertion order", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("ambiguous", "Acme", "Widget");
+    repositories.upsertRepository(configured);
+    const timestamp = "2026-10-24T00:00:00.000Z";
+    const requestHead = "a".repeat(40);
+    const ciHead = "f".repeat(40);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Status is read only");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    const insertRequest = (number: number, head: string) =>
+      database.sqlite
+        .query(
+          "INSERT INTO review_requests (repository_id, pull_request_number, head_sha, source, observed_at) VALUES (?, ?, ?, 'poll', ?)",
+        )
+        .run(configured.id, number, head, timestamp);
+    const insertCi = (number: number, head: string) =>
+      database.sqlite
+        .query(
+          "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at) VALUES (?, ?, ?, ?, 'PASSED', ?)",
+        )
+        .run(`${number}-${head}`, configured.id, number, head, timestamp);
+    for (const number of [7, 8]) {
+      const job = enqueue(repositories, configured.id, number, ciHead);
+      database.sqlite.query("UPDATE review_jobs SET ci_snapshot_id = NULL WHERE id = ?").run(job.id);
+      database.sqlite
+        .query("DELETE FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ?")
+        .run(configured.id, number);
+      database.sqlite
+        .query("UPDATE review_jobs SET requested_at = '2099-01-01T00:00:00.000Z' WHERE id = ?")
+        .run(job.id);
+      if (number === 7) {
+        insertRequest(number, requestHead);
+        insertCi(number, ciHead);
+      } else {
+        insertCi(number, ciHead);
+        insertRequest(number, requestHead);
+      }
+      const before = database.sqlite.query("SELECT total_changes() AS count").get();
+      expect(reader.observedHead(configured.id, number)).toEqual({
+        sha: null,
+        observedAt: timestamp,
+        source: "ambiguous",
+      });
+      expect(
+        await service.execute("review.status", { url: `https://github.com/acme/widget/pull/${number}`, limit: 1 }),
+      ).toMatchObject({
+        disposition: "ambiguous_head",
+        observedHead: { sha: null, observedAt: timestamp, source: "ambiguous" },
+        currentJob: null,
+        latestJob: { id: job.id },
+        history: { jobs: [{ id: job.id }], hasMore: false },
+      });
+      expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+    }
+
+    const equalJob = enqueue(repositories, configured.id, 9, ciHead);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = 9")
+      .run(timestamp, configured.id);
+    insertRequest(9, ciHead.toUpperCase());
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/9" })).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: ciHead.toUpperCase(), source: "request_observation" },
+      currentJob: { id: equalJob.id },
+    });
+
+    insertRequest(11, requestHead);
+    insertCi(11, ciHead);
+    insertCi(11, requestHead);
+    expect(reader.observedHead(configured.id, 11)).toEqual({
+      sha: requestHead,
+      observedAt: timestamp,
+      source: "request_observation",
+    });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/11" })).toMatchObject({
+      disposition: "registered_no_review",
+      currentJob: null,
+    });
+
+    const previous = enqueue(repositories, configured.id, 10, requestHead);
+    database.sqlite.query("UPDATE review_jobs SET state = 'COMPLETED' WHERE id = ?").run(previous.id);
+    const fallback = enqueue(repositories, configured.id, 10, ciHead);
+    database.sqlite
+      .query("UPDATE review_jobs SET requested_at = ? WHERE repository_id = ? AND pull_request_number = 10")
+      .run(timestamp, configured.id);
+    database.sqlite
+      .query("UPDATE review_jobs SET ci_snapshot_id = NULL WHERE repository_id = ? AND pull_request_number = 10")
+      .run(configured.id);
+    database.sqlite
+      .query("DELETE FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 10")
+      .run(configured.id);
+    expect(reader.observedHead(configured.id, 10)).toMatchObject({ sha: ciHead, source: "accepted_job" });
+    expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/10" })).toMatchObject({
+      disposition: "queued",
+      currentJob: { id: fallback.id },
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("control review history preserves unknown hosts without matching them to public or Enterprise URLs", async () => {
   const database = new ParangDatabase(":memory:");
   try {

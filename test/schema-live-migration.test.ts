@@ -1007,7 +1007,10 @@ test("v92 preserves every v91 publisher shape and fence without backfilling acco
       ]) {
         const response = await invoke(["repo", "recovery-list", ...args]);
         expect(response.code).toBe(2);
-        expect(JSON.parse(response.stderr[0]!).error.code).toBe("USAGE");
+        expect(response.stderr[0]).toStartWith("USAGE: ");
+        const jsonResponse = await invoke(["repo", "recovery-list", ...args, "--json"]);
+        expect(jsonResponse.code).toBe(2);
+        expect(JSON.parse(jsonResponse.stderr[0]!).error.code).toBe("USAGE");
       }
       expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {

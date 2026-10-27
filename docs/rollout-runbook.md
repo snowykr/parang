@@ -375,13 +375,13 @@ TLS.
 ## Ingress
 
 Use the configured public HTTPS address for GitHub:
-`parang repo add` requires an explicit repository ID via `--id`; the CLI does
-not generate a default ID. IDs containing `/` are percent-encoded in dashboard
-API paths.
+`parang repo add` accepts an optional `--id`. Without it, the daemon derives a
+deterministic `github-` ID from the lowercased canonical repository slug. IDs
+containing `/` are percent-encoded in dashboard API paths.
 
-`parang repo add` 명령은 `--id`로 저장소 ID를 명시해야 하며, CLI는 기본 ID를
-자동으로 생성하지 않습니다. `/`가 포함된 ID는 대시보드 API 경로에서
-퍼센트 인코딩됩니다.
+`parang repo add`의 `--id`는 선택 사항입니다. 지정하지 않으면 데몬이 소문자로
+정규화한 저장소 slug에서 결정적인 `github-` ID를 생성합니다. `/`가 포함된 ID는
+대시보드 API 경로에서 퍼센트 인코딩됩니다.
 
 For upgrades with durable repositories that have no GitHub host binding, use
 the explicit pre-seed command before ordinary repository administration:
@@ -467,7 +467,7 @@ v1 증거를 참조하며 과거 행을 변경하거나 ID를 역으로 채우�
 ```sh
 export PARANG_CONTROL_URL=https://localhost:8787
 # Set PARANG_CONTROL_TOKEN to the daemon's dedicated random control token.
-parang repo add example-owner/example-repository --json
+parang repo add example-owner/example-repository --id example-owner/example-repository --json
 parang repo update example-owner/example-repository --use-webhook true --json
 ```
 
@@ -512,11 +512,21 @@ Use a trusted HTTPS reverse proxy or configure both `PARANG_TLS_CERT_FILE` and
 `PARANG_TLS_KEY_FILE` on the existing daemon listener before startup. Private CAs
 use `PARANG_CONTROL_CA_FILE` on clients; certificate and hostname checks cannot be
 disabled. Protect the server key, and retain verified TLS inside SSH tunnels.
-CLI clients need no SQLite or GitHub credentials and never initialize repository
-state. Direct TLS transport ignores inherited proxy variables. `parang --help` and nested
+Ordinary remote CLI clients need no SQLite or GitHub credentials and never seed
+repository state. The explicit offline `repo bind-host`, `repo recovery-list`, and
+`repo attest-publication` recovery commands open the configured local SQLite database
+without seeding repository policy. They require `PARANG_DATABASE_PATH` and load
+`PARANG_CONFIG_PATH` (default `/etc/parang/config.toml`); opening the database may
+create or migrate its schema, while binding and attestation write audited evidence.
+Direct TLS transport ignores inherited proxy variables. `parang --help` and nested
 help work without production environment variables. Use `--json` for agents and
 read domain outcomes as well as exit codes. There are no automatic mutation
 retries, transport request-id deduplication, or wait/watch commands.
+
+If the latest request and CI observations share a timestamp but disagree on
+the head, `review status` reports `ambiguous_head` with null `observedHead.sha`
+and `currentJob` rather than guessing their order. Historic jobs without a bound
+GitHub host have a null `pullRequestUrl` until the host is explicitly bound.
 
 For a user-local executable, run `bun run install:local --prefix "$HOME/.local"`
 from a dependency-installed checkout, then put `$HOME/.local/bin` and Bun on PATH.

@@ -174,7 +174,8 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "Show the last locally observed PR head, disposition and review history without requesting a review.",
     details: [
       "Read-only daemon data: never fetches GitHub, registers repositories or admits reviews. Remote access and current remote head are not checked.",
-      "Distinguishes never_seen, registered_no_review, stale_head, active, queued, completed, failed and stopped.",
+      "Distinguishes never_seen, registered_no_review, stale_head, ambiguous_head, active, queued, completed, failed and stopped.",
+      "Equal-time conflicting request and CI observations have an ambiguous head and no current job; remote head is not inferred.",
       "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
       "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
     ],
@@ -339,7 +340,8 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "Add a repository from its owner/name slug.",
     details: [
       "Example: parang repo add acme/widget --json",
-      "Default id is the supplied owner/name. The default branch is discovered from GitHub; an explicit branch must match.",
+      "Default id is github- followed by the SHA-256 hex digest of the canonical GitHub owner/name in lowercase.",
+      "The default branch is discovered from GitHub; an explicit branch must match.",
       "Creates an enabled repository with passed CI required, REST checks, no webhook, and self-review comments allowed.",
       "Returns {repository, outcome}. Existing ids or repository identities conflict; they are never overwritten.",
     ],
@@ -558,7 +560,17 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
     if (command === undefined) throw new CliUsageError("Unknown command; run parang --help for usage");
     const parsed = parseValues(command, invocation.rawPositionals, invocation.rawOptions);
     if (command.kind === "local") {
-      const result = await command.run(parsed, dependencies);
+      let result: unknown;
+      try {
+        result = await command.run(parsed, dependencies);
+      } catch (error) {
+        if (error instanceof CliUsageError) throw error;
+        const message = localErrorMessage(error);
+        if (error instanceof ControlError)
+          return writeFailure(io, error.code, message, exitCodes[error.code], jsonOutput);
+        if (error instanceof ConfigError) return writeFailure(io, "USAGE", message, 2, jsonOutput);
+        return writeFailure(io, "FAILED", message, 1, jsonOutput);
+      }
       if (command.writesOutput) writeSuccess(io, result, jsonOutput);
       return 0;
     }
@@ -575,6 +587,44 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
     if (error instanceof ConfigError) return writeFailure(io, "USAGE", error.message, 2, jsonOutput);
     return writeFailure(io, "FAILED", "Command failed", 1, jsonOutput);
   }
+}
+
+function localErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (typeof message !== "string" || !message.trim()) return "Command failed";
+  let text = message;
+  // Include all substantial environment values, including unusually named secrets.
+  const secrets = Object.entries(process.env)
+    .filter(([key, value]) => value && (value.length >= 4 || /token|secret|password|key|credential/i.test(key)))
+    .map(([key, value]) => ({ key, value: value! }))
+    .sort((a, b) => b.value.length - a.value.length);
+  for (const { key, value: secret } of secrets) {
+    if (secret.length >= 8 || /token|secret|password|key|credential/i.test(key)) {
+      text = text.split(secret).join("***");
+    } else {
+      const escapedPattern = secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      text = text.replace(new RegExp(`(^|[^A-Za-z0-9_])${escapedPattern}(?=$|[^A-Za-z0-9_])`, "g"), "$1***");
+    }
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    if (escaped !== secret) text = text.split(escaped).join("***");
+  }
+  text = text
+    .replace(/\b(?:github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]+|sk-[A-Za-z0-9_-]{16,})\b/g, "***")
+    .replace(/\b(Bearer|Basic)\s+(?:"(?:\\[\s\S]|[^"\\]|\\$)*"?|'(?:\\[\s\S]|[^'\\]|\\$)*'?|[^\s"'<>]+)/gi, "$1 ***")
+    .replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1***@")
+    .replace(
+      /(["']?[A-Za-z0-9_.-]*(?:token|secret|password|api[_-]?key|authorization|credential)[A-Za-z0-9_.-]*["']?\s*[=:]\s*)(?:"(?:\\[\s\S]|[^"\\]|\\$)*"?|'(?:\\[\s\S]|[^'\\]|\\$)*'?|[^\s,;<>]+)/gi,
+      "$1***",
+    )
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*/g, "***");
+  // Error.message is the only accepted Error field; never print stack or cause lines.
+  return (
+    text
+      .split(/[\r\n]/, 1)[0]!
+      .replace(/[\u0000-\u001f\u007f]/g, " ")
+      .trim()
+      .slice(0, 2048) || "Command failed"
+  );
 }
 
 function parseInvocation(argv: readonly string[]) {

@@ -179,28 +179,32 @@ async function executeOperation(
       const observedHead = reviews.observedHead(repository.id, target.pullRequestNumber);
       const latestJob = reviews.list({ ...filter, limit: 1 })[0] ?? null;
       const currentJob =
-        observedHead === null ? null : (reviews.list({ ...filter, headSha: observedHead.sha, limit: 1 })[0] ?? null);
+        observedHead?.sha == null
+          ? null
+          : (reviews.list({ ...filter, headSha: observedHead.sha, limit: 1 })[0] ?? null);
       const jobs = reviews.list({ ...filter, limit, offset });
       const hasMore =
         offset <= Number.MAX_SAFE_INTEGER - jobs.length &&
         jobs.length === limit &&
         reviews.list({ ...filter, limit: 1, offset: offset + jobs.length }).length > 0;
       const disposition =
-        currentJob === null
-          ? latestJob === null
-            ? observedHead === null
-              ? "never_seen"
-              : "registered_no_review"
-            : "stale_head"
-          : (
-              {
-                RUNNING: "active",
-                QUEUED: "queued",
-                COMPLETED: "completed",
-                FAILED: "failed",
-                CANCELLED: "stopped",
-              } as const
-            )[currentJob.state];
+        observedHead?.source === "ambiguous"
+          ? "ambiguous_head"
+          : currentJob === null
+            ? latestJob === null
+              ? observedHead === null
+                ? "never_seen"
+                : "registered_no_review"
+              : "stale_head"
+            : (
+                {
+                  RUNNING: "active",
+                  QUEUED: "queued",
+                  COMPLETED: "completed",
+                  FAILED: "failed",
+                  CANCELLED: "stopped",
+                } as const
+              )[currentJob.state];
       return {
         ...canonical,
         disposition,

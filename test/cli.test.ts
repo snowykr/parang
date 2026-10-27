@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -586,6 +587,7 @@ test("production CLI binds only the exact configured canonical host without GitH
       const rejected = fakeIo();
       expect(await runCli([...staleIdentity, "--json"], { repositories: api, io: rejected.io })).toBe(1);
       expect(jsonError(rejected).error.code).toBe("FAILED");
+      expect(jsonError(rejected).error.message).toBe("Legacy host binding repository identity mismatch");
       expect(database.sqlite.query("SELECT github_host FROM repositories").get()).toEqual({ github_host: null });
       const output = fakeIo();
       expect(await runCli(bindHostArguments(host), { repositories: api, io: output.io })).toBe(0);
@@ -738,6 +740,78 @@ function attestPublicationArguments(input = publisherAttestation): string[] {
     ...(input.prePostReceiptId == null ? [] : ["--pre-post-receipt-id", input.prePostReceiptId]),
   ];
 }
+
+test("local startup diagnostics redact credentials in text and JSON without exposing causes", async () => {
+  const previous = process.env.PARANG_TEST_SECRET;
+  process.env.PARANG_TEST_SECRET = "environment-only-secret";
+  try {
+    for (const json of [false, true]) {
+      const output = fakeIo();
+      const error = new Error(
+        'listen EADDRINUSE 127.0.0.1:8787 Bearer opaque-bearer Basic "opaque basic" client_api_key="escaped \\"secret\\" value" access_token=assigned-secret environment-only-secret',
+        { cause: new Error("hidden cause") },
+      );
+      expect(
+        await runCli(["daemon", ...(json ? ["--json"] : [])], {
+          io: output.io,
+          startDaemon: async () => {
+            throw error;
+          },
+        }),
+      ).toBe(1);
+      const message = json ? jsonError(output).error.message : output.stderr[0]!;
+      expect(message).toContain("listen EADDRINUSE 127.0.0.1:8787");
+      for (const secret of [
+        "opaque-bearer",
+        "opaque basic",
+        "escaped",
+        "assigned-secret",
+        "environment-only-secret",
+        "hidden cause",
+      ])
+        expect(message).not.toContain(secret);
+      expect(output.stdout).toEqual([]);
+    }
+    for (const thrown of ["worker unavailable password='truncated secret value", { message: "object-secret" }]) {
+      const output = fakeIo();
+      expect(
+        await runCli(["review-worker", "--json"], {
+          io: output.io,
+          startReviewWorker: async () => {
+            throw thrown;
+          },
+        }),
+      ).toBe(1);
+      const message = jsonError(output).error.message;
+      expect(message).not.toContain("secret value");
+      expect(message).not.toContain("object-secret");
+      expect(message).toContain(typeof thrown === "string" ? "worker unavailable" : "Command failed");
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PARANG_TEST_SECRET;
+    else process.env.PARANG_TEST_SECRET = previous;
+  }
+});
+
+test("offline recovery surfaces real storage refusals", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const api = createRepositoryHostBindingCliApi({ providers: {}, repositories: [] }, repositories);
+    for (const [args, expected] of [
+      [bindHostArguments("github.com"), "Legacy host binding repository does not exist"],
+      [attestPublicationArguments(), "Publisher ID attestation requires an exact unresolved fenced publication"],
+    ] as const) {
+      for (const json of [false, true]) {
+        const output = fakeIo();
+        expect(await runCli([...args, ...(json ? ["--json"] : [])], { repositories: api, io: output.io })).toBe(1);
+        expect(json ? jsonError(output).error.message : output.stderr[0]).toContain(expected);
+      }
+    }
+  } finally {
+    database.close();
+  }
+});
 
 test("CLI recovery inspection and attestation validate exact arguments and emit storage receipts", async () => {
   const requests: LegacyPublicationPublisherAttestationRequestV2[] = [];
@@ -1262,6 +1336,43 @@ test("legacy add rejects a concurrently created repository while preserving disa
     otherDatabase.close();
     database.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("repo add help and onboarding agree on the generated canonical slug id", async () => {
+  const help = fakeIo();
+  expect(await runCli(["repo", "add", "--help"], { io: help.io })).toBe(0);
+  expect(help.stdout[0]).toContain(
+    "github- followed by the SHA-256 hex digest of the canonical GitHub owner/name in lowercase",
+  );
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const gateway = {
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ full_name: "Acme/Widget", default_branch: "main" }),
+        stderr: "",
+      }),
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {}, repositories: [] },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const control = createControlService({} as DashboardControl, api, {} as ControlReviewReader);
+    const output = fakeIo();
+    const id = `github-${createHash("sha256").update("acme/widget").digest("hex")}`;
+    expect(await runCli(["repo", "add", "acme/widget", "--json"], { control, io: output.io })).toBe(0);
+    expect(JSON.parse(output.stdout[0]!).data).toMatchObject({
+      outcome: "added",
+      repository: { id, externalId: "Acme/Widget" },
+    });
+    expect(repositories.getEnabledRepository(id)).toMatchObject({ id, externalId: "Acme/Widget" });
+  } finally {
+    database.close();
   }
 });
 
