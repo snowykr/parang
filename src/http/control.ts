@@ -102,7 +102,11 @@ async function readBoundedBody(request: Request, maximum: number): Promise<Uint8
 
 function diagnose(options: ControlHandlerOptions, error: unknown): void {
   try {
-    options.diagnose?.("control-service", error);
+    const safeError = new Error(
+      error instanceof Error ? error.message.split(options.token).join("[redacted]") : "Unexpected control failure",
+    );
+    if (error instanceof Error) safeError.name = error.name.split(options.token).join("[redacted]");
+    options.diagnose?.("control-service", safeError);
   } catch {
     // Diagnostics must not alter the control response.
   }

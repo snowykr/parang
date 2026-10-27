@@ -266,7 +266,7 @@ test("seeding preserves durable repository mutations and rejects provider host r
       commentOnSelfReview: false,
       ciSource: "graphql_status_check_rollup" as const,
     };
-    repositories.upsertRepository({ ...mutated, reviewConfigId: "stale" });
+    repositories.upsertRepository({ ...mutated, githubHost: "github.com", reviewConfigId: "stale" });
 
     seedRepositoryPolicies(config, repositories);
     const first = repositories.listRepositories()[0]!;
@@ -316,7 +316,11 @@ test("seeding does not overwrite durable enabled state when the TOML bootstrap d
   try {
     const repositories = new Repositories(database);
     const initiallyEnabled: ParangConfig = { providers: {}, repositories: [baseRepository] };
-    repositories.upsertRepository({ ...baseRepository, reviewConfigId: policyReviewConfigId(baseRepository) });
+    repositories.upsertRepository({
+      ...baseRepository,
+      githubHost: "github.com",
+      reviewConfigId: policyReviewConfigId(baseRepository),
+    });
 
     seedRepositoryPolicies(
       { ...initiallyEnabled, repositories: [{ ...baseRepository, enabled: false }] },
@@ -345,6 +349,7 @@ test("seeding revokes stale work without replaying sealed authority and permits 
     };
     repositories.upsertRepository({
       ...durableRepository,
+      githubHost: "github.com",
       reviewConfigId: "stale-cli-generation",
     });
     const headSha = "a".repeat(40);

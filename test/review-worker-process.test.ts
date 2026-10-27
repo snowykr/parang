@@ -62,7 +62,7 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
     };
     const reviewConfigId = policyReviewConfigId(repository, { github: { apiUrl: "https://api.github.com" } });
     const policyDigest = gjcReviewPolicyDigest();
-    repositories.upsertRepository({ ...repository, reviewConfigId, policyDigest });
+    repositories.upsertRepository({ ...repository, githubHost: "github.com", reviewConfigId, policyDigest });
     const description = createDescriptionObservationV1({ title: "Process fixture", body: "Exact claim isolation" });
     const enqueue = (number: number) => {
       const reviewConfigId = repositories.getEnabledRepository("process-repo")?.reviewConfigId;

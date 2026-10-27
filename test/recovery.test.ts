@@ -493,8 +493,8 @@ test("documented daemon environment includes the repository lifecycle webhook UR
     "PARANG_DASHBOARD_PASSWORD",
     "PARANG_DASHBOARD_TRUST_TAILNET",
     "PARANG_CONTROL_TOKEN",
-    "PARANG_CONTROL_URL",
   ]);
+  expect(environment).not.toContain("PARANG_CONTROL_URL");
 });
 
 test("systemd separates control from review-worker startup", async () => {

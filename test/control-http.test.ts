@@ -3,6 +3,7 @@ import { ControlError, type ControlOperation, type ControlService, controlPath }
 import { createControlService } from "../src/control/service.js";
 import { createControlHandler } from "../src/http/control.js";
 import { startWebhookServer } from "../src/http/server.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 
 const token = "0123456789abcdef0123456789abcdef";
 const endpoint = `http://localhost${controlPath}`;
@@ -164,7 +165,7 @@ test("control API maps service errors and hides unexpected failures", async () =
 });
 
 test("control service failures are diagnosed once without exposing details or misclassifying domain errors", async () => {
-  const failure = new Error("internal-secret-detail");
+  const failure = new Error(`internal-secret-detail ${token}`);
   const controls = {
     status: () => {
       throw failure;
@@ -183,11 +184,14 @@ test("control service failures are diagnosed once without exposing details or mi
   };
   const reviews = { list: () => [], get: () => undefined };
   const diagnostic: { component: string; error: unknown }[] = [];
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
   const handler = createControlHandler({
     token,
     service: createControlService(controls, lifecycle, reviews),
     diagnose: (component, error) => {
       diagnostic.push({ component, error });
+      logger.error("control failure", { component, error });
       throw new Error("diagnostic sink failed");
     },
   });
@@ -197,8 +201,13 @@ test("control service failures are diagnosed once without exposing details or mi
   const body = await response.text();
   expect(body).not.toContain("internal-secret-detail");
   expect(JSON.parse(body)).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
-  expect(diagnostic).toEqual([{ component: "control-service", error: failure }]);
-  expect(diagnostic[0]?.error).toBe(failure);
+  expect(diagnostic).toHaveLength(1);
+  expect(diagnostic[0]?.component).toBe("control-service");
+  expect(diagnostic[0]?.error).toBeInstanceOf(Error);
+  expect((diagnostic[0]?.error as Error).message).toBe("internal-secret-detail [redacted]");
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toContain(token);
+  expect(logs[0]).toContain("internal-secret-detail [redacted]");
 
   const invalid = await handler(request(envelope("status", { unexpected: true })));
   expect(invalid.status).toBe(400);
