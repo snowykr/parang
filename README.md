@@ -9,7 +9,7 @@ A self-hosted review service that watches GitHub pull requests, runs GJC, and tr
 **English** · [Korean](README.ko.md)
 
 [![CI](https://github.com/snowykr/parang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snowykr/parang/actions/workflows/ci.yml)
-[![Bun](https://img.shields.io/badge/Bun-1.3.14-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-%3E%3D1.4.0-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-5E6AD2?style=flat-square)](LICENSE)
 
@@ -99,7 +99,7 @@ The walkthrough below starts with no repositories configured, so you can open th
 ### Requirements
 
 - **Linux x86-64 or ARM64 / glibc** — the native process implementation loads `libc.so.6` through the system dynamic loader. CI runs on Ubuntu 24.04.
-- **Bun 1.3.14** — the version pinned in CI.
+- **Bun 1.4.0 or newer** — required by the pinned GJC SDK; CI uses Bun 1.4.2.
 - **Git and GitHub CLI (`gh`)**
 - **Bubblewrap (`bwrap`)** with unprivileged user/mount namespaces permitted — install `bubblewrap` on Ubuntu. Missing or unusable isolation fails closed, including under the worker service's `NoNewPrivileges` setting.
 - A **GitHub user token** that can access the target repositories and publish reviews
