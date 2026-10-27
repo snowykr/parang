@@ -2149,33 +2149,48 @@ export class Repositories extends RepositoryWork {
       }
       const reusable = this.database.sqlite
         .query<
-          { intent_id: string; action_id: string; intent_state: string; action_state: string; body: string },
-          [string, string, number]
-        >(`SELECT intent.id AS intent_id, action.id AS action_id, intent.state AS intent_state, action.state AS action_state, intent.body
+          {
+            intent_id: string;
+            action_id: string;
+            intent_state: string;
+            action_state: string;
+            body: string;
+            publisher_user_id: string | null;
+            publisher_login: string | null;
+            publisher_host: string | null;
+            pre_post_login: string | null;
+            pre_post_host: string | null;
+          },
+          [string, string, string, string, string, number]
+        >(`SELECT intent.id AS intent_id, action.id AS action_id, intent.state AS intent_state,
+            action.state AS action_state, intent.body, intent.publisher_user_id, intent.publisher_login,
+            intent.publisher_host, pre_post.publisher_login AS pre_post_login,
+            pre_post.publisher_host AS pre_post_host
           FROM review_publication_intents intent
           JOIN action_reservations action ON action.publication_intent_id = intent.id
           JOIN review_independent_publication_provenance_v1 provenance ON provenance.publication_intent_id = intent.id
-          WHERE intent.action_key = ? AND intent.identity_digest = ?
+          LEFT JOIN publication_pre_post_publishers_v1 pre_post
+            ON pre_post.intent_id = intent.id AND pre_post.action_id = action.id
+          WHERE intent.channel = 'review' AND intent.action_key = ? AND intent.identity_digest = ?
+            AND intent.source_tree_id = ? AND intent.source_snapshot_digest = ?
+            AND intent.accepted_synthesis_digest = ?
+            AND provenance.source_tree_id = intent.source_tree_id
+            AND provenance.source_snapshot_digest = intent.source_snapshot_digest
+            AND provenance.accepted_synthesis_digest = intent.accepted_synthesis_digest
             AND provenance.publication_identity_digest = intent.identity_digest
             AND action.identity_digest = intent.identity_digest AND action.action_key = intent.action_key
-            AND action.publication_target IS NULL AND action.post_fenced_at IS NULL AND ? = 0`)
-        .get(actionKey, identityDigest, input.nativeAuthority === undefined ? 0 : 1);
-      if (reusable !== null && reusable !== undefined) {
-        if (reusable.intent_state === "RELEASED" && reusable.action_state === "RELEASED") {
-          const timestamp = now();
-          this.database.sqlite
-            .query(
-              "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
-            )
-            .run(timestamp, reusable.intent_id);
-          this.database.sqlite
-            .query(
-              "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
-            )
-            .run(timestamp, reusable.action_id);
-        }
-        return { intentId: reusable.intent_id, actionId: reusable.action_id, identityDigest, body: reusable.body };
-      }
+            AND action.publication_target IS NULL AND action.publication_protocol IS NULL
+            AND action.post_fenced_at IS NULL
+            AND intent.state IN ('PENDING','DEFERRED','ACTIVE','RELEASED')
+            AND action.state IN ('PENDING','DEFERRED','RESERVED','RELEASED') AND ? = 0`)
+        .get(
+          actionKey,
+          identityDigest,
+          input.sourceTreeId ?? "",
+          input.sourceSnapshotDigest ?? "",
+          input.acceptedSynthesisDigest ?? "",
+          input.nativeAuthority === undefined ? 0 : 1,
+        );
       const provenance = [input.sourceTreeId, input.sourceSnapshotDigest, input.acceptedSynthesisDigest];
       const provenanceCount = provenance.filter((value) => value !== undefined).length;
       if (input.nativeAuthority === undefined && provenanceCount !== 0 && provenanceCount !== provenance.length) {
@@ -2338,6 +2353,53 @@ export class Repositories extends RepositoryWork {
         if (input.channel !== "review" || input.verdict !== publicationVerdict) {
           throw new Error("native review tree provenance requires its accepted review verdict");
         }
+      }
+      if (reusable !== null && reusable !== undefined) {
+        const intentReleased = reusable.intent_state === "RELEASED";
+        const actionReleased = reusable.action_state === "RELEASED";
+        if (intentReleased !== actionReleased) throw new PublicationIdentityConflictError();
+        if (intentReleased) {
+          const timestamp = now();
+          const intentRearmed = this.database.sqlite
+            .query(
+              "UPDATE review_publication_intents SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED'",
+            )
+            .run(timestamp, reusable.intent_id);
+          const actionRearmed = this.database.sqlite
+            .query(
+              "UPDATE action_reservations SET state = 'PENDING', released_at = NULL, updated_at = ? WHERE id = ? AND state = 'RELEASED' AND publication_target IS NULL AND post_fenced_at IS NULL",
+            )
+            .run(timestamp, reusable.action_id);
+          if (intentRearmed.changes !== 1 || actionRearmed.changes !== 1) throw new PublicationIdentityConflictError();
+        }
+        const intentLoginExists = reusable.publisher_login !== null;
+        const intentHostExists = reusable.publisher_host !== null;
+        if (intentLoginExists !== intentHostExists) throw new PublicationIdentityConflictError();
+        if (reusable.pre_post_host !== null && reusable.pre_post_host !== input.publisherHost)
+          throw new PublicationIdentityConflictError();
+        const hostMatches = intentHostExists
+          ? reusable.publisher_host === input.publisherHost
+          : reusable.pre_post_host === input.publisherHost;
+        if (!hostMatches) throw new PublicationIdentityConflictError();
+        if (reusable.publisher_user_id === null) {
+          const loginMatches = intentLoginExists
+            ? reusable.publisher_login === (input.publisherLogin ?? null)
+            : reusable.pre_post_login === input.publisherLogin?.toLowerCase();
+          if (
+            !loginMatches ||
+            (reusable.pre_post_login !== null && reusable.pre_post_login !== input.publisherLogin?.toLowerCase())
+          )
+            throw new PublicationIdentityConflictError();
+          const sealed = this.database.sqlite
+            .query(
+              "UPDATE review_publication_intents SET publisher_user_id = ? WHERE id = ? AND publisher_user_id IS NULL",
+            )
+            .run(input.publisherUserId, reusable.intent_id);
+          if (sealed.changes !== 1) throw new PublicationIdentityConflictError();
+        } else if (reusable.publisher_user_id !== input.publisherUserId) {
+          throw new PublicationIdentityConflictError();
+        }
+        return { intentId: reusable.intent_id, actionId: reusable.action_id, identityDigest, body: reusable.body };
       }
       const existing = this.database.sqlite
         .query<
@@ -3585,7 +3647,7 @@ export class Repositories extends RepositoryWork {
       !bounded(input.requestReceiptId, 256) ||
       !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(input.requestReceiptId) ||
       !bounded(input.publisherLogin, 256) ||
-      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(input.publisherLogin) ||
+      !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/.test(input.publisherLogin) ||
       !bounded(input.operator, 256) ||
       !bounded(input.reason, 2_000) ||
       !bounded(input.evidenceReference, 2_000) ||

@@ -175,8 +175,8 @@ async function attestPublication(
   if (values.protocol !== "github_review_v1") throw new CliUsageError("--protocol must be github_review_v1");
   if (!/^[1-9][0-9]*$/.test(values["publisher-user-id"]!))
     throw new CliUsageError("--publisher-user-id must be a canonical positive decimal account ID");
-  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(values["publisher-login"]!))
-    throw new CliUsageError("--publisher-login must be a canonical lowercase GitHub login");
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/.test(values["publisher-login"]!))
+    throw new CliUsageError("--publisher-login must be a valid GitHub login");
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(values["receipt-id"]!))
     throw new CliUsageError("--receipt-id must be an audit receipt identifier");
   if (!api.attestLegacyPublicationPublisherV2)

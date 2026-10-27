@@ -1751,6 +1751,38 @@ async function createProductionRoleRuntime(
         const reviewAborter = new AbortController();
         activeJobAborters.set(job.id, reviewAborter);
         try {
+          if (viewer.id === undefined) {
+            const detail = {
+              phase: "controller",
+              code: "github_identity_unavailable",
+              reason: "A fresh authenticated GitHub account ID is required after rate-limited startup.",
+            } as const;
+            const deferred = () => {
+              const retryAt = startupGate.blockedUntil() ?? Date.now() + 60_000;
+              return {
+                detail,
+                completion: executionCompletion(
+                  job,
+                  "runtime_failure",
+                  detail.code,
+                  detail,
+                  "defer",
+                  "controller",
+                  new Date(retryAt).toISOString(),
+                ),
+              };
+            };
+            if (startupGate.isBlocked()) return deferred();
+            try {
+              viewer = await gateway.verifyUser(credential.login);
+              options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+            } catch (error) {
+              const classified = classifyGhError(error);
+              if (!classified) throw error;
+              if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, classified.retryAtMs);
+              return deferred();
+            }
+          }
           return await executeGjcReview(job);
         } finally {
           activeJobAborters.delete(job.id);

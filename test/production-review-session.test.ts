@@ -9,6 +9,7 @@ import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
@@ -669,6 +670,62 @@ for (const completionEpoch of ["matching", "different", "missing"] as const) {
     }
   });
 }
+
+test("rate-limited startup refreshes stable publisher identity before publishing queued work", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.recordGitHubIdentity("github.com", "reviewer");
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const gate = new RateLimitGate();
+    let verifyCalls = 0;
+    let posts = 0;
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, repositories: [repository] },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "secret",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/agent",
+      },
+      seams: {
+        gateway: nativeGateway({
+          rateLimitGate: gate,
+          verifyUser: async () => {
+            verifyCalls += 1;
+            if (verifyCalls === 1) throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+            return { id: "101", login: "reviewer" };
+          },
+          getPullRequest: async () => pullRequest,
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: [],
+            description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
+          }),
+          run: async (args: readonly string[]) => {
+            if (args.includes("POST")) posts += 1;
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ submitted_at: new Date().toISOString() }),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway),
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        runReviewSession: async () => ({ stdout: analysisOutput(), stderr: "" }),
+      },
+    });
+    expect(gate.isBlocked()).toBeTrue();
+    gate.recordSuccess();
+    expect(await runOneReview(repositories, (job) => runtime.executeReview(job))).toBeTrue();
+    expect(verifyCalls).toBeGreaterThanOrEqual(4);
+    expect(posts).toBe(1);
+    expect(database.sqlite.query("SELECT state FROM review_jobs").get()).toEqual({ state: "COMPLETED" });
+    expect(repositories.getGitHubIdentity("github.com")).toBe("reviewer");
+  } finally {
+    database.close();
+  }
+});
 
 test("scheduler retries a safe-mode deferral with the original sealed native payload despite needs-human context drift", async () => {
   const database = new ParangDatabase(":memory:");

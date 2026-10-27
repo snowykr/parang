@@ -360,9 +360,15 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
   const output = fakeIo();
   expect(await runCli(["repo", "recovery-list"], { repositories: api, io: output.io })).toBe(0);
   expect(await runCli(attestPublicationArguments(), { repositories: api, io: output.io })).toBe(0);
-  expect(output.stdout.map((line) => JSON.parse(line))).toEqual([{ candidates: [] }, { attestation: receipt }]);
+  const mixedCase = { ...publisherAttestation, publisherLogin: "LegacyOwner" };
+  expect(await runCli(attestPublicationArguments(mixedCase), { repositories: api, io: output.io })).toBe(0);
+  expect(output.stdout.map((line) => JSON.parse(line))).toEqual([
+    { candidates: [] },
+    { attestation: receipt },
+    { attestation: receipt },
+  ]);
   expect(output.stderr).toEqual([]);
-  expect(requests).toEqual([publisherAttestation]);
+  expect(requests).toEqual([publisherAttestation, mixedCase]);
   const valid = attestPublicationArguments();
   const malformed = [
     [...valid, "--unknown", "value"],
@@ -382,7 +388,6 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     { identityDigest: "A".repeat(64) },
     { identityDigest: "a".repeat(63) },
     { bodyDigest: "z".repeat(64) },
-    { publisherLogin: "Publisher" },
     { publisherLogin: "-invalid" },
     ...["0", "00", "01", "-1", "+1", "1.0", "1e3", "１２", "NaN"].map((publisherUserId) => ({ publisherUserId })),
     { requestReceiptId: "unsafe receipt" },
@@ -403,7 +408,7 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
     expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
   }
   expect(inspections).toBe(1);
-  expect(requests).toEqual([publisherAttestation]);
+  expect(requests).toEqual([publisherAttestation, mixedCase]);
 });
 
 test("storage-only publisher adapter requires the exact configured canonical host", async () => {
