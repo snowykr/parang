@@ -375,6 +375,10 @@ TLS.
 ## Ingress
 
 Use the configured public HTTPS address for GitHub:
+Repository IDs default to `github-` plus the SHA-256 of the lower-cased
+`owner/repository` slug; the dashboard and CLI use the same value. `--id`
+selects a custom ID, and IDs containing `/` are percent-encoded in dashboard
+API paths.
 
 ```sh
 parang repo add --id example-owner-example-repository --provider github \

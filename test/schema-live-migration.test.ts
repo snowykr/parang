@@ -410,7 +410,7 @@ for (const target of [undefined, 1, 32, 64]) {
           migrated.sqlite.query("SELECT * FROM schema_migrations WHERE version <= 76 ORDER BY version").all(),
         ).toEqual(migrationsBefore);
         expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-          version: 87,
+          version: 88,
         });
         migrated.sqlite
           .query(

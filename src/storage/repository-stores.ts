@@ -1829,6 +1829,8 @@ export class Repositories extends RepositoryWork {
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
+      readonly publisherLogin?: string;
+      readonly publisherHost?: string;
       readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
@@ -1842,6 +1844,20 @@ export class Repositories extends RepositoryWork {
       };
     },
   ): { readonly intentId: string; readonly actionId: string; readonly identityDigest: string; readonly body?: string } {
+    if (
+      input.publisherLogin !== undefined &&
+      (input.publisherLogin.length === 0 ||
+        input.publisherLogin.length > 256 ||
+        input.publisherLogin.trim() !== input.publisherLogin)
+    )
+      throw new TypeError("publisher login must be a non-empty GitHub identity");
+    if (
+      input.publisherHost !== undefined &&
+      (input.publisherHost.length === 0 ||
+        input.publisherHost.length > 255 ||
+        input.publisherHost.trim() !== input.publisherHost)
+    )
+      throw new TypeError("publisher host must be a canonical host name");
     const identityDigest = publicationIdentityDigestV2(input);
     const actionKey = publicationActionKeyV2(input);
     const marker = publicationMarkerV2(input);
@@ -2120,6 +2136,8 @@ export class Repositories extends RepositoryWork {
             observed_description_digest: string;
             projection_digest: string;
             description_snapshot_key: string;
+            publisher_login: string | null;
+            publisher_host: string | null;
             body_digest: string;
             source_tree_id: string | null;
             source_snapshot_digest: string | null;
@@ -2127,7 +2145,7 @@ export class Repositories extends RepositoryWork {
           },
           [string]
         >(
-          "SELECT id, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents WHERE identity_digest = ?",
+          "SELECT id, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, publisher_login, publisher_host, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest FROM review_publication_intents WHERE identity_digest = ?",
         )
         .get(identityDigest);
       const intentId = existing?.id ?? randomUUID();
@@ -2140,6 +2158,8 @@ export class Repositories extends RepositoryWork {
           existing.observed_description_digest !== input.observedDescriptionDigest ||
           existing.projection_digest !== input.projectionDigest ||
           existing.description_snapshot_key !== input.descriptionSnapshotKey ||
+          existing.publisher_login !== (input.publisherLogin ?? null) ||
+          existing.publisher_host !== (input.publisherHost ?? null) ||
           existing.body_digest !== bodyDigest ||
           existing.source_tree_id !== (input.sourceTreeId ?? null) ||
           existing.source_snapshot_digest !== (input.sourceSnapshotDigest ?? null) ||
@@ -2148,8 +2168,8 @@ export class Repositories extends RepositoryWork {
         throw new PublicationIdentityConflictError();
       if (!existing)
         this.database.sqlite
-          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, action_key, marker, body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state, created_at, updated_at)
-        VALUES (?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
+          .query(`INSERT INTO review_publication_intents (id, identity_version, identity_digest, channel, repository_id, pull_request_number, head_sha, base_sha, verdict, evidence_epoch, request_epoch, ci_fingerprint, review_config_id, policy_digest, observed_description_digest, projection_digest, description_snapshot_key, publisher_login, publisher_host, action_key, marker, body, body_digest, source_tree_id, source_snapshot_digest, accepted_synthesis_digest, state, created_at, updated_at)
+        VALUES (?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`)
           .run(
             intentId,
             identityDigest,
@@ -2167,6 +2187,8 @@ export class Repositories extends RepositoryWork {
             input.observedDescriptionDigest,
             input.projectionDigest,
             input.descriptionSnapshotKey,
+            input.publisherLogin ?? null,
+            input.publisherHost ?? null,
             actionKey,
             marker,
             input.body,
@@ -2898,7 +2920,7 @@ export class Repositories extends RepositoryWork {
           any,
           [string, string, number]
         >(`SELECT a.id AS action_id, a.publication_intent_id AS intent_id, a.identity_digest, a.publication_target, a.publication_protocol, a.owner_job_id, a.owner_job_epoch,
-      i.channel, i.repository_id, i.pull_request_number, i.head_sha, i.base_sha, i.verdict, i.action_key, i.marker, i.body, i.body_digest, i.evidence_epoch, i.request_epoch, i.ci_fingerprint, i.review_config_id, i.policy_digest, i.description_snapshot_key, i.observed_description_digest, i.projection_digest, i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
+      i.channel, i.repository_id, i.pull_request_number, i.head_sha, i.base_sha, i.verdict, i.action_key, i.marker, i.body, i.body_digest, i.evidence_epoch, i.request_epoch, i.ci_fingerprint, i.review_config_id, i.policy_digest, i.description_snapshot_key, i.observed_description_digest, i.projection_digest, i.publisher_login, i.publisher_host, i.source_tree_id, i.source_snapshot_digest, i.accepted_synthesis_digest
       FROM action_reservations a JOIN review_publication_intents i ON i.id = a.publication_intent_id AND i.identity_digest = a.identity_digest AND i.action_key = a.action_key
       WHERE ((a.state = 'AMBIGUOUS' AND (json_extract(a.detail_json, '$.absenceObservedAt') IS NULL OR a.updated_at <= ?)) OR (a.state = 'RECONCILING' AND a.reconciliation_lease_expires_at <= ?))
         AND a.publication_target IS NOT NULL ORDER BY a.updated_at, a.id LIMIT ?`)
@@ -2949,6 +2971,8 @@ export class Repositories extends RepositoryWork {
               descriptionSnapshotKey: row.description_snapshot_key,
               observedDescriptionDigest: row.observed_description_digest,
               projectionDigest: row.projection_digest,
+              ...(row.publisher_login === null ? {} : { publisherLogin: row.publisher_login }),
+              ...(row.publisher_host === null ? {} : { publisherHost: row.publisher_host }),
               ...(row.request_epoch === null ? {} : { requestEpoch: row.request_epoch }),
               ...(row.ci_fingerprint === null ? {} : { ciFingerprint: row.ci_fingerprint }),
               ...(row.owner_job_id === null ? {} : { ownerJobId: row.owner_job_id }),

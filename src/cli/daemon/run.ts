@@ -132,6 +132,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
         dashboardPassword.length > 0)
         ? createDashboardHandler({
             ...(trustedTailnetDashboard ? {} : { auth: { username: dashboardUser!, password: dashboardPassword! } }),
+            repositoryHost: configuredGitHubHost(config) ?? "github.com",
             controls,
           })
         : undefined;
@@ -308,7 +309,17 @@ export function createDashboardControls<Runtime extends ControlPlaneRuntime>(
     },
     submitReview: async (pullRequestUrl: string) => {
       const intent = manualGitHubReviewIntent(pullRequestUrl, "dashboard", ingress.targets);
-      return ingress.reviews.dispatch(intent);
+      const selected = repositories.getEnabledRepository(intent.repositoryId);
+      const requestedHost = new URL(pullRequestUrl).host;
+      if (selected?.githubHost === undefined || selected.githubHost !== requestedHost)
+        throw new TypeError("Review request does not identify an enabled host-bound repository");
+      const status = await ingress.reviews.dispatch(intent);
+      return {
+        status,
+        repositoryId: intent.repositoryId,
+        repositoryHost: selected.githubHost,
+        pullRequestNumber: intent.pullRequestNumber,
+      };
     },
     repositories: {
       list: () => repositoryLifecycle.list(),
@@ -653,15 +664,25 @@ function jsonInteractionType(body: string): number | undefined {
 }
 
 export function seedRepositoryPolicies(config: ParangConfig, repositories: Repositories): void {
-  const githubHost = configuredGitHubHost(config);
+  const githubHost = configuredGitHubHost(config) ?? "github.com";
   const policyDigest = gjcReviewPolicyDigest();
+  for (const repository of repositories.listRepositories()) {
+    if (repository.githubHost !== undefined && repository.githubHost !== githubHost)
+      throw new Error(
+        `Repository ${repository.id} is durably bound to GitHub host ${repository.githubHost}; configured host is ${githubHost}`,
+      );
+    if (repository.githubHost === undefined && githubHost !== "github.com")
+      throw new Error(
+        `Repository ${repository.id} has no durable GitHub host identity and cannot be rebound to ${githubHost} implicitly`,
+      );
+  }
   for (const repository of config.repositories) {
     const reviewConfigId = policyReviewConfigId(repository, config.providers);
     repositories.seedRepository({
       ...repository,
       reviewConfigId,
       policyDigest,
-      ...(githubHost === undefined ? {} : { githubHost }),
+      githubHost,
     });
   }
   for (const repository of repositories.listRepositories()) {
@@ -670,6 +691,7 @@ export function seedRepositoryPolicies(config: ParangConfig, repositories: Repos
       policyReviewConfigId(repository, config.providers),
       repository.commentOnSelfReview,
       policyDigest,
+      githubHost,
     );
   }
 }

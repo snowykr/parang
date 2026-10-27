@@ -39,7 +39,7 @@ export async function withWebhookClaimHeartbeat(
   }
 }
 export function webhookMatchesRepositoryHost(webhook: VerifiedGitHubWebhook, host: string | undefined): boolean {
-  if (host === undefined) return true;
+  if (host === undefined) return false;
   if (webhook.payload === null || typeof webhook.payload !== "object" || Array.isArray(webhook.payload)) return false;
   const repository = (webhook.payload as Record<string, unknown>).repository;
   if (repository === null || typeof repository !== "object" || Array.isArray(repository)) return false;

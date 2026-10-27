@@ -1,3 +1,4 @@
+import { sha256Hex } from "../contracts/canonical.js";
 import { resolveGjcPreset } from "./gjc-preset.js";
 import type {
   ChatIngressConfig,
@@ -74,6 +75,20 @@ export function githubApiHost(value: string): string {
   }
   return url.host === "api.github.com" ? "github.com" : url.host;
 }
+
+export function githubRepositoryId(externalId: string): string {
+  return `github-${sha256Hex(externalId.toLowerCase())}`;
+}
+
+export function isValidRepositoryId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    value.split("/").every((segment) => segment !== "." && segment !== ".." && /^[A-Za-z0-9._-]+$/.test(segment))
+  );
+}
+
 function parseProvider(value: unknown, path: string): ProviderConfig {
   if (!isRecord(value)) format(path, "must be an object");
   noUnknownKeys(value, ["apiUrl"], path);

@@ -85,7 +85,12 @@ function fixture(
     dismissMerged: () => "dismissed",
     concurrency: () => ({ target: 3, active: 0 }),
     setConcurrency: (value) => ({ target: value, active: 0 }),
-    submitReview: async () => "accepted" as const,
+    submitReview: async () => ({
+      status: "accepted",
+      repositoryId: repository.id,
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
     cancelQueued: async () => "cancelled",
     retry: async () => "requeued" as const,
     ...options.controls,
@@ -162,7 +167,12 @@ test("status and manual review request return dashboard projections without clai
     controls: {
       submitReview: async (url) => {
         submittedUrl = url;
-        return "accepted" as const;
+        return {
+          status: "accepted",
+          repositoryId: repository.id,
+          repositoryHost: "github.com",
+          pullRequestNumber: 7,
+        };
       },
     },
   });
@@ -174,7 +184,16 @@ test("status and manual review request return dashboard projections without clai
   });
   expect(submittedUrl).toBe(pullRequestUrl);
   for (const outcome of ["duplicate", "stale"] as const) {
-    const alternate = fixture({ controls: { submitReview: async () => outcome } }).service;
+    const alternate = fixture({
+      controls: {
+        submitReview: async () => ({
+          status: outcome,
+          repositoryId: repository.id,
+          repositoryHost: "github.com",
+          pullRequestNumber: 7,
+        }),
+      },
+    }).service;
     expect(await alternate.execute("review.request", { url: pullRequestUrl })).toEqual({ outcome, jobs: [] });
   }
   await expectControlError(
@@ -216,7 +235,14 @@ test("manual review response uses repository and pull-request identity, not raw 
   const completed = job({ id: "job-done", state: "COMPLETED", pullRequestUrl });
   const { service } = fixture({
     status: status([completed]),
-    controls: { submitReview: async () => "duplicate" as const },
+    controls: {
+      submitReview: async () => ({
+        status: "duplicate",
+        repositoryId: repository.id,
+        repositoryHost: "github.com",
+        pullRequestNumber: 7,
+      }),
+    },
   });
   expect(await service.execute("review.request", { url: "https://GITHUB.com/ACME/WIDGET/pull/7/" })).toEqual({
     outcome: "duplicate",

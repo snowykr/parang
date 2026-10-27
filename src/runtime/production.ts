@@ -910,6 +910,14 @@ async function createProductionRoleRuntime(
       };
       if (!repository || repository.reviewConfigId !== job.reviewConfigId)
         return detailFailure("review_config_changed", "Review configuration is no longer current.", "stale_policy");
+      const executionHost = githubHost(executionConfig.providers.github?.apiUrl) ?? "github.com";
+      const gatewayHost = host ?? "github.com";
+      if (repository.githubHost !== executionHost || repository.githubHost !== gatewayHost)
+        return detailFailure(
+          "review_config_changed",
+          "Durable repository host does not match the configured GitHub host.",
+          "stale_policy",
+        );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
       const pr = await gateway.getPullRequest({
@@ -1399,6 +1407,7 @@ async function createProductionRoleRuntime(
             const liveConfig =
               options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
             const liveRepository = options.repositories.getEnabledRepository(repository.id);
+            const liveHost = githubHost(liveConfig.providers.github?.apiUrl) ?? "github.com";
             const reject = (code: NonNullable<typeof disposition>): false => {
               disposition = code;
               return false;
@@ -1406,6 +1415,7 @@ async function createProductionRoleRuntime(
             if (authenticated.login.toLowerCase() !== viewer.login.toLowerCase()) return reject("request_not_active");
             if (
               !liveRepository ||
+              liveRepository.githubHost !== liveHost ||
               liveRepository.reviewConfigId !== job.reviewConfigId ||
               policyReviewConfigId(liveRepository, liveConfig.providers) !==
                 policyReviewConfigId(repository, options.config.providers)
@@ -1506,6 +1516,8 @@ async function createProductionRoleRuntime(
           const outcome = await publishReview(verdict, {
             repositories: options.repositories,
             gateway: publicationGateway,
+            publisherLogin: viewer.login,
+            publisherHost: host ?? "github.com",
             pr: { ...reviewRef, headSha: job.headSha },
             body,
             ...identity,
@@ -1746,14 +1758,32 @@ async function createProductionRoleRuntime(
       if (startupGate.isBlocked()) return;
       let failure: unknown;
       for (const work of options.repositories.claimPublicationReconciliationWork(20)) {
+        const expectedHost = host ?? "github.com";
+        const repository = options.repositories.getEnabledRepository(work.repositoryId);
+        if (repository === undefined) {
+          options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
+          continue;
+        }
+        if (
+          work.publisherLogin === undefined ||
+          work.publisherLogin.toLowerCase() !== viewer.login.toLowerCase() ||
+          work.publisherHost === undefined ||
+          work.publisherHost !== expectedHost ||
+          repository.githubHost !== expectedHost
+        ) {
+          options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
+          failure ??= new Error(
+            "Publication recovery publisher host or identity does not match its durable provenance",
+          );
+          continue;
+        }
         if (work.publicationProtocol !== "github_review_v1") {
           options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
           failure ??= new Error("Retained publication endpoint protocol cannot be proven; operator recovery required");
           continue;
         }
-        const repository = options.repositories.getEnabledRepository(work.repositoryId);
         // Disabled or removed authority cannot authorize even a recovery read.
-        if (startupGate.isBlocked() || !repository || repository.provider !== "github") {
+        if (startupGate.isBlocked() || repository.provider !== "github") {
           options.repositories.applyPublicationReconciliationObservation({ ...work, observation: "INCONCLUSIVE" });
           continue;
         }
@@ -1763,6 +1793,7 @@ async function createProductionRoleRuntime(
           work.verdict,
           { owner: repository.owner, repo: repository.name, number: work.pullRequestNumber, headSha: work.headSha },
           work.body,
+          work.publisherLogin,
         );
         options.repositories.applyPublicationReconciliationObservation({
           ...work,
@@ -1785,6 +1816,11 @@ async function createProductionRoleRuntime(
     async resolvePullRequest(repository, pullRequestNumber) {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
+      const durableRepository = options.repositories
+        .listRepositories()
+        .find((candidate) => candidate.id === repository.id);
+      if (durableRepository?.githubHost !== (host ?? "github.com"))
+        throw new Error(`Repository ${repository.id} has no matching durable GitHub host identity`);
       const initial = await gateway.getPullRequest({
         owner: repository.owner,
         repo: repository.name,

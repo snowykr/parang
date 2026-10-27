@@ -156,12 +156,20 @@ async function executeOperation(
         if (error instanceof TypeError) usage("url must identify a pull request in an enabled repository");
         throw error;
       }
-      const outcome = typeof result === "string" ? result : result.status;
-      const repository = (await repositories(lifecycle)).find(
-        (candidate) =>
-          candidate.owner.toLowerCase() === target.owner.toLowerCase() &&
-          candidate.name.toLowerCase() === target.name.toLowerCase(),
-      );
+      if (result.pullRequestNumber !== target.pullRequestNumber)
+        unavailable("Review admission returned a mismatched pull-request identity");
+      if (result.repositoryHost !== target.host)
+        unavailable("Review admission returned a mismatched GitHub host identity");
+      const outcome = result.status;
+      const repository = (await repositories(lifecycle)).find((candidate) => candidate.id === result.repositoryId);
+      if (
+        repository !== undefined &&
+        (repository.provider !== "github" ||
+          repository.enabled === false ||
+          repository.owner.toLowerCase() !== target.owner.toLowerCase() ||
+          repository.name.toLowerCase() !== target.name.toLowerCase())
+      )
+        unavailable("Review admission repository is no longer enabled for the requested GitHub host");
       const jobs =
         repository === undefined
           ? []

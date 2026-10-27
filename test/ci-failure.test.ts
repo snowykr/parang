@@ -24,6 +24,7 @@ const repository = {
   name: "widget",
   defaultBranch: "main",
   enabled: true,
+  githubHost: "github.com",
   reviewConfigId: "c".repeat(64),
 };
 const headSha = "a".repeat(40);
@@ -969,7 +970,11 @@ test("a repeated same-head CI failure updates status without publishing a review
       deliveryId,
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     });
@@ -1110,7 +1115,11 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
       deliveryId,
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     });
@@ -1139,7 +1148,11 @@ test("cancelled CI observations are recorded without attempting to queue a revie
       deliveryId: "cancelled-ci",
       event: "pull_request",
       payload: {
-        repository: { id: repository.externalId, full_name: repository.externalId },
+        repository: {
+          id: repository.externalId,
+          full_name: repository.externalId,
+          html_url: "https://github.com/acme/widget",
+        },
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };

@@ -164,6 +164,7 @@ export async function reconcilePublishedVerdict(
   verdict: Verdict,
   pr: HeadPullRequestRef,
   body: string,
+  expectedPublisherLogin: string,
 ): Promise<PublicationReconciliation> {
   assertPullRequestRef(pr);
   assertHeadSha(pr.headSha);
@@ -174,7 +175,9 @@ export async function reconcilePublishedVerdict(
     };
   const marker = publicationMarker(body);
   try {
-    const identity = await gateway.verifyUser();
+    const identity = await gateway.verifyUser(expectedPublisherLogin);
+    if (identity.login.toLowerCase() !== expectedPublisherLogin.toLowerCase())
+      throw new Error("GitHub USER identity does not match the sealed publication publisher");
     const endpoint = `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`;
     const records = await publicationRecords(gateway, endpoint);
     const match = records.find((record) =>
@@ -222,18 +225,14 @@ export async function publishVerdict(
     throw new PublicationFailure("preflight", "POST fence rejected publication", { cause: error });
   }
   try {
-    const result = await gateway.run([
-      "api",
-      `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`,
-      "--method",
-      "POST",
-      "--raw-field",
-      `event=${target === "pr_comment" ? "COMMENT" : verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE"}`,
-      "--raw-field",
-      `body=${body}`,
-      "--raw-field",
-      `commit_id=${pr.headSha}`,
-    ]);
+    const result = await gateway.run(
+      ["api", `repos/${repositorySlug(pr)}/pulls/${pr.number}/reviews`, "--method", "POST", "--input", "-"],
+      JSON.stringify({
+        event: target === "pr_comment" ? "COMMENT" : verdict === "CHANGES_REQUESTED" ? "REQUEST_CHANGES" : "APPROVE",
+        body,
+        commit_id: pr.headSha,
+      }),
+    );
     let response: unknown;
     try {
       response = JSON.parse(result.stdout);

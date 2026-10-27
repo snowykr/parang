@@ -9,7 +9,7 @@ GitHub PR을 관찰하고, GJC로 검토하고, 실제 게시 결과까지 추�
 [English](README.md) · **한국어**
 
 [![CI](https://github.com/snowykr/parang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snowykr/parang/actions/workflows/ci.yml)
-[![Bun](https://img.shields.io/badge/Bun-1.3.14-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-%3E%3D1.4.0-18181B?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-5E6AD2?style=flat-square)](LICENSE)
 
@@ -101,7 +101,7 @@ SDK 코디네이터에는 읽기·검색, 허용된 Git 조회와 critic 위임�
 ### 준비물
 
 - **Linux x86-64 또는 ARM64 / glibc** — native process 구현은 시스템 동적 로더를 통해 `libc.so.6`을 로드합니다. CI는 Ubuntu 24.04에서 실행됩니다.
-- **Bun 1.3.14** — CI에 고정된 버전입니다.
+- **Bun 1.4.0 이상** — 고정된 GJC SDK의 요구 버전이며 CI는 Bun 1.4.2를 사용합니다.
 - **Git + GitHub CLI (`gh`)**
 - **Bubblewrap (`bwrap`)** 및 비특권 user/mount namespace 생성 권한 — Ubuntu에서는 `bubblewrap`을 설치합니다. worker 서비스의 `NoNewPrivileges` 환경에서도 격리가 없거나 동작하지 않으면 실행을 거부합니다.
 - 대상 저장소에 접근하고 리뷰를 게시할 수 있는 **GitHub 사용자 토큰**

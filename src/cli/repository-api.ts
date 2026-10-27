@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { ConfigError, githubApiHost, parseRepository } from "../config/load.js";
+import {
+  ConfigError,
+  githubApiHost,
+  githubRepositoryId,
+  isValidRepositoryId,
+  parseRepository,
+} from "../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../config/types.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
@@ -116,7 +122,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   const preflightRepository = options.gateway.preflightRepository;
   const createPullRequestWebhook = options.gateway.createPullRequestWebhook;
   const removePullRequestWebhooks = options.gateway.removePullRequestWebhooks;
-  const githubHost = configuredGitHubHost(options.config);
+  const githubHost = configuredGitHubHost(options.config) ?? "github.com";
   const policy = (repository: RepositoryInput | RepositoryConfig): RepositoryConfig => ({
     ...policyRepository(repository),
     reviewConfigId: policyReviewConfigId(repository, options.config.providers),
@@ -141,8 +147,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       id: repository.id,
       externalId: repository.externalId,
       reviewConfigId: repository.reviewConfigId ?? "",
-      ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
-      enabled: repository.enabled !== false,
+      githubHost: repository.githubHost ?? "",
+      enabled: repository.enabled !== false && repository.githubHost === githubHost,
     }));
     const intent = manualGitHubReviewIntent(pullRequestUrl, "cli", targets, undefined, randomUUID());
     const dispatcher = new ReviewIngressDispatcher({
@@ -368,23 +374,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (!match) throw new ControlError("USAGE", "slug must be an owner/repository pair");
       const requestedOwner = match[1]!;
       const requestedName = match[2]!;
-      const id = requestedId ?? slug;
-      if (typeof id !== "string" || id.length === 0) throw new ControlError("USAGE", "id is invalid");
+      if (requestedId !== undefined && !isValidRepositoryId(requestedId))
+        throw new ControlError("USAGE", "id is invalid");
       if (
         requestedBranch !== undefined &&
         (requestedBranch.length === 0 || requestedBranch.length > 256 || /[\u0000-\u001f\u007f]/.test(requestedBranch))
       )
         throw new ControlError("USAGE", "defaultBranch is invalid");
-      const conflictingRepository = options.repositories
-        .listRepositories()
-        .find(
-          (repository) =>
-            repository.id === id ||
-            (repository.provider === "github" && repository.externalId.toLowerCase() === slug.toLowerCase()),
-        );
-      if (conflictingRepository !== undefined)
-        throw new ControlError("CONFLICT", `Repository ${slug} or id ${id} is already configured`);
-
       const metadata = object(
         parseJson((await options.gateway.run(["api", `repos/${slug}`, "--method", "GET"])).stdout),
       );
@@ -395,7 +391,17 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         canonical[1]!.toLowerCase() !== requestedOwner.toLowerCase() ||
         canonical[2]!.toLowerCase() !== requestedName.toLowerCase()
       )
-        throw new ControlError("FAILED", "GitHub repository metadata did not match the requested slug");
+        throw new ControlError("FAILED", "GitHub repository metadata does not match the requested slug");
+      const id = requestedId ?? githubRepositoryId(fullName);
+      const conflictingRepository = options.repositories
+        .listRepositories()
+        .find(
+          (repository) =>
+            repository.id === id ||
+            (repository.provider === "github" && repository.externalId.toLowerCase() === fullName.toLowerCase()),
+        );
+      if (conflictingRepository !== undefined)
+        throw new ControlError("CONFLICT", `Repository ${fullName} or id ${id} is already configured`);
       const remoteDefaultBranch = string(metadata.default_branch, "default_branch");
       if (
         remoteDefaultBranch.length === 0 ||
@@ -434,7 +440,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         ...parsed,
         reviewConfigId: policyReviewConfigId(parsed, options.config.providers),
         policyDigest: gjcReviewPolicyDigest(),
-        ...(githubHost === undefined ? {} : { githubHost }),
+        githubHost,
       };
       try {
         options.repositories.seedRepository(normalized);
@@ -499,7 +505,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       const normalized = policy(repository);
       options.repositories.upsertRepository({
         ...normalized,
-        ...(githubHost === undefined ? {} : { githubHost }),
+        githubHost,
         useWebhook: normalized.useWebhook === true,
       });
       if (!normalized.enabled || normalized.useWebhook !== true) return;

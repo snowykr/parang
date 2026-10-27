@@ -2321,18 +2321,27 @@ export class RepositoryWork extends RepositoryLifecycle {
     reviewConfigId: string,
     commentOnSelfReview = true,
     policyDigest?: string,
+    githubHost?: string,
   ): boolean {
     return this.database.transaction(() => {
       const previous = this.database.sqlite
-        .query<{ review_config_id: string | null; comment_on_self_review: number }, [string]>(
-          "SELECT review_config_id, comment_on_self_review FROM repositories WHERE id = ?",
-        )
+        .query<
+          { review_config_id: string | null; comment_on_self_review: number; github_host: string | null },
+          [string]
+        >("SELECT review_config_id, comment_on_self_review, github_host FROM repositories WHERE id = ?")
         .get(id);
       const reviewIdentityChanged =
         previous !== null &&
         (previous.review_config_id !== reviewConfigId ||
-          (previous.comment_on_self_review === 1) !== commentOnSelfReview);
-      const changed = super.reconcileRepositoryPolicy(id, reviewConfigId, commentOnSelfReview, policyDigest);
+          (previous.comment_on_self_review === 1) !== commentOnSelfReview ||
+          (previous.github_host === null && githubHost !== undefined));
+      const changed = super.reconcileRepositoryPolicy(
+        id,
+        reviewConfigId,
+        commentOnSelfReview,
+        policyDigest,
+        githubHost,
+      );
       if (!changed) return false;
       if (!reviewIdentityChanged) return true;
       const timestamp = now();

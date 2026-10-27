@@ -375,7 +375,22 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
       descriptionSnapshotKey: descriptionIdentity.snapshotKey,
     };
     const body = `CI failure\n${publicationMarkerV2(identity)}`;
-    const action = repositories.materializePublicationIntentV2({ ...identity, body });
+    const action = repositories.materializePublicationIntentV2({
+      ...identity,
+      body,
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+    });
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_login = 'replacement' WHERE id = ?")
+        .run(action.intentId),
+    ).toThrow("publication publisher identity is immutable");
+    expect(() =>
+      database.sqlite
+        .query("UPDATE review_publication_intents SET publisher_host = 'ghe.example' WHERE id = ?")
+        .run(action.intentId),
+    ).toThrow("publication publisher identity is immutable");
     database.sqlite
       .query("UPDATE review_publication_intents SET state = 'ACTIVE' WHERE id = ? AND identity_digest = ?")
       .run(action.intentId, action.identityDigest);
@@ -388,6 +403,7 @@ test("ambiguous CI publication proven absent remains durably distinct across PAS
     expect(repositories.markPublicationPostAmbiguousV2(action.intentId, action.actionId, "pr_comment")).toBeTrue();
     const work = repositories.claimPublicationReconciliationWork(1)[0];
     if (!work) throw new Error("expected reconciliation work");
+    expect(work).toMatchObject({ publisherLogin: "parang-reviewer", publisherHost: "github.com" });
 
     expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
       "inconclusive",
@@ -456,7 +472,7 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
   for (const name of ["agent-core", "ai", "coding-agent", "utils"])
-    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.18.12");
+    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.19.0");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_DATABASE_PATH",

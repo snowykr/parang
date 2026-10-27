@@ -220,7 +220,7 @@ export class RepositoryLifecycle {
         ON CONFLICT(provider, external_id) DO UPDATE SET owner = excluded.owner, name = excluded.name,
         default_branch = excluded.default_branch, enabled = excluded.enabled, use_webhook = excluded.use_webhook, ci_source = excluded.ci_source, require_passed_ci = excluded.require_passed_ci, required_ci_checks = excluded.required_ci_checks,
         comment_on_self_review = excluded.comment_on_self_review,
-        review_config_id = excluded.review_config_id, policy_digest = excluded.policy_digest, github_host = excluded.github_host, webhook_url = COALESCE(excluded.webhook_url, webhook_url), webhook_id = COALESCE(excluded.webhook_id, webhook_id),
+        review_config_id = excluded.review_config_id, policy_digest = excluded.policy_digest, github_host = repositories.github_host, webhook_url = COALESCE(excluded.webhook_url, webhook_url), webhook_id = COALESCE(excluded.webhook_id, webhook_id),
         updated_at = excluded.updated_at`)
         .run(
           input.id,
@@ -320,6 +320,7 @@ export class RepositoryLifecycle {
     reviewConfigId: string,
     commentOnSelfReview = true,
     policyDigest?: string,
+    githubHost?: string,
   ): boolean {
     return this.database.transaction(() => {
       const current = this.database.sqlite
@@ -329,41 +330,50 @@ export class RepositoryLifecycle {
             policy_digest: string | null;
             updated_at: string;
             comment_on_self_review: number;
+            github_host: string | null;
           },
           [string]
-        >("SELECT review_config_id, policy_digest, updated_at, comment_on_self_review FROM repositories WHERE id = ?")
+        >(
+          "SELECT review_config_id, policy_digest, updated_at, comment_on_self_review, github_host FROM repositories WHERE id = ?",
+        )
         .get(id);
       if (current === null) return false;
+      if (githubHost !== undefined && current.github_host !== null && current.github_host !== githubHost)
+        throw new Error(`Repository ${id} is bound to GitHub host ${current.github_host}, not ${githubHost}`);
       const reviewIdentityChanged =
         current.review_config_id !== reviewConfigId || current.comment_on_self_review !== bool(commentOnSelfReview);
       const policyDigestChanged = policyDigest !== undefined && current.policy_digest !== policyDigest;
-      if (!reviewIdentityChanged && !policyDigestChanged) return false;
+      const hostBindingChanged = current.github_host === null && githubHost !== undefined;
+      if (!reviewIdentityChanged && !policyDigestChanged && !hostBindingChanged) return false;
       const timestamp = now();
-      const staleLive = reviewIdentityChanged
-        ? this.database.sqlite
-            .query<{ id: string }, [string, string]>(
-              "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND review_config_id != ?",
-            )
-            .all(id, reviewConfigId)
-        : [];
+      const staleLive =
+        reviewIdentityChanged || hostBindingChanged
+          ? this.database.sqlite
+              .query<{ id: string }, [string, number, string]>(
+                "SELECT id FROM review_jobs WHERE repository_id = ? AND state IN ('QUEUED', 'RUNNING') AND (? = 1 OR review_config_id != ?)",
+              )
+              .all(id, hostBindingChanged ? 1 : 0, reviewConfigId)
+          : [];
       for (const stale of staleLive) {
         this.cancelLiveReviewJob(stale.id, "review_config_changed", "review_config_changed");
       }
       return (
         this.database.sqlite
           .query(
-            "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ?",
+            "UPDATE repositories SET review_config_id = ?, comment_on_self_review = ?, policy_digest = COALESCE(?, policy_digest), github_host = COALESCE(github_host, ?), updated_at = ? WHERE id = ? AND review_config_id IS ? AND comment_on_self_review = ? AND updated_at = ? AND policy_digest IS ? AND github_host IS ?",
           )
           .run(
             reviewConfigId,
             bool(commentOnSelfReview),
             policyDigest ?? null,
+            githubHost ?? null,
             timestamp,
             id,
             current.review_config_id,
             current.comment_on_self_review,
             current.updated_at,
             current.policy_digest,
+            current.github_host,
           ).changes === 1
       );
     });

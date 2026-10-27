@@ -166,7 +166,7 @@ test("review admission rejects durable epoch divergence before creating a worktr
     const staleEpoch = "2026-08-24T22:00:00Z";
     const durableEpoch = "2026-08-24T23:00:00Z";
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Body" });
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
     repositories.insertOrGetReviewDescriptionSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 7,

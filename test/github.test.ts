@@ -57,6 +57,19 @@ function pullRequestResponse(overrides: Readonly<Record<string, unknown>> = {}):
   });
 }
 
+test("GitHub gateway forwards request bodies through stdin without placing them in argv", async () => {
+  let request: CommandRequest | undefined;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {
+    request = input;
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const body = JSON.stringify({ body: "cross-review canary", event: "APPROVE" });
+  await gateway.run(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"], body);
+  expect(request?.args).toEqual(["api", "repos/acme/widget/pulls/7/reviews", "--method", "POST", "--input", "-"]);
+  expect(request?.args.join(" ")).not.toContain("cross-review canary");
+  expect(request?.stdin).toBe(body);
+});
+
 test("routine pull request checks use bounded REST check-runs pagination", async () => {
   const calls: string[][] = [];
   const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async (input) => {

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 87;
+export const SCHEMA_VERSION = 88;
 /** Idempotent SQLite schema migrations, applied in version order. */
 export const migrations: readonly { readonly version: number; readonly sql: string }[] = [
   {
@@ -2921,6 +2921,17 @@ BEGIN SELECT RAISE(ABORT, 'native publication requires exact durable owner'); EN
   {
     version: 87,
     sql: `ALTER TABLE completed_review_snapshots ADD COLUMN request_epoch TEXT;`,
+  },
+  {
+    version: 88,
+    sql: `
+ALTER TABLE review_publication_intents ADD COLUMN publisher_login TEXT;
+ALTER TABLE review_publication_intents ADD COLUMN publisher_host TEXT;
+CREATE TRIGGER review_publication_intents_publisher_immutable_v88
+BEFORE UPDATE OF publisher_login, publisher_host ON review_publication_intents
+WHEN NEW.publisher_login IS NOT OLD.publisher_login OR NEW.publisher_host IS NOT OLD.publisher_host
+BEGIN SELECT RAISE(ABORT, 'publication publisher identity is immutable'); END;
+`,
   },
 ];
 /*

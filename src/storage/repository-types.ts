@@ -206,6 +206,8 @@ export interface PublicationStoreV2 {
   materializePublicationIntentV2(
     input: PublicationIntentV2Identity & {
       readonly body: string;
+      readonly publisherLogin?: string;
+      readonly publisherHost?: string;
       readonly sourceTreeId?: string;
       readonly sourceSnapshotDigest?: string;
       readonly acceptedSynthesisDigest?: string;
@@ -352,6 +354,8 @@ export interface PublicationReconciliationWorkItem {
   readonly descriptionSnapshotKey: string;
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
+  readonly publisherLogin?: string;
+  readonly publisherHost?: string;
   readonly ownerJobId?: string;
   readonly ownerJobEpoch?: string;
   readonly sourceTreeId?: string;

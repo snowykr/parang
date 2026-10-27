@@ -21,7 +21,7 @@ const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
   reviewConfigId,
   ...reviewDescriptionIdentity,
 });
-function handler(overrides: Partial<DashboardControl> = {}) {
+function handler(overrides: Partial<DashboardControl> = {}, repositoryHost = "github.com") {
   const controls: DashboardControl = {
     status: () => ({
       cards: [
@@ -61,7 +61,11 @@ function handler(overrides: Partial<DashboardControl> = {}) {
     setConcurrency: (value) => ({ target: value, active: 0 }),
     ...overrides,
   };
-  return createDashboardHandler({ auth: { username: "operator", password: "secret" }, controls });
+  return createDashboardHandler({
+    auth: { username: "operator", password: "secret" },
+    repositoryHost,
+    controls,
+  });
 }
 
 test("dashboard requires Basic authentication for HTML and API", async () => {
@@ -2168,7 +2172,12 @@ test("dashboard exposes strict administration controls and renders the PR card U
       queueDepth: 0,
       concurrency: { target: 3, active: 0 },
     }),
-    submitReview: async (): Promise<"accepted"> => "accepted",
+    submitReview: async () => ({
+      status: "accepted",
+      repositoryId: "repo",
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
     repositories: {
       list: () => [
         {
@@ -2179,6 +2188,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
           name: "widget",
           defaultBranch: "main",
           enabled: true,
+          githubHost: "github.com",
         },
       ],
       status: () => [{ id: "repo", queuedReviews: 0, pendingCi: 0 }],
@@ -2307,7 +2317,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   ).toBe(201);
   expect(added).toEqual([
     {
-      id: "github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809",
+      id: "github-184bbd3e504c0bd3ff440c28913b7eb018f1371e9abce1f906a97438f5bb1ba1",
       provider: "github",
       externalId: "Yeachan-Heo/gajae-code",
       owner: "Yeachan-Heo",
@@ -2369,10 +2379,45 @@ test("dashboard exposes strict administration controls and renders the PR card U
     expect((await dashboard(request("/dashboard/api/repositories", "POST", body))).status).toBe(400);
   }
   expect(added).toHaveLength(1);
-  expect((await dashboard(request("/dashboard/api/repositories/repo", "DELETE"))).status).toBe(200);
+  expect((await dashboard(request("/dashboard/api/repositories/custom%2Fid", "DELETE"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/sessions", "GET"))).status).toBe(200);
   expect((await dashboard(request("/dashboard/api/repositories", "POST", { id: "bad" }))).status).toBe(400);
-  expect(calls).toEqual(["add:github-5d29f979840ab7489c0e3895692f0d6bb5db33b7b4fedfaa7b5170f768d00809", "remove:repo"]);
+  expect(calls).toEqual([
+    "add:github-184bbd3e504c0bd3ff440c28913b7eb018f1371e9abce1f906a97438f5bb1ba1",
+    "remove:custom/id",
+  ]);
+});
+
+test("dashboard repository admission is bound to the configured provider host", async () => {
+  const added: string[] = [];
+  const dashboard = handler(
+    {
+      repositories: {
+        list: () => [],
+        status: () => [],
+        add: (repository) => {
+          added.push(repository.externalId);
+        },
+        remove: () => true,
+      },
+    },
+    "ghe.example",
+  );
+  const post = (repositoryUrl: string) =>
+    new Request("http://localhost/dashboard/api/repositories", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        repositoryUrl,
+        defaultBranch: "main",
+        enabled: true,
+        requirePassedCi: true,
+        commentOnSelfReview: true,
+      }),
+    });
+  expect((await dashboard(post("https://github.com/acme/widget"))).status).toBe(400);
+  expect((await dashboard(post("https://ghe.example/acme/widget"))).status).toBe(201);
+  expect(added).toEqual(["acme/widget"]);
 });
 
 test("dashboard repository creation never reports a derived ID for a conflicting persisted identity", async () => {
@@ -3214,7 +3259,7 @@ test("dashboard classifies stored ingress payload conflicts locally without leak
       submitReview: () => {
         // Exercise the real storage exception rather than a message heuristic.
         repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload");
-        return "accepted";
+        return { status: "accepted", repositoryId: "repo", repositoryHost: "github.com", pullRequestNumber: 7 };
       },
     });
     expect(() => repositories.acceptReviewIngress("manual", "private-request-identity", "new-payload")).toThrow(

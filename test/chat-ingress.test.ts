@@ -113,6 +113,7 @@ test("chat review targets follow durable repository add, removal, and disabled s
       name: "widget",
       defaultBranch: "main",
       enabled: true,
+      githubHost: "github.com",
       reviewConfigId: "c".repeat(64),
     };
     const description = createDescriptionObservationV1({ title: "Chat review", body: "Chat review body" });

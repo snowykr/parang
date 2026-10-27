@@ -69,6 +69,8 @@ interface PublicationDependenciesBase {
   readonly repositories: PublicationStoreV2;
   readonly repositoryId: string;
   readonly gateway: GhGateway;
+  readonly publisherLogin?: string;
+  readonly publisherHost?: string;
   /** Final authority re-read before materialization. */
   readonly isCurrent: () => Promise<boolean>;
   readonly currentDisposition?: () => Promise<
@@ -289,11 +291,15 @@ export async function publishReview(
       },
     };
   }
+  let publisherLogin: string;
   try {
     if (!(await dependencies.isCurrent())) {
       const code = await staleCode(dependencies, "request_not_active");
       return { kind: "stale", code, detail: { phase: "publication", code } };
     }
+    publisherLogin = dependencies.publisherLogin ?? (await dependencies.gateway.verifyUser()).login;
+    if (publisherLogin.length === 0 || publisherLogin.trim() !== publisherLogin)
+      throw new Error("GitHub USER identity is incomplete");
   } catch (error) {
     return transientFailure(error)
       ? transientOutcome(error)
@@ -331,6 +337,8 @@ export async function publishReview(
     action = store.materializePublicationIntentV2({
       ...identity,
       body: dependencies.body,
+      publisherLogin,
+      ...(dependencies.publisherHost === undefined ? {} : { publisherHost: dependencies.publisherHost }),
       ...(dependencies.channel === "review"
         ? {
             ...(dependencies.sourceTreeId === undefined ? {} : { sourceTreeId: dependencies.sourceTreeId }),

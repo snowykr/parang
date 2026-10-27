@@ -120,7 +120,7 @@ export interface GhGateway {
     headSha: string,
   ): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
-  run(args: readonly string[]): Promise<CommandResult>;
+  run(args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult>;
   readonly rateLimitGate?: RateLimitGate;
 }
 

@@ -95,7 +95,7 @@ export function manualGitHubReviewIntent(
     (candidate) =>
       candidate.enabled !== false &&
       candidate.externalId.toLowerCase() === externalId &&
-      (candidate.githubHost === undefined || candidate.githubHost === parsed.host),
+      candidate.githubHost === parsed.host,
   );
   if (!target) throw new TypeError("Pull request URL does not identify an enabled configured repository");
   const effectivePreset = presetId ?? target.reviewConfigId;
@@ -164,8 +164,7 @@ export function githubWebhookReviewIntent(
   );
   if (!target) return undefined;
   const parsed = parseGitHubPullRequestUrl(url);
-  if (parsed.pullRequestNumber !== number || (target.githubHost !== undefined && parsed.host !== target.githubHost))
-    return undefined;
+  if (parsed.pullRequestNumber !== number || parsed.host !== target.githubHost) return undefined;
   return {
     source: "github_webhook",
     dedupeKey: webhook.deliveryId,

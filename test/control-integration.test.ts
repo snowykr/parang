@@ -32,6 +32,7 @@ test("manual request URL spelling resolves a durable job that stays queryable af
       name: "widget",
       defaultBranch: "main",
       enabled: true,
+      githubHost: "github.com",
       reviewConfigId: "c".repeat(64),
     };
     repositories.upsertRepository(repository);

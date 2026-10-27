@@ -783,8 +783,8 @@ test("native-tree repair reclaims lease loss during immutable preflight and term
 });
 
 test("schema migration v59 fail-closes admitted trees without custody", () => {
-  expect(SCHEMA_VERSION).toBe(87);
-  expect(migrations.at(-1)?.version).toBe(87);
+  expect(SCHEMA_VERSION).toBe(88);
+  expect(migrations.at(-1)?.version).toBe(88);
   expect(migrations.find((migration) => migration.version === 78)?.sql).toContain("controller_worktree_custody_v1");
   expect(migrations.find((migration) => migration.version === 53)?.sql).toContain("review_tree_snapshot_blobs_v1");
   expect(migrations.find((migration) => migration.version === 54)?.sql).toContain("legacy_custody_unknown");
