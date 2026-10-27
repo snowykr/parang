@@ -231,7 +231,7 @@ test("control diagnostics preserve redacted string failures", async () => {
   const handler = createControlHandler({
     token,
     service: service(async () => {
-      throw `database read-only ${token}; Authorization: Basic c2VjcmV0; token=provider-secret-123; Bearer provider-secret-456; access_token=provider-private-123; "client_secret":"provider-private-456"`;
+      throw `database read-only ${token}; Authorization: Basic c2VjcmV0; token=provider-secret-123; Bearer provider-secret-456; access_token=provider-private-123; "client_secret":"provider private 456"; password="correct horse battery"`;
     }),
     diagnose: (component, error) => {
       diagnostic.push(error);
@@ -243,7 +243,7 @@ test("control diagnostics preserve redacted string failures", async () => {
   expect(await response.text()).not.toContain(token);
   expect(diagnostic).toHaveLength(1);
   expect((diagnostic[0] as Error).message).toBe(
-    'database read-only [redacted]; Authorization: Basic [redacted]; token=[redacted]; Bearer [redacted]; access_token=[redacted]; "client_secret":"[redacted]"',
+    'database read-only [redacted]; Authorization: Basic [redacted]; token=[redacted]; Bearer [redacted]; access_token=[redacted]; "client_secret":[redacted]; password=[redacted]',
   );
   expect(logs).toHaveLength(1);
   expect(logs[0]).not.toContain(token);
@@ -251,7 +251,8 @@ test("control diagnostics preserve redacted string failures", async () => {
   expect(logs[0]).not.toContain("provider-secret-123");
   expect(logs[0]).not.toContain("provider-secret-456");
   expect(logs[0]).not.toContain("provider-private-123");
-  expect(logs[0]).not.toContain("provider-private-456");
+  expect(logs[0]).not.toContain("provider private 456");
+  expect(logs[0]).not.toContain("horse battery");
 });
 
 test("control API dispatches allowed operations with the input object", async () => {
