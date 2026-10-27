@@ -440,7 +440,10 @@ test("local daemon, worker, and config validation remain independent from contro
       },
     }),
   ).toBe(2);
-  expect(jsonError(invalidConfig)).toEqual({ ok: false, error: { code: "USAGE", message: "invalid config" } });
+  expect(jsonError(invalidConfig)).toEqual({
+    ok: false,
+    error: { code: "USAGE", message: "Local configuration is invalid; check the configuration file and settings" },
+  });
 });
 
 const repository: RepositoryConfig = {
@@ -741,55 +744,71 @@ function attestPublicationArguments(input = publisherAttestation): string[] {
   ];
 }
 
-test("local startup diagnostics redact credentials in text and JSON without exposing causes", async () => {
-  const previous = process.env.PARANG_TEST_SECRET;
-  process.env.PARANG_TEST_SECRET = "environment-only-secret";
-  try {
-    for (const json of [false, true]) {
+test("local failures use fixed diagnostics without exposing arbitrary details", async () => {
+  const secret = "https://hooks.slack.com/services/T000/B000/opaqueValue unlabelledOpaqueCredential";
+  for (const json of [false, true]) {
+    for (const [thrown, expected, exitCode] of [
+      [
+        Object.assign(new Error(secret, { cause: new Error("hidden cause") }), { code: "EADDRINUSE" }),
+        "Listener address is already in use",
+        1,
+      ],
+      [new Error(secret, { cause: new Error("hidden cause") }), "Local operation failed", 1],
+      [new ConfigError(secret), "Local configuration is invalid", 2],
+      [secret, "Local operation failed", 1],
+      [{ message: secret }, "Local operation failed", 1],
+    ] as const) {
       const output = fakeIo();
-      const error = new Error(
-        'listen EADDRINUSE 127.0.0.1:8787 Bearer opaque-bearer Basic "opaque basic" client_api_key="escaped \\"secret\\" value" access_token=assigned-secret environment-only-secret',
-        { cause: new Error("hidden cause") },
-      );
       expect(
         await runCli(["daemon", ...(json ? ["--json"] : [])], {
           io: output.io,
           startDaemon: async () => {
-            throw error;
-          },
-        }),
-      ).toBe(1);
-      const message = json ? jsonError(output).error.message : output.stderr[0]!;
-      expect(message).toContain("listen EADDRINUSE 127.0.0.1:8787");
-      for (const secret of [
-        "opaque-bearer",
-        "opaque basic",
-        "escaped",
-        "assigned-secret",
-        "environment-only-secret",
-        "hidden cause",
-      ])
-        expect(message).not.toContain(secret);
-      expect(output.stdout).toEqual([]);
-    }
-    for (const thrown of ["worker unavailable password='truncated secret value", { message: "object-secret" }]) {
-      const output = fakeIo();
-      expect(
-        await runCli(["review-worker", "--json"], {
-          io: output.io,
-          startReviewWorker: async () => {
             throw thrown;
           },
         }),
-      ).toBe(1);
-      const message = jsonError(output).error.message;
-      expect(message).not.toContain("secret value");
-      expect(message).not.toContain("object-secret");
-      expect(message).toContain(typeof thrown === "string" ? "worker unavailable" : "Command failed");
+      ).toBe(exitCode);
+      expect(output.stderr[0]).toContain(expected);
+      expect(output.stderr[0]).not.toContain("hooks.slack.com");
+      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+      expect(output.stderr[0]).not.toContain("hidden cause");
+      expect(output.stderr[0]).not.toContain(" at ");
+      expect(output.stdout).toEqual([]);
     }
+    const worker = fakeIo();
+    expect(
+      await runCli(["review-worker", ...(json ? ["--json"] : [])], {
+        io: worker.io,
+        startReviewWorker: async () => {
+          throw new Error(secret);
+        },
+      }),
+    ).toBe(1);
+    expect(worker.stderr[0]).toContain("Local operation failed");
+    expect(worker.stderr[0]).not.toContain("opaqueValue");
+  }
+});
+
+test("local daemon reports an actual occupied listener without exposing error details", async () => {
+  const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  try {
+    const output = fakeIo();
+    const exitCode = await runCli(["daemon", "--json"], {
+      io: output.io,
+      startDaemon: async () => {
+        const unexpected = Bun.serve({ hostname: "127.0.0.1", port: occupied.port!, fetch: () => new Response() });
+        unexpected.stop(true);
+      },
+    });
+    expect(exitCode).toBe(1);
+    expect(jsonError(output)).toEqual({
+      ok: false,
+      error: {
+        code: "FAILED",
+        message: "Listener address is already in use; check for another process using the configured address",
+      },
+    });
   } finally {
-    if (previous === undefined) delete process.env.PARANG_TEST_SECRET;
-    else process.env.PARANG_TEST_SECRET = previous;
+    occupied.stop(true);
   }
 });
 
@@ -808,8 +827,47 @@ test("offline recovery surfaces real storage refusals", async () => {
         expect(json ? jsonError(output).error.message : output.stderr[0]).toContain(expected);
       }
     }
+    for (const [args, expected] of [
+      [bindHostArguments("ghe.example"), "Target host does not match the configured GitHub host"],
+      [
+        attestPublicationArguments({ ...publisherAttestation, publisherHost: "ghe.example" }),
+        "Publisher host does not match the configured GitHub host",
+      ],
+    ] as const) {
+      const output = fakeIo();
+      expect(await runCli([...args, "--json"], { repositories: api, io: output.io })).toBe(2);
+      expect(jsonError(output).error.message).toBe(expected);
+    }
   } finally {
     database.close();
+  }
+});
+
+test("offline refusal allowlist requires an exact message and preserves error codes", async () => {
+  for (const json of [false, true]) {
+    for (const [thrown, code, exit] of [
+      [new Error("Legacy host binding repository identity mismatch"), "FAILED", 1],
+      [new Error("Legacy host binding repository identity mismatch unlabelledOpaqueCredential"), "FAILED", 1],
+      [new ControlError("CONFLICT", "https://hooks.slack.com/services/T000/B000/opaqueValue"), "CONFLICT", 4],
+    ] as const) {
+      const output = fakeIo();
+      const api = {
+        bindLegacyRepositoryHostV1: () => {
+          throw thrown;
+        },
+      } as unknown as RepositoryHostBindingCliApi;
+      expect(
+        await runCli([...bindHostArguments(), ...(json ? ["--json"] : [])], { repositories: api, io: output.io }),
+      ).toBe(exit);
+      expect(output.stderr[0]).toContain(code);
+      expect(output.stderr[0]).toContain(
+        thrown.message === "Legacy host binding repository identity mismatch"
+          ? thrown.message
+          : "Local operation failed",
+      );
+      expect(output.stderr[0]).not.toContain("unlabelledOpaqueCredential");
+      expect(output.stderr[0]).not.toContain("hooks.slack.com");
+    }
   }
 });
 

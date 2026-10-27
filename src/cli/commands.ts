@@ -565,7 +565,7 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
         result = await command.run(parsed, dependencies);
       } catch (error) {
         if (error instanceof CliUsageError) throw error;
-        const message = localErrorMessage(error);
+        const message = localErrorMessage(error, command.path);
         if (error instanceof ControlError)
           return writeFailure(io, error.code, message, exitCodes[error.code], jsonOutput);
         if (error instanceof ConfigError) return writeFailure(io, "USAGE", message, 2, jsonOutput);
@@ -589,42 +589,50 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
   }
 }
 
-function localErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  if (typeof message !== "string" || !message.trim()) return "Command failed";
-  let text = message;
-  // Include all substantial environment values, including unusually named secrets.
-  const secrets = Object.entries(process.env)
-    .filter(([key, value]) => value && (value.length >= 4 || /token|secret|password|key|credential/i.test(key)))
-    .map(([key, value]) => ({ key, value: value! }))
-    .sort((a, b) => b.value.length - a.value.length);
-  for (const { key, value: secret } of secrets) {
-    if (secret.length >= 8 || /token|secret|password|key|credential/i.test(key)) {
-      text = text.split(secret).join("***");
-    } else {
-      const escapedPattern = secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      text = text.replace(new RegExp(`(^|[^A-Za-z0-9_])${escapedPattern}(?=$|[^A-Za-z0-9_])`, "g"), "$1***");
-    }
-    const escaped = JSON.stringify(secret).slice(1, -1);
-    if (escaped !== secret) text = text.split(escaped).join("***");
-  }
-  text = text
-    .replace(/\b(?:github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]+|sk-[A-Za-z0-9_-]{16,})\b/g, "***")
-    .replace(/\b(Bearer|Basic)\s+(?:"(?:\\[\s\S]|[^"\\]|\\$)*"?|'(?:\\[\s\S]|[^'\\]|\\$)*'?|[^\s"'<>]+)/gi, "$1 ***")
-    .replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1***@")
-    .replace(
-      /(["']?[A-Za-z0-9_.-]*(?:token|secret|password|api[_-]?key|authorization|credential)[A-Za-z0-9_.-]*["']?\s*[=:]\s*)(?:"(?:\\[\s\S]|[^"\\]|\\$)*"?|'(?:\\[\s\S]|[^'\\]|\\$)*'?|[^\s,;<>]+)/gi,
-      "$1***",
+const localStorageRefusals: Readonly<Record<string, readonly string[]>> = {
+  "repo bind-host": [
+    "Legacy host binding requires an exact NULL binding, repository identity, receipt, operator and bounded reason",
+    "Legacy host binding requires a canonical HTTPS GitHub host without a URL, path or credentials",
+    "Legacy host binding repository does not exist",
+    "Legacy host binding repository identity mismatch",
+    "Legacy host binding receipt conflicts with the request or current host",
+    "Legacy host binding repository is already bound",
+    "Legacy host binding repository changed concurrently",
+    "Legacy host binding policy reconciliation failed",
+    "Legacy host binding cannot safely stop existing review work",
+  ],
+  "repo attest-publication": [
+    "publisher user ID must be a canonical positive decimal string",
+    "publisher requires a canonical HTTPS GitHub host",
+    "Publisher ID attestation requires exact fence and bounded audit evidence",
+    "Publisher ID attestation requires an exact unresolved fenced publication",
+    "Publisher ID attestation identity digest mismatch",
+    "Publisher ID attestation conflicts with retained v1 evidence",
+    "Publisher ID attestation conflicts with prior provenance",
+  ],
+};
+
+function localErrorMessage(error: unknown, path: readonly string[]): string {
+  if (error instanceof ConfigError) {
+    if (
+      path.join(" ") === "repo bind-host" &&
+      error.message.startsWith("--host must exactly match configured GitHub host ")
     )
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*/g, "***");
-  // Error.message is the only accepted Error field; never print stack or cause lines.
-  return (
-    text
-      .split(/[\r\n]/, 1)[0]!
-      .replace(/[\u0000-\u001f\u007f]/g, " ")
-      .trim()
-      .slice(0, 2048) || "Command failed"
-  );
+      return "Target host does not match the configured GitHub host";
+    if (
+      path.join(" ") === "repo attest-publication" &&
+      error.message.startsWith("--publisher-host must exactly match configured GitHub host ")
+    )
+      return "Publisher host does not match the configured GitHub host";
+    return "Local configuration is invalid; check the configuration file and settings";
+  }
+  if (error instanceof Error) {
+    if ((path[0] === "daemon" || path[0] === "review-worker") && "code" in error && error.code === "EADDRINUSE")
+      return "Listener address is already in use; check for another process using the configured address";
+    const known = localStorageRefusals[path.join(" ")]?.find((message) => message === error.message);
+    if (known !== undefined) return known;
+  }
+  return "Local operation failed; check local configuration and service state";
 }
 
 function parseInvocation(argv: readonly string[]) {
