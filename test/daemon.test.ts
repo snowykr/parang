@@ -16,6 +16,7 @@ import {
   startDaemonLifecycle as startControlPlaneLifecycle,
 } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig } from "../src/config/types.js";
 import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
@@ -276,6 +277,81 @@ test("daemon policy identity binds the controller execution contract", () => {
   }
 });
 
+test("daemon rejects unbound legacy repositories before seeding or reconciling on every configured host", () => {
+  for (const [providers, host, configuredLegacy] of [
+    [{}, "github.com", true],
+    [{}, "github.com", false],
+    [{ github: { apiUrl: "https://git.example.com" } }, "git.example.com", true],
+    [{ github: { apiUrl: "https://git.example.com" } }, "git.example.com", false],
+  ] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      const existing = { ...repository, id: "existing", githubHost: host, reviewConfigId: "0".repeat(64) };
+      const { githubHost: _githubHost, ...legacyPolicy } = repository;
+      const legacy = {
+        ...legacyPolicy,
+        id: "legacy",
+        externalId: "legacy",
+        enabled: configuredLegacy,
+      };
+      const added = { ...repository, id: "new", externalId: "new" };
+      repositories.upsertRepository(existing);
+      repositories.upsertRepository(legacy);
+      const config: ParangConfig = {
+        providers,
+        repositories: configuredLegacy ? [existing, added, legacy] : [existing, added],
+      };
+      const before = database.sqlite.query("SELECT * FROM repositories ORDER BY id").all();
+      const seed = spyOn(repositories, "seedRepository");
+      const reconcile = spyOn(repositories, "reconcileRepositoryPolicy");
+
+      expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
+        "Repository legacy has no durable GitHub host identity",
+      );
+      expect(seed).not.toHaveBeenCalled();
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(database.sqlite.query("SELECT * FROM repositories ORDER BY id").all()).toEqual(before);
+
+      const binding = createRepositoryHostBindingCliApi(config, repositories);
+      binding.bindLegacyRepositoryHostV1!({
+        repositoryId: legacy.id,
+        expectedIdentity: { id: legacy.id, provider: "github", externalId: legacy.externalId },
+        fromHost: null,
+        toHost: host,
+        operator: "operator",
+        reason: "Confirmed repository host",
+        requestReceiptId: "legacy-host-receipt",
+      });
+      seedRepositoryPolicies(config, repositories);
+      expect(repositories.listRepositories().find(({ id }) => id === legacy.id)).toMatchObject({
+        enabled: configuredLegacy,
+        githubHost: host,
+      });
+      expect(repositories.listRepositories().find(({ id }) => id === added.id)).toMatchObject({ githubHost: host });
+      expect(repositories.listRepositories().find(({ id }) => id === existing.id)).toMatchObject({ githubHost: host });
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("daemon rejects a known mismatched host before creating configured repositories", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "git.example.com" });
+    const before = database.sqlite.query("SELECT * FROM repositories").all();
+    const config: ParangConfig = { providers: {}, repositories: [{ ...repository, id: "new" }] };
+    expect(() => seedRepositoryPolicies(config, repositories)).toThrow(
+      "durably bound to GitHub host git.example.com; configured host is github.com",
+    );
+    expect(database.sqlite.query("SELECT * FROM repositories").all()).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
 test("daemon startup reconciles a stale repository policy identity without changing lifecycle state", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -296,6 +372,7 @@ test("daemon startup reconciles a stale repository policy identity without chang
     };
     repositories.upsertRepository({
       ...configured,
+      githubHost: "github.com",
       reviewConfigId: "0".repeat(64),
       webhookUrl: "https://parang.example/hook",
       webhookId: 42,

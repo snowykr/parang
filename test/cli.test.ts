@@ -9,7 +9,12 @@ import {
   type RepositoryCliApi,
   runCli,
 } from "../src/cli/main.js";
-import { createProductionRepositoryCliApi, createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import {
+  createProductionRepositoryCliApi,
+  createRepositoryHostBindingCliApi,
+  type RepositoryHostBindingCliApi,
+} from "../src/cli/repository-api.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
 import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.js";
 import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
@@ -238,7 +243,7 @@ test("bin bind-host bypasses policy seeding while ordinary repo and review comma
     ]) {
       const result = await invoke(args);
       expect(result.exitCode).toBe(1);
-      expect(JSON.parse(result.stderr).error.message).toContain("cannot be rebound");
+      expect(JSON.parse(result.stderr).error.message).toContain("use repo bind-host");
     }
     const malformed = await invoke(bindHostArguments().slice(0, -2));
     expect(malformed.exitCode).toBe(2);
@@ -363,7 +368,7 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
   const mixedCase = { ...publisherAttestation, publisherLogin: "LegacyOwner" };
   expect(await runCli(attestPublicationArguments(mixedCase), { repositories: api, io: output.io })).toBe(0);
   expect(output.stdout.map((line) => JSON.parse(line))).toEqual([
-    { candidates: [] },
+    { candidates: [], nextCursor: null },
     { attestation: receipt },
     { attestation: receipt },
   ]);
@@ -409,6 +414,37 @@ test("CLI recovery inspection and attestation validate exact arguments and emit 
   }
   expect(inspections).toBe(1);
   expect(requests).toEqual([publisherAttestation, mixedCase]);
+});
+
+test("CLI recovery listing forwards stable cursors and rejects malformed cursors", async () => {
+  const calls: Array<[number | undefined, string | undefined]> = [];
+  const api = {
+    listLegacyPublicationPublisherAttestationCandidatesV2(limit?: number, afterActionId?: string) {
+      calls.push([limit, afterActionId]);
+      return afterActionId === undefined
+        ? Array.from({ length: 101 }, (_, index) => ({ actionId: `action-${index}` }))
+        : [{ actionId: "action-100" }];
+    },
+  } as unknown as RepositoryHostBindingCliApi;
+  const output = fakeIo();
+  expect(await runCli(["repo", "recovery-list"], { repositories: api, io: output.io })).toBe(0);
+  const first = JSON.parse(output.stdout[0]!);
+  expect(first.candidates).toHaveLength(100);
+  expect(first.nextCursor).toBe(`v1.${Buffer.from("action-99").toString("base64url")}`);
+  expect(
+    await runCli(["repo", "recovery-list", "--cursor", first.nextCursor], { repositories: api, io: output.io }),
+  ).toBe(0);
+  expect(JSON.parse(output.stdout[1]!)).toEqual({ candidates: [{ actionId: "action-100" }], nextCursor: null });
+  expect(calls).toEqual([
+    [101, undefined],
+    [101, "action-99"],
+  ]);
+  for (const cursor of ["=", "v1.A", `v1.${Buffer.from("bad\nvalue").toString("base64url")}`]) {
+    const rejected = fakeIo();
+    expect(await runCli(["repo", "recovery-list", "--cursor", cursor], { repositories: api, io: rejected.io })).toBe(2);
+    expect(JSON.parse(rejected.stderr[0]!).error.code).toBe("USAGE");
+  }
+  expect(calls).toHaveLength(2);
 });
 
 test("storage-only publisher adapter requires the exact configured canonical host", async () => {
@@ -799,6 +835,89 @@ function productionCliRequestFixture(checks: readonly PullRequestCheck[], requir
     baseSha,
   };
 }
+
+test("repository policy patches merge with the authoritative row after interleaved writes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-policy-race-"));
+  const database = new ParangDatabase(join(root, "state.sqlite"));
+  const otherDatabase = new ParangDatabase(join(root, "state.sqlite"));
+  try {
+    const repositories = new Repositories(database);
+    const other = new Repositories(otherDatabase);
+    const config: ParangConfig = { providers: {}, repositories: [repository] };
+    seedRepositoryPolicies(config, repositories);
+    const api = createProductionRepositoryCliApi({
+      config,
+      repositories,
+      gateway: {} as GhGateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const apply = repositories.applyRepositoryPolicy.bind(repositories);
+    let interleave = true;
+    repositories.applyRepositoryPolicy = (id, prepare) => {
+      if (interleave) {
+        interleave = false;
+        const stale = repositories.listRepositories().find((item) => item.id === id)!;
+        expect(stale.enabled).toBe(true);
+        expect(stale.requirePassedCi).toBe(true);
+        expect(stale.webhookId).toBeUndefined();
+        expect(other.removeRepository(id)).toBe(true);
+        otherDatabase.sqlite
+          .query(`UPDATE repositories SET require_passed_ci = 0, webhook_id = 123,
+          webhook_url = 'https://example.com/new-hook', webhook_state = 'cleanup_pending',
+          webhook_last_error = 'retry', webhook_attempts = 3 WHERE id = ?`)
+          .run(id);
+      }
+      return apply(id, prepare);
+    };
+
+    const updated = await api.update!(repository.id, { commentOnSelfReview: false });
+    const stored = other.listRepositories().find((item) => item.id === repository.id)!;
+    expect(stored).toMatchObject({
+      enabled: false,
+      requirePassedCi: false,
+      commentOnSelfReview: false,
+      useWebhook: false,
+      webhookId: 123,
+      webhookUrl: "https://example.com/new-hook",
+      webhookState: "cleanup_pending",
+      webhookLastError: "retry",
+      webhookAttempts: 3,
+    });
+    expect(stored.reviewConfigId).toBe(policyReviewConfigId(stored, config.providers));
+    expect(updated.repository.enabled).toBe(false);
+    await expect(api.update!(repository.id, { useWebhook: true })).rejects.toMatchObject({ code: "USAGE" });
+    expect(other.listRepositories().find((item) => item.id === repository.id)).toEqual(stored);
+
+    const enabled = await api.update!(repository.id, { enabled: true });
+    const afterEnable = other.listRepositories().find((item) => item.id === repository.id)!;
+    expect(enabled.repository.enabled).toBe(true);
+    expect(afterEnable).toMatchObject({ enabled: true, requirePassedCi: false, webhookId: 123 });
+    expect(afterEnable.reviewConfigId).toBe(policyReviewConfigId(afterEnable, config.providers));
+
+    repositories.applyRepositoryPolicy = (id, prepare) => {
+      expect(repositories.listRepositories().find((item) => item.id === id)!.useWebhook).toBe(false);
+      expect(other.setUseWebhookIntent(id, true)).toBe("updated");
+      expect(other.completeWebhookLifecycle(id, true, { id: 456, url: "https://example.com/active-hook" })).toBe(true);
+      return apply(id, prepare);
+    };
+    await api.update!(repository.id, { ciSource: "graphql_status_check_rollup" });
+    const active = other.listRepositories().find((item) => item.id === repository.id)!;
+    expect(active).toMatchObject({
+      enabled: true,
+      useWebhook: true,
+      webhookId: 456,
+      webhookUrl: "https://example.com/active-hook",
+      webhookState: "enabled",
+      ciSource: "graphql_status_check_rollup",
+    });
+    expect(active.reviewConfigId).toBe(policyReviewConfigId(active, config.providers));
+  } finally {
+    otherDatabase.close();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("internal review-worker CLI routes without repository API and rejects arguments", async () => {
   const output = fakeIo();

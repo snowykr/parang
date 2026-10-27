@@ -289,10 +289,19 @@ export class RepositoryLifecycle {
     });
   }
   /** Applies policy fields, intent, job revocation, and identity rotation atomically. */
-  applyRepositoryPolicy(input: RepositoryInput, nextReviewConfigId: string, webhookIntent?: boolean): boolean {
+  applyRepositoryPolicy(
+    id: string,
+    prepare: (current: RepositoryInput) => {
+      input: RepositoryInput;
+      nextReviewConfigId: string;
+      webhookIntent: boolean | undefined;
+    },
+  ): boolean {
     return this.database.transaction(() => {
-      const current = this.listRepositories().find((repository) => repository.id === input.id);
+      const current = this.listRepositories().find((repository) => repository.id === id);
       if (current === undefined) return false;
+      const { input, nextReviewConfigId, webhookIntent } = prepare(current);
+      if (input.id !== id) throw new Error("Repository policy update changed repository identity");
       if (input.enabled === false && current.enabled !== false) this.removeRepository(input.id);
       const nextWebhookIntent = webhookIntent ?? current.useWebhook === true;
       const { reviewConfigId: _reviewConfigId, ...fields } = input;

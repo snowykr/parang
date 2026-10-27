@@ -399,7 +399,14 @@ active-work safeguards.
 fenced publications missing a stable publisher account ID, including rows with
 a historical login or v1 receipt. It exposes the marker, `postFencedAt`, host,
 login and original v1 receipt references; it neither inspects GitHub nor infers
-publisher identity. Independently verify historical account ID evidence before
+publisher identity. Each JSON response contains up to 100 `candidates` and a
+`nextCursor`. To continue, copy the opaque value exactly into
+`parang repo recovery-list --cursor CURSOR`; repeat until `nextCursor` is null.
+Pages are ordered by the binary action ID, not fence age, and include already
+attested and unattestable candidates. A cursor remains usable if its anchor is
+settled or otherwise leaves eligibility. This is not a snapshot: newly eligible
+rows sorting before the cursor require a fresh scan from the beginning. Listing
+does not change fences or receipts. Independently verify historical account ID evidence before
 using `parang repo attest-publication`. The account ID is a canonical positive
 decimal string scoped to the exact publisher host, not a login or token identity.
 Do not infer it from a current login/token or an empty GitHub review list.

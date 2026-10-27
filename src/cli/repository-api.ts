@@ -29,7 +29,10 @@ import type {
 import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryHostBindingCliApi {
-  listLegacyPublicationPublisherAttestationCandidatesV2?():
+  listLegacyPublicationPublisherAttestationCandidatesV2?(
+    limit?: number,
+    afterActionId?: string,
+  ):
     | Promise<readonly LegacyPublicationPublisherAttestationCandidateV2[]>
     | readonly LegacyPublicationPublisherAttestationCandidateV2[];
   attestLegacyPublicationPublisherV2?(
@@ -108,8 +111,8 @@ export function createRepositoryHostBindingCliApi(
 ): RepositoryHostBindingCliApi {
   const githubHost = configuredGitHubHost(config) ?? "github.com";
   return {
-    listLegacyPublicationPublisherAttestationCandidatesV2() {
-      return repositories.listLegacyPublicationPublisherAttestationCandidatesV2();
+    listLegacyPublicationPublisherAttestationCandidatesV2(limit, afterActionId) {
+      return repositories.listLegacyPublicationPublisherAttestationCandidatesV2(limit, afterActionId);
     },
     attestLegacyPublicationPublisherV2(request) {
       if (request.publisherHost !== githubHost)
@@ -515,25 +518,32 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (typeof id !== "string" || id.length === 0) throw new ControlError("USAGE", "id is invalid");
       if (invalidPolicyPatch(rawPatch)) throw new ControlError("USAGE", "patch is not a valid repository policy patch");
       const patch = rawPatch as RepositoryPolicyPatch;
-      const current = repositoryById(id);
-      if (current === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
-      let parsed: RepositoryConfig;
-      try {
-        const {
-          reviewConfigId: _reviewConfigId,
-          policyDigest: _policyDigest,
-          ...currentPolicy
-        } = policyRepository(current);
-        parsed = parseRepository({ ...currentPolicy, ...patch });
-      } catch (error) {
-        throw new ControlError("USAGE", error instanceof Error ? error.message : "Repository policy patch is invalid");
-      }
-      if (patch.useWebhook === true && !parsed.enabled)
-        throw new ControlError("USAGE", "a disabled repository cannot have webhooks enabled");
-
-      const reviewConfigId = policyReviewConfigId(parsed, options.config.providers);
       const webhookIntent = patch.enabled === false ? false : patch.useWebhook;
-      if (!options.repositories.applyRepositoryPolicy({ ...current, ...parsed }, reviewConfigId, webhookIntent))
+      if (
+        !options.repositories.applyRepositoryPolicy(id, (current) => {
+          let parsed: RepositoryConfig;
+          try {
+            const {
+              reviewConfigId: _reviewConfigId,
+              policyDigest: _policyDigest,
+              ...currentPolicy
+            } = policyRepository(current);
+            parsed = parseRepository({ ...currentPolicy, ...patch });
+          } catch (error) {
+            throw new ControlError(
+              "USAGE",
+              error instanceof Error ? error.message : "Repository policy patch is invalid",
+            );
+          }
+          if (patch.useWebhook === true && !parsed.enabled)
+            throw new ControlError("USAGE", "a disabled repository cannot have webhooks enabled");
+          return {
+            input: { ...current, ...parsed },
+            nextReviewConfigId: policyReviewConfigId(parsed, options.config.providers),
+            webhookIntent,
+          };
+        })
+      )
         throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
 
       if (webhookIntent !== undefined) {
@@ -613,15 +623,15 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       return policy(repositoryById(normalized.id)!);
     },
     async remove(id): Promise<boolean> {
-      const repository = options.repositories.listRepositories().find((candidate) => candidate.id === id);
-      if (!repository) return false;
-      const disabled = { ...repository, enabled: false };
       if (
-        !options.repositories.applyRepositoryPolicy(
-          disabled,
-          policyReviewConfigId(disabled, options.config.providers),
-          false,
-        )
+        !options.repositories.applyRepositoryPolicy(id, (current) => {
+          const disabled = { ...current, enabled: false };
+          return {
+            input: disabled,
+            nextReviewConfigId: policyReviewConfigId(disabled, options.config.providers),
+            webhookIntent: false,
+          };
+        })
       )
         return false;
       await enqueueWebhookOperation(id, () => performSetUseWebhook(id));

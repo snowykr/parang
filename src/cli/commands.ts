@@ -91,10 +91,31 @@ export async function runCli(argv: readonly string[], dependencies: CliDependenc
     if (!api) return fail(io, "UNAVAILABLE", "Repository API is not configured", 1);
     if (command === "bind-host") return await bindRepositoryHost(rest, api, io);
     if (command === "recovery-list") {
-      if (rest.length !== 0) throw new CliUsageError("repo recovery-list accepts no arguments");
+      const values = parseFlags(rest);
+      for (const key of Object.keys(values)) if (key !== "cursor") throw new CliUsageError(`Unknown option --${key}`);
+      let afterActionId: string | undefined;
+      if (values.cursor !== undefined) {
+        const cursor = values.cursor;
+        if (cursor.length > 4096 || !/^v1\.[A-Za-z0-9_-]+$/.test(cursor))
+          throw new CliUsageError("--cursor must be a valid recovery-list cursor");
+        const encoded = cursor.slice(3);
+        const bytes = Buffer.from(encoded, "base64url");
+        afterActionId = bytes.toString("utf8");
+        if (
+          bytes.toString("base64url") !== encoded ||
+          Buffer.from(afterActionId, "utf8").compare(bytes) !== 0 ||
+          afterActionId.length === 0 ||
+          /[\u0000-\u001f\u007f]/.test(afterActionId)
+        )
+          throw new CliUsageError("--cursor must be a valid recovery-list cursor");
+      }
       if (!api.listLegacyPublicationPublisherAttestationCandidatesV2)
         return fail(io, "UNAVAILABLE", "Legacy publisher inspection is not configured", 1);
-      io.writeStdout(json({ candidates: await api.listLegacyPublicationPublisherAttestationCandidatesV2() }));
+      const rows = await api.listLegacyPublicationPublisherAttestationCandidatesV2(101, afterActionId);
+      const candidates = rows.slice(0, 100);
+      const nextCursor =
+        rows.length > 100 ? `v1.${Buffer.from(candidates[99]!.actionId, "utf8").toString("base64url")}` : null;
+      io.writeStdout(json({ candidates, nextCursor }));
       return 0;
     }
     if (command === "attest-publication") return await attestPublication(rest, api, io);

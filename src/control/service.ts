@@ -339,12 +339,7 @@ export function createControlService(
 ): ControlService {
   return {
     async execute(operation, input) {
-      try {
-        return await executeOperation(controls, lifecycle, reviews, operation, input);
-      } catch (error) {
-        if (error instanceof ControlError) throw error;
-        throw new ControlError("FAILED", "Control operation failed");
-      }
+      return await executeOperation(controls, lifecycle, reviews, operation, input);
     },
   };
 }

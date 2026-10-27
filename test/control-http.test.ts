@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { ControlError, type ControlOperation, type ControlService, controlPath } from "../src/control/protocol.js";
+import { createControlService } from "../src/control/service.js";
 import { createControlHandler } from "../src/http/control.js";
 import { startWebhookServer } from "../src/http/server.js";
 
@@ -160,6 +161,58 @@ test("control API maps service errors and hides unexpected failures", async () =
   });
   expect(diagnostic).toHaveLength(1);
   expect(diagnostic[0]).toBeInstanceOf(Error);
+});
+
+test("control service failures are diagnosed once without exposing details or misclassifying domain errors", async () => {
+  const failure = new Error("internal-secret-detail");
+  const controls = {
+    status: () => {
+      throw failure;
+    },
+    setPriority: () => "updated" as const,
+    cancel: async () => "cancelled" as const,
+    dismissMerged: () => "dismissed" as const,
+    concurrency: () => ({ target: 3, active: 0 }),
+    setConcurrency: (value: number) => ({ target: value, active: 0 }),
+  };
+  const lifecycle = {
+    add: () => undefined,
+    remove: () => false,
+    list: () => [],
+    status: () => undefined,
+  };
+  const reviews = { list: () => [], get: () => undefined };
+  const diagnostic: { component: string; error: unknown }[] = [];
+  const handler = createControlHandler({
+    token,
+    service: createControlService(controls, lifecycle, reviews),
+    diagnose: (component, error) => {
+      diagnostic.push({ component, error });
+      throw new Error("diagnostic sink failed");
+    },
+  });
+
+  const response = await handler(request(envelope()));
+  expect(response.status).toBe(500);
+  const body = await response.text();
+  expect(body).not.toContain("internal-secret-detail");
+  expect(JSON.parse(body)).toEqual({ ok: false, error: { code: "FAILED", message: "Control operation failed" } });
+  expect(diagnostic).toEqual([{ component: "control-service", error: failure }]);
+  expect(diagnostic[0]?.error).toBe(failure);
+
+  const invalid = await handler(request(envelope("status", { unexpected: true })));
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toEqual({
+    ok: false,
+    error: { code: "USAGE", message: "status does not accept arguments" },
+  });
+  const missing = await handler(request(envelope("repo.show", { id: "missing" })));
+  expect(missing.status).toBe(404);
+  expect(await missing.json()).toEqual({
+    ok: false,
+    error: { code: "NOT_FOUND", message: "Repository missing was not found" },
+  });
+  expect(diagnostic).toHaveLength(1);
 });
 
 test("control API dispatches allowed operations with the input object", async () => {

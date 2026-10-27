@@ -3640,11 +3640,12 @@ export class Repositories extends RepositoryWork {
 
   listLegacyPublicationPublisherAttestationCandidatesV2(
     limit = 100,
+    afterActionId?: string,
   ): readonly LegacyPublicationPublisherAttestationCandidateV2[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
       throw new TypeError("legacy publisher inspection limit must be an integer from 1 to 200");
     return this.database.sqlite
-      .query<LegacyPublicationPublisherAttestationCandidateV2, [number]>(`SELECT
+      .query<LegacyPublicationPublisherAttestationCandidateV2, [string | null, string | null, number]>(`SELECT
       i.id AS intentId, a.id AS actionId, i.repository_id AS repositoryId,
       i.pull_request_number AS pullRequestNumber, i.head_sha AS headSha, i.verdict,
       i.identity_digest AS identityDigest, i.action_key AS actionKey, i.body_digest AS bodyDigest,
@@ -3669,8 +3670,9 @@ export class Repositories extends RepositoryWork {
         AND a.publication_protocol = 'github_review_v1'
         AND i.confirmed_at IS NULL AND i.absent_at IS NULL AND i.released_at IS NULL
         AND a.confirmed_at IS NULL AND a.absent_at IS NULL AND a.released_at IS NULL
-      ORDER BY i.created_at, a.id LIMIT ?`)
-      .all(limit);
+        AND (? IS NULL OR a.id > ? COLLATE BINARY)
+      ORDER BY a.id COLLATE BINARY LIMIT ?`)
+      .all(afterActionId ?? null, afterActionId ?? null, limit);
   }
 
   /** A v2 receipt maps retained evidence to an account ID; it never changes the fence. */

@@ -13,7 +13,7 @@ import type { ReviewExecution } from "../../workers/scheduler.js";
 import { policyRepository } from "../repository-api.js";
 import { WebhookClaimLostError, webhookMatchesRepositoryHost, withWebhookClaimHeartbeat } from "./webhook-lease.js";
 export interface DaemonDiagnostic {
-  readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup";
+  readonly component: "webhook" | "reconciliation" | "review-worker" | "outbox" | "cleanup" | "control-service";
   readonly error: unknown;
 }
 type ReviewRequestCheck = boolean | { readonly requested: boolean; readonly requestEpoch: string };
