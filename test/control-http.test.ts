@@ -255,6 +255,28 @@ test("control diagnostics preserve redacted string failures", async () => {
   expect(logs[0]).not.toContain("horse battery");
 });
 
+test.each([
+  String.raw`password="first \" secret-suffix"`,
+  String.raw`password='first \' secret-suffix'`,
+  String.raw`password="first \\ secret-suffix"`,
+  'password="secret-suffix\\',
+  "password='secret-suffix\\",
+])("control diagnostics redact escaped and truncated credentials", async (failure) => {
+  const logs: string[] = [];
+  const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });
+  const handler = createControlHandler({
+    token,
+    service: service(async () => {
+      throw failure;
+    }),
+    diagnose: (component, error) => logger.error("control failure", { component, error }),
+  });
+  expect((await handler(request(envelope()))).status).toBe(500);
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toContain("secret-suffix");
+  expect(logs[0]).toContain("password=[redacted]");
+});
+
 test("control API dispatches allowed operations with the input object", async () => {
   let received: { operation: ControlOperation; input: Readonly<Record<string, unknown>> } | undefined;
   const handler = createControlHandler({
