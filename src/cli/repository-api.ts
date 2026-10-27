@@ -588,11 +588,17 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         return updated.repository;
       }
       const normalized = policy(repository);
-      options.repositories.seedRepository({
-        ...normalized,
-        githubHost,
-        useWebhook: normalized.useWebhook === true,
-      });
+      if (
+        !options.repositories.createRepository({
+          ...normalized,
+          githubHost,
+          useWebhook: normalized.useWebhook === true,
+        })
+      )
+        throw new ControlError(
+          "CONFLICT",
+          `Repository ${repository.externalId} or id ${repository.id} is already configured`,
+        );
       if (!normalized.enabled || normalized.useWebhook !== true) return policy(repositoryById(normalized.id)!);
       try {
         if (preflightRepository === undefined)

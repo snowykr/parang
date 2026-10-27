@@ -109,7 +109,10 @@ function diagnose(options: ControlHandlerOptions, error: unknown): void {
         .split(options.token)
         .join("[redacted]")
         .replace(/\b(Bearer|Basic)\s+[^\s,;]+/gi, "$1 [redacted]")
-        .replace(/\b(token|secret|password|api[_-]?key)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, "$1$2[redacted]");
+        .replace(
+          /\b([a-z0-9_.-]*(?:token|secret|password|api[_-]?key)[a-z0-9_.-]*)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi,
+          "$1$2[redacted]",
+        );
     const safeError = new Error(redact(message));
     if (error instanceof Error) safeError.name = redact(error.name);
     options.diagnose?.("control-service", safeError);

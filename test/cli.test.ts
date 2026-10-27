@@ -836,6 +836,37 @@ function productionCliRequestFixture(checks: readonly PullRequestCheck[], requir
   };
 }
 
+test("legacy add rejects a concurrently created repository while preserving disabled re-enable", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-legacy-add-race-"));
+  const database = new ParangDatabase(join(root, "state.sqlite"));
+  const otherDatabase = new ParangDatabase(join(root, "state.sqlite"));
+  try {
+    const repositories = new Repositories(database);
+    const other = new Repositories(otherDatabase);
+    const config: ParangConfig = { providers: {}, repositories: [] };
+    const gateway = {} as GhGateway;
+    const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
+    const create = repositories.createRepository.bind(repositories);
+    repositories.createRepository = (input) => {
+      expect(other.createRepository({ ...input, requirePassedCi: false })).toBe(true);
+      return create(input);
+    };
+    await expect(api.add(repository)).rejects.toMatchObject({ code: "CONFLICT" });
+    const stored = other.listRepositories();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ id: repository.id, enabled: true, requirePassedCi: false });
+
+    expect(other.removeRepository(repository.id)).toBe(true);
+    const enabled = await api.add({ ...repository, requirePassedCi: false });
+    expect(enabled).toMatchObject({ id: repository.id, enabled: true, requirePassedCi: false });
+    expect(other.listRepositories()[0]).toMatchObject({ enabled: true, requirePassedCi: false });
+  } finally {
+    otherDatabase.close();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("concurrent onboarding rejects a stale same-id and same-slug request", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-onboarding-race-"));
   const database = new ParangDatabase(join(root, "state.sqlite"));
